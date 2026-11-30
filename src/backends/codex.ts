@@ -40,7 +40,7 @@ const login = ["-c", "forced_login_method=chatgpt"];
 const input = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-type Launch = { cwd?: string; env: Record<string, string> };
+export type Launch = { cwd?: string; env: Record<string, string> };
 type RpcId = string | number;
 type RpcMessage = {
   id?: RpcId;
@@ -75,9 +75,14 @@ function parseStructured(text: string, schema: RunSpec["output_schema"], sink: E
   }
 }
 
-async function launch<T>(binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void) {
-  const child = spawn(binary, argv, { ...options, detached: true, stdio: ["pipe", "pipe", "ignore"] });
-  child.stdin.on("error", () => {});
+/** A backend child in its own process group, speaking NDJSON on stdout. The agy adapter uses it too. */
+export async function launch<T>(
+  binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void,
+  onStderr?: (text: string) => void,
+) {
+  const child = spawn(binary, argv, { ...options, detached: true, stdio: ["pipe", "pipe", onStderr ? "pipe" : "ignore"] });
+  if (onStderr) child.stderr!.setEncoding("utf8").on("data", onStderr);
+  child.stdin!.on("error", () => {});
   await once(child, "spawn");
   let exited = false;
   let exitTimer: NodeJS.Timeout | undefined;
@@ -91,7 +96,7 @@ async function launch<T>(binary: string, argv: string[], options: Launch, sink: 
     });
     child.once("close", (exit_code, signal) => resolve({ exit_code, signal }));
   });
-  createInterface({ input: child.stdout }).on("line", (line) => {
+  createInterface({ input: child.stdout! }).on("line", (line) => {
     let message: T;
     try {
       message = JSON.parse(line);
@@ -119,12 +124,14 @@ async function launch<T>(binary: string, argv: string[], options: Launch, sink: 
 
   function shutdown() {
     if (exited || exitTimer) return false;
-    child.stdin.end();
+    child.stdin!.end();
     exitTimer = setTimeout(terminate, 5_000).unref();
     return true;
   }
 
-  return { pid: child.pid, stdin: child.stdin, closed, shutdown, terminate };
+  // Whether we had to signal the group to end it.
+  const terminated = () => killTimer !== undefined;
+  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, terminated };
 }
 
 async function connect(

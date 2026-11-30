@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { agyAdapter } from "../src/backends/agy.ts";
+import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
+import { configSchema } from "../src/config.ts";
+import { fakeBackend } from "./fake-adapter.ts";
+
+const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const fixture = (name: string) => ndjson<any>(readFileSync(new URL(`fixtures/agy/${name}.ndjson`, import.meta.url), "utf8"));
+const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
+const answer = (response: string, extra: object = {}) =>
+  ({ event: "result", result: { status: "SUCCESS", response, ...extra } });
+
+async function harness(
+  t: TestContext,
+  records: object[] = fixture("ask"),
+  { fakeFlags = [], role = {} }: { fakeFlags?: string[]; role?: object } = {},
+) {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-agy-"));
+  const handles: RunHandle[] = [];
+  t.after(async () => {
+    await Promise.all(handles.map((handle) => handle.cancel()));
+    await rm(cwd, { force: true, recursive: true });
+  });
+  const binary = join(cwd, "agy");
+  const trace = join(cwd, "fixture.ndjson");
+  await writeFile(trace, records.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  const args = ["--capture", cwd, "--agy", trace, ...fakeFlags];
+  await writeFile(binary, `#!/bin/sh\nprintf %s "$AGY_WORKTREE" > ${quote(join(cwd, "worktree"))}\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
+    { mode: 0o700 });
+  const config = configSchema.parse({
+    backends: { agy: { binary } },
+    roles: { worker: { agy: { model: "fake-model", ...role } } },
+  });
+  const adapter = agyAdapter(config);
+  const spec: RunSpec = {
+    kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "fake-model", role: "worker", mode: "plan",
+    timeout_s: 7, env: { PATH: process.env.PATH ?? "", HOME: cwd, AGENT_MCP_DEPTH: "1" },
+    child_mcp: ["allowed"], depth: 1,
+  };
+  const events: RunEvent[] = [];
+  const read = (name: string) => readFile(join(cwd, name), "utf8");
+  return {
+    adapter, spec, cwd, events, read,
+    exists: (name: string) => existsSync(join(cwd, name)),
+    /** The argv of each agent run, without the discovery calls. */
+    async runs() { return ndjson<string[]>(await read("argv.ndjson")).filter((argv) => argv.includes("--print=")); },
+    async turns() { return ndjson<{ event: string; message: { content: string } }>(await read("stdin.ndjson")); },
+    async start(overrides: Partial<RunSpec> = {}, event?: (event: RunEvent) => void) {
+      const handle = await adapter.start({ ...spec, ...overrides }, (value) => {
+        events.push(value);
+        event?.(value);
+      });
+      handles.push(handle);
+      return handle;
+    },
+  };
+}
+const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
+
+test("agy ask maps argv and stdin, and closes stdin after the result", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  const handle = await fake.start({ instructions: "Answer only.", effort: "low", sandbox: true });
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.final_text, "ok\n");
+  assert.equal(result.session_id, "9e32a423-015e-4018-b8fd-d3c0e426d6ef");
+  assert.equal(handle.sessionId(), result.session_id);
+  assert.equal(result.usage?.total_tokens, 28773);
+  assert.equal(await fake.read("eof"), "stdin closed\n");
+  assert.deepEqual(await fake.turns(), [{ event: "user", message: { content: "Answer only.\n\nTest prompt" } }]);
+  assert.deepEqual((await fake.runs())[0], [
+    "--input-format", "stream-json", "--output-format", "stream-json", "--model", "fake-model", "--effort", "low",
+    "--mode", "plan", "--sandbox", "--settings", '{"permissions":{"deny":["mcp(blocked/*)"]}}',
+    "--disable-slash-commands", "--print-timeout", "7s", "--print=",
+  ]);
+  for (const type of ["status", "message_delta", "usage"]) assert.ok(fake.events.some((event) => event.type === type));
+  assert.equal(await fake.read("worktree"), "");
+  await assert.rejects(handle.send("late", "follow_up"), /not accepting input/);
+});
+
+test("agy resume, agent, inherit and review target follow the current spec", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, fixture("ask"), { role: { permission_mode: "bypassPermissions" } });
+  const result = await (await fake.start({
+    kind: "review", review_target: "base:main", resume_session: "abc", agent: "known-agent", child_mcp: "inherit",
+  })).done;
+  assert.equal(result.status, "succeeded");
+  const [argv] = await fake.runs();
+  assert.equal(valueOf(argv, "--conversation"), "abc");
+  assert.equal(valueOf(argv, "--agent"), "known-agent");
+  assert.equal(valueOf(argv, "--mode"), "plan");
+  assert.ok(!argv.includes("--settings"));
+  assert.ok(!argv.includes("--dangerously-skip-permissions"));
+  assert.equal((await fake.turns())[0].message.content, "Review target: base:main\n\nTest prompt");
+});
+
+test("agy skips permissions only for an implement role that asks, and marks the worktree", { timeout: 5_000 }, async (t) => {
+  const plain = await harness(t);
+  await (await plain.start({ kind: "implement", mode: "accept-edits" })).done;
+  assert.ok(!(await plain.runs())[0].includes("--dangerously-skip-permissions"));
+  assert.equal(await plain.read("worktree"), plain.cwd);
+
+  const asking = await harness(t, fixture("ask"), { role: { permission_mode: "bypassPermissions" } });
+  await (await asking.start({ kind: "implement", mode: "accept-edits" })).done;
+  await (await asking.start({ kind: "implement", mode: "plan" })).done;
+  const [skip, planned] = await asking.runs();
+  assert.ok(skip.includes("--dangerously-skip-permissions"));
+  assert.ok(!planned.includes("--dangerously-skip-permissions"));
+  assert.equal(skip.at(-1), "--print=");
+});
+
+test("agy denies workspace MCP servers too, rereads the list each run, and denies all for an empty allowlist", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  await mkdir(join(fake.cwd, ".agents"));
+  await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { local: {} } }));
+  await (await fake.start()).done;
+  await (await fake.start()).done;
+  await (await fake.start({ child_mcp: [] })).done;
+  const runs = await fake.runs();
+  assert.deepEqual(JSON.parse(valueOf(runs[0], "--settings")).permissions.deny, ["mcp(blocked/*)", "mcp(local/*)"]);
+  assert.deepEqual(JSON.parse(valueOf(runs[2], "--settings")).permissions.deny, ["mcp(*)"]);
+  const calls = ndjson<string[]>(await fake.read("argv.ndjson"));
+  assert.equal(calls.filter((argv) => argv[0] === "mcp").length, 2);
+});
+
+test("agy refuses an unreadable MCP list or an unknown agent before starting a turn", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, fixture("ask"), { fakeFlags: ["--mcp-list", "Error: boom"] });
+  await assert.rejects(fake.start(), /allowlist cannot be enforced/);
+  await assert.rejects(fake.start({ agent: "nope" }), /unknown agy agent: nope/);
+  assert.deepEqual(await fake.runs(), []);
+  assert.equal((await (await fake.start({ child_mcp: "inherit" })).done).status, "succeeded");
+
+  const broken = await harness(t);
+  await mkdir(join(broken.cwd, ".agents"));
+  await writeFile(join(broken.cwd, ".agents", "mcp_config.json"), "{");
+  await assert.rejects(broken.start(), /allowlist cannot be enforced/);
+});
+
+test("agy returns structured output and warns when it is not JSON", { timeout: 5_000 }, async (t) => {
+  const schema = { type: "object" };
+  for (const [last, expected] of [
+    [answer('{"a":1}'), { a: 1 }],
+    [answer("prose", { structured_output: { b: 2 } }), { b: 2 }],
+    [answer("prose"), undefined],
+  ] as const) {
+    const fake = await harness(t, [last]);
+    const result = await (await fake.start({ output_schema: schema })).done;
+    assert.equal(result.status, "succeeded");
+    assert.deepEqual(result.structured_output, expected);
+    assert.equal(valueOf((await fake.runs())[0], "--json-schema"), JSON.stringify(schema));
+    assert.equal(fake.events.some((event) => event.type === "warning"), expected === undefined);
+  }
+});
+
+test("agy reports a denied MCP tool without failing the run, and logs noise", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, fixture("mcp-deny"), { fakeFlags: ["--noise"] });
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "succeeded");
+  assert.deepEqual(result.denied_actions, []);
+  assert.deepEqual(fake.events.filter((event) => event.type === "tool_call" || event.type === "tool_result")
+    .map(({ t: _, ...event }) => event), [
+    { type: "tool_call", name: "llm-index/status", id: "2" },
+    { type: "tool_result", name: "llm-index/status", id: "2", ok: false },
+  ]);
+  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "warning: not JSON {"));
+});
+
+test("agy passes denied actions through", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [answer("no", { denied_actions: ["command(rm)", { tool: "write" }] })]);
+  const result = await (await fake.start()).done;
+  assert.deepEqual(result.denied_actions, ["command(rm)", '{"tool":"write"}']);
+});
+
+test("agy queues a follow-up until the result, and refuses steer", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { event: "init", conversation_id: "c" }, answer("one"),
+    { note: { send: 2 } }, answer("two"),
+  ]);
+  const handle = await fake.start();
+  await assert.rejects(handle.send("now", "steer"), UnsupportedError);
+  await handle.send("again", "follow_up");
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "two");
+  assert.deepEqual((await fake.turns()).map(({ message }) => message.content), ["Test prompt", "again"]);
+});
+
+test("agy does not report an earlier answer when a follow-up never answers", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, answer("one"), { note: { send: 2 } }, { note: { exit: 1, now: true } },
+  ]);
+  const handle = await fake.start();
+  await handle.send("again", "follow_up");
+  const result = await handle.done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.final_text, "");
+});
+
+test("agy review target only prefixes review runs", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  await (await fake.start({ kind: "ask", review_target: "uncommitted", instructions: undefined })).done;
+  assert.equal((await fake.turns())[0].message.content, "Test prompt");
+});
+
+test("agy describe hides discovery stderr", { timeout: 5_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-agy-"));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const binary = join(dir, "agy");
+  await writeFile(binary, "#!/bin/sh\necho SENTINEL-user@example >&2\nexit 1\n", { mode: 0o700 });
+  const adapter = agyAdapter(configSchema.parse({ backends: { agy: { binary } } }));
+  await assert.rejects(adapter.describe(), (error: Error) => !error.message.includes("SENTINEL"));
+});
+
+test("agy cancel interrupts the group and reports cancelled", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, fixture("multiturn-sigint"));
+  let counting!: () => void;
+  const secondTurn = new Promise<void>((resolve) => { counting = resolve; });
+  let usages = 0;
+  const handle = await fake.start({}, (event) => {
+    if (event.type === "usage" && ++usages === 1) counting();
+  });
+  await handle.send("Count.", "follow_up");
+  await secondTurn;
+  await handle.cancel();
+  const result = await handle.done;
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.exit_code, 1);
+  assert.equal(usages, 2);
+});
+
+test("agy keeps only a configured transient error from stderr", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { stderr: "user@example: error connecting to sandbox server\n" } }, { note: { exit: 1 } },
+    { event: "result", result: { status: "ERROR", response: "" } },
+  ]);
+  const handle = await fake.start();
+  // The fake exits once its stdin closes, which the ERROR result triggers.
+  const result = await handle.done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.exit_code, 1);
+  assert.equal(result.error, "connecting to sandbox server");
+});
+
+test("agy probe and describe read the CLI", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  assert.deepEqual(await fake.adapter.probe(), { available: true, version: "1.5.18", auth: "unknown", problems: [] });
+  const info = await fake.adapter.describe();
+  assert.deepEqual(info.models, ["fake-model"]);
+  assert.deepEqual(info.agents, ["known-agent", "update"]);
+});

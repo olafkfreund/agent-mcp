@@ -16,6 +16,8 @@ const { values } = parseArgs({
     replay: { type: "string" },
     jsonrpc: { type: "string" },
     codex: { type: "boolean" },
+    agy: { type: "string" },
+    "mcp-list": { type: "string" },
     capture: { type: "string" },
     sleep: { type: "string" },
     exit: { type: "string" },
@@ -57,12 +59,26 @@ if (values.codex && argv.includes("mcp") && argv.includes("list")) {
   process.exit(0);
 }
 
+if (typeof values.agy === "string") {
+  const print = (text: string) => {
+    process.stdout.write(text);
+    process.exit(0);
+  };
+  if (argv[0] === "--version") print("1.5.18\n");
+  if (argv[0] === "agents") print("known-agent\nupdate\n");
+  if (argv[0] === "models") print("Fetching available models...\nfake-model\tFake Model\n");
+  if (argv[0] === "mcp") {
+    print((values["mcp-list"] as string | undefined)
+      ?? "NAME TYPE STATUS COMMAND/URL\nallowed stdio enabled server\nblocked http disabled http://x\n");
+  }
+}
+
 const stdin = createInterface({ input: process.stdin });
 stdin.on("line", (line) => {
   if (capture) appendFileSync(join(capture, "stdin.ndjson"), `${line}\n`);
 });
 stdin.on("close", () => {
-  if (capture && values.codex) appendFileSync(join(capture, "eof"), "stdin closed\n");
+  if (capture && (values.codex || values.agy)) appendFileSync(join(capture, "eof"), "stdin closed\n");
 });
 
 if (typeof values.jsonrpc === "string") {
@@ -86,6 +102,30 @@ if (typeof values.jsonrpc === "string") {
       setTimeout(() => stdin.resume(), 250);
     }
   }
+}
+
+// agy replay: a {note} waits for a user turn or a SIGINT, writes stderr, or sets the exit code.
+if (typeof values.agy === "string") {
+  const lines = stdin[Symbol.asyncIterator]();
+  const interrupted = new Promise<void>((resolve) => process.once("SIGINT", () => resolve()));
+  const records = readFileSync(values.agy, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  // Recordings without send notes hold a single turn.
+  if (!records.some(({ note }) => note?.send !== undefined)) await lines.next();
+  for (const record of records) {
+    const note = record.note;
+    if (note === undefined) {
+      if (values.noise) process.stdout.write("warning: not JSON {\n");
+      process.stdout.write(`${JSON.stringify(record.ev ?? record)}\n`);
+    } else if (note.send !== undefined) await lines.next();
+    else if (note === "SIGINT") await interrupted;
+    else if (note.stderr) process.stderr.write(note.stderr);
+    else if (note.exit !== undefined) {
+      process.exitCode = note.exit;
+      if (note.now) process.exit(note.exit);
+    }
+  }
+  while (!(await lines.next()).done);
+  process.exit(process.exitCode);
 }
 
 await sleep(Number(values.sleep ?? 0));
