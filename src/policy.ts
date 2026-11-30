@@ -292,6 +292,8 @@ export function resolveModel(
 
 const baseEnv = /^(?:PATH|HOME|USER|LOGNAME|LANG|LC_.*|TERM|TZ|XDG_.*|SHELL|TMPDIR|NIX_.*|SSH_AUTH_SOCK)$/;
 const strippedEnv = /(?:_API_KEY(?:_FILE)?$|^ANTHROPIC_AUTH_TOKEN$)/;
+// A relocated config directory holds the backend's login and MCP servers, so the child must see the same one.
+const configDirEnv: Record<string, string> = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" };
 
 export function childEnv(
   processEnv: Env,
@@ -303,7 +305,9 @@ export function childEnv(
   const extra = config.backends[backend]?.extra_env ?? [];
   const env: RunSpec["env"] = {};
   for (const [name, value] of Object.entries(processEnv)) {
-    if (value !== undefined && (baseEnv.test(name) || extra.includes(name))) env[name] = value;
+    if (value !== undefined && (baseEnv.test(name) || extra.includes(name) || configDirEnv[backend] === name)) {
+      env[name] = value;
+    }
   }
   if (kind === "implement") Object.assign(env, config.policy.coder_markers[backend]);
   for (const name of Object.keys(env)) {

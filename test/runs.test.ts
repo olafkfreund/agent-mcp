@@ -145,6 +145,21 @@ test("an unsupported request fails as unsupported and keeps the adapter error", 
   assert.equal((await manager.result(id, deadline()))?.error, "unsupported: no schema for reviews");
 });
 
+test("every run carries the role contract for its role and kind", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  const seen: (string | undefined)[] = [];
+  adapter.start = async (spec, sink) => {
+    seen.push(spec.instructions);
+    return start(spec, sink);
+  };
+  const { manager, request } = await setup(t, adapter);
+  const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.match(seen[0] ?? "", /explorer subagent started by agent-mcp for a ask task/);
+  assert.match(seen[0] ?? "", /Do not modify any file/);
+});
+
 test("a full queue returns promptly and drains in FIFO order", async (t) => {
   const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
   const { manager, request } = await setup(t, adapter);
@@ -227,6 +242,7 @@ for (const leaderGone of [false, true]) test(`reconciliation terminates an orpha
   await writeFile(join(dir, "meta.json"), JSON.stringify({
     run_id: id, request, state: "running", owner, pgid, pgid_start_time, worktree_lock: lock, created_at: Date.now(),
   }));
+  await writeFile(join(dir, "mcp.json"), "{}", { mode: 0o600 });
   ownerProcess.send("exit");
   await exited;
   if (leaderGone) {
@@ -240,6 +256,7 @@ for (const leaderGone of [false, true]) test(`reconciliation terminates an orpha
   assert.equal((await manager.status(id, deadline()))?.reason, "server_exited");
   assert.equal((await manager.status(id, deadline()))?.state, "failed");
   assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(join(dir, "mcp.json")), false);
   await until(() => [live(pgid), live(grandchildPid)], (members) => members.every((member) => !member));
   await keepAlive;
 });

@@ -101,7 +101,8 @@ export async function launch<T>(
     try {
       message = JSON.parse(line);
     } catch {
-      sink({ t: Date.now(), type: "warning", text: line });
+      // The line itself is not kept: it can carry anything, and events are persisted.
+      sink({ t: Date.now(), type: "warning", text: "ignored a non-JSON output line" });
       return;
     }
     if (message && typeof message === "object") receive(message);

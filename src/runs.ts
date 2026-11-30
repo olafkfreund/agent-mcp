@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import type { Adapter, BackendOutcome, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { UnsupportedError } from "./backends/types.ts";
+import { roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError,
@@ -296,7 +297,7 @@ export class RunManager {
       const settings = roleSettings[backend];
       const caps = capFor(kind, backend, settings, request);
       const spec: RunSpec = {
-        kind, prompt, cwd, role, ...model, ...caps, agent: request.agent ?? settings.agent,
+        kind, prompt, cwd, role, instructions: roleContract(role, kind), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         depth: depth + 1, runDir,
@@ -589,6 +590,8 @@ export class RunManager {
       // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
       if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
       if (worktree_lock) removeStaleLock(worktree_lock, run_id);
+      // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
+      await rm(join(this.dir(run_id), "mcp.json"), { force: true });
       const current = await this.meta(run_id);
       if (!current || terminal(current.state)) return;
       const decision: Verdict = { status: "failed", reason: "server_exited", workspace_unverified: true };

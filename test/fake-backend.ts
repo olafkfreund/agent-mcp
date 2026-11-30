@@ -18,6 +18,8 @@ const { values } = parseArgs({
     codex: { type: "boolean" },
     agy: { type: "string" },
     "mcp-list": { type: "string" },
+    claude: { type: "string" },
+    raw: { type: "string" },
     capture: { type: "string" },
     sleep: { type: "string" },
     exit: { type: "string" },
@@ -73,12 +75,17 @@ if (typeof values.agy === "string") {
   }
 }
 
+if (typeof values.claude === "string" && argv[0] === "--version") {
+  process.stdout.write("2.1.332 (Claude Code)\n");
+  process.exit(0);
+}
+
 const stdin = createInterface({ input: process.stdin });
 stdin.on("line", (line) => {
   if (capture) appendFileSync(join(capture, "stdin.ndjson"), `${line}\n`);
 });
 stdin.on("close", () => {
-  if (capture && (values.codex || values.agy)) appendFileSync(join(capture, "eof"), "stdin closed\n");
+  if (capture && (values.codex || values.agy || values.claude)) appendFileSync(join(capture, "eof"), "stdin closed\n");
 });
 
 if (typeof values.jsonrpc === "string") {
@@ -104,13 +111,15 @@ if (typeof values.jsonrpc === "string") {
   }
 }
 
-// agy replay: a {note} waits for a user turn or a SIGINT, writes stderr, or sets the exit code.
-if (typeof values.agy === "string") {
+// agy and Claude replay: a {note} waits for an input line or a SIGINT, writes stderr, or sets the exit code.
+const stream = values.agy ?? values.claude;
+if (typeof stream === "string") {
   const lines = stdin[Symbol.asyncIterator]();
   const interrupted = new Promise<void>((resolve) => process.once("SIGINT", () => resolve()));
-  const records = readFileSync(values.agy, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const records = readFileSync(stream, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   // Recordings without send notes hold a single turn.
   if (!records.some(({ note }) => note?.send !== undefined)) await lines.next();
+  if (typeof values.raw === "string") process.stdout.write(`${values.raw}\n`);
   for (const record of records) {
     const note = record.note;
     if (note === undefined) {

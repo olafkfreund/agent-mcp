@@ -167,7 +167,8 @@ test("agy reports a denied MCP tool without failing the run, and logs noise", { 
     { type: "tool_call", name: "llm-index/status", id: "2" },
     { type: "tool_result", name: "llm-index/status", id: "2", ok: false },
   ]);
-  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "warning: not JSON {"));
+  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "ignored a non-JSON output line"));
+  assert.ok(!JSON.stringify(fake.events).includes("warning: not JSON"));
 });
 
 test("agy passes denied actions through", { timeout: 5_000 }, async (t) => {

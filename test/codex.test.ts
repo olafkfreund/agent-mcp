@@ -90,7 +90,8 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.equal(handle.sessionId(), result.session_id);
   assert.ok(fake.events.some((event) => event.type === "message_delta"));
   assert.ok(fake.events.some((event) => event.type === "usage"));
-  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "warning: not JSON {"));
+  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "ignored a non-JSON output line"));
+  assert.ok(!JSON.stringify(fake.events).includes("warning: not JSON"));
   assert.equal(await fake.read("eof"), "stdin closed\n");
   const [, argv] = await fake.argv();
   assert.deepEqual(argv.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);

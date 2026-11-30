@@ -260,6 +260,14 @@ test("model and MCP overrides stay within the role policy", () => {
   assert.equal(childMcp({ child_mcp: "inherit", allow_delegate: true }, "ask", "unenforced"), "inherit");
 });
 
+test("a backend's relocated config directory reaches only that backend", () => {
+  const parent = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/c", CODEX_HOME: "/x" };
+  assert.equal(childEnv(parent, "claude", defaults, 0).CLAUDE_CONFIG_DIR, "/c");
+  assert.equal(childEnv(parent, "claude", defaults, 0).CODEX_HOME, undefined);
+  assert.equal(childEnv(parent, "codex", defaults, 0).CODEX_HOME, "/x");
+  assert.equal(childEnv(parent, "agy", defaults, 0).CLAUDE_CONFIG_DIR, undefined);
+});
+
 test("secret names never reach the fake backend, even through markers or extra_env", async (t) => {
   const cwd = await scratch(t);
   const { adapter, spec } = capture(cwd);

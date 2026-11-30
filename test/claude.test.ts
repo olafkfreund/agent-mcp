@@ -1,0 +1,338 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { claudeAdapter } from "../src/backends/claude.ts";
+import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
+import { configSchema } from "../src/config.ts";
+import { capFor } from "../src/policy.ts";
+import { fakeBackend } from "./fake-adapter.ts";
+
+const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const recorded = ndjson<any>(readFileSync(new URL("fixtures/claude/strict-mcp-interrupt.ndjson", import.meta.url), "utf8"));
+/** The first recorded turn only. */
+const ask = recorded.slice(0, recorded.findIndex((line, i) => i > 0 && line.note?.send));
+const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
+const init = (extra: object = {}) => ({ type: "system", subtype: "init", session_id: "s", permissionMode: "plan", ...extra });
+const answer = (result: string, extra: object = {}) =>
+  ({ type: "result", subtype: "success", is_error: false, result, session_id: "s", ...extra });
+
+async function harness(
+  t: TestContext,
+  records: object[] = ask,
+  { fakeFlags = [], policy = {} }: { fakeFlags?: string[]; policy?: object } = {},
+) {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-claude-"));
+  const handles: RunHandle[] = [];
+  t.after(async () => {
+    await Promise.all(handles.map((handle) => handle.cancel()));
+    await rm(cwd, { force: true, recursive: true });
+  });
+  const binary = join(cwd, "claude");
+  const trace = join(cwd, "fixture.ndjson");
+  await writeFile(trace, records.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  const args = ["--capture", cwd, "--claude", trace, ...fakeFlags];
+  const seen = quote(join(cwd, "mcp-seen"));
+  const mcp = quote(join(cwd, "mcp.json"));
+  await writeFile(binary, `#!/bin/sh\n[ -f ${mcp} ] && { cat ${mcp} > ${seen}; stat -c %a ${mcp} > ${seen}-mode; }\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
+    { mode: 0o700 });
+  const config = configSchema.parse({ backends: { claude: { binary } }, policy });
+  const adapter = claudeAdapter(config);
+  const spec: RunSpec = {
+    kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "haiku", permission_mode: "plan",
+    timeout_s: 7, env: { PATH: process.env.PATH ?? "", HOME: cwd, AGENT_MCP_DEPTH: "1" }, child_mcp: [], depth: 1,
+  };
+  const events: RunEvent[] = [];
+  const read = (name: string) => readFile(join(cwd, name), "utf8");
+  return {
+    adapter, spec, cwd, events, read,
+    exists: (name: string) => existsSync(join(cwd, name)),
+    async runs() { return ndjson<string[]>(await read("argv.ndjson")); },
+    async input() { return ndjson<any>(await read("stdin.ndjson")); },
+    async start(overrides: Partial<RunSpec> = {}, event?: (event: RunEvent) => void) {
+      const handle = await adapter.start({ ...spec, ...overrides }, (value) => {
+        events.push(value);
+        event?.(value);
+      });
+      handles.push(handle);
+      return handle;
+    },
+  };
+}
+const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
+
+test("Claude ask maps argv and stdin, writes private files and closes stdin", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  const handle = await fake.start({ instructions: "Answer only.", effort: "low" });
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.exit_code, 0);
+  assert.match(result.final_text, /^None\./);
+  assert.equal(result.session_id, "145e1e13-24b4-4c40-b143-70865e9f8f0b");
+  assert.equal(handle.sessionId(), result.session_id);
+  assert.deepEqual(result.usage, { input_tokens: 38010, output_tokens: 288, total_tokens: 38298 });
+  assert.equal(await fake.read("eof"), "stdin closed\n");
+  assert.deepEqual(await fake.input(), [{ type: "user", message: { role: "user", content: "Test prompt" } }]);
+  assert.deepEqual((await fake.runs())[0], [
+    "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", "haiku",
+    "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"),
+    "--strict-mcp-config", "--mcp-config", join(fake.cwd, "mcp.json"), "--effort", "low",
+    "--append-system-prompt", "Answer only.", "--system-prompt-snapshot", "off",
+  ]);
+  assert.equal((await stat(join(fake.cwd, "settings.json"))).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await fake.read("settings.json")), {});
+  assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: {} });
+  assert.equal(await fake.read("mcp-seen-mode"), "600\n");
+  assert.ok(!fake.exists("mcp.json"));
+  for (const type of ["status", "message_delta", "usage"]) assert.ok(fake.events.some((event) => event.type === type));
+  await assert.rejects(handle.send("late", "follow_up"), /not accepting input/);
+});
+
+test("Claude applies the capped permission mode to every kind and to resume", { timeout: 10_000 }, async (t) => {
+  const fake = await harness(t);
+  const role = { permission_mode: "acceptEdits" };
+  for (const [kind, resume, expected] of [
+    ["review", undefined, "plan"], ["ask", undefined, "plan"], ["implement", undefined, "acceptEdits"],
+    ["review", "written-session", "plan"],
+  ] as const) {
+    await (await fake.start({ kind, ...capFor(kind, "claude", role), resume_session: resume, instructions: "Role." })).done;
+    const argv = (await fake.runs()).at(-1)!;
+    assert.equal(valueOf(argv, "--permission-mode"), expected);
+    assert.equal(valueOf(argv, "--append-system-prompt"), "Role.");
+    assert.ok(argv.includes("--strict-mcp-config"));
+    assert.ok(!argv.includes("--bare"));
+    assert.equal(argv.includes("--resume"), Boolean(resume));
+    if (resume) assert.equal(valueOf(argv, "--resume"), resume);
+  }
+  await (await fake.start({ kind: "review", review_target: "base:main", child_mcp: "inherit" })).done;
+  const argv = (await fake.runs()).at(-1)!;
+  assert.ok(!argv.includes("--strict-mcp-config") && !argv.includes("--mcp-config"));
+  assert.equal((await fake.input()).at(-1).message.content, "Review target: base:main\n\nTest prompt");
+});
+
+test("Claude adds the guard hook only for configured executable guards", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, ask, { policy: { required_guards: { claude: [
+    { path: "/opt/it's/guard", kind: "executable" }, { path: "/opt/hooks.json", kind: "file" },
+  ] } } });
+  await (await fake.start()).done;
+  assert.deepEqual(JSON.parse(await fake.read("settings.json")), { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [
+    { type: "command", command: "'/opt/it'\\''s/guard'", timeout: 5, onFailure: "block" },
+  ] }] } });
+});
+
+const sentinel = "SENTINEL-account@example.invalid";
+const server = (arg: string) => ({ type: "stdio", command: "/bin/server", args: ["-c", arg], env: { TOKEN: "t" } });
+async function claudeJson(directory: string, cwd: string, value: { mcpServers?: object; local?: object }) {
+  await writeFile(join(directory, ".claude.json"), JSON.stringify({
+    oauthAccount: { emailAddress: sentinel },
+    mcpServers: value.mcpServers,
+    projects: { [await realpath(cwd)]: { mcpServers: value.local, history: [sentinel] }, "/elsewhere": { mcpServers: { other: {} } } },
+  }));
+}
+
+test("Claude copies only the allowlisted definitions, local over user scope", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  await claudeJson(fake.cwd, fake.cwd, {
+    mcpServers: { user: server("a b; c"), both: server("user"), unlisted: server(sentinel) },
+    local: { both: server("local") },
+  });
+  const handle = await fake.start({ child_mcp: ["user", "both"] });
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: { user: server("a b; c"), both: server("local") } });
+  assert.equal(await fake.read("mcp-seen-mode"), "600\n");
+  assert.ok(!fake.exists("mcp.json"));
+  for (const text of [await fake.read("mcp-seen"), await fake.read("argv.ndjson"), JSON.stringify([fake.events, result])]) {
+    assert.ok(!text.includes(sentinel) && !text.includes("oauthAccount"));
+  }
+  assert.ok(!(await fake.read("argv.ndjson")).includes("/bin/server"));
+});
+
+test("Claude reads CLAUDE_CONFIG_DIR instead of HOME when it is set", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  const directory = join(fake.cwd, "config");
+  await mkdir(directory);
+  await claudeJson(fake.cwd, fake.cwd, { mcpServers: { named: server("home") } });
+  await claudeJson(directory, fake.cwd, { mcpServers: { named: server("dir") } });
+  await (await fake.start({ child_mcp: ["named"], env: { ...fake.spec.env, CLAUDE_CONFIG_DIR: directory } })).done;
+  assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: { named: server("dir") } });
+});
+
+test("Claude refuses a server outside user and local scope, before spawning", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  const refused = async (name: string) => {
+    await assert.rejects(fake.start({ child_mcp: [name] }), (error: Error) => {
+      assert.equal(error.message, "Claude MCP server definitions cannot be read; the allowlist cannot be enforced");
+      return true;
+    });
+  };
+  await refused("missing-file");
+  await writeFile(join(fake.cwd, ".mcp.json"), JSON.stringify({ mcpServers: { project: server("p") } }));
+  await claudeJson(fake.cwd, fake.cwd, { mcpServers: { user: server("u") } });
+  for (const name of ["project", "other", "constructor"]) await refused(name);
+  for (const invalid of [null, "text", []]) {
+    await claudeJson(fake.cwd, fake.cwd, { mcpServers: { user: server("u") }, local: { user: invalid } });
+    await refused("user");
+  }
+  await writeFile(join(fake.cwd, ".claude.json"), `{"oauthAccount": "${sentinel}`);
+  await refused("user");
+  assert.ok(!fake.exists("spawns") && !fake.exists("mcp.json"));
+});
+
+test("Claude removes mcp.json after a failure, a cancel and a failed spawn", { timeout: 5_000 }, async (t) => {
+  const failing = await harness(t, [init(), answer("no", { subtype: "error_max_turns", is_error: true })]);
+  assert.equal((await (await failing.start()).done).status, "failed");
+  assert.ok(failing.exists("mcp-seen") && !failing.exists("mcp.json"));
+
+  const hanging = await harness(t, [init(), { note: { send: 1 } }, { note: { send: 2 } },
+    answer("", { subtype: "error_during_execution", is_error: true })]);
+  const handle = await hanging.start();
+  await handle.cancel();
+  assert.equal((await handle.done).status, "cancelled");
+  assert.ok(!hanging.exists("mcp.json"));
+
+  const broken = claudeAdapter(configSchema.parse({ backends: { claude: { binary: join(failing.cwd, "missing") } } }));
+  await assert.rejects(broken.start(failing.spec, () => {}));
+  assert.ok(!failing.exists("mcp.json"));
+});
+
+test("Claude returns structured output and warns when it is not JSON", { timeout: 10_000 }, async (t) => {
+  const schema = { type: "object" };
+  for (const [last, expected] of [
+    [answer("prose", { structured_output: { b: 2 } }), { b: 2 }],
+    [answer('{"a":1}'), { a: 1 }],
+    [answer("prose"), undefined],
+  ] as const) {
+    const fake = await harness(t, [init(), last]);
+    const result = await (await fake.start({ output_schema: schema })).done;
+    assert.equal(result.status, "succeeded");
+    assert.deepEqual(result.structured_output, expected);
+    assert.equal(valueOf((await fake.runs())[0], "--json-schema"), JSON.stringify(schema));
+    assert.equal(fake.events.some((event) => event.type === "warning"), expected === undefined);
+  }
+});
+
+test("Claude maps tools and denials, and logs noise", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [
+    init(),
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "x" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: "no" }] } },
+    answer("done", { permission_denials: [{ tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "x" } }] }),
+  ], { fakeFlags: ["--noise"] });
+  const result = await (await fake.start()).done;
+  assert.deepEqual(result.denied_actions, ["Bash"]);
+  assert.deepEqual(fake.events.filter((event) => event.type === "tool_call" || event.type === "tool_result")
+    .map(({ t: _, ...event }) => event), [
+    { type: "tool_call", name: "Bash", id: "t1" },
+    { type: "tool_result", name: "Bash", id: "t1", ok: false },
+  ]);
+  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "ignored a non-JSON output line"));
+  assert.ok(!JSON.stringify(fake.events).includes("warning: not JSON"));
+});
+
+test("Claude queues a follow-up until the result, and refuses steer", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, init(), answer("one"), { note: { send: 2 } }, init(), answer("two"),
+  ]);
+  const handle = await fake.start();
+  await assert.rejects(handle.send("now", "steer"), UnsupportedError);
+  await handle.send("again", "follow_up");
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "two");
+  assert.deepEqual((await fake.input()).map(({ message }) => message.content), ["Test prompt", "again"]);
+});
+
+test("Claude interrupts through the protocol and reports cancelled", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, recorded);
+  let turns = 0;
+  let counting!: () => void;
+  const secondTurn = new Promise<void>((resolve) => { counting = resolve; });
+  const handle = await fake.start({}, (event) => {
+    if (event.type === "status" && ++turns === 2) counting();
+  });
+  await handle.send("Count.", "follow_up");
+  await secondTurn;
+  await handle.cancel();
+  const result = await handle.done;
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.exit_code, 1);
+  assert.equal(result.error, undefined);
+  const { type, request } = (await fake.input()).at(-1);
+  assert.deepEqual({ type, request }, { type: "control_request", request: { subtype: "interrupt" } });
+});
+
+test("Claude surfaces an unaccepted bypass and an unknown agent", { timeout: 10_000 }, async (t) => {
+  const downgraded = await harness(t, [init({ permissionMode: "default" }), answer("ran anyway")]);
+  const bypass = await (await downgraded.start({ kind: "implement", permission_mode: "bypassPermissions" })).done;
+  assert.equal(bypass.status, "failed");
+  assert.match(bypass.error!, /^owner_action: /);
+  assert.equal(bypass.final_text, "");
+
+  const refused = await harness(t, [
+    { note: { stderr: 'user@example needs "skipDangerousModePermissionPrompt": true\n' } }, { note: { exit: 1, now: true } },
+  ]);
+  const exited = await (await refused.start({ kind: "implement", permission_mode: "bypassPermissions" })).done;
+  assert.match(exited.error!, /^owner_action: [^@]*$/);
+
+  const open = await harness(t, [{ note: { stderr: "skipDangerousModePermissionPrompt\n" } }, { note: "SIGINT" }]);
+  const stopped = await (await open.start({ kind: "implement", permission_mode: "bypassPermissions" })).done;
+  assert.equal(stopped.signal, "SIGTERM");
+  assert.match(stopped.error!, /^owner_action: /);
+
+  // The recorded init carries no `agents` list.
+  const unlisted = await harness(t);
+  const unverified = await (await unlisted.start({ agent: "known" })).done;
+  assert.equal(unverified.status, "failed");
+  assert.equal(unverified.error, "agent selection could not be verified");
+
+  const fake = await harness(t, [init({ agents: ["known"] }), answer("ok")]);
+  const unknown = await (await fake.start({ agent: "nope" })).done;
+  assert.equal(unknown.error, "unknown claude agent: nope");
+  assert.equal((await (await fake.start({ agent: "known" })).done).status, "succeeded");
+  assert.equal(valueOf((await fake.runs()).at(-1)!, "--agent"), "known");
+});
+
+test("Claude keeps no raw stderr from a failed turn", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { stderr: "user@example secret\n" } }, init(),
+    answer("API error", { subtype: "error_max_turns", is_error: true }), { note: { exit: 1 } },
+  ]);
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "claude result: error_max_turns");
+});
+
+test("Claude never copies a non-JSON output line into events", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [init(), answer("ok")], { fakeFlags: ["--raw", "SENTINEL raw line"] });
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "succeeded");
+  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "ignored a non-JSON output line"));
+  assert.ok(!JSON.stringify([fake.events, result]).includes("SENTINEL"));
+});
+
+test("Claude fails a run that cannot remove mcp.json", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [init(), answer("ok")]);
+  const runDir = join(fake.cwd, "run");
+  await mkdir(runDir);
+  try {
+    const handle = await fake.start({ runDir });
+    // Synchronous, so the directory is read-only before the child can finish.
+    chmodSync(runDir, 0o500);
+    const result = await handle.done;
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, "cleanup_failed");
+  } finally {
+    chmodSync(runDir, 0o700);
+  }
+});
+
+test("Claude probe reads the version; describe runs nothing", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t);
+  assert.deepEqual(await fake.adapter.probe(), { available: true, version: "2.1.332", auth: "unknown", problems: [] });
+  const broken = claudeAdapter(configSchema.parse({ backends: { claude: { binary: join(fake.cwd, "missing") } } }));
+  assert.deepEqual(await broken.probe(), { available: false, problems: ["Claude version check failed"] });
+  assert.ok((await broken.describe()).modes.includes("plan"));
+});
