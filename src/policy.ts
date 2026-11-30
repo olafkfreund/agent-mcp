@@ -1,0 +1,399 @@
+import { execFile } from "node:child_process";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { promisify } from "node:util";
+import type { BackendOutcome, Capabilities, RunKind, RunSpec } from "./backends/types.ts";
+import type { Config } from "./config.ts";
+
+type Role = NonNullable<Config["roles"][keyof Config["roles"]]>;
+type PermissionSettings = Pick<RunSpec, "mode" | "sandbox" | "permission_mode">;
+type ModelRequest = Partial<Pick<RunSpec, "model" | "effort">>;
+type Env = NodeJS.ProcessEnv;
+type Unverified = { workspace_unverified: true };
+type Workspace = Unverified | { workspace_unverified: false; lock?: string; release?: () => Promise<void> };
+export type ProcessOwner = { pid: number; start_time: string | null };
+type LockOwner = ProcessOwner & { run_id: string };
+
+export function processIdentity(pid: number) {
+  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { state: fields[0], pgid: Number(fields[2]), session: Number(fields[3]), start_time: fields[19] };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+export function ownerGone(owner: ProcessOwner): boolean {
+  if (process.platform !== "linux" || !owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
+    || typeof owner.start_time !== "string" || !/^\d+$/.test(owner.start_time)) return false;
+  try {
+    const identity = processIdentity(owner.pid);
+    return identity?.start_time !== owner.start_time || identity.state === "Z";
+  } catch {
+    return false;
+  }
+}
+
+export function removeStaleLock(lock: string, runId?: string): boolean {
+  const recovery = `${lock}.reap`;
+  // Serialize the stale-owner check and unlink across servers.
+  const take = () => {
+    try {
+      mkdirSync(recovery, { mode: 0o700 });
+      return true;
+    } catch (error) {
+      if (["EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+      throw error;
+    }
+  };
+  if (!take()) {
+    // shortcut: a .reap dir older than 60 s is taken as left by a killed server; a reap running longer could race.
+    try {
+      if (Date.now() - statSync(recovery).mtimeMs > 60_000) rmdirSync(recovery);
+    } catch {}
+    if (!take()) return false;
+  }
+  try {
+    let owner: LockOwner;
+    try {
+      const fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const data = Buffer.alloc(1024);
+        const size = readSync(fd, data);
+        if (size === data.length) return false;
+        owner = JSON.parse(data.toString("utf8", 0, size));
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if (error instanceof SyntaxError || ["ENOENT", "ELOOP", "EISDIR", "EAGAIN"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+        return false;
+      }
+      throw error;
+    }
+    if (!owner || (runId !== undefined && owner.run_id !== runId) || !ownerGone(owner)) return false;
+    unlinkSync(lock);
+    return true;
+  } finally {
+    rmdirSync(recovery);
+  }
+}
+export type Snapshot = Unverified | {
+  workspace_unverified: false;
+  branch: string | null;
+  head: string | null;
+  tree: string;
+  indexTree: string;
+  indexEmpty: boolean;
+};
+
+export class PolicyError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string, message: string) {
+    super(message);
+    this.name = "PolicyError";
+    this.reason = reason;
+  }
+}
+
+export async function resolveCwd(path: string, config: Config): Promise<string> {
+  if (!isAbsolute(path)) throw new PolicyError("invalid_cwd", "cwd must be absolute");
+  const cwd = await realpath(path).catch(() => {
+    throw new PolicyError("invalid_cwd", "cwd does not exist");
+  });
+  for (const entry of config.policy.protected_paths) {
+    const protectedPath = await realpath(entry).catch(() => {
+      throw new PolicyError("protected_path_unresolved", "a configured protected path could not be resolved");
+    });
+    const fromProtected = relative(protectedPath, cwd);
+    if (fromProtected !== ".." && !fromProtected.startsWith(`..${sep}`) && !isAbsolute(fromProtected)) {
+      throw new PolicyError("protected_path", "cwd is inside a protected path");
+    }
+  }
+  return cwd;
+}
+
+const exec = promisify(execFile);
+
+async function git(cwd: string, args: string[], index?: string): Promise<string> {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+  env.LC_ALL = "C";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  if (index !== undefined) env.GIT_INDEX_FILE = index;
+  const { stdout } = await exec("git", ["-C", cwd, ...args], { env });
+  return stdout.replace(/\n$/, "");
+}
+
+async function insideWorktree(cwd: string): Promise<boolean> {
+  try {
+    return (await git(cwd, ["rev-parse", "--is-inside-work-tree"])) === "true";
+  } catch (error) {
+    const { code, stderr } = error as { code?: number; stderr?: string };
+    if (code === 128 && stderr?.startsWith("fatal: not a git repository ")) return false;
+    throw error;
+  }
+}
+
+async function indexEmpty(cwd: string): Promise<boolean> {
+  try {
+    await git(cwd, ["diff", "--cached", "--quiet", "--ignore-submodules=none"]);
+    return true;
+  } catch (error) {
+    if ((error as { code?: number }).code === 1) return false;
+    throw error;
+  }
+}
+
+export async function checkWorkspace(
+  kind: RunKind, path: string, config: Config, owner?: LockOwner,
+): Promise<Workspace> {
+  const cwd = await resolveCwd(path, config);
+  if (!(await stat(cwd)).isDirectory()) throw new PolicyError("invalid_cwd", "cwd must be a directory");
+  await access(cwd, constants.R_OK | constants.X_OK);
+  const inGit = await insideWorktree(cwd);
+  if (kind !== "implement") {
+    return inGit ? { workspace_unverified: false } : { workspace_unverified: true };
+  }
+  if (!inGit) throw new PolicyError("linked_worktree_required", "implement requires a linked git worktree");
+  const [gitDir, commonDir] = await Promise.all([
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"]),
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+  ]);
+  if (gitDir === commonDir) {
+    throw new PolicyError("linked_worktree_required", "implement requires a linked git worktree");
+  }
+  const lock = join(gitDir, "agent-mcp.lock");
+  const temp = await mkdtemp(join(gitDir, "agent-mcp-lock-"));
+  try {
+    const prepared = join(temp, "lock");
+    await writeFile(prepared, JSON.stringify(owner ?? {
+      pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null, run_id: null,
+    }), { mode: 0o600 });
+    while (true) {
+      try {
+        await link(prepared, lock);
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (!removeStaleLock(lock)) {
+          throw new PolicyError("worktree_locked", "this worktree already has an implement lock");
+        }
+      }
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+  let release: Promise<void> | undefined;
+  const releaseLock = () => release ??= unlink(lock);
+  try {
+    const branch = await git(cwd, ["branch", "--show-current"]);
+    if (!branch) throw new PolicyError("detached_head", "implement requires a branch");
+    if (config.policy.protected_branches.includes(branch)) {
+      throw new PolicyError("protected_branch", "implement is forbidden on a protected branch");
+    }
+    if (!(await indexEmpty(cwd))) throw new PolicyError("staged_changes", "implement requires an empty index");
+    return { workspace_unverified: false, lock, release: releaseLock };
+  } catch (error) {
+    await releaseLock();
+    throw error;
+  }
+}
+
+export async function snapshot(cwd: string): Promise<Snapshot> {
+  if (!(await insideWorktree(cwd))) return { workspace_unverified: true };
+
+  const [branch, head, realIndex, empty] = await Promise.all([
+    git(cwd, ["branch", "--show-current"]),
+    git(cwd, ["rev-parse", "--quiet", "--verify", "HEAD"]).catch((error) => {
+      if ((error as { code?: number }).code === 1) return null;
+      throw error;
+    }),
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"]),
+    indexEmpty(cwd),
+  ]);
+  const temp = await mkdtemp(join(tmpdir(), "agent-mcp-index-"));
+  try {
+    const index = join(temp, "index");
+    try {
+      await copyFile(realIndex, index);
+      // Keep the index mtime: git trusts cached stat data for files older than the index ("racy git"),
+      // so a fresh mtime would hide a same-size edit made in the same second.
+      const { atime, mtime } = await stat(realIndex);
+      await utimes(index, atime, mtime);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    // The staged state, so a read-only run that stages files is caught even when content is unchanged.
+    const indexTree = await git(cwd, ["write-tree"], index);
+    await git(cwd, ["add", "-A"], index);
+    const tree = await git(cwd, ["write-tree"], index);
+    return { workspace_unverified: false, branch: branch || null, head, tree, indexTree, indexEmpty: empty };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+const codexSandboxes: readonly string[] = ["read-only", "workspace-write", "danger-full-access"];
+
+export function capFor(
+  kind: RunKind,
+  backend: string,
+  roleSettings: PermissionSettings,
+  request: PermissionSettings = {},
+): PermissionSettings {
+  if (backend === "codex") {
+    if (kind !== "implement") return { sandbox: "read-only" };
+    const configured = roleSettings.sandbox ?? "workspace-write";
+    const ceiling = codexSandboxes.indexOf(String(configured));
+    if (ceiling === -1) throw new PolicyError("invalid_permissions", "unknown Codex sandbox");
+    const requested = [request.mode, request.sandbox]
+      .map((value) => codexSandboxes.indexOf(String(value)))
+      .filter((rank) => rank >= 0);
+    return { sandbox: codexSandboxes[Math.min(ceiling, ...requested)] };
+  }
+  if (backend === "agy") {
+    if (kind !== "implement") {
+      return { mode: "plan", ...((request.sandbox === true || roleSettings.sandbox === true) && { sandbox: true }) };
+    }
+    const mode = request.mode === "plan" ? "plan" : roleSettings.mode ?? "accept-edits";
+    const sandbox = request.sandbox === true ? true : roleSettings.sandbox;
+    return { mode, sandbox };
+  }
+  if (backend === "claude") {
+    if (kind !== "implement") return { permission_mode: "plan" };
+    // Headless "default" mode can't ask, so it denies every edit: an implement run needs acceptEdits.
+    const configured = roleSettings.permission_mode ?? "acceptEdits";
+    if (request.permission_mode === "plan" || request.mode === "plan") return { permission_mode: "plan" };
+    const requested = request.permission_mode ?? request.mode;
+    // Only lower to modes with a known permission relationship.
+    const lower = (requested === "default" && configured === "acceptEdits")
+      || (configured === "bypassPermissions" && ["default", "acceptEdits", "dontAsk"].includes(requested ?? ""));
+    return { permission_mode: lower ? requested : configured };
+  }
+  throw new PolicyError("invalid_permissions", "no permission cap is defined for this backend");
+}
+
+export function resolveModel(
+  config: Config,
+  role: keyof Config["roles"],
+  backend: string,
+  request: ModelRequest = {},
+): Pick<RunSpec, "model" | "effort"> {
+  const settings = config.roles[role];
+  const entry = settings && Object.hasOwn(settings, backend) ? settings[backend] : undefined;
+  if (!settings || !entry || typeof entry !== "object" || !("model" in entry)) {
+    throw new PolicyError("role_backend_missing", "the role has no settings for this backend");
+  }
+  if (request.model !== undefined && settings.allowed_models && !settings.allowed_models.includes(request.model)) {
+    throw new PolicyError("model_not_allowed", "the requested model is outside the role's allowlist");
+  }
+  return { model: request.model ?? entry.model, effort: request.effort ?? entry.effort };
+}
+
+const baseEnv = /^(?:PATH|HOME|USER|LOGNAME|LANG|LC_.*|TERM|TZ|XDG_.*|SHELL|TMPDIR|NIX_.*|SSH_AUTH_SOCK)$/;
+const strippedEnv = /(?:_API_KEY(?:_FILE)?$|^ANTHROPIC_AUTH_TOKEN$)/;
+// A relocated config directory holds the backend's login and MCP servers, so the child must see the same one.
+const configDirEnv: Record<string, string> = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" };
+
+export function childEnv(
+  processEnv: Env,
+  backend: string,
+  config: Config,
+  depth: number,
+  kind: RunKind = "ask",
+): RunSpec["env"] {
+  const extra = config.backends[backend]?.extra_env ?? [];
+  const env: RunSpec["env"] = {};
+  for (const [name, value] of Object.entries(processEnv)) {
+    if (value !== undefined && (baseEnv.test(name) || extra.includes(name) || configDirEnv[backend] === name)) {
+      env[name] = value;
+    }
+  }
+  if (kind === "implement") Object.assign(env, config.policy.coder_markers[backend]);
+  env.AGENT_MCP_DEPTH = String(depth + 1);
+  return stripSecrets(env);
+}
+
+/** Removes API keys, which must never reach a child, whatever put them in the environment. */
+export function stripSecrets(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !strippedEnv.test(name)));
+}
+
+export function childMcp(
+  role: Pick<Role, "child_mcp" | "allow_delegate">,
+  _kind: RunKind,
+  capability: Capabilities["mcp_allowlist"] = "enforced",
+): RunSpec["child_mcp"] {
+  if (role.child_mcp === "inherit") {
+    if (!role.allow_delegate) {
+      throw new PolicyError("delegation_unenforced", "MCP inheritance requires delegation to be allowed");
+    }
+    return "inherit";
+  }
+  if (capability === "unenforced") {
+    throw new PolicyError("mcp_allowlist_unenforced", "the backend cannot enforce this MCP allowlist");
+  }
+  return role.child_mcp.filter((name) => role.allow_delegate || !/^agent[-_]mcp$/.test(name));
+}
+
+export function checkDepth(env: Env, config: Config): number {
+  const raw = env.AGENT_MCP_DEPTH ?? "0";
+  const depth = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(depth)) {
+    throw new PolicyError("invalid_depth", "AGENT_MCP_DEPTH must be a nonnegative integer");
+  }
+  if (depth >= config.policy.max_depth) throw new PolicyError("max_depth", "maximum delegation depth reached");
+  return depth;
+}
+
+export interface GuardProbes {
+  version?: string;
+  guard?: { version: string; passed: boolean };
+}
+
+export async function checkGuards(backend: string, kind: RunKind, config: Config, probes: GuardProbes): Promise<void> {
+  if (kind !== "implement") return;
+  for (const guard of config.policy.required_guards[backend] ?? []) {
+    try {
+      if (!(await stat(guard.path)).isFile()) throw new Error("guard is not a file");
+      if (guard.kind === "executable") await access(guard.path, constants.X_OK);
+    } catch {
+      throw new PolicyError("guard_missing", "a required guard is missing or unusable");
+    }
+  }
+  if (config.policy.guard_probe[backend]
+    && (!probes.version || probes.guard?.passed !== true || probes.guard.version !== probes.version)) {
+    throw new PolicyError("guard_unprobed", "the guard probe has not passed for the current backend version");
+  }
+}
+
+export function verdict(before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind) {
+  const workspace_unverified = before.workspace_unverified || after.workspace_unverified;
+  const failed = (reason: string) => ({ status: "failed" as const, reason, workspace_unverified });
+  if (outcome.status === "cancelled" || outcome.status === "timed_out") {
+    return { status: outcome.status, reason: outcome.status, workspace_unverified };
+  }
+  if (outcome.error?.startsWith("unsupported:")) return failed("unsupported");
+  if (outcome.error === "backend_unverified") return failed("backend_unverified");
+  if (outcome.exit_code !== 0) return failed("exit_nonzero");
+  if (outcome.status !== "succeeded") return failed("backend_failed");
+  if (outcome.denied_actions.length) return failed("denied_actions");
+  if (!outcome.final_text.trim()) return failed("empty_response");
+  if (!before.workspace_unverified) {
+    if (after.workspace_unverified) return failed("modified_workspace");
+    if (before.branch !== after.branch) return failed("branch_changed");
+    if (before.head !== after.head) return failed("head_moved");
+    if (kind === "implement") {
+      if (!after.indexEmpty) return failed("staged_changes");
+      if (before.tree === after.tree) return failed("empty_diff");
+    } else if (before.tree !== after.tree || before.indexTree !== after.indexTree) {
+      return failed("modified_workspace");
+    }
+  }
+  return { status: "succeeded" as const, workspace_unverified };
+}

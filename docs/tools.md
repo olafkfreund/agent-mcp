@@ -1,0 +1,181 @@
+# Tools, resources and prompts
+
+The server is `agent-mcp serve` (also the default command), speaking MCP over
+stdio. Only protocol messages go to stdout.
+
+## Run lifecycle
+
+```text
+queued → running → succeeded | failed | cancelled | timed_out
+                └→ cancelling (while a stop is in progress)
+```
+
+- `run_start` checks the request, applies policy and starts the backend, or
+  queues the run when `max_concurrent_runs` are active.
+- `wait_s` bounds how long `run_start` waits **after** those checks (default
+  20 s, at most 50). A run that finishes in that time returns its result
+  inline.
+- `run_status` is a long poll: it returns as soon as there are new events or
+  the state changes, or after `wait_s`.
+- Every tool call has a budget of 45 s from the start of its handler, so it
+  answers within 50 s of the request. A read that runs out of time reports
+  `deadline_exceeded`.
+- When the client sends a progress token, any tool that is still working sends
+  a progress notification every 8 s. It carries no prompt or output.
+- Runs are stored under `$XDG_STATE_HOME/agent-mcp/runs/<id>/`, so results
+  survive a client restart. Runs themselves don't: when the client goes away,
+  the server cancels them and kills whatever hasn't stopped within 1.5 s. A
+  server that is killed outright leaves its runs to the next start, which
+  marks them `failed: server_exited` and ends their processes (Linux).
+
+## Tools
+
+Every tool returns `structuredContent` that matches its output schema, and a
+short text for clients that only read text. Unknown input keys are ignored.
+Other invalid input gives an MCP error result that names the field and the
+rule, not the value.
+
+| Tool | readOnly | destructive | idempotent | openWorld |
+| --- | --- | --- | --- | --- |
+| `agents_list` | yes | no | yes | yes |
+| `run_start` | no | yes | no | yes |
+| `run_status` | yes | no | yes | no |
+| `run_result` | yes | no | yes | no |
+| `run_send` | no | yes | no | yes |
+| `run_cancel` | no | yes | yes | no |
+| `runs_list` | yes | no | yes | no |
+
+### agents_list
+
+Input: `backend` (optional).
+
+Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
+`version?`, `problems`, `models`, `efforts`, `modes`, `agents`,
+`capabilities` (`steer`, `follow_up`, `resume`, `native_review`,
+`output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
+`delegation_allowed` and `doctor` (`verified`, `unverified` or `failed`).
+
+Listing entries that aren't plain names are dropped.
+
+### run_start
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `backend` | yes | `codex`, `agy` or `claude` |
+| `kind` | yes | `implement`, `review` or `ask` |
+| `prompt` | yes | goes to the child on stdin or in the protocol |
+| `cwd` | yes | absolute path; `implement` needs a linked git worktree |
+| `role` | no | `manager`, `reviewer`, `worker`, `explorer`; default `worker`, `reviewer` or `explorer` by kind |
+| `model`, `effort` | no | override the role; `model` must be in `allowed_models` when that is set |
+| `mode` | no | can only lower the role's permissions |
+| `agent` | no | a named agent of the backend |
+| `output_schema` | no | JSON Schema for `structured_output` |
+| `resume_session` | no | the `session_id` of an earlier run |
+| `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
+| `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
+| `wait_s` | no | 0 to 50, default 20 |
+
+Output: `run_id?`, `state`, `reason?`, `result?` (as `run_result`). A refused
+request has `state: failed`, a `reason` and no `run_id`.
+
+`review_target` on Codex starts its native review, which ignores `prompt` and
+doesn't accept `output_schema`. Leave it out when the reviewer must follow your
+instructions. On agy and Claude the target is added to the prompt.
+
+### run_status
+
+Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20).
+
+Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
+`events` (time and type only, at most 100 per call), `elapsed_s`.
+
+### run_result
+
+Input: `run_id`.
+
+Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
+`verdict` (`status`, `reason?`, `workspace_unverified`), `error?`, `usage?`,
+`session_id?`, `changed_files` (`status`, `path`, `from?`) and `log` (the
+events resource). A run that hasn't finished gives `reason: not_finished`.
+
+### run_send
+
+Input: `run_id`, `message`, `how` (`steer` or `follow_up`).
+
+Output: `run_id`, `state`, `error?`, `reason?`. `error` is one of
+`unsupported`, `run_finished`, `not_running`, `run_not_owned`,
+`not_accepting_input` or `deadline_exceeded`.
+
+`steer` works on Codex (app-server mode). agy and Claude queue a `follow_up`
+as the next turn. Codex in exec mode supports neither.
+
+### run_cancel
+
+Input: `run_id`. Output: `run_id`, `state` (final, or `cancelling`),
+`reason?`. `run_not_owned` means another server process started the run.
+
+### runs_list
+
+Input: `state?`, `limit?` (at most 200, default 50). Output: `runs`, newest
+first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
+(`backend`, `kind`, `cwd`, `role`, `timeout_s`), the times and `retried?`.
+
+## Reasons and error codes
+
+**Refused before starting** (`reason` on `run_start`):
+`invalid_request`, `invalid_timeout`, `invalid_depth`, `max_depth`,
+`backend_unavailable`, `backend_unverified`, `invalid_cwd`, `protected_path`,
+`protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
+`protected_branch`, `staged_changes`, `worktree_locked`,
+`role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
+`mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
+`guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`.
+
+**Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
+`backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
+`modified_workspace`, `branch_changed`, `head_moved`, `staged_changes`,
+`empty_diff`, `cancelled`, `timed_out`, `server_exited`, `run_store_failed`.
+
+**Tool calls**: `not_found`, `not_finished`, `deadline_exceeded`,
+`internal_error`.
+
+**`error` on a result** is always a code, never free text:
+`unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
+`owner_action`, `interrupted`, `agent_selection`, a configured transient
+pattern, or `backend_error`. The backend's own words are only in the event log.
+
+## Resources
+
+- `agent-mcp://runs/{id}`: metadata, applied permissions, verdict and session
+  id. Never the prompt.
+- `agent-mcp://runs/{id}/events`: the event log, 100 events per read, as
+  `{events, total, next?}`. Read `agent-mcp://runs/{id}/events?after=<next>`
+  for the next page. This is where transcript text is.
+
+## Prompts
+
+- `handoff` (`task`): how to hand a task to another agent and check it.
+- `second-opinion` (`target`): how to get a read-only review and verify it.
+
+## Text fallback
+
+`run_result`, and `run_start` when it returns a result, put the state, reason,
+run id and then `final_text` in the text content. `agents_list` lists each
+backend's availability and delegation; `runs_list` gives a count; the others
+give state, reason, error and run id on one line.
+
+## Command line
+
+```sh
+agent-mcp runs
+agent-mcp runs list --state failed --limit 5
+```
+
+- `agent-mcp runs show <id>` prints one run as a JSON line, without the answer
+  or structured output.
+- `agent-mcp run --backend codex --kind ask --prompt "…"` starts a run,
+  waits for it and prints exactly one JSON line. It exits 0 only for
+  `succeeded`; Ctrl-C cancels. It spends model turns. Other options:
+  `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--mode`,
+  `--agent`, `--review-target`, `--resume-session`, `--output-schema` (a
+  file), `--timeout-s` and `--wait-s`.

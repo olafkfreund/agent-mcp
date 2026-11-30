@@ -1,0 +1,18 @@
+{"t":0,"dir":"out","msg":{"jsonrpc":"2.0","id":91,"method":"initialize","params":{"clientInfo":{"name":"agent-mcp","version":"0.0.0"},"capabilities":null}}}
+{"t":1,"dir":"in","msg":{"jsonrpc":"2.0","id":91,"result":{"userAgent":"fake","codexHome":"/test","platformFamily":"unix","platformOs":"linux"}}}
+{"t":2,"dir":"out","msg":{"jsonrpc":"2.0","method":"initialized"}}
+{"t":3,"dir":"out","msg":{"jsonrpc":"2.0","id":92,"method":"thread/start"}}
+{"t":4,"dir":"in","msg":{"jsonrpc":"2.0","id":92,"result":{"thread":{"id":"approval-thread"}}}}
+{"t":5,"dir":"out","msg":{"jsonrpc":"2.0","id":93,"method":"turn/start"}}
+{"t":6,"dir":"in","msg":{"jsonrpc":"2.0","id":93,"result":{"turn":{"id":"approval-turn","rootTurnId":"approval-turn","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":0,"completedAt":null,"durationMs":null}}}}
+{"t":7,"dir":"in","msg":{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"approval-thread","turn":{"id":"approval-turn","rootTurnId":"approval-turn","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":0,"completedAt":null,"durationMs":null}}}}
+{"t":8,"dir":"in","msg":{"jsonrpc":"2.0","id":"command-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"approval-thread","turnId":"approval-turn","startedAtMs":1000,"itemId":"command","kind":"command","environmentId":null,"command":"printf example","cwd":"/test"}}}
+{"t":9,"dir":"out","msg":{"jsonrpc":"2.0","id":"command-approval","result":{"decision":"decline"}}}
+{"t":10,"dir":"in","msg":{"jsonrpc":"2.0","id":"file-approval","method":"item/fileChange/requestApproval","params":{"threadId":"approval-thread","turnId":"approval-turn","startedAtMs":1000,"itemId":"file","reason":null,"grantRoot":"/test"}}}
+{"t":11,"dir":"out","msg":{"jsonrpc":"2.0","id":"file-approval","result":{"decision":"decline"}}}
+{"t":12,"dir":"in","msg":{"jsonrpc":"2.0","id":"permissions-approval","method":"item/permissions/requestApproval","params":{"threadId":"approval-thread","turnId":"approval-turn","startedAtMs":1000,"itemId":"permissions","environmentId":null,"cwd":"/test","reason":null,"permissions":{"network":{"enabled":true},"fileSystem":null}}}}
+{"t":13,"dir":"out","msg":{"jsonrpc":"2.0","id":"permissions-approval","result":{"permissions":{},"scope":"turn"}}}
+{"t":14,"dir":"in","msg":{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"approval-thread","turnId":"approval-turn","item":{"id":"message","type":"agentMessage","text":"Done.","phase":"final_answer","moderation":null,"memoryCitation":null,"delivery":null,"questions":null},"completedAtMs":1002}}}
+{"t":15,"dir":"in","msg":{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"approval-thread","turn":{"id":"approval-turn","rootTurnId":"approval-turn","items":[],"itemsView":"notLoaded","status":"completed","error":null,"startedAt":0,"completedAt":1,"durationMs":1000}}}}
+{"t":16,"dir":"note","msg":"closing stdin"}
+{"t":17,"dir":"exit","msg":{"code":0,"signal":null}}

@@ -1,0 +1,295 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { pinnedBinary } from "../binary.ts";
+import type { Config } from "../config.ts";
+import { childEnv } from "../policy.ts";
+import { launch } from "./codex.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
+
+export const claudeTestedVersion = "2.1.332";
+
+const exec = promisify(execFile);
+const ownerAction = "owner_action: accept bypassPermissions once in your own Claude Code session";
+
+type Block = { type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean };
+type Result = {
+  subtype: string;
+  is_error: boolean;
+  result?: string;
+  structured_output?: unknown;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_creation_input_tokens?: number;
+    cache_read_input_tokens?: number;
+  };
+  permission_denials?: { tool_name?: string }[];
+};
+type ClaudeEvent = Partial<Result> & {
+  type?: string;
+  session_id?: string;
+  permissionMode?: string;
+  agents?: string[];
+  message?: { content?: Block[] | string };
+};
+
+/** `-p` silently ignores an invalid file, so each one is read back before it is used. */
+async function writeJson(path: string, value: object): Promise<string> {
+  await writeFile(path, JSON.stringify(value), { mode: 0o600 });
+  const written = await readFile(path, "utf8");
+  // A parse error would quote the file, which can hold server credentials.
+  let valid = false;
+  try {
+    valid = isDeepStrictEqual(JSON.parse(written), value);
+  } catch {}
+  if (!valid) throw new Error("generated Claude file is invalid");
+  return path;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const own = (value: unknown, key: string): unknown => isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
+
+/**
+ * The allowlisted entries from Claude's user and local scope; nothing else leaves this function.
+ * `claude mcp get` prints definitions as lossy text, and project `.mcp.json` servers are left to Claude's own approval.
+ */
+async function mcpServers(spec: RunSpec, allowed: string[]): Promise<Record<string, object>> {
+  if (!allowed.length) return {};
+  try {
+    const directory = spec.env.CLAUDE_CONFIG_DIR || spec.env.HOME;
+    if (!directory) throw new Error("no config directory");
+    const file: unknown = JSON.parse(await readFile(join(directory, ".claude.json"), "utf8"));
+    const local = own(own(own(file, "projects"), await realpath(spec.cwd)), "mcpServers");
+    return Object.fromEntries(allowed.map((name) => {
+      // A local entry wins by presence: an invalid one must not fall back to user scope.
+      const server = isObject(local) && Object.hasOwn(local, name) ? local[name] : own(own(file, "mcpServers"), name);
+      if (!isObject(server)) throw new Error("server not found");
+      return [name, server];
+    }));
+  } catch {
+    // Fixed text: read and parse errors can quote the file.
+    throw new Error("Claude MCP server definitions cannot be read; the allowlist cannot be enforced");
+  }
+}
+
+const shellQuote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
+
+export function claudeAdapter(config: Config): Adapter {
+  const binary = pinnedBinary(config.backends.claude.binary ?? "claude");
+
+  function settings(): object {
+    const hooks = (config.policy.required_guards.claude ?? []).filter((guard) => guard.kind === "executable")
+      .map((guard) => ({ type: "command", command: shellQuote(guard.path), timeout: 5, onFailure: "block" }));
+    return hooks.length ? { hooks: { PreToolUse: [{ matcher: "Bash", hooks }] } } : {};
+  }
+
+  async function start(spec: RunSpec, sink: EventSink) {
+    const servers = spec.child_mcp === "inherit" ? undefined : await mcpServers(spec, spec.child_mcp);
+    const mcpPath = join(spec.runDir, "mcp.json");
+    const removeMcp = () => rm(mcpPath, { force: true });
+    // A5: without a capped mode, fall back to read-only.
+    const mode = spec.permission_mode ?? "plan";
+    const argv = [
+      "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,
+      "--permission-mode", mode, "--settings", await writeJson(join(spec.runDir, "settings.json"), settings()),
+    ];
+    if (servers) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
+    if (spec.effort) argv.push("--effort", spec.effort);
+    // The snapshot is off so a resumed session gets the current contract, not its first one.
+    if (spec.instructions) argv.push("--append-system-prompt", spec.instructions, "--system-prompt-snapshot", "off");
+    if (spec.agent) argv.push("--agent", spec.agent);
+    if (spec.output_schema) argv.push("--json-schema", JSON.stringify(spec.output_schema));
+    if (spec.resume_session) argv.push("--resume", spec.resume_session);
+
+    let sessionId = spec.resume_session;
+    let result: Result | undefined;
+    let pending = false;
+    let closing = false;
+    let cancelled = false;
+    let fatal: string | undefined;
+    let stderr = "";
+    let transient: string | undefined;
+    let usage: Usage | undefined;
+    let interruptTimer: NodeJS.Timeout | undefined;
+    const denied: string[] = [];
+    const queued: string[] = [];
+    const tools = new Map<string, string>();
+
+    function onStderr(text: string) {
+      // Only fixed or configured text is kept: stderr may name accounts or paths.
+      stderr = (stderr + text).slice(-4096);
+      transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));
+      // The child may stay open after saying this, so it is stopped now.
+      if (!fatal && mode === "bypassPermissions" && stderr.includes("skipDangerousModePermissionPrompt")) abort(ownerAction);
+    }
+
+    // mcp.json may hold credentials, so it lives only as long as the child.
+    let child: Awaited<ReturnType<typeof launch>> | undefined;
+    try {
+      if (servers) await writeJson(mcpPath, { mcpServers: servers });
+      const options = { cwd: spec.cwd, env: spec.env, herdr: { config, label: "claude" } };
+      child = await launch<ClaudeEvent>(binary(), argv, options, sink, receive, onStderr);
+    } catch (error) {
+      await removeMcp().catch(() => {
+        throw new Error("cleanup_failed");
+      });
+      throw error;
+    }
+    const running = child;
+    // The diagnostic can arrive before the handle does.
+    if (fatal) running.terminate();
+
+    function send(message: object) {
+      child!.stdin.write(`${JSON.stringify(message)}\n`);
+    }
+
+    function write(content: string) {
+      pending = true;
+      // A turn that never answers must not report the previous turn's answer.
+      result = undefined;
+      send({ type: "user", message: { role: "user", content } });
+    }
+
+    function abort(reason: string) {
+      fatal = reason;
+      closing = true;
+      child?.terminate();
+    }
+
+    function receive(event: ClaudeEvent) {
+      if (fatal) return;
+      const t = Date.now();
+      const content = Array.isArray(event.message?.content) ? event.message.content : [];
+      if (event.type === "system" && event.subtype === "init") {
+        sessionId = event.session_id ?? sessionId;
+        // The CLI downgrades an unaccepted bypass instead of refusing, and ignores an unknown agent.
+        if (mode === "bypassPermissions" && event.permissionMode !== mode) return abort(ownerAction);
+        if (spec.agent && !Array.isArray(event.agents)) return abort("agent selection could not be verified");
+        if (spec.agent && !event.agents!.includes(spec.agent)) return abort(`unknown claude agent: ${spec.agent}`);
+        sink({ t, type: "status", status: "init" });
+      } else if (event.type === "assistant") {
+        for (const block of content) {
+          if (block.type === "text" && block.text) sink({ t, type: "message_delta", text: block.text });
+          if (block.type === "tool_use" && block.id && block.name) {
+            tools.set(block.id, block.name);
+            sink({ t, type: "tool_call", name: block.name, id: block.id });
+          }
+        }
+      } else if (event.type === "user") {
+        for (const block of content) {
+          if (block.type !== "tool_result" || !block.tool_use_id) continue;
+          const id = block.tool_use_id;
+          sink({ t, type: "tool_result", name: tools.get(id) ?? "tool", id, ok: !block.is_error });
+        }
+      } else if (event.type === "result") {
+        result = event as Result;
+        pending = false;
+        sessionId = event.session_id ?? sessionId;
+        for (const denial of result.permission_denials ?? []) denied.push(denial.tool_name ?? "unknown");
+        if (result.usage) {
+          // Claude reports each turn on its own, with cached input counted separately.
+          const { input_tokens = 0, output_tokens = 0, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 } =
+            result.usage;
+          const input = (usage?.input_tokens ?? 0) + input_tokens + cache_creation_input_tokens + cache_read_input_tokens;
+          const output = (usage?.output_tokens ?? 0) + output_tokens;
+          usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
+          sink({ t, type: "usage", usage });
+        }
+        clearTimeout(interruptTimer);
+        if (closing) return;
+        if (!cancelled && result.subtype === "success" && !result.is_error && queued.length) {
+          write(queued.shift()!);
+        } else {
+          closing = true;
+          child!.shutdown();
+        }
+      }
+    }
+
+    // Claude has no native review.
+    write([spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`, spec.prompt]
+      .filter(Boolean).join("\n\n"));
+
+    const done = running.closed.then(async (exit): Promise<BackendOutcome> => {
+      clearTimeout(interruptTimer);
+      const removed = await removeMcp().then(() => true, () => false);
+      const answered = !fatal && !pending && !queued.length && result?.subtype === "success" && !result.is_error;
+      // Only our own signal counts; an exit code the child chose is kept.
+      const exit_code = answered && running.terminated() && exit.signal ? 0 : exit.exit_code;
+      const status = cancelled ? "cancelled" : removed && answered && exit_code === 0 ? "succeeded" : "failed";
+      const final_text = result?.result ?? "";
+      let structured_output = result?.structured_output;
+      if (spec.output_schema && structured_output === undefined && status === "succeeded") {
+        try {
+          structured_output = JSON.parse(final_text);
+        } catch {
+          sink({ t: Date.now(), type: "warning", text: "Claude final message is not valid JSON" });
+        }
+      }
+      // Credentials left on disk outrank every other failure, and are never retried.
+      const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? transient
+        ?? (answered ? "claude exited with an error"
+          : result ? `claude result: ${result.subtype}` : "claude exited before the turn completed");
+      if (error) sink({ t: Date.now(), type: "error", text: error });
+      return { ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied, usage, session_id: sessionId };
+    });
+
+    return {
+      pid: running.pid, sessionId: () => sessionId, done,
+      async send(message: string, how: "steer" | "follow_up") {
+        if (how === "steer") throw new UnsupportedError("steer is not supported by Claude");
+        if (closing || cancelled || !running.stdin.writable) throw new Error("run is not accepting input");
+        if (pending) queued.push(message);
+        else write(message);
+      },
+      async cancel() {
+        if (!cancelled) {
+          cancelled = true;
+          if (!closing) {
+            send({ type: "control_request", request_id: randomUUID(), request: { subtype: "interrupt" } });
+            interruptTimer = setTimeout(() => {
+              running.signalGroup("SIGINT");
+              interruptTimer = setTimeout(running.terminate, 2_000).unref();
+            }, 5_000).unref();
+          }
+        }
+        await done;
+      },
+    };
+  }
+
+  async function version() {
+    const env = childEnv(process.env, "claude", config, 0);
+    return Promise.resolve().then(() => exec(binary(), ["--version"], { env, timeout: 30_000 }))
+      .then(({ stdout }) => /^(\d+\.\d+\.\d+\S*) \(Claude Code\)/.exec(stdout.trim())?.[1], () => undefined);
+  }
+
+  return {
+    id: "claude",
+    testedVersion: claudeTestedVersion,
+    version,
+    capabilities: () => ({
+      steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
+      mcp_allowlist: "enforced",
+    }),
+    async probe() {
+      const found = await version();
+      if (!found) return { available: false, problems: ["Claude version check failed"] };
+      return { available: true, version: found, auth: "unknown", problems: [] };
+    },
+    // Fixed lists from `claude --help`: the CLI has no model or agent listing.
+    async describe() {
+      return {
+        models: ["fable", "opus", "sonnet", "haiku"],
+        efforts: ["low", "medium", "high", "xhigh", "max"],
+        modes: ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"],
+        agents: [],
+      };
+    },
+    start,
+  };
+}

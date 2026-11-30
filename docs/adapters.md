@@ -1,0 +1,93 @@
+# Writing an adapter
+
+A backend is one file in `src/backends/` implementing `Adapter`, plus its
+tests. Policy, the verdict, the run store, timeouts and the queue live outside
+adapters. An adapter maps a validated `RunSpec` to the CLI and never widens it.
+
+## The interface
+
+From `src/backends/types.ts`:
+
+```ts
+export interface Adapter {
+  readonly id: string;
+  readonly testedVersion: string;
+  version(): Promise<string | undefined>;
+  probe(): Promise<ProbeResult>;
+  describe(): Promise<BackendInfo>;
+  capabilities(spec?: RunSpec): Capabilities;
+  start(spec: RunSpec, sink: EventSink): Promise<RunHandle>;
+}
+
+export interface RunHandle {
+  readonly pid: number | undefined;
+  sessionId(): string | undefined;
+  send(message: string, how: "steer" | "follow_up"): Promise<void>;
+  cancel(): Promise<void>;
+  readonly done: Promise<BackendOutcome>;
+}
+```
+
+- `version()` runs only the version command. `probe()` may do a handshake.
+- `start()` rejects if the backend can't be started safely. Await the spawn
+  before creating `done`; `done` always resolves.
+- `pid` is the leader of a new process group, so cancel and reaping reach every
+  child process. Use `launch` from `src/backends/codex.ts`: it creates the
+  group, parses NDJSON, applies the environment exclusions and the herdr
+  wrapper, and shuts the child down.
+- `send` rejects with `UnsupportedError` for a `how` the backend lacks.
+- Emit common `RunEvent`s to the sink. Their text is stored in the event log.
+- `BackendOutcome.error` is mapped to a fixed code for callers. Match
+  configured transient errors there so the one retry can happen.
+
+## Capabilities
+
+`steer`, `follow_up`, `resume`, `native_review`, `output_schema`, `interrupt`
+and `mcp_allowlist`. Report `mcp_allowlist: "enforced"` only if you can prove
+that a server left off the list is unreachable. Otherwise report
+`"unenforced"`: the run manager then runs only roles with
+`child_mcp: "inherit"`. If an enforcing adapter can't build the list for one
+run, `start()` must reject.
+
+## Wiring
+
+- Add the adapter to `backendAdapters` in `src/server.ts`.
+- Add the backend's permission mapping to `capFor` in `src/policy.ts`; a
+  backend without one is refused. `review` and `ask` must map to read-only.
+- Add its config keys in `src/config.ts`, then run `npm run schema`.
+- Add its binary, login check and API-key pattern in `src/doctor.ts`, and its
+  skill directory and registration in `src/install.ts` if it is also a client.
+- Pin the binary with `pinnedBinary` from `src/binary.ts`.
+
+## Version gating
+
+Set `testedVersion` to the exact version your fixtures were recorded on. Other
+versions are refused until `agent-mcp doctor --probe` passes for them.
+
+## Tests
+
+Tests never call a real model. `test/fake-backend.ts` stands in for the CLI:
+point `backends.<id>.binary` at a small shell script that sets
+`FAKE_BACKEND_ARGS` and runs it. It can replay a recording, wait for input
+lines or SIGINT between events, capture argv, stdin and environment variable
+names, write noise, delay, ignore SIGTERM and set the exit code.
+`test/fake-adapter.ts` is a complete small adapter, and the quickest reference.
+
+Record fixtures under `test/fixtures/<id>/` as NDJSON. Remove account ids,
+emails, host paths and real prompt text before committing them.
+
+## Checklist
+
+Each adapter in the repository has tests for:
+
+- argv and input for every kind, including that read-only kinds stay
+  read-only on resume;
+- an answer, structured output, and malformed structured output;
+- follow-up queued during a turn; `steer` or its refusal;
+- cancel, ending the whole process group;
+- shutdown after the last turn, counting only our own signal as a clean exit;
+- denied actions or approvals, answered from policy;
+- the MCP allowlist, and refusal when it can't be enforced;
+- output that isn't protocol (logged as a fixed warning, never copied);
+- no raw stderr or discovery output in errors;
+- `version`, `probe` and `describe`, including their failures.

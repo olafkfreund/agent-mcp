@@ -1,0 +1,127 @@
+// The files other clients read: the skills, the Claude plugin and the registry metadata.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { access, lstat, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const text = (path: string) => readFile(join(root, path), "utf8");
+const json = async (path: string) => JSON.parse(await text(path));
+const exec = promisify(execFile);
+const skills = ["agent-mcp-delegate", "agent-mcp-review"];
+
+test("each skill has plain frontmatter, no client syntax and only registered tool names", { timeout: 20_000 }, async (t) => {
+  assert.deepEqual((await readdir(join(root, "skills"))).sort(), skills);
+  const home = await mkdtemp(join(tmpdir(), "agent-mcp-skills-"));
+  const client = new Client({ name: "test", version: "0" });
+  t.after(async () => {
+    await client.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: [join(root, "src/cli.ts"), "serve"],
+    env: { PATH: process.env.PATH ?? "", HOME: home },
+  }));
+  const tools = (await client.listTools()).tools.map(({ name }) => name);
+
+  for (const skill of skills) {
+    const content = await text(`skills/${skill}/SKILL.md`);
+    assert.ok(content.split("\n").length <= 150, `${skill} is too long`);
+    const [, frontmatter, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(content) ?? [];
+    assert.ok(frontmatter && body.trim(), skill);
+    const fields = Object.fromEntries(frontmatter.split("\n").map((line) => {
+      const [, key, value] = /^([a-z]+): (.+)$/.exec(line) ?? [];
+      // A plain YAML scalar must not hold ": " or " #".
+      assert.ok(key && !/: | #/.test(value), line);
+      return [key, value];
+    }));
+    assert.deepEqual(Object.keys(fields), ["name", "description"]);
+    assert.equal(fields.name, skill);
+    assert.ok(fields.description.length > 40 && fields.description.length <= 1024);
+
+    assert.ok(!content.includes("mcp__"), `${skill} uses a client's tool prefix`);
+    assert.doesNotMatch(content, /(^|[\s`("])\/[a-z][\w:-]*/m, `${skill} uses slash-command syntax`);
+    const named = new Set(content.match(/\b(?:agents|runs?)_[a-z_]+\b/g));
+    // `run_id` is the one field that looks like a tool.
+    assert.deepEqual([...named].filter((name) => name !== "run_id" && !tools.includes(name)), [], skill);
+    assert.ok(named.has("run_start") && named.has("run_result"), skill);
+  }
+});
+
+test("the plugin and the registry metadata agree with package.json", async () => {
+  const pkg = await json("package.json");
+  const plugin = await json("plugins/claude/.claude-plugin/plugin.json");
+  const server = await json("server.json");
+  assert.deepEqual([plugin.name, plugin.version, plugin.license], ["agent-mcp", pkg.version, pkg.license]);
+  assert.deepEqual((await json("plugins/claude/.mcp.json")).mcpServers,
+    { "agent-mcp": { command: "agent-mcp", args: ["serve"] } });
+  assert.equal(server.name, pkg.mcpName);
+  assert.ok(server.description.length <= 100);
+  const [published] = server.packages;
+  assert.deepEqual([server.version, published.version, published.identifier], [pkg.version, pkg.version, pkg.name]);
+  assert.deepEqual([published.transport.type, published.packageArguments[0].value], ["stdio", "serve"]);
+});
+
+const docs = [
+  "README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
+  ...["install", "tools", "config", "security", "adapters"].map((name) => `docs/${name}.md`),
+];
+
+test("the install output in the docs is what install prints", { timeout: 30_000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "agent-mcp-docs-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const blocks = [...(await text("docs/install.md")).matchAll(/<!-- output: (.+) -->\n```text\n([\s\S]*?)```/g)];
+  assert.deepEqual(blocks.map(([, args]) => args), ["codex", "agy --allow-tools", "claude"]);
+  for (const [, args, documented] of blocks) {
+    const { stdout } = await exec(process.execPath, [join(root, "src/cli.ts"), "install", ...args.split(" "), "--print"],
+      { env: { PATH: process.env.PATH ?? "", HOME: home } });
+    assert.equal(stdout.replaceAll(home, "$HOME").replaceAll(root.replace(/\/$/, ""), "<package>"), documented, args);
+  }
+  assert.deepEqual(await readdir(home), []);
+});
+
+test("relative links in the docs resolve, and nothing names the owner's machines", async () => {
+  for (const doc of docs) {
+    const content = await text(doc);
+    for (const [, target] of content.matchAll(/\]\(([^)\s]+)\)/g)) {
+      if (/^(https?:|#)/.test(target)) continue;
+      await access(join(root, dirname(doc), target.split("#")[0])).catch(() => assert.fail(`${doc}: ${target}`));
+    }
+    if (doc === "docs/notes/spikes.md") continue;
+    assert.doesNotMatch(content, /\bp(510|620)\b|\/home\/|\/run\/agenix|[\w.+-]+@[\w-]+\.[a-z]{2,}/i, doc);
+  }
+});
+
+test("the config reference names every key in the schema", async () => {
+  const reference = await text("docs/config.md");
+  const keys = new Set<string>();
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "properties") for (const name of Object.keys(value as object)) keys.add(name);
+      walk(value);
+    }
+  };
+  walk(await json("schema/config.schema.json"));
+  keys.delete("$schema");
+  assert.deepEqual([...keys].filter((key) => !reference.includes(`\`${key}\``) && !reference.includes(`.${key}\``)), []);
+});
+
+test("the package holds the skills twice, as real files, and the repository keeps its symlink", { timeout: 60_000 }, async () => {
+  const link = join(root, "plugins/claude/skills");
+  const { stdout } = await exec("npm", ["pack", "--dry-run", "--json"], { cwd: root });
+  const packed: string[] = JSON.parse(stdout.slice(stdout.indexOf("[")))[0].files.map(({ path }: { path: string }) => path);
+  for (const skill of skills) {
+    assert.ok(packed.includes(`skills/${skill}/SKILL.md`));
+    assert.ok(packed.includes(`plugins/claude/skills/${skill}/SKILL.md`));
+  }
+  assert.ok(packed.includes("plugins/claude/.mcp.json") && packed.includes("plugins/claude/.claude-plugin/plugin.json"));
+  assert.ok((await lstat(link)).isSymbolicLink());
+  assert.equal(await readlink(link), "../../skills");
+});

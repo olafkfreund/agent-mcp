@@ -1,0 +1,283 @@
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { pinnedBinary } from "../binary.ts";
+import type { Config } from "../config.ts";
+import { childEnv } from "../policy.ts";
+import { launch, type Launch } from "./codex.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
+
+export const agyTestedVersion = "1.5.18";
+
+const exec = promisify(execFile);
+
+type Result = {
+  status: string;
+  response?: string;
+  error?: string;
+  denied_actions?: unknown[];
+  structured_output?: unknown;
+  usage?: Usage;
+};
+type AgyEvent = {
+  event?: string;
+  conversation_id?: string;
+  result?: Result;
+  step_update?: {
+    step_index: number;
+    state: string;
+    step_type: string;
+    text_delta?: string;
+    tool_name?: string;
+    tool_info?: { parameters?: { ServerName?: string; ToolName?: string } };
+  };
+};
+
+async function run(binary: () => string, argv: string[], options: Launch): Promise<string> {
+  const { stdout } = await exec(binary(), argv, { ...options, timeout: 30_000 });
+  return stdout;
+}
+
+const lines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+
+/** `agy mcp list` prints a table only; anything unrecognised is an error, so the allowlist fails closed. */
+function parseServers(text: string): string[] {
+  const [header, ...rows] = lines(text);
+  if (header === "No MCP servers configured." && !rows.length) return [];
+  if (!/^NAME\s+TYPE\s+STATUS\b/.test(header ?? "")) throw new Error("unexpected MCP server list");
+  return rows.map((row) => {
+    const fields = row.split(/\s+/);
+    if (!/^(enabled|disabled)$/.test(fields[2] ?? "")) throw new Error("unexpected MCP server row");
+    return fields[0];
+  });
+}
+
+// `agy mcp list` omits workspace servers, which agy still starts.
+async function workspaceServers(cwd: string): Promise<string[]> {
+  const names: string[] = [];
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    const text = await readFile(join(dir, ".agents", "mcp_config.json"), "utf8").catch((error) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return "";
+    });
+    if (text.trim()) names.push(...Object.keys(JSON.parse(text).mcpServers ?? {}));
+    if (dirname(dir) === dir) return names;
+  }
+}
+
+export function agyAdapter(config: Config): Adapter {
+  const binary = pinnedBinary(config.backends.agy.binary ?? "agy");
+  const discovery = new Map<string, Promise<string[]>>();
+
+  function discover(spec: RunSpec, argv: string[], parse: (text: string) => string[]): Promise<string[]> {
+    const key = JSON.stringify([argv, spec.cwd, spec.env.HOME, spec.env.PATH]);
+    let found = discovery.get(key);
+    if (!found) {
+      found = run(binary, argv, { cwd: spec.cwd, env: spec.env }).then(parse).catch((error) => {
+        discovery.delete(key);
+        throw error;
+      });
+      discovery.set(key, found);
+    }
+    return found;
+  }
+
+  async function denyRules(spec: RunSpec): Promise<string[]> {
+    const allowed = spec.child_mcp;
+    if (allowed === "inherit") return [];
+    // Spike (c): this also covers servers agy loads without listing them.
+    if (!allowed.length) return ["mcp(*)"];
+    try {
+      // Fresh on every launch: a server added since the last run must be denied too.
+      const listed = parseServers(await run(binary, ["mcp", "list"], { cwd: spec.cwd, env: spec.env }));
+      const servers = [...listed, ...await workspaceServers(spec.cwd)];
+      // A name with rule syntax in it could widen or break its own deny rule.
+      if (servers.some((name) => !/^[\w.-]+$/.test(name))) throw new Error("invalid MCP server name");
+      return [...new Set(servers)].filter((name) => !allowed.includes(name)).map((name) => `mcp(${name}/*)`);
+    } catch {
+      throw new Error("agy MCP server discovery failed; the allowlist cannot be enforced");
+    }
+  }
+
+  async function start(spec: RunSpec, sink: EventSink) {
+    if (spec.agent) {
+      const agents = await discover(spec, ["agents"], lines).catch(() => {
+        throw new Error("agy agent discovery failed");
+      });
+      // agy silently ignores an unknown name.
+      if (!agents.includes(spec.agent)) throw new Error(`unknown agy agent: ${spec.agent}`);
+    }
+    const deny = await denyRules(spec);
+    const implement = spec.kind === "implement";
+    const role = spec.role as keyof Config["roles"] | undefined;
+    const argv = ["--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model];
+    if (spec.effort) argv.push("--effort", spec.effort);
+    if (spec.mode) argv.push("--mode", spec.mode);
+    if (spec.sandbox === true) argv.push("--sandbox");
+    if (spec.agent) argv.push("--agent", spec.agent);
+    if (spec.resume_session) argv.push("--conversation", spec.resume_session);
+    // No --json-schema: agy 1.5.20 wraps the model's whole reply into the schema's first string field
+    // and appends that to the response. The schema goes in the first turn and the reply is parsed.
+    if (deny.length) argv.push("--settings", JSON.stringify({ permissions: { deny } }));
+    argv.push("--disable-slash-commands");
+    // A5: review, ask and plan mode never skip permissions, whatever the role says.
+    if (implement && spec.mode !== "plan" && role && config.roles[role]?.agy?.permission_mode === "bypassPermissions") {
+      argv.push("--dangerously-skip-permissions");
+    }
+    // --print must be empty and last, or it takes the next flag as the prompt.
+    argv.push("--print-timeout", `${spec.timeout_s}s`, "--print=");
+
+    let sessionId = spec.resume_session;
+    let result: Result | undefined;
+    let pending = false;
+    let closing = false;
+    let cancelled = false;
+    let stderr = "";
+    let transient: string | undefined;
+    const denied: string[] = [];
+    const queued: string[] = [];
+    const tools = new Set<number>();
+    const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
+
+    const options = { cwd: spec.cwd, env, herdr: { config, label: "agy" } };
+    const child = await launch<AgyEvent>(binary(), argv, options, sink, receive, (text) => {
+      // Only the configured pattern is kept: stderr may name accounts or paths.
+      stderr = (stderr + text).slice(-4096);
+      transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));
+    });
+
+    function write(content: string) {
+      pending = true;
+      // A turn that never answers must not report the previous turn's answer.
+      result = undefined;
+      child.stdin.write(`${JSON.stringify({ event: "user", message: { content } })}\n`);
+    }
+
+    function receive(message: AgyEvent) {
+      const t = Date.now();
+      if (message.event === "init") {
+        sessionId = message.conversation_id ?? sessionId;
+        sink({ t, type: "status", status: "init" });
+      } else if (message.event === "step_update" && message.step_update) {
+        const { step_index: index, state, step_type, text_delta, tool_name, tool_info } = message.step_update;
+        if (text_delta) sink({ t, type: "message_delta", text: text_delta });
+        if (step_type !== "tool") return;
+        const { ServerName, ToolName } = tool_info?.parameters ?? {};
+        const name = ServerName && ToolName ? `${ServerName}/${ToolName}` : tool_name ?? "tool";
+        const id = String(index);
+        if (!tools.has(index)) {
+          tools.add(index);
+          sink({ t, type: "tool_call", name, id });
+        }
+        // A failed tool (including a deny rule) is not a failed run.
+        if (state === "DONE" || state === "ERROR") sink({ t, type: "tool_result", name, id, ok: state === "DONE" });
+      } else if (message.event === "result" && message.result) {
+        result = message.result;
+        pending = false;
+        for (const action of result.denied_actions ?? []) {
+          denied.push(typeof action === "string" ? action : JSON.stringify(action));
+        }
+        if (result.usage) {
+          const { input_tokens, output_tokens, total_tokens } = result.usage;
+          sink({ t, type: "usage", usage: { input_tokens, output_tokens, total_tokens } });
+        }
+        if (closing) return;
+        if (!cancelled && result.status === "SUCCESS" && queued.length) {
+          write(queued.shift()!);
+        } else {
+          closing = true;
+          child.shutdown();
+        }
+      }
+    }
+
+    // agy has no flag for appended system instructions, nor a native review.
+    write([spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`,
+      spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
+      .filter(Boolean).join("\n\n"));
+
+    const done = child.closed.then((exit): BackendOutcome => {
+      const answered = !pending && !queued.length && result?.status === "SUCCESS";
+      // A shutdown the server started counts as success.
+      // Only our own signal counts; an exit code the child chose is kept.
+      const exit_code = answered && child.terminated() && exit.signal ? 0 : exit.exit_code;
+      const status = cancelled ? "cancelled" : answered && exit_code === 0 ? "succeeded" : "failed";
+      const final_text = result?.response ?? "";
+      let structured_output: unknown;
+      if (spec.output_schema && status === "succeeded") {
+        try {
+          // agy has no native schema output and often fences its JSON.
+          structured_output = JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(final_text)?.[1] ?? final_text);
+        } catch {
+          sink({ t: Date.now(), type: "warning", text: "agy final message is not valid JSON" });
+        }
+      }
+      const error = status !== "failed" ? undefined
+        : transient ?? result?.error ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
+      if (error) sink({ t: Date.now(), type: "error", text: error });
+      return {
+        ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied,
+        usage: result?.usage, session_id: sessionId,
+      };
+    });
+
+    return {
+      pid: child.pid, sessionId: () => sessionId, done,
+      async send(message: string, how: "steer" | "follow_up") {
+        if (how === "steer") throw new UnsupportedError("steer is not supported by agy");
+        if (closing || cancelled || !child.stdin.writable) throw new Error("run is not accepting input");
+        if (pending) queued.push(message);
+        else write(message);
+      },
+      async cancel() {
+        if (!cancelled) {
+          cancelled = true;
+          child.signalGroup("SIGINT");
+          const timer = setTimeout(child.terminate, 5_000).unref();
+          void done.finally(() => clearTimeout(timer));
+        }
+        await done;
+      },
+    };
+  }
+
+  const probeOptions = () => ({ env: childEnv(process.env, "agy", config, 0) });
+
+  async function version() {
+    return run(binary, ["--version"], probeOptions())
+      .then((text) => /^\d+\.\d+\.\d+\S*$/.exec(text.trim())?.[0], () => undefined);
+  }
+
+  return {
+    id: "agy",
+    testedVersion: agyTestedVersion,
+    version,
+    capabilities: () => ({
+      steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
+      mcp_allowlist: "enforced",
+    }),
+    async probe() {
+      const found = await version();
+      if (!found) return { available: false, problems: ["agy version check failed"] };
+      return { available: true, version: found, auth: "unknown", problems: [] };
+    },
+    async describe() {
+      // execFile errors carry the child's stderr, which may name accounts or paths.
+      const [models, agents] = await Promise.all([
+        run(binary, ["models"], probeOptions()), run(binary, ["agents"], probeOptions()),
+      ]).catch(() => {
+        throw new Error("agy model or agent discovery failed");
+      });
+      return {
+        // Rows are "<id>\t<label>"; progress text has no tab.
+        models: lines(models).filter((line) => line.includes("\t")).map((line) => line.split("\t")[0]),
+        // From `agy --help`.
+        efforts: ["low", "medium", "high", "xhigh", "max"],
+        modes: ["accept-edits", "auto", "plan"],
+        agents: lines(agents),
+      };
+    },
+    start,
+  };
+}

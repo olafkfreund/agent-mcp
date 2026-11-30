@@ -1,0 +1,165 @@
+// The argument handling of `doctor`, `install`, `run` and `runs`.
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { parseArgs, type ParseArgsConfig } from "node:util";
+import { ConfigError, loadConfig, stateDir } from "./config.ts";
+import { doctor } from "./doctor.ts";
+import { clients, install, type Client } from "./install.ts";
+import { RunManager, type RunState } from "./runs.ts";
+import { backendAdapters } from "./server.ts";
+
+export class UsageError extends Error {}
+
+const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const deadline = () => ({ deadlineAt: Date.now() + 50_000 });
+
+function parse<T extends NonNullable<ParseArgsConfig["options"]>>(args: string[], options: T, positionals = 0) {
+  let parsed;
+  try {
+    parsed = parseArgs({ args, options, strict: true, allowPositionals: positionals > 0 });
+  } catch (error) {
+    throw new UsageError((error as Error).message);
+  }
+  if (parsed.positionals.length > positionals) throw new UsageError("too many arguments");
+  return parsed;
+}
+
+function integer(value: string | undefined, name: string): number | undefined {
+  if (value === undefined) return;
+  if (!/^\d+$/.test(value)) throw new UsageError(`--${name} must be a whole number`);
+  return Number(value);
+}
+
+/** The same construction as `serve`. */
+function manage() {
+  const config = loadConfig();
+  const adapters = backendAdapters(config);
+  return { config, adapters, manager: new RunManager({ config, adapters, stateDir: stateDir() }) };
+}
+
+async function doctorCommand(args: string[]): Promise<number> {
+  const { values } = parse(args, { backend: { type: "string" }, json: { type: "boolean" }, probe: { type: "boolean" } });
+  const config = loadConfig();
+  const checks = await doctor({
+    config, adapters: backendAdapters(config), stateDir: stateDir(), backend: values.backend, probe: values.probe,
+  });
+  if (values.json) print({ checks });
+  else {
+    for (const { status, backend, check, message } of checks) {
+      process.stdout.write(`${status.padEnd(4)}  ${backend}  ${check}  ${message}\n`);
+    }
+  }
+  return checks.some((check) => check.status === "fail") ? 1 : 0;
+}
+
+async function installCommand(args: string[]): Promise<number> {
+  const { values, positionals } = parse(args, {
+    print: { type: "boolean" }, yes: { type: "boolean" }, "allow-tools": { type: "boolean" },
+  }, 1);
+  const client = positionals[0] as Client;
+  if (!clients.includes(client)) throw new UsageError(`install needs one of ${clients.join(", ")}`);
+  if (values.print && values.yes) throw new UsageError("--print and --yes exclude each other");
+  await install({ client, config: loadConfig(), yes: values.yes, allowTools: values["allow-tools"] });
+  return 0;
+}
+
+/** `run` is for scripts: whatever goes wrong, stdout gets exactly one JSON line. */
+async function runCommand(args: string[]): Promise<number> {
+  try {
+    return await runOnce(args);
+  } catch (error) {
+    const reason = error instanceof ConfigError ? "config_error"
+      : error instanceof UsageError ? "invalid_input" : "internal_error";
+    // Fixed reasons only: other messages can quote paths or file contents.
+    print({ state: "failed", reason });
+    if (error instanceof UsageError) process.stderr.write(`agent-mcp run: ${error.message}\n`);
+    if (error instanceof ConfigError) process.stderr.write(`agent-mcp run: ${error.publicMessage}\n`);
+    return 1;
+  }
+}
+
+/** Reads an input file; the failure names the option, never the path. */
+async function input<T>(option: string, path: string, read: (text: string) => T): Promise<T> {
+  try {
+    return read(await readFile(path, "utf8"));
+  } catch {
+    throw new UsageError(`--${option} cannot be read`);
+  }
+}
+
+async function runOnce(args: string[]): Promise<number> {
+  const text = { type: "string" } as const;
+  const { values } = parse(args, {
+    backend: text, kind: text, prompt: text, "prompt-file": text, cwd: text, role: text, model: text, effort: text,
+    mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
+    "timeout-s": text, "wait-s": text,
+  });
+  if (!values.backend || !values.kind) throw new UsageError("run needs --backend and --kind");
+  if ((values.prompt === undefined) === (values["prompt-file"] === undefined)) {
+    throw new UsageError("run needs exactly one of --prompt and --prompt-file");
+  }
+  const prompt = values.prompt ?? await input("prompt-file", values["prompt-file"]!, (content) => content);
+  const schema = values["output-schema"] === undefined ? undefined
+    : await input("output-schema", values["output-schema"], (content): unknown => JSON.parse(content));
+  const request = {
+    backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
+    role: values.role, model: values.model, effort: values.effort, mode: values.mode, agent: values.agent,
+    review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
+    timeout_s: integer(values["timeout-s"], "timeout-s"),
+    wait_s: Math.min(50, integer(values["wait-s"], "wait-s") ?? 50),
+  };
+  const { manager } = manage();
+  // Cancels the run, and kills it if it does not stop at once.
+  const stop = () => { void manager.shutdown({ deadlineAt: Date.now() + 1_500 }); };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const signal of signals) process.on(signal, stop);
+  try {
+    const started = await manager.start(request, deadline());
+    if (!("run_id" in started)) {
+      print(started);
+      if (started.reason === "backend_unverified") process.stderr.write("hint: run `agent-mcp doctor`\n");
+      return 1;
+    }
+    const { run_id } = started;
+    for (;;) {
+      const status = await manager.status(run_id, { ...deadline(), wait_s: 50, after_event: Number.MAX_SAFE_INTEGER });
+      if (status && !["queued", "running", "cancelling"].includes(status.state)) break;
+    }
+    const result = await manager.result(run_id, deadline());
+    const run = await manager.get(run_id, deadline());
+    print({
+      run_id, state: run?.state, reason: run?.reason, error: result?.error, verdict: result?.verdict,
+      session_id: result?.session_id, changed_files: result?.changed_files ?? [],
+    });
+    return run?.state === "succeeded" ? 0 : 1;
+  } finally {
+    for (const signal of signals) process.off(signal, stop);
+  }
+}
+
+async function runsCommand(args: string[]): Promise<number> {
+  const [action = "list", ...rest] = args[0]?.startsWith("-") ? ["list", ...args] : args;
+  if (action === "list") {
+    const { values } = parse(rest, { state: { type: "string" }, limit: { type: "string" } });
+    const limit = integer(values.limit, "limit");
+    for (const run of await manage().manager.list({ state: values.state as RunState | undefined, limit })) print(run);
+    return 0;
+  }
+  if (action !== "show") throw new UsageError("runs takes list or show");
+  const [id] = parse(rest, {}, 1).positionals;
+  if (!id) throw new UsageError("runs show needs a run id");
+  const { manager } = manage();
+  const run = await manager.get(id);
+  if (!run) {
+    process.stderr.write("agent-mcp runs: no such run\n");
+    return 1;
+  }
+  // No answer text: it can quote the prompt.
+  const result = await manager.result(id);
+  print({ ...run, error: result?.error, usage: result?.usage, changed_files: result?.changed_files, log: result?.log });
+  return 0;
+}
+
+export const commands: Record<string, (args: string[]) => Promise<number>> = {
+  doctor: doctorCommand, install: installCommand, run: runCommand, runs: runsCommand,
+};

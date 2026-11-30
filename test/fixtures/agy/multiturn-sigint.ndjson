@@ -1,0 +1,10 @@
+{"t": 8, "note": {"send": "Reply with the single word ok."}}
+{"t": 2487, "ev": {"event": "init", "conversation_id": "7ddb90fb-d2e3-4ba2-b006-e5e26d01c180", "init": {"model": "gemini-4-hydrogen-low", "cwd": "/work/work-codex", "tools": ["ask_custom_permission", "ask_permission", "ask_question", "browser_click_element", "browser_drag_pixel_to_pixel"], "permission_mode": "request-review"}}}
+{"t": 36350, "ev": {"event": "step_update", "step_update": {"conversation_id": "7ddb90fb-d2e3-4ba2-b006-e5e26d01c180", "step_index": 0, "state": "DONE", "step_type": "user_input"}}}
+{"t": 38941, "ev": {"event": "step_update", "step_update": {"conversation_id": "7ddb90fb-d2e3-4ba2-b006-e5e26d01c180", "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "ok"}}}
+{"t": 38992, "ev": {"event": "step_update", "step_update": {"conversation_id": "7ddb90fb-d2e3-4ba2-b006-e5e26d01c180", "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "\n", "duration_seconds": 2.521437126, "usage": {"input_tokens": 28692, "output_tokens": 69, "thinking_tokens": 64, "cache_read_tokens": 0, "total_tokens": 28761}}}}
+{"t": 39219, "ev": {"event": "result", "result": {"conversation_id": "7ddb90fb-d2e3-4ba2-b006-e5e26d01c180", "status": "SUCCESS", "response": "ok\n", "duration_seconds": 36.468469239, "num_turns": 1, "usage": {"input_tokens": 28692, "output_tokens": 69, "thinking_tokens": 64, "cache_read_tokens": 0, "total_tokens": 28761}}}}
+{"t": 39219, "note": {"send": "Now count slowly from 1 to 300, one number per line."}}
+{"t": 47227, "note": "SIGINT"}
+{"t": 47239, "ev": {"event": "result", "result": {"conversation_id": "7ddb90fb-d2e3-4ba2-b006-e5e26d01c180", "status": "ERROR", "response": "", "error": "interrupted", "duration_seconds": 36.468469239, "num_turns": 1, "usage": {"input_tokens": 28692, "output_tokens": 69, "thinking_tokens": 64, "cache_read_tokens": 0, "total_tokens": 28761}, "finished_reason": "interrupted"}}}
+{"t": 47747, "note": {"exit": 1, "signal": null, "results": 2}}

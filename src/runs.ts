@@ -1,0 +1,727 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
+import { z } from "zod";
+import type { Adapter, BackendOutcome, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
+import { UnsupportedError } from "./backends/types.ts";
+import { roleContract } from "./roles.ts";
+import type { Config } from "./config.ts";
+import {
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError,
+  processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
+  type ProcessOwner, type Snapshot,
+} from "./policy.ts";
+import { gateState, readProbes, type BackendProbe } from "./probes.ts";
+
+const name = z.string().min(1);
+const waitSeconds = z.number().min(0).max(50);
+export const runRequestSchema = z.strictObject({
+  backend: name,
+  kind: z.enum(["implement", "review", "ask"]),
+  prompt: z.string().refine((text) => Boolean(text.trim())),
+  cwd: name.refine(isAbsolute),
+  role: z.enum(["manager", "reviewer", "worker", "explorer"]).optional(),
+  model: name.optional(),
+  effort: name.optional(),
+  mode: name.optional(),
+  agent: name.optional(),
+  output_schema: z.record(z.string(), z.unknown()).optional(),
+  resume_session: name.optional(),
+  review_target: z.custom<RunSpec["review_target"]>((value) =>
+    typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
+  timeout_s: z.int().positive().optional(),
+  wait_s: waitSeconds.default(20),
+});
+export type RunRequest = z.input<typeof runRequestSchema>;
+
+type Verdict = ReturnType<typeof verdict>;
+type Stopped = "cancelled" | "timed_out";
+export type RunState = Verdict["status"] | "queued" | "running" | "cancelling";
+type Deadline = { deadlineAt: number };
+type ResultFields = {
+  structured_output?: unknown;
+  usage?: Usage;
+  changed_files: { status: string; path: string; from?: string }[];
+  error?: string;
+};
+type RunResult = ResultFields & { final_text: string; verdict?: Verdict; session_id?: string; log: string };
+type Status = {
+  run_id: string;
+  state: RunState;
+  reason?: string;
+  after_event: number;
+  events: Pick<RunEvent, "t" | "type">[];
+  elapsed_s: number;
+};
+type Meta = {
+  run_id: string;
+  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string };
+  model: string;
+  effort?: string;
+  caps: ReturnType<typeof capFor>;
+  state: RunState;
+  reason?: string;
+  verdict?: Verdict;
+  session_id?: string;
+  created_at: number;
+  started_at?: number;
+  finished_at?: number;
+  owner: ProcessOwner;
+  server_id: string;
+  pgid?: number;
+  pgid_start_time?: string;
+  worktree_lock?: string;
+  retried?: true;
+  result?: ResultFields;
+};
+type Run = {
+  meta: Meta;
+  adapter: Adapter;
+  spec: RunSpec;
+  before: Snapshot;
+  /** The backend version that passed the gate. */
+  version?: string;
+  release?: () => Promise<void>;
+  handle?: RunHandle;
+  stop?: Stopped;
+  stopping?: Promise<void>;
+  stopStarted: Promise<void>;
+  resolveStopStarted: () => void;
+  finishing?: boolean;
+  result?: RunResult;
+  writes: Promise<void>;
+  done: Promise<void>;
+  resolveDone: () => void;
+};
+const terminal = (state: RunState): state is Verdict["status"] =>
+  state !== "queued" && state !== "running" && state !== "cancelling";
+const validId = /^[A-Za-z0-9_-]{1,128}$/;
+const VERSION_TTL_MS = 30_000;
+const exec = promisify(execFile);
+
+async function readJson<T>(path: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+async function atomicMeta(dir: string, meta: Meta): Promise<void> {
+  const temp = join(dir, `${randomUUID()}.tmp`);
+  await writeFile(temp, JSON.stringify(meta), { mode: 0o600 });
+  await rename(temp, join(dir, "meta.json"));
+}
+
+function emptyOutcome(status: BackendOutcome["status"], error?: string): BackendOutcome {
+  return { status, error, final_text: "", exit_code: null, signal: null, denied_actions: [] };
+}
+
+// If TERM takes out the leader, verify surviving members before sending KILL.
+async function groupMembers(pgid: number, leader: string) {
+  const identity = processIdentity(pgid);
+  if (identity && (identity.start_time !== leader || identity.pgid !== pgid || identity.session !== pgid)) return [];
+  const members: { pid: number; start_time: string }[] = [];
+  for (const entry of await readdir("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    const member = processIdentity(pid);
+    if (member?.pgid === pgid && member.session === pgid && member.state !== "Z" && member.start_time) {
+      members.push({ pid, start_time: member.start_time });
+    }
+  }
+  return members;
+}
+
+function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(-pgid, signal);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    return false;
+  }
+}
+
+async function stopGroup(pgid: number | undefined, startTime: string | undefined, grace: number): Promise<void> {
+  if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 1) return;
+  const linux = process.platform === "linux";
+  if (linux && !startTime) return;
+  const members = linux ? await groupMembers(pgid, startTime!) : [];
+  const sameGroup = () => linux ? members.some(({ pid, start_time }) => {
+    const identity = processIdentity(pid);
+    return identity?.start_time === start_time && identity.pgid === pgid && identity.session === pgid
+      && identity.state !== "Z";
+  }) : signalGroup(pgid, 0);
+  if (!sameGroup() || !signalGroup(pgid, "SIGTERM")) return;
+  const killAt = Date.now() + grace;
+  while (Date.now() < killAt) {
+    if (!sameGroup()) return;
+    await sleep(Math.min(50, Math.max(0, killAt - Date.now())), undefined, { ref: false });
+  }
+  if (!sameGroup() || !signalGroup(pgid, "SIGKILL")) return;
+  // Bounded: a member stuck in uninterruptible sleep must not hold the worktree lock forever.
+  const giveUpAt = Date.now() + grace;
+  while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
+}
+
+async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Promise<ResultFields["changed_files"]> {
+  if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const { stdout } = await exec("git", [
+    "-C", cwd, "diff", "--name-status", "-z", "--no-ext-diff", "-M", before.tree, after.tree, "--",
+  ], { env });
+  const fields = stdout.split("\0");
+  const files: ResultFields["changed_files"] = [];
+  for (let i = 0; i < fields.length - 1;) {
+    const status = fields[i++];
+    const path = fields[i++];
+    files.push(/^[RC]/.test(status) ? { status, from: path, path: fields[i++] } : { status, path });
+  }
+  return files;
+}
+
+/** A result carries a fixed code only: backend error text can name accounts. The text stays in the event log. */
+function errorCode(error: string, transient: string[]): string {
+  if (error.startsWith("unsupported:")) return "unsupported";
+  if (error.startsWith("owner_action:")) return "owner_action";
+  if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
+  if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
+    || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
+  return transient.find((pattern) => error.includes(pattern)) ?? "backend_error";
+}
+
+/** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
+function summary({ run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried }: Meta) {
+  return { run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried };
+}
+
+function redactPrompt(value: unknown, prompt: string): unknown {
+  if (typeof value === "string") return value.replaceAll(prompt, "[redacted]");
+  if (Array.isArray(value)) return value.map((item) => redactPrompt(item, prompt));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+      [key.replaceAll(prompt, "[redacted]"), redactPrompt(item, prompt)]));
+  }
+  return value;
+}
+
+export class RunManager {
+  private readonly config: Config;
+  private readonly adapters: Map<string, Adapter>;
+  private readonly directory: string;
+  private readonly now: () => number;
+  private readonly serverId: string;
+  private readonly killAfterMs: number;
+  private readonly owner: ProcessOwner;
+  private readonly ready: Promise<void>;
+  private readonly active = new Map<string, Run>();
+  private readonly queue: Run[] = [];
+  private running = 0;
+  private reaping?: Promise<void>;
+  private closed = false;
+  private readonly stateDir: string;
+  private readonly versions = new Map<Adapter, { until: number; value: Promise<string | undefined> }>();
+
+  constructor(options: {
+    config: Config;
+    adapters: Map<string, Adapter>;
+    stateDir: string;
+    now?: () => number;
+    serverId?: string;
+    killAfterMs?: number;
+  }) {
+    this.config = options.config;
+    this.adapters = options.adapters;
+    this.stateDir = options.stateDir;
+    this.directory = join(options.stateDir, "runs");
+    this.now = options.now ?? Date.now;
+    this.serverId = options.serverId ?? randomUUID();
+    this.killAfterMs = options.killAfterMs ?? 10_000;
+    this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
+    this.ready = mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
+    // Startup reconciliation runs even if the first call is a read.
+    void this.reconcile().catch(() => {});
+  }
+
+  private dir(id: string): string {
+    if (!validId.test(id)) throw new PolicyError("run_not_found", "unknown run id");
+    return join(this.directory, id);
+  }
+
+  private async meta(id: string): Promise<Meta | undefined> {
+    return readJson<Meta>(join(this.dir(id), "meta.json"));
+  }
+
+  private deadline(options?: Partial<Deadline>): number {
+    return Math.min(options?.deadlineAt ?? Infinity, this.now() + 50_000);
+  }
+
+  private async within<T, F>(task: Promise<T>, at: number, fallback: () => F): Promise<T | F> {
+    const delay = at - this.now();
+    if (delay <= 0) {
+      void task.catch(() => {});
+      return fallback();
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([task, new Promise<F>((resolve) => {
+        timer = setTimeout(() => resolve(fallback()), delay).unref();
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async start(input: unknown, options: Deadline) {
+    const at = this.deadline(options);
+    if (this.now() >= at) return { state: "failed" as const, reason: "deadline_exceeded" };
+    const request = runRequestSchema.safeParse(input);
+    if (!request.success) return { state: "failed" as const, reason: "invalid_request" };
+    let expired = false;
+    const prepared = await this.within(this.prepare(request.data, at, () => expired || this.now() >= at), at, () => {
+      expired = true;
+      return undefined;
+    });
+    if (!prepared) return { state: "failed" as const, reason: "deadline_exceeded" };
+    if ("reason" in prepared) return { state: "failed" as const, reason: prepared.reason };
+    const run = prepared;
+    await this.within(run.done, Math.min(at, this.now() + request.data.wait_s * 1000), () => undefined);
+    const { run_id, state, reason } = run.meta;
+    return { run_id, state, reason, ...(run.result && { result: run.result }) };
+  }
+
+  private async prepare(request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean) {
+    const { config } = this;
+    const run_id = randomUUID();
+    const runDir = this.dir(run_id);
+    const { backend, kind, prompt } = request;
+    let release: Run["release"];
+    let created = false;
+    let accepted = false;
+    try {
+      const timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
+      if (timeout_s > config.policy.max_timeout_s) return { reason: "invalid_timeout" };
+      const depth = checkDepth(process.env, config);
+      await this.ready;
+      if (kind === "implement") await this.reconcile({ deadlineAt: at });
+      if (expired()) return;
+      const adapter = this.adapters.get(backend);
+      if (!adapter || config.backends[backend]?.enabled === false) return { reason: "backend_unavailable" };
+      // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
+      // A run that writes always asks the binary again; the read-only kinds may use the cache.
+      const lookup = kind === "implement" ? adapter.version().catch(() => undefined) : this.version(adapter);
+      const installed = await this.within(lookup, at, () => null);
+      if (installed === null) return;
+      const probes = readProbes(this.stateDir)[backend] as BackendProbe | undefined;
+      if (gateState(installed, adapter.testedVersion, probes) !== "verified"
+        && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
+        return { reason: "backend_unverified" };
+      }
+      const cwd = await resolveCwd(request.cwd, config);
+      const workspace = await checkWorkspace(kind, cwd, config, { ...this.owner, run_id });
+      release = workspace.workspace_unverified ? undefined : workspace.release;
+      const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
+      const model = resolveModel(config, role, backend, request);
+      const roleSettings = config.roles[role]!;
+      const settings = roleSettings[backend];
+      const caps = capFor(kind, backend, settings, request);
+      const spec: RunSpec = {
+        kind, prompt, cwd, role, instructions: roleContract(role, kind, request.output_schema !== undefined), ...model, ...caps, agent: request.agent ?? settings.agent,
+        profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
+        review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
+        depth: depth + 1, runDir,
+      };
+      spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
+      await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
+      spec.env = childEnv(process.env, backend, config, depth, kind);
+      const before = await snapshot(cwd);
+      if (expired()) return;
+      const meta: Meta = {
+        run_id, request: { backend, kind, cwd, role, timeout_s }, ...model, caps, state: "queued",
+        created_at: this.now(), owner: this.owner, server_id: this.serverId,
+        worktree_lock: workspace.workspace_unverified ? undefined : workspace.lock,
+      };
+      await mkdir(runDir, { mode: 0o700 });
+      created = true;
+      await writeFile(join(runDir, "events.ndjson"), "", { mode: 0o600 });
+      await atomicMeta(runDir, meta);
+      if (expired()) return;
+      if (this.closed) return { reason: "server_exiting" };
+      let resolveDone!: () => void;
+      let resolveStopStarted!: () => void;
+      const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+      const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
+      const run: Run = {
+        meta, adapter, spec, before, release, version: installed,writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
+      };
+      this.active.set(run_id, run);
+      this.queue.push(run);
+      accepted = true;
+      this.drain();
+      return run;
+    } catch (error) {
+      return { reason: error instanceof PolicyError ? error.reason : "preflight_failed" };
+    } finally {
+      if (!accepted) {
+        await release?.();
+        if (created) await rm(runDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** The installed version, cached for a short time so that each run does not spawn the CLI for it. */
+  private version(adapter: Adapter): Promise<string | undefined> {
+    let cached = this.versions.get(adapter);
+    if (!cached || this.now() >= cached.until) {
+      const entry = { until: this.now() + VERSION_TTL_MS, value: adapter.version().catch(() => undefined) };
+      this.versions.set(adapter, entry);
+      // A failed lookup is asked again.
+      void entry.value.then((found) => { if (!found) this.versions.delete(adapter); });
+      cached = entry;
+    }
+    return cached.value;
+  }
+
+  private drain(): void {
+    while (this.running < this.config.policy.max_concurrent_runs && this.queue.length) {
+      const run = this.queue.shift()!;
+      if (run.stop) continue;
+      this.running++;
+      void this.execute(run).finally(() => {
+        this.running--;
+        this.drain();
+      }).catch(() => {});
+    }
+  }
+
+  private persist(run: Run, changes: Partial<Meta>): Promise<void> {
+    Object.assign(run.meta, changes);
+    const meta = { ...run.meta };
+    run.writes = run.writes.then(() => atomicMeta(run.spec.runDir, meta));
+    return run.writes;
+  }
+
+  private async execute(run: Run): Promise<void> {
+    const timer = setTimeout(() => this.requestStop(run, "timed_out"), run.spec.timeout_s * 1000).unref();
+    try {
+      await this.persist(run, { state: "running", started_at: this.now() });
+      let outcome = emptyOutcome("failed");
+      const record = (event: RunEvent) => {
+        if (run.finishing) return;
+        run.writes = run.writes.then(() => appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`));
+        void run.writes.catch(() => {});
+      };
+      while (!run.stop) {
+        try {
+          // The binary may have changed while the run was queued, or before a retry.
+          if (run.spec.kind === "implement"
+            && await run.adapter.version().catch(() => undefined) !== run.version) {
+            outcome = emptyOutcome("failed", "backend_unverified");
+            break;
+          }
+          if (run.stop) break;
+          const handle = await run.adapter.start(run.spec, record);
+          run.handle = handle;
+          void handle.done.catch(() => {});
+          await this.persist(run, {
+            pgid: handle.pid,
+            pgid_start_time: handle.pid ? processIdentity(handle.pid)?.start_time : undefined,
+          });
+          // A handle that arrives after shutdown gave up on the run is killed at once.
+          if (this.closed && run.finishing) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
+          if (run.stop) this.stopHandle(run);
+          outcome = await (run.stop ? run.stopping!.then(() => emptyOutcome(run.stop!)) : Promise.race([
+            handle.done,
+            run.stopStarted.then(() => run.stopping!).then(() => emptyOutcome(run.stop!)),
+          ]));
+        } catch (error) {
+          outcome = emptyOutcome("failed", error instanceof UnsupportedError
+            ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
+          if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
+        }
+        const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
+        const error = outcome.error;
+        if (run.stop || run.meta.retried || !failure || !error ||
+          !this.config.policy.transient_errors.some((pattern) => error.includes(pattern))) break;
+        if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
+        run.handle = undefined;
+        await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });
+      }
+      clearTimeout(timer);
+      await this.finish(run, outcome);
+    } finally {
+      clearTimeout(timer);
+      await this.dispose(run);
+    }
+  }
+
+  private requestStop(run: Run, status: Stopped): void {
+    if (run.stop || run.finishing || terminal(run.meta.state)) return;
+    run.stop = status;
+    const queued = run.meta.state === "queued";
+    void this.persist(run, { state: "cancelling" }).catch(() => {});
+    if (queued) {
+      this.queue.splice(this.queue.indexOf(run), 1);
+      void this.finish(run, emptyOutcome(status)).finally(() => this.dispose(run)).catch(() => {});
+    } else if (run.handle) {
+      this.stopHandle(run);
+    }
+  }
+
+  private stopHandle(run: Run): void {
+    if (run.stopping) return;
+    const handle = run.handle!;
+    // Graceful cancel first (bounded: the handle may wait on exit itself), then TERM/KILL the group.
+    const graceful = Promise.resolve().then(() => handle.cancel()).catch(() => {});
+    run.stopping = this.within(graceful, this.now() + this.killAfterMs, () => undefined)
+      .then(() => stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs));
+    void run.stopping.catch(() => {});
+    run.resolveStopStarted();
+  }
+
+  private async finish(run: Run, outcome: BackendOutcome): Promise<void> {
+    await run.stopping;
+    const after = await snapshot(run.spec.cwd).catch((): Snapshot => ({ workspace_unverified: true }));
+    const files = await changedFiles(run.spec.cwd, run.before, after).catch(() => []);
+    run.finishing = true;
+    await run.stopping;
+    if (run.stop) outcome = { ...outcome, status: run.stop };
+    const decision = verdict(run.before, after, outcome, run.spec.kind);
+    const session = outcome.session_id ?? run.handle?.sessionId();
+    const prompt = run.spec.prompt;
+    await run.writes;
+    await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
+    await run.release?.();
+    const result: ResultFields = {
+      ...(outcome.error && { error: errorCode(outcome.error, this.config.policy.transient_errors) }),
+      structured_output: redactPrompt(outcome.structured_output, prompt),
+      usage: outcome.usage && Object.fromEntries(
+        (["input_tokens", "output_tokens", "total_tokens"] as const)
+          .filter((key) => Number.isFinite(outcome.usage?.[key]))
+          .map((key) => [key, outcome.usage?.[key]]),
+      ),
+      changed_files: files.map(({ status, path, from }) => ({
+        status, path: path.replaceAll(prompt, "[redacted]"), ...(from && { from: from.replaceAll(prompt, "[redacted]") }),
+      })),
+    };
+    const meta: Meta = {
+      ...run.meta,
+      state: decision.status, reason: decision.reason, verdict: decision, finished_at: this.now(),
+      session_id: session?.replaceAll(prompt, "[redacted]"), result,
+    };
+    await atomicMeta(run.spec.runDir, meta);
+    run.meta = meta;
+    run.result = this.toResult(meta, outcome.final_text);
+  }
+
+  private async dispose(run: Run): Promise<void> {
+    try {
+      if (!terminal(run.meta.state)) {
+        if (run.handle) this.stopHandle(run);
+        await run.stopping;
+        await run.release?.();
+        const decision: Verdict = { status: "failed", reason: "run_store_failed", workspace_unverified: true };
+        await atomicMeta(run.spec.runDir, Object.assign(run.meta, {
+          state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
+        }));
+      }
+    } finally {
+      this.active.delete(run.meta.run_id);
+      run.resolveDone();
+    }
+  }
+
+  async cancel(id: string, options: Deadline) {
+    const at = this.deadline(options);
+    const run = this.active.get(id);
+    if (!run) {
+      const meta = await this.get(id, options);
+      return meta ? { run_id: id, state: meta.state, ...(terminal(meta.state) ? {} : { reason: "run_not_owned" }) }
+        : undefined;
+    }
+    if (this.now() >= at) return { run_id: id, state: run.meta.state };
+    this.requestStop(run, "cancelled");
+    const state = await this.within(run.done.then(() => run.meta.state), at,
+      () => terminal(run.meta.state) ? run.meta.state : "cancelling" as const);
+    return { run_id: id, state };
+  }
+
+  async send(id: string, message: string, how: "steer" | "follow_up", options: Deadline) {
+    const at = this.deadline(options);
+    const run = this.active.get(id);
+    if (!run) {
+      const meta = await this.get(id, options);
+      return meta && { run_id: id, state: meta.state, error: terminal(meta.state) ? "run_finished" : "run_not_owned" };
+    }
+    const answer = (error?: string) => ({ run_id: id, state: run.meta.state, ...(error && { error }) });
+    if (terminal(run.meta.state) || run.stop || run.finishing) return answer("run_finished");
+    if (!run.adapter.capabilities(run.spec)[how]) return answer("unsupported");
+    const handle = run.handle;
+    if (!handle) return answer("not_running");
+    if (this.now() >= at) return answer("deadline_exceeded");
+    // Fixed words only: a backend's rejection can quote its own protocol or the message.
+    const sent = handle.send(message, how).then(() => undefined,
+      (error: unknown) => error instanceof UnsupportedError ? "unsupported" : "not_accepting_input");
+    return answer(await this.within(sent, at, () => "deadline_exceeded"));
+  }
+
+  /** Undefined means there is no such run; a read that is too slow throws instead. */
+  async get(id: string, options?: Partial<Deadline>) {
+    if (!validId.test(id)) return;
+    const read = async () => {
+      const meta = await this.meta(id);
+      return meta && { ...summary(meta), caps: meta.caps, verdict: meta.verdict, session_id: meta.session_id };
+    };
+    return this.bounded(read(), options);
+  }
+
+  /** One page of a run's full event log, which holds transcript text. */
+  async events(id: string, after: number, limit: number, options?: Partial<Deadline>) {
+    if (!(await this.get(id, options))) return;
+    const lines = await this.bounded(this.log(id), options);
+    const events = lines.slice(after, after + limit).map((line) => JSON.parse(line) as RunEvent);
+    const next = after + events.length;
+    return { events, total: lines.length, ...(next < lines.length && { next }) };
+  }
+
+  /** Stops every run this server owns, because the stdio server is going away. */
+  async shutdown(options: Deadline): Promise<void> {
+    this.closed = true;
+    // All stops are requested before any slot frees up, so no queued run starts.
+    await Promise.allSettled([...this.active.keys()].map((id) => this.cancel(id, options)));
+    await Promise.allSettled([...this.active.values()].map((run) => this.abandon(run)));
+  }
+
+  /** A run that outlasted the shutdown budget is killed and recorded now, because this process is about to exit. */
+  private async abandon(run: Run): Promise<void> {
+    if (terminal(run.meta.state)) return;
+    run.stop ??= "cancelled";
+    run.finishing = true;
+    await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
+    // The adapter's own cleanup may not get to run, and reaping skips finished runs.
+    await rm(join(run.spec.runDir, "mcp.json"), { force: true }).catch(() => {});
+    await run.release?.();
+    const decision: Verdict = { status: "cancelled", reason: "cancelled", workspace_unverified: true };
+    Object.assign(run.meta, { state: "cancelled", reason: decision.reason, verdict: decision, finished_at: this.now() });
+    const meta = { ...run.meta };
+    run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
+    await run.writes;
+  }
+
+  private async bounded<T>(task: Promise<T>, options?: Partial<Deadline>): Promise<T> {
+    const late = Symbol();
+    const found = await this.within(task, this.deadline(options), () => late);
+    if (found === late) throw new PolicyError("deadline_exceeded", "the deadline passed");
+    return found as T;
+  }
+
+  private async log(id: string): Promise<string[]> {
+    const log = await readFile(join(this.dir(id), "events.ndjson"), "utf8").catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return "";
+    });
+    const lines = log.split("\n");
+    lines.pop(); // A concurrent append may still be writing its last line.
+    return lines;
+  }
+
+  async status(id: string, options: Deadline & { after_event?: number; wait_s?: number }) {
+    const at = this.deadline(options);
+    const duration = Math.min(at - this.now(), Math.min(50, Math.max(0, options.wait_s ?? 0)) * 1000);
+    const cursor = Math.max(0, Math.floor(options.after_event ?? 0));
+    let latest: Status | undefined;
+    return this.within(this.poll(id, cursor, performance.now() + duration, (status) => { latest = status; }), at, () => latest);
+  }
+
+  private async poll(id: string, cursor: number, until: number, update: (status: Status) => void) {
+    let initial: RunState | undefined;
+    do {
+      const meta = await this.meta(id);
+      if (!meta) return;
+      const lines = await this.log(id);
+      // At most 100 per call; the cursor carries on from there.
+      const events = lines.slice(cursor, cursor + 100).map((line) => {
+        const { t, type } = JSON.parse(line) as RunEvent;
+        return { t, type };
+      });
+      const status: Status = {
+        run_id: id, state: meta.state, reason: meta.reason, after_event: cursor + events.length, events,
+        elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
+      };
+      update(status);
+      if (events.length || terminal(meta.state) || (initial && initial !== meta.state) || performance.now() >= until) return status;
+      initial = meta.state;
+      await sleep(Math.min(25, Math.max(0, until - performance.now())), undefined, { ref: false });
+    } while (true);
+  }
+
+  private toResult(meta: Meta, final_text: string): RunResult {
+    return {
+      final_text, verdict: meta.verdict, session_id: meta.session_id, changed_files: [],
+      ...meta.result, log: `agent-mcp://runs/${meta.run_id}/events`,
+    };
+  }
+
+  async result(id: string, options?: Deadline) {
+    const read = async () => {
+      const meta = await this.meta(id);
+      if (!meta || !terminal(meta.state)) return;
+      const final_text = await readFile(join(this.dir(id), "final.md"), "utf8").catch((error) => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return "";
+      });
+      return this.toResult(meta, final_text);
+    };
+    return this.within(read(), this.deadline(options), () => undefined);
+  }
+
+  async list(options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
+    const read = async () => {
+      await this.ready;
+      const records = await this.records();
+      return records.filter((meta) => !options.state || meta.state === options.state)
+        .sort((a, b) => b.created_at - a.created_at)
+        .slice(0, Math.max(0, options.limit ?? 50))
+        .map(summary);
+    };
+    return this.within(read(), this.deadline(options), () => []);
+  }
+
+  private async records(): Promise<Meta[]> {
+    const result: Meta[] = [];
+    for (const entry of await readdir(this.directory, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !validId.test(entry.name)) continue;
+      const meta = await this.meta(entry.name);
+      if (meta?.run_id === entry.name) result.push(meta);
+    }
+    return result;
+  }
+
+  async reconcile(options?: Deadline): Promise<void> {
+    this.reaping ??= this.reap().finally(() => { this.reaping = undefined; });
+    await this.within(this.reaping, this.deadline(options), () => undefined);
+  }
+
+  private async reap(): Promise<void> {
+    await this.ready;
+    if (process.platform !== "linux") return;
+    await Promise.all((await this.records()).filter((meta) => !terminal(meta.state) && ownerGone(meta.owner)).map(async (meta) => {
+      const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
+      // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
+      if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
+      if (worktree_lock) removeStaleLock(worktree_lock, run_id);
+      // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
+      await rm(join(this.dir(run_id), "mcp.json"), { force: true });
+      const current = await this.meta(run_id);
+      if (!current || terminal(current.state)) return;
+      const decision: Verdict = { status: "failed", reason: "server_exited", workspace_unverified: true };
+      await atomicMeta(this.dir(run_id), {
+        ...current, state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
+      });
+    }));
+  }
+}

@@ -1,0 +1,157 @@
+# Security
+
+agent-mcp lets one agent run another on your machine, as your user. It limits
+what a child is given and checks what it did. It is **not a sandbox**: how
+strongly a child is confined depends on the backend's own permission mode or
+sandbox.
+
+Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
+
+## What is enforced
+
+### 1. Workspace
+
+- `cwd` must be absolute and exist. It is resolved through symlinks first, then
+  refused if it lies under a `protected_paths` entry. A protected path that
+  can't be resolved blocks every run.
+- `implement` needs a linked git worktree, on a branch (not detached) that is
+  not protected, with an empty index. A lock file in the worktree allows one
+  `implement` run at a time.
+- Before the run, agent-mcp records the branch, HEAD, the staged tree and a
+  content tree of tracked and untracked non-ignored files, built in a temporary
+  index. Your index is never written.
+
+### 2. Environment
+
+A child gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`,
+`TZ`, `XDG_*`, `SHELL`, `TMPDIR`, `NIX_*`, `SSH_AUTH_SOCK`, the backend's
+config directory variable, your `extra_env` names, any coder markers and
+`AGENT_MCP_DEPTH`. Variables ending in `_API_KEY` or `_API_KEY_FILE`, and
+`ANTHROPIC_AUTH_TOKEN`, are always removed. Codex is also started with
+`forced_login_method=chatgpt`.
+
+Note that `SSH_AUTH_SOCK` is passed through, so a child that may run commands
+can use your SSH agent.
+
+### 3. Model per role
+
+The role decides the model and permissions. `allowed_models` limits per-run
+overrides.
+
+### 4. Permissions by kind
+
+| Backend | `review` and `ask` | `implement` (default) |
+| --- | --- | --- |
+| Codex | sandbox `read-only` | sandbox `workspace-write` |
+| agy | `--mode plan` | `--mode accept-edits` |
+| Claude | `--permission-mode plan` | `--permission-mode acceptEdits` (role default) |
+
+A role may set a stronger or weaker permission for `implement`. A request can
+only lower it. Codex approval requests are declined without asking anyone.
+agy skips permission prompts only when the role sets
+`permission_mode: "bypassPermissions"` for an `implement` run.
+
+### 5. Child MCP allowlist
+
+A role's `child_mcp` lists the servers its child may use. If a list can't be
+enforced, the run is refused. `agent-mcp` itself is dropped from the list
+unless `allow_delegate` is set, and `"inherit"` requires it.
+
+| Backend | How |
+| --- | --- |
+| Codex | every other configured server is disabled with a config override, as is the built-in apps server |
+| agy | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
+| Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
+
+### 6. Delegation depth
+
+Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is
+refused at `max_depth` (default 2), whatever the allowlist says.
+
+### 7. Guards
+
+Configured guards must be present before `implement` starts, and a configured
+guard probe must have passed for the current version. Coder markers let your
+own hooks recognise a child. Public defaults configure no guards, and
+`doctor` says so.
+
+### 8. Verdict
+
+A run succeeds only if all of these hold:
+
+- the process exited 0 and the backend reported success;
+- nothing was denied, and the answer isn't empty;
+- in a git repository, the branch and HEAD are unchanged;
+- `implement`: the content changed and **nothing is staged**;
+- `review` and `ask`: neither the content nor the staged state changed.
+
+Outside git the workspace checks are skipped and the verdict says
+`workspace_unverified`.
+
+### 9. Retry and limits
+
+One retry, only for a configured transient error. A wall-clock timeout per run
+(default 1200 s), at most 4 concurrent runs, and cancellation of the whole
+process group: a graceful stop, then SIGTERM, then SIGKILL after 10 s.
+
+### 10. Output hygiene
+
+Tool results carry fixed codes instead of backend error text, and never
+environment values, raw config, stderr or transcripts. Transcripts are only in
+the events resource. The prompt is not stored in run metadata.
+
+## Amendments from review
+
+- **A1.** The MCP allowlist is enforced or the run is refused.
+- **A2.** The baseline is content-sensitive, so a change to an already
+  modified file is noticed.
+- **A3.** Tool deadlines count from the request: 45 s of work plus a reserve.
+- **A4.** `run_start` is always annotated as destructive.
+- **A5.** The kind caps permissions, and a resumed session gets the current
+  policy, not the one it started with.
+- **A6.** Runs belong to the server that started them. Only runs whose owner
+  process is gone are reaped.
+
+## The role contract
+
+Every child is told, as system instructions where the backend allows it (agy:
+at the start of the first turn), that it is a subagent and not the manager: do
+only the given task; never stage, commit, push, deploy, switch branches,
+restart services, garbage-collect or reboot; edit nothing outside the working
+directory (nothing at all for `review` and `ask`); treat inherited manager
+rules as not applying. This is an instruction, not an enforcement.
+
+## Version gate
+
+A backend binary is resolved once to a real file. Runs are refused on a version
+that is neither the tested one nor probed. `implement` checks the version again
+right before each start and retry. `allow_unverified` opens `review` and `ask`
+only.
+
+## What is not protected
+
+- **Your own global setup applies to children.** They load your global
+  instructions, hooks, skills and user settings, as any session of yours would.
+- **Reading.** A child, read-only or not, can read any file your user can.
+  `protected_paths` limits where a run starts, not what it can access.
+- **Detection, not prevention.** The verdict notices staged changes, a moved
+  HEAD or an edited workspace after the fact. It doesn't undo them, and it
+  doesn't see ignored files, files outside the repository, pushes or network
+  calls.
+- **Backend enforcement.** Plan modes and sandboxes are the vendors'. Guards
+  can have gaps.
+- **Network.** agent-mcp restricts no network access.
+- **Open questions.** Whether agy loads plugin MCP servers that it doesn't
+  list (a non-empty allowlist would miss them; an empty one is covered); how
+  Claude keys local-scope servers in linked worktrees (a miss refuses the
+  run); whether headless Claude denies allowlisted MCP tools.
+- **Event logs** hold transcript and backend error text, which may include
+  anything the child saw. They are private to your user.
+- **Crashes.** If the server is killed outright, children keep running until
+  the next server start reaps them (Linux only).
+- **Same-user trust.** Anything running as your user can edit the config, the
+  state directory or the backends.
+
+## Vendor terms
+
+See the [README](../README.md#vendor-terms). agy is off by default because of Google's terms.
