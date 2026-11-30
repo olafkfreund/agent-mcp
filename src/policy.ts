@@ -310,11 +310,13 @@ export function childEnv(
     }
   }
   if (kind === "implement") Object.assign(env, config.policy.coder_markers[backend]);
-  for (const name of Object.keys(env)) {
-    if (strippedEnv.test(name)) delete env[name];
-  }
   env.AGENT_MCP_DEPTH = String(depth + 1);
-  return env;
+  return stripSecrets(env);
+}
+
+/** Removes API keys, which must never reach a child, whatever put them in the environment. */
+export function stripSecrets(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !strippedEnv.test(name)));
 }
 
 export function childMcp(
@@ -372,6 +374,7 @@ export function verdict(before: Snapshot, after: Snapshot, outcome: BackendOutco
     return { status: outcome.status, reason: outcome.status, workspace_unverified };
   }
   if (outcome.error?.startsWith("unsupported:")) return failed("unsupported");
+  if (outcome.error === "backend_unverified") return failed("backend_unverified");
   if (outcome.exit_code !== 0) return failed("exit_nonzero");
   if (outcome.status !== "succeeded") return failed("backend_failed");
   if (outcome.denied_actions.length) return failed("denied_actions");

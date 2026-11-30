@@ -11,10 +11,21 @@ Commands:
   run       Run one agent and print a JSON verdict
   runs      List or show runs
 
+  doctor  [--backend X] [--json] [--probe]
+  install <claude|codex|agy> [--print] [--yes] [--allow-tools]
+  run     --backend X --kind implement|review|ask (--prompt P | --prompt-file F)
+          [--cwd D] [--role R] [--model M] [--effort E] [--mode M] [--agent A]
+          [--review-target T] [--resume-session S] [--output-schema F]
+          [--timeout-s N] [--wait-s N]
+  runs    [list [--state S] [--limit N]] | show <id>
+
 Options:
   --help      Show this help
   --version   Show the version
 `;
+
+/** A parse error's own message can quote the file; such errors carry a fixed one to print instead. */
+const printable = (error: Error & { publicMessage?: string }) => error.publicMessage ?? error.message;
 
 export function main(argv: string[]): number | Promise<number> {
   const [command = "serve"] = argv;
@@ -30,15 +41,21 @@ export function main(argv: string[]): number | Promise<number> {
     case "serve":
       // Resolves once the server is listening; stdin keeps the process alive from then on.
       return import("./server.ts").then(({ serve }) => serve()).then(() => 0, (error: Error) => {
-        process.stderr.write(`agent-mcp serve: ${error.message}\n`);
+        process.stderr.write(`agent-mcp serve: ${printable(error)}\n`);
         return 1;
       });
     case "doctor":
     case "install":
     case "run":
     case "runs":
-      process.stderr.write(`agent-mcp ${command}: not yet implemented\n`);
-      return 1;
+      return import("./commands.ts").then(async ({ commands, UsageError }) => {
+        try {
+          return await commands[command]!(argv.slice(1));
+        } catch (error) {
+          process.stderr.write(`agent-mcp ${command}: ${printable(error as Error)}\n`);
+          return error instanceof UsageError ? 2 : 1;
+        }
+      });
     default:
       process.stderr.write(`agent-mcp: unknown command '${command}'\n\n${USAGE}`);
       return 2;

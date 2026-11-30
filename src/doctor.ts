@@ -1,0 +1,204 @@
+// `agent-mcp doctor`: fixed messages only. No identifiers, paths, environment values or child output.
+import { execFile } from "node:child_process";
+import { constants } from "node:fs";
+import { access, mkdtemp, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { pinnedBinary } from "./binary.ts";
+import type { Adapter } from "./backends/types.ts";
+import type { Config } from "./config.ts";
+import { probeHerdr } from "./herdr.ts";
+import { childEnv } from "./policy.ts";
+import { gateState, readProbes, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
+import { RunManager } from "./runs.ts";
+
+export type Check = { backend: string; check: string; status: "ok" | "warn" | "fail"; message: string };
+
+const exec = promisify(execFile);
+const versionShape = /^\d+\.\d+\.\d+[\w.+-]{0,40}$/;
+const apiKeys: Record<string, RegExp> = {
+  codex: /^OPENAI_API_KEY/,
+  agy: /^(GEMINI_API_KEY|GOOGLE_API_KEY)/,
+  claude: /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN$)/,
+};
+const handshake: Record<string, string> = { codex: "initialize", agy: "--version", claude: "--version" };
+
+export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
+  const home = env.HOME || homedir();
+  if (backend === "codex") return join(env.CODEX_HOME || join(home, ".codex"), "skills");
+  if (backend === "agy") return join(home, ".gemini", "config", "skills");
+  return join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills");
+};
+
+/** The CLI's own status command; only the login method is taken from its output. */
+async function login(binary: () => string, backend: string, env: Record<string, string>): Promise<[Check["status"], string]> {
+  const args = backend === "codex" ? ["login", "status"] : backend === "claude" ? ["auth", "status", "--json"] : undefined;
+  if (!args) return ["warn", "login method cannot be checked: the CLI has no status command"];
+  // A logged-out CLI exits nonzero but still says so.
+  const output = await Promise.resolve().then(() => exec(binary(), args, { env, timeout: 30_000 })).then(
+    ({ stdout, stderr }) => ({ stdout, stderr }),
+    (error: { stdout?: string; stderr?: string }) => ({ stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
+  );
+  if (backend === "codex") {
+    const text = `${output.stdout}\n${output.stderr}`;
+    // Checked first, so output that mentions both is a failure.
+    if (/API key/i.test(text)) return ["fail", "logged in with an API key, not a subscription"];
+    if (/Not logged in/i.test(text)) return ["fail", "not logged in"];
+    if (/^Logged in using ChatGPT/m.test(text)) return ["ok", "subscription login (ChatGPT)"];
+    return ["warn", "login method unknown"];
+  }
+  try {
+    const { loggedIn, authMethod } = JSON.parse(output.stdout) as { loggedIn?: boolean; authMethod?: string };
+    if (loggedIn === false) return ["fail", "not logged in"];
+    if (/api.?key/i.test(authMethod ?? "")) return ["fail", "logged in with an API key, not a subscription"];
+    if (loggedIn && authMethod === "claude.ai") return ["ok", "subscription login"];
+  } catch {}
+  return ["warn", "login method unknown"];
+}
+
+/** One read-only turn through the normal adapter and policy; it spends a model turn. */
+async function modelProbe(
+  config: Config, backend: string, adapter: Adapter, stateDir: string,
+): Promise<{ passed: boolean; reason?: string }> {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  // The one run that may use a version nothing has verified yet, and it gets a single attempt.
+  const lenient = {
+    ...config,
+    backends: { ...config.backends, [backend]: { ...config.backends[backend]!, allow_unverified: true } },
+    policy: { ...config.policy, transient_errors: [] },
+  };
+  const manager = new RunManager({ config: lenient, adapters: new Map([[backend, adapter]]), stateDir });
+  try {
+    const started = await manager.start(
+      { backend, kind: "ask", prompt: "Reply with the single word ok.", cwd, timeout_s: 180, wait_s: 50 },
+      { deadlineAt: Date.now() + 50_000 },
+    );
+    if (!("run_id" in started)) return { passed: false, reason: started.reason };
+    let { state, reason } = started;
+    while (state === "queued" || state === "running" || state === "cancelling") {
+      const status = await manager.status(started.run_id, { deadlineAt: Date.now() + 50_000, wait_s: 5 });
+      if (!status) break;
+      ({ state, reason } = status);
+    }
+    return { passed: state === "succeeded", reason };
+  } finally {
+    await manager.shutdown({ deadlineAt: Date.now() + 1_500 });
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
+export interface DoctorOptions {
+  config: Config;
+  adapters: Map<string, Adapter>;
+  stateDir: string;
+  backend?: string;
+  /** Run the guard probe, and spend a model turn on versions that are not tested. */
+  probe?: boolean;
+  env?: NodeJS.ProcessEnv;
+  herdrTimeoutMs?: number;
+}
+
+export async function doctor(options: DoctorOptions): Promise<Check[]> {
+  const { config, adapters, stateDir, env = process.env } = options;
+  const checks: Check[] = [];
+  const noGuards = !Object.values(config.policy.required_guards).some((guards) => guards.length);
+  const chosen = [...adapters].filter(([id]) => !options.backend || id === options.backend);
+  if (!chosen.length) return [{ backend: "-", check: "backend", status: "fail", message: "unknown backend" }];
+  const record = (backend: string) => readProbes(stateDir)[backend] as BackendProbe | undefined;
+
+  // One at a time: a probe spends a model turn, and the output stays in order.
+  for (const [backend, adapter] of chosen) {
+    const add = (check: string, status: Check["status"], message: string) => {
+      checks.push({ backend, check, status, message });
+    };
+    if (config.backends[backend]?.enabled === false) {
+      add("backend", "warn", "disabled in config");
+      continue;
+    }
+    const probe = await adapter.probe().catch(() => undefined);
+    const version = probe?.version && versionShape.test(probe.version) ? probe.version : undefined;
+    const childVars = childEnv(env, backend, config, 0);
+    if (!version) {
+      add("binary", "fail", "not found, or its version cannot be read");
+    } else {
+      add("binary", "ok", `version ${version}`);
+      add("handshake", probe!.available ? "ok" : "fail", `${handshake[backend] ?? "probe"} ${probe!.available ? "answered" : "failed"}`);
+      const info = await adapter.describe().catch(() => undefined);
+      if (!info) add("models", "fail", "model listing failed");
+      else add("models", info.models.length ? "ok" : "warn", `${info.models.length} listed`);
+    }
+
+    // Children never get these, so only the CLI's own login method can make this a failure.
+    const key = apiKeys[backend];
+    const set = key ? Object.keys(env).filter((name) => key.test(name) && env[name]) : [];
+    if (set.length) add("api-key", "warn", `${set.sort().join(", ")} set in the server environment; stripped from every child`);
+    else add("api-key", "ok", "no API-key variable is set");
+    if (version) {
+      add("login", ...await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars));
+    }
+
+    const guards = config.policy.required_guards[backend] ?? [];
+    if (noGuards) add("guards", "warn", "no guards are configured");
+    for (const [i, guard] of guards.entries()) {
+      const usable = await stat(guard.path).then(async (found) => {
+        if (!found.isFile()) return false;
+        if (guard.kind === "executable") await access(guard.path, constants.X_OK);
+        return true;
+      }).catch(() => false);
+      // Numbered as in the config; a path would name the user.
+      add("guard", usable ? "ok" : "fail", `guard ${i + 1} ${usable ? "present" : "missing"}`);
+    }
+    const command = config.policy.guard_probe[backend];
+    if (command && version && options.probe) {
+      const passed = await exec(command[0]!, command.slice(1), { env: childVars, cwd: tmpdir(), timeout: 600_000 })
+        .then(() => true, () => false);
+      await recordProbe(stateDir, backend, version, { guard: { version, passed } });
+      add("guard-probe", passed ? "ok" : "fail", passed ? "passed" : "failed");
+    } else if (command && version) {
+      const cached = record(backend)?.guard;
+      if (!cached) add("guard-probe", "warn", "missing: run doctor --probe");
+      else if (cached.version !== version) add("guard-probe", "warn", "stale: recorded for another version; run doctor --probe");
+      else add("guard-probe", cached.passed ? "ok" : "fail", `present: ${cached.passed ? "passed" : "failed"} (recorded)`);
+    }
+
+    if (config.herdr.enabled) {
+      const passed = await probeHerdr(config.herdr.wrapper, backend, childVars, options.herdrTimeoutMs);
+      await recordHerdr(stateDir, config.herdr.wrapper, backend, passed);
+      add("herdr", passed ? "ok" : "warn",
+        passed ? "herdr passes stdio through" : "herdr stdio not interactive, spawning directly");
+    }
+
+    const exists = await stat(skillDirectory(backend, env)).then((found) => found.isDirectory(), () => false);
+    add("skills", exists ? "ok" : "warn", exists ? "skill directory exists" : "no skill directory; install will skip skills");
+
+    if (!version) continue;
+    // Last, so that a version is only cleared when everything else about the backend holds.
+    const state = gateState(version, adapter.testedVersion, record(backend));
+    const previous = record(backend);
+    if (version === adapter.testedVersion) add("version-gate", "ok", "tested version");
+    else if (state === "verified") add("version-gate", "ok", "probe passed for this version");
+    else if (options.probe) {
+      if (checks.some((check) => check.backend === backend && check.status === "fail")) {
+        add("version-gate", "warn", "not probed: fix the failed checks first");
+      } else {
+        const result = await modelProbe(config, backend, adapter, stateDir);
+        await recordProbe(stateDir, backend, version, { ok: result.passed });
+        add("version-gate", result.passed ? "ok" : "fail",
+          result.passed ? "probe passed for this version" : `probe failed: ${result.reason ?? "no result"}`);
+      }
+    } else if (state === "failed") {
+      add("version-gate", "fail", "the probe failed for this version; run doctor --probe");
+    } else if (previous?.ok !== undefined && previous.version !== version) {
+      add("version-gate", "fail", "the recorded probe is for another version; run doctor --probe");
+    } else {
+      add("version-gate", "warn", "unverified, run doctor --probe (spends one model turn)");
+    }
+    // An ask never sends an interrupt, so a passed probe says nothing about it.
+    if (backend === "claude") {
+      const tested = version === adapter.testedVersion;
+      add("interrupt", tested ? "ok" : "warn", tested ? "interrupt control message supported" : "untested on this version");
+    }
+  }
+  return checks;
+}

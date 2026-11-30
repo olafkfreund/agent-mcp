@@ -12,8 +12,9 @@ import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError,
   processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
-  type GuardProbes, type ProcessOwner, type Snapshot,
+  type ProcessOwner, type Snapshot,
 } from "./policy.ts";
+import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 
 const name = z.string().min(1);
 const waitSeconds = z.number().min(0).max(50);
@@ -81,6 +82,8 @@ type Run = {
   adapter: Adapter;
   spec: RunSpec;
   before: Snapshot;
+  /** The backend version that passed the gate. */
+  version?: string;
   release?: () => Promise<void>;
   handle?: RunHandle;
   stop?: Stopped;
@@ -96,6 +99,7 @@ type Run = {
 const terminal = (state: RunState): state is Verdict["status"] =>
   state !== "queued" && state !== "running" && state !== "cancelling";
 const validId = /^[A-Za-z0-9_-]{1,128}$/;
+const VERSION_TTL_MS = 30_000;
 const exec = promisify(execFile);
 
 async function readJson<T>(path: string): Promise<T | undefined> {
@@ -184,7 +188,7 @@ async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Pro
 function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
   if (error.startsWith("owner_action:")) return "owner_action";
-  if (["approval_unanswered", "cleanup_failed", "interrupted"].includes(error)) return error;
+  if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
   if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
     || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
   return transient.find((pattern) => error.includes(pattern)) ?? "backend_error";
@@ -219,6 +223,8 @@ export class RunManager {
   private running = 0;
   private reaping?: Promise<void>;
   private closed = false;
+  private readonly stateDir: string;
+  private readonly versions = new Map<Adapter, { until: number; value: Promise<string | undefined> }>();
 
   constructor(options: {
     config: Config;
@@ -230,6 +236,7 @@ export class RunManager {
   }) {
     this.config = options.config;
     this.adapters = options.adapters;
+    this.stateDir = options.stateDir;
     this.directory = join(options.stateDir, "runs");
     this.now = options.now ?? Date.now;
     this.serverId = options.serverId ?? randomUUID();
@@ -302,12 +309,22 @@ export class RunManager {
       await this.ready;
       if (kind === "implement") await this.reconcile({ deadlineAt: at });
       if (expired()) return;
+      const adapter = this.adapters.get(backend);
+      if (!adapter || config.backends[backend]?.enabled === false) return { reason: "backend_unavailable" };
+      // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
+      // A run that writes always asks the binary again; the read-only kinds may use the cache.
+      const lookup = kind === "implement" ? adapter.version().catch(() => undefined) : this.version(adapter);
+      const installed = await this.within(lookup, at, () => null);
+      if (installed === null) return;
+      const probes = readProbes(this.stateDir)[backend] as BackendProbe | undefined;
+      if (gateState(installed, adapter.testedVersion, probes) !== "verified"
+        && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
+        return { reason: "backend_unverified" };
+      }
       const cwd = await resolveCwd(request.cwd, config);
       const workspace = await checkWorkspace(kind, cwd, config, { ...this.owner, run_id });
       release = workspace.workspace_unverified ? undefined : workspace.release;
       const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
-      const adapter = this.adapters.get(backend);
-      if (!adapter || config.backends[backend]?.enabled === false) return { reason: "backend_unavailable" };
       const model = resolveModel(config, role, backend, request);
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
@@ -319,17 +336,7 @@ export class RunManager {
         depth: depth + 1, runDir,
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
-      let guardProbes: GuardProbes = {};
-      if (config.policy.guard_probe[backend] && kind === "implement") {
-        const cached = await readJson<Record<string, GuardProbes>>(join(this.directory, "..", "probes.json"));
-        if (cached?.[backend]?.guard) {
-          // Bounded so that a hung CLI cannot keep the worktree locked.
-          const probe = await this.within(adapter.probe(), at, () => undefined);
-          if (!probe) return;
-          if (probe.available) guardProbes = { version: probe.version, guard: cached[backend].guard };
-        }
-      }
-      await checkGuards(backend, kind, config, guardProbes);
+      await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
       const before = await snapshot(cwd);
       if (expired()) return;
@@ -349,7 +356,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, release, writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
+        meta, adapter, spec, before, release, version: installed,writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
       this.queue.push(run);
@@ -364,6 +371,19 @@ export class RunManager {
         if (created) await rm(runDir, { recursive: true, force: true });
       }
     }
+  }
+
+  /** The installed version, cached for a short time so that each run does not spawn the CLI for it. */
+  private version(adapter: Adapter): Promise<string | undefined> {
+    let cached = this.versions.get(adapter);
+    if (!cached || this.now() >= cached.until) {
+      const entry = { until: this.now() + VERSION_TTL_MS, value: adapter.version().catch(() => undefined) };
+      this.versions.set(adapter, entry);
+      // A failed lookup is asked again.
+      void entry.value.then((found) => { if (!found) this.versions.delete(adapter); });
+      cached = entry;
+    }
+    return cached.value;
   }
 
   private drain(): void {
@@ -397,6 +417,13 @@ export class RunManager {
       };
       while (!run.stop) {
         try {
+          // The binary may have changed while the run was queued, or before a retry.
+          if (run.spec.kind === "implement"
+            && await run.adapter.version().catch(() => undefined) !== run.version) {
+            outcome = emptyOutcome("failed", "backend_unverified");
+            break;
+          }
+          if (run.stop) break;
           const handle = await run.adapter.start(run.spec, record);
           run.handle = handle;
           void handle.done.catch(() => {});

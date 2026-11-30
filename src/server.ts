@@ -9,6 +9,7 @@ import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
 import { loadConfig, stateDir, type Config } from "./config.ts";
 import { PolicyError } from "./policy.ts";
+import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { RunManager, runRequestSchema } from "./runs.ts";
 
 const EVENTS_PER_PAGE = 100;
@@ -43,6 +44,7 @@ export const outputSchemas = {
       id: text, available: z.boolean(), version: maybe, problems: names,
       models: names, efforts: names, modes: names, agents: names,
       delegation_allowed: z.boolean(), mcp_allowlist: z.enum(["enforced", "unenforced"]),
+      doctor: z.enum(["verified", "unverified", "failed"]),
       capabilities: z.strictObject({
         steer: capability, follow_up: capability, resume: capability, native_review: capability,
         output_schema: capability, interrupt: capability, mcp_allowlist: z.enum(["enforced", "unenforced"]),
@@ -128,7 +130,7 @@ function within<T>(task: Promise<T>, at: number, fallback: T): Promise<T> {
 async function describeBackend(id: string, adapter: Adapter, enabled: boolean, at: number) {
   const none = { models: [] as string[], efforts: [] as string[], modes: [] as string[], agents: [] as string[] };
   const base = { id, capabilities: adapter.capabilities() };
-  if (!enabled) return { ...base, available: false, problems: ["disabled in config"], ...none };
+  if (!enabled) return { ...base, available: false, version: undefined, problems: ["disabled in config"], ...none };
   // Fixed problem text: a rejection can carry the child's stderr.
   const late = { available: false, version: undefined, problems: ["version check failed or timed out"] };
   const [probe, info] = await Promise.all([
@@ -202,8 +204,16 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
       const backends = await Promise.all(chosen.map(async ([id, adapter]) => {
         const enabled = config.backends[id]?.enabled !== false;
         const described = await describeBackend(id, adapter, enabled, at);
+        // An unreadable probes file verifies nothing.
+        let record: BackendProbe | undefined;
+        try {
+          record = readProbes(stateDir())[id] as BackendProbe | undefined;
+        } catch (error) {
+          log(error);
+        }
         return {
           ...described,
+          doctor: gateState(described.version, adapter.testedVersion, record),
           delegation_allowed: described.available && enabled && depth < config.policy.max_depth,
           mcp_allowlist: described.capabilities.mcp_allowlist,
         };
@@ -331,14 +341,17 @@ function fallbackText(name: keyof typeof outputSchemas, output: Record<string, a
   const answer = name === "run_result" ? output.final_text : name === "run_start" ? output.result?.final_text : undefined;
   const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
-  return answer ? `${head}\n${answer}` : head;
+  const hint = reason === "backend_unverified" ? "\nhint: run `agent-mcp doctor` for this backend" : "";
+  return `${answer ? `${head}\n${answer}` : head}${hint}`;
 }
+
+export const backendAdapters = (config: Config) => new Map<string, Adapter>([
+  ["codex", codexAdapter(config)], ["agy", agyAdapter(config)], ["claude", claudeAdapter(config)],
+]);
 
 export async function serve(options: ServeOptions = {}): Promise<void> {
   const config = loadConfig();
-  const adapters = options.adapters ?? new Map<string, Adapter>([
-    ["codex", codexAdapter(config)], ["agy", agyAdapter(config)], ["claude", claudeAdapter(config)],
-  ]);
+  const adapters = options.adapters ?? backendAdapters(config);
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const manager = new RunManager({ config, adapters, stateDir: stateDir() });
   void manager.reconcile().catch(log);

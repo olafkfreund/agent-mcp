@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
 import { launch, type Launch } from "./codex.ts";
@@ -33,8 +34,8 @@ type AgyEvent = {
   };
 };
 
-async function run(binary: string, argv: string[], options: Launch): Promise<string> {
-  const { stdout } = await exec(binary, argv, { ...options, timeout: 30_000 });
+async function run(binary: () => string, argv: string[], options: Launch): Promise<string> {
+  const { stdout } = await exec(binary(), argv, { ...options, timeout: 30_000 });
   return stdout;
 }
 
@@ -66,7 +67,7 @@ async function workspaceServers(cwd: string): Promise<string[]> {
 }
 
 export function agyAdapter(config: Config): Adapter {
-  const binary = config.backends.agy.binary ?? "agy";
+  const binary = pinnedBinary(config.backends.agy.binary ?? "agy");
   const discovery = new Map<string, Promise<string[]>>();
 
   function discover(spec: RunSpec, argv: string[], parse: (text: string) => string[]): Promise<string[]> {
@@ -138,7 +139,8 @@ export function agyAdapter(config: Config): Adapter {
     const tools = new Set<number>();
     const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
 
-    const child = await launch<AgyEvent>(binary, argv, { cwd: spec.cwd, env }, sink, receive, (text) => {
+    const options = { cwd: spec.cwd, env, herdr: { config, label: "agy" } };
+    const child = await launch<AgyEvent>(binary(), argv, options, sink, receive, (text) => {
       // Only the configured pattern is kept: stderr may name accounts or paths.
       stderr = (stderr + text).slice(-4096);
       transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));
@@ -239,20 +241,23 @@ export function agyAdapter(config: Config): Adapter {
 
   const probeOptions = () => ({ env: childEnv(process.env, "agy", config, 0) });
 
+  async function version() {
+    return run(binary, ["--version"], probeOptions())
+      .then((text) => /^\d+\.\d+\.\d+\S*$/.exec(text.trim())?.[0], () => undefined);
+  }
+
   return {
     id: "agy",
+    testedVersion: agyTestedVersion,
+    version,
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
       mcp_allowlist: "enforced",
     }),
     async probe() {
-      try {
-        const version = (await run(binary, ["--version"], probeOptions())).trim();
-        if (!/^\d+\.\d+\.\d+\S*$/.test(version)) throw new Error("unexpected version");
-        return { available: true, version, auth: "unknown", problems: [] };
-      } catch {
-        return { available: false, problems: ["agy version check failed"] };
-      }
+      const found = await version();
+      if (!found) return { available: false, problems: ["agy version check failed"] };
+      return { available: true, version: found, auth: "unknown", problems: [] };
     },
     async describe() {
       // execFile errors carry the child's stderr, which may name accounts or paths.

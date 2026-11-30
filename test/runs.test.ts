@@ -135,26 +135,55 @@ test("cancel lets the graceful cancel run before signalling the group", { skip: 
   assert.equal(aliveAfterGrace, true);
 });
 
-test("a hung guard probe ends with the deadline and releases the worktree lock", { skip: !linux }, async (t) => {
+test("a hung version lookup ends with the deadline and leaves no worktree lock", { skip: !linux }, async (t) => {
   const adapter = fakeAdapter();
-  adapter.probe = () => new Promise(() => {});
-  const { root, cwd, stateDir, adapters, request } = await setup(t, adapter);
+  adapter.version = () => new Promise(() => {});
+  const { root, cwd, manager, request } = await setup(t, adapter);
   const linked = join(root, "linked");
   await git(cwd, "init", "-b", "base");
   await git(cwd, "commit", "--allow-empty", "-m", "base");
   await git(cwd, "worktree", "add", "-b", "worker", linked);
   const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
-  const probed = configSchema.parse({ ...config, policy: { guard_probe: { agy: ["probe"] } } });
-  const manager = new RunManager({ config: probed, adapters, stateDir });
-  await manager.list(deadline());
-  await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { guard: { version: "1", passed: true } } }));
   const keepAlive = sleep(900);
   const expires = deadline(500);
   assert.deepEqual(await manager.start({ ...request, cwd: linked, kind: "implement" }, expires),
     { state: "failed", reason: "deadline_exceeded" });
   assert.ok(Date.now() < expires.deadlineAt + 100);
-  await until(() => existsSync(lock), (held) => !held);
+  assert.equal(existsSync(lock), false);
   await keepAlive;
+});
+
+test("an unprobed version is refused; allow_unverified lets only review and ask through", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  let asked = 0;
+  adapter.version = async () => { asked++; return "9.9.9"; };
+  const { root, cwd, stateDir, manager, adapters, request } = await setup(t, adapter);
+  const refused = { state: "failed", reason: "backend_unverified" };
+  for (const kind of ["ask", "review", "implement"] as const) {
+    assert.deepEqual(await manager.start({ ...request, kind }, deadline()), refused);
+  }
+  // ask and review share the cached answer; implement asks the binary again.
+  assert.equal(asked, 2);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const roles = { explorer: { agy: { model: "m" } }, reviewer: { agy: { model: "m" } }, worker: { agy: { model: "m" } } };
+  const lenient = new RunManager({
+    config: configSchema.parse({ roles, backends: { agy: { allow_unverified: true } } }), adapters, stateDir,
+  });
+  for (const kind of ["ask", "review"] as const) {
+    assert.ok("run_id" in await lenient.start({ ...request, kind, wait_s: 3 }, deadline()), kind);
+  }
+  assert.deepEqual(await lenient.start({ ...request, kind: "implement", cwd: linked }, deadline()), refused);
+
+  // A passed probe counts for that exact version only.
+  await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { version: "9.9.8", ok: true, at: 0 } }));
+  assert.deepEqual(await manager.start(request, deadline()), refused);
+  await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { version: "9.9.9", ok: false, at: 0 } }));
+  assert.deepEqual(await manager.start(request, deadline()), refused);
+  await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { version: "9.9.9", ok: true, at: 0 } }));
+  assert.ok("run_id" in await manager.start({ ...request, wait_s: 3 }, deadline()));
 });
 
 test("a read past its deadline is not reported as an unknown run", async (t) => {
@@ -166,6 +195,30 @@ test("a read past its deadline is not reported as an unknown run", async (t) => 
   }
   assert.equal(await manager.get("missing", deadline()), undefined);
   assert.equal(await manager.cancel("missing", deadline()), undefined);
+});
+
+test("an implement run is refused when the version changes before its first start or a retry", { skip: !linux }, async (t) => {
+  for (const [versions, spawns] of [[["0.0.0", "1.0.0"], 0], [["0.0.0", "0.0.0", "1.0.0"], 1]] as const) {
+    const args: string[] = [];
+    const adapter = fakeAdapter({ args });
+    const answers: string[] = [...versions];
+    adapter.version = async () => answers.length > 1 ? answers.shift() : answers[0];
+    let started = 0;
+    const start = adapter.start;
+    adapter.start = async (spec, sink) => { started++; return start(spec, sink); };
+    const { root, cwd, manager, request } = await setup(t, adapter);
+    const fixture = join(root, "transient.ndjson");
+    await writeFile(fixture, JSON.stringify(
+      { event: "result", result: { status: "FAILED", error: "connecting to sandbox server" } }));
+    args.push("--replay", fixture);
+    const linked = join(root, "linked");
+    await git(cwd, "init", "-b", "base");
+    await git(cwd, "commit", "--allow-empty", "-m", "base");
+    await git(cwd, "worktree", "add", "-b", "worker", linked);
+    const response = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
+    assert.deepEqual([response.state, response.reason], ["failed", "backend_unverified"]);
+    assert.equal(started, spawns);
+  }
 });
 
 test("an unsupported request fails as unsupported and keeps the raw error in the event log only", async (t) => {

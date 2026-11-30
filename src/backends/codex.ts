@@ -6,7 +6,9 @@ import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Config } from "../config.ts";
-import { childEnv } from "../policy.ts";
+import { pinnedBinary } from "../binary.ts";
+import { herdrWarn, herdrWrap } from "../herdr.ts";
+import { childEnv, stripSecrets } from "../policy.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunHandle, type RunSpec } from "./types.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.172/ApplyPatchApprovalResponse.ts";
 import type { ExecCommandApprovalResponse } from "./codex-protocol/0.172/ExecCommandApprovalResponse.ts";
@@ -40,7 +42,8 @@ const login = ["-c", "forced_login_method=chatgpt"];
 const input = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export type Launch = { cwd?: string; env: Record<string, string> };
+/** `herdr` is set for runs only: they may be spawned through the herdr wrapper. */
+export type Launch = { cwd?: string; env: Record<string, string>; herdr?: { config: Config; label: string } };
 type RpcId = string | number;
 type RpcMessage = {
   id?: RpcId;
@@ -80,10 +83,26 @@ export async function launch<T>(
   binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void,
   onStderr?: (text: string) => void,
 ) {
-  const child = spawn(binary, argv, { ...options, detached: true, stdio: ["pipe", "pipe", onStderr ? "pipe" : "ignore"] });
-  if (onStderr) child.stderr!.setEncoding("utf8").on("data", onStderr);
-  child.stdin!.on("error", () => {});
-  await once(child, "spawn");
+  const { herdr, ...spawnOptions } = options;
+  async function spawned(command: string, args: string[], extra?: Record<string, string>) {
+    const child = spawn(command, args, {
+      // The exclusions apply to the final environment, whatever the wrapper's variables added.
+      ...spawnOptions, env: stripSecrets({ ...spawnOptions.env, ...extra }), detached: true,
+      stdio: ["pipe", "pipe", onStderr ? "pipe" : "ignore"],
+    });
+    if (onStderr) child.stderr!.setEncoding("utf8").on("data", onStderr);
+    child.stdin!.on("error", () => {});
+    await once(child, "spawn");
+    return child;
+  }
+  const wrap = herdr && herdrWrap(herdr.config, herdr.label);
+  const child = wrap
+    ? await spawned(wrap.command, [...wrap.args, binary, ...argv], wrap.env).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      herdrWarn(herdr.label, "the wrapper was not found");
+      return spawned(binary, argv);
+    })
+    : await spawned(binary, argv);
   let exited = false;
   let exitTimer: NodeJS.Timeout | undefined;
   let killTimer: NodeJS.Timeout | undefined;
@@ -196,6 +215,7 @@ const declines = new Map<string, object>([
 
 async function startAppServer(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
+  herdr: Launch["herdr"],
 ): Promise<RunHandle> {
   const sandbox = sandboxFor(spec);
   let sessionId: string | undefined;
@@ -210,7 +230,7 @@ async function startAppServer(
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
-  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env }, sink, (msg) => {
+  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => {
     try {
       receive(msg);
     } catch (error) {
@@ -395,7 +415,9 @@ type ExecEvent =
   | { type: "turn.failed"; error: { message: string } }
   | { type: "error"; message: string };
 
-async function startExec(binary: string, overrides: string[], spec: RunSpec, sink: EventSink): Promise<RunHandle> {
+async function startExec(
+  binary: string, overrides: string[], spec: RunSpec, sink: EventSink, herdr: Launch["herdr"],
+): Promise<RunHandle> {
   const launchOptions = { cwd: spec.cwd, env: spec.env };
   const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], launchOptions)
     .then(({ stdout }) => stdout.trim() === "true", () => false);
@@ -427,7 +449,7 @@ async function startExec(binary: string, overrides: string[], spec: RunSpec, sin
   let cancelled = false;
   let error: string | undefined;
   let usage: BackendOutcome["usage"];
-  const child = await launch<ExecEvent>(binary, argv, launchOptions, sink, (event) => {
+  const child = await launch<ExecEvent>(binary, argv, { ...launchOptions, herdr }, sink, (event) => {
     const t = Date.now();
     switch (event.type) {
       case "thread.started": sessionId = event.thread_id; break;
@@ -474,7 +496,7 @@ type McpServer = { name: string; transport: { command?: string; args?: string[] 
 
 export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number } = {}): Adapter {
   const settings = config.backends.codex;
-  const binary = settings.binary ?? "codex";
+  const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
   const discovery = new Map<string, Promise<McpServer[]>>();
 
@@ -483,7 +505,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     let servers = discovery.get(key);
     if (!servers) {
       const profile = spec.profile ? ["-p", spec.profile] : [];
-      servers = exec(binary, [...login, ...profile, "mcp", "list", "--json"], {
+      servers = exec(binary(), [...login, ...profile, "mcp", "list", "--json"], {
         cwd: spec.cwd, env: spec.env, timeout: 5_000,
       }).then(({ stdout }) => {
         const entries = JSON.parse(stdout) as McpServer[];
@@ -511,7 +533,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
 
   const probeEnv = () => childEnv(process.env, "codex", config, 0);
   async function inspect<T>(env: Launch["env"], read: (rpc: Awaited<ReturnType<typeof connect>>) => Promise<T>) {
-    const rpc = await connect(binary, [], { env }, () => {}, () => {});
+    const rpc = await connect(binary(), [], { env }, () => {}, () => {});
     const timeout = new AbortController();
     try {
       return await Promise.race([
@@ -527,8 +549,15 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     }
   }
 
+  async function version() {
+    return Promise.resolve().then(() => exec(binary(), ["--version"], { env: probeEnv(), timeout: 5_000 }))
+      .then(({ stdout }) => /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1], () => undefined);
+  }
+
   return {
     id: "codex",
+    testedVersion: codexTestedVersion,
+    version,
     capabilities(spec) {
       const app = !useExec(spec);
       return {
@@ -537,20 +566,13 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       };
     },
     async probe() {
-      const env = probeEnv();
-      let version: string | undefined;
+      const found = await version();
+      if (!found) return { available: false, problems: ["Codex version check failed"] };
       try {
-        const { stdout } = await exec(binary, ["--version"], { env, timeout: 5_000 });
-        version = /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1];
-        if (!version) throw new Error("unexpected version");
+        await inspect(probeEnv(), async () => {});
+        return { available: true, version: found, auth: "unknown", problems: [] };
       } catch {
-        return { available: false, problems: ["Codex version check failed"] };
-      }
-      try {
-        await inspect(env, async () => {});
-        return { available: true, version, auth: "unknown", problems: [] };
-      } catch {
-        return { available: false, version, problems: ["Codex initialize failed"] };
+        return { available: false, version: found, problems: ["Codex initialize failed"] };
       }
     },
     async describe() {
@@ -575,8 +597,9 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
       const overrides = await mcpOverrides(spec);
-      return useExec(spec) ? startExec(binary, overrides, spec, sink)
-        : startAppServer(binary, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000);
+      const herdr = { config, label: "codex" };
+      return useExec(spec) ? startExec(binary(), overrides, spec, sink, herdr)
+        : startAppServer(binary(), overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr);
     },
   };
 }

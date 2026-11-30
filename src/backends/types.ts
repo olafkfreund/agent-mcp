@@ -6,6 +6,10 @@ export type ReviewTarget = "uncommitted" | `base:${string}` | `commit:${string}`
 /** One backend. A new backend is one file implementing this, plus its tests. */
 export interface Adapter {
   readonly id: string;
+  /** The exact backend version this adapter was tested on; others need a passed probe. */
+  readonly testedVersion: string;
+  /** The installed version, without any handshake; undefined when it cannot be read. */
+  version(): Promise<string | undefined>;
   /** Binary, version and login, for doctor and version gating. */
   probe(): Promise<ProbeResult>;
   /** What a caller may ask for. */

@@ -356,6 +356,24 @@ test("agents_list reports delegation and drops listings that are not names", { t
   assert.equal((await deep.call("agents_list")).backends[0].delegation_allowed, false);
 });
 
+test("agents_list reports the doctor state from the version gate and the probes file", { timeout: 20_000 }, async (t) => {
+  // The shim answers 9.9.9, which agy was not tested on.
+  const server = await setup(t, {
+    fakes: [fake("claude")], real: ["agy"], shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" },
+  });
+  const states = async () => Object.fromEntries(
+    (await server.call("agents_list")).backends.map((backend: Output) => [backend.id, backend.doctor]));
+  assert.deepEqual(await states(), { agy: "unverified", claude: "verified" });
+  const probes = join(server.root, "state", "agent-mcp", "probes.json");
+  for (const [ok, version, expected] of [[false, "9.9.9", "failed"], [true, "9.9.9", "verified"], [true, "9.9.8", "unverified"]]) {
+    await writeFile(probes, JSON.stringify({ agy: { version, ok, at: 0 } }));
+    assert.equal((await states()).agy, expected);
+  }
+  await writeFile(probes, "{SENTINEL");
+  assert.equal((await states()).agy, "unverified");
+  assert.ok(!server.seen.join().includes("SENTINEL"));
+});
+
 test("progress is sent while any tool is held open", { timeout: 20_000 }, async (t) => {
   const server = await setup(t, { fakes: [fake("claude", { describeDelayMs: 300, sendDelayMs: 300, args: ["--sleep", "60000"] })] });
   const listing: Output[] = [];

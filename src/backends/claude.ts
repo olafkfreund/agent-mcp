@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
 import { launch } from "./codex.ts";
@@ -78,7 +79,7 @@ async function mcpServers(spec: RunSpec, allowed: string[]): Promise<Record<stri
 const shellQuote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 
 export function claudeAdapter(config: Config): Adapter {
-  const binary = config.backends.claude.binary ?? "claude";
+  const binary = pinnedBinary(config.backends.claude.binary ?? "claude");
 
   function settings(): object {
     const hooks = (config.policy.required_guards.claude ?? []).filter((guard) => guard.kind === "executable")
@@ -130,7 +131,8 @@ export function claudeAdapter(config: Config): Adapter {
     let child: Awaited<ReturnType<typeof launch>> | undefined;
     try {
       if (servers) await writeJson(mcpPath, { mcpServers: servers });
-      child = await launch<ClaudeEvent>(binary, argv, { cwd: spec.cwd, env: spec.env }, sink, receive, onStderr);
+      const options = { cwd: spec.cwd, env: spec.env, herdr: { config, label: "claude" } };
+      child = await launch<ClaudeEvent>(binary(), argv, options, sink, receive, onStderr);
     } catch (error) {
       await removeMcp().catch(() => {
         throw new Error("cleanup_failed");
@@ -260,21 +262,24 @@ export function claudeAdapter(config: Config): Adapter {
     };
   }
 
+  async function version() {
+    const env = childEnv(process.env, "claude", config, 0);
+    return Promise.resolve().then(() => exec(binary(), ["--version"], { env, timeout: 30_000 }))
+      .then(({ stdout }) => /^(\d+\.\d+\.\d+\S*) \(Claude Code\)/.exec(stdout.trim())?.[1], () => undefined);
+  }
+
   return {
     id: "claude",
+    testedVersion: claudeTestedVersion,
+    version,
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
       mcp_allowlist: "enforced",
     }),
     async probe() {
-      try {
-        const { stdout } = await exec(binary, ["--version"], { env: childEnv(process.env, "claude", config, 0), timeout: 30_000 });
-        const version = /^(\d+\.\d+\.\d+\S*) \(Claude Code\)/.exec(stdout.trim())?.[1];
-        if (!version) throw new Error("unexpected version");
-        return { available: true, version, auth: "unknown", problems: [] };
-      } catch {
-        return { available: false, problems: ["Claude version check failed"] };
-      }
+      const found = await version();
+      if (!found) return { available: false, problems: ["Claude version check failed"] };
+      return { available: true, version: found, auth: "unknown", problems: [] };
     },
     // Fixed lists from `claude --help`: the CLI has no model or agent listing.
     async describe() {

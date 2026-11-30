@@ -136,21 +136,32 @@ function merge(base: unknown, over: unknown): unknown {
   );
 }
 
-function readJson(file: string): unknown {
+/** The message is for the config's author; command output prints `publicMessage`, which quotes nothing. */
+export class ConfigError extends Error {
+  readonly publicMessage: string;
+
+  constructor(kind: "config" | "overlay", message: string) {
+    super(message);
+    this.name = "ConfigError";
+    this.publicMessage = `the ${kind} file is invalid or unreadable`;
+  }
+}
+
+function readJson(file: string, kind: "config" | "overlay"): unknown {
   let text: string;
   try {
     text = readFileSync(file, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw new Error(`${file}: ${(error as Error).message}`);
+    throw new ConfigError(kind, `${file}: ${(error as Error).message}`);
   }
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch (error) {
-    throw new Error(`${file}: invalid JSON: ${(error as Error).message}`);
+    throw new ConfigError(kind, `${file}: invalid JSON: ${(error as Error).message}`);
   }
-  if (!isObject(value)) throw new Error(`${file}: invalid config: expected a JSON object`);
+  if (!isObject(value)) throw new ConfigError(kind, `${file}: invalid config: expected a JSON object`);
   return value;
 }
 
@@ -162,13 +173,16 @@ export function loadConfig(env: Env = process.env): Config {
   let config = configSchema.parse(raw);
   // Validating after each file attributes an error to the file that introduced it.
   for (const [i, file] of files.entries()) {
-    const value = readJson(file);
+    const kind = i > 0 ? "overlay" : "config";
+    const value = readJson(file, kind);
     // The overlay was named explicitly; a typo must not silently drop guards and protected paths.
-    if (value === undefined && i > 0) throw new Error(`${file}: AGENT_MCP_CONFIG names a file that does not exist`);
+    if (value === undefined && i > 0) {
+      throw new ConfigError(kind, `${file}: AGENT_MCP_CONFIG names a file that does not exist`);
+    }
     if (value === undefined) continue;
     raw = merge(raw, value);
     const result = configSchema.safeParse(raw);
-    if (!result.success) throw new Error(`${file}: invalid config:\n${z.prettifyError(result.error)}`);
+    if (!result.success) throw new ConfigError(kind, `${file}: invalid config:\n${z.prettifyError(result.error)}`);
     config = result.data;
   }
 

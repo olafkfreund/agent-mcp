@@ -1,14 +1,584 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { execFile } from "node:child_process";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { RunSpec } from "../src/backends/types.ts";
+import { agyAdapter } from "../src/backends/agy.ts";
+import { pinnedBinary } from "../src/binary.ts";
 import { main } from "../src/cli.ts";
+import { configSchema } from "../src/config.ts";
+import { doctor } from "../src/doctor.ts";
+import { probeHerdr } from "../src/herdr.ts";
+import { codexBlock, install, unifiedDiff } from "../src/install.ts";
+import { readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
+import { backendAdapters } from "../src/server.ts";
+import { fakeBackend } from "./fake-adapter.ts";
 
-test("--help prints usage; stubs exit 1; unknown commands exit 2", (t) => {
+const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+const cli = file("../src/cli.ts");
+const replay = file("fixtures/agy/ask.ndjson");
+const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
+
+test("--help prints usage; unknown commands and bad arguments exit 2", async (t) => {
   const out = t.mock.method(process.stdout, "write", () => true);
   const err = t.mock.method(process.stderr, "write", () => true);
-  const codes = [main(["--help"]), main(["doctor"]), main(["runs"]), main(["nope"])];
-  const usage = String(out.mock.calls[0]?.arguments[0]);
+  const codes = [
+    await main(["--help"]), await main(["nope"]), await main(["run"]), await main(["install", "emacs"]),
+    await main(["doctor", "--nope"]), await main(["runs", "remove"]),
+  ];
+  const [usage, runLine] = out.mock.calls.map((call) => String(call.arguments[0]));
   out.mock.restore();
   err.mock.restore();
-  assert.deepEqual(codes, [0, 1, 1, 2]);
+  // `run` answers every failure with its JSON line and exit 1.
+  assert.deepEqual(codes, [0, 2, 1, 2, 2, 2]);
   assert.match(usage, /^Usage: agent-mcp/);
+  assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
+});
+
+test("run prints one fixed JSON line for a bad prompt file, schema file or config", { timeout: 30_000 }, async (t) => {
+  const { root, env } = await home(t);
+  const broken = join(root, "SENTINEL-schema.json");
+  await writeFile(broken, "{SENTINEL-CONTENT");
+  const base = ["run", "--backend", "agy", "--kind", "ask"];
+  const check = async (args: string[], reason: string, extra: Record<string, string> = {}) => {
+    const result = await exec([cli, ...args], { ...env, ...extra }, root);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, `{"state":"failed","reason":"${reason}"}\n`);
+    assert.ok(!result.stderr.includes("SENTINEL"), result.stderr);
+  };
+  await check([...base, "--prompt-file", join(root, "SENTINEL-absent")], "invalid_input");
+  await check([...base, "--prompt", "p", "--output-schema", broken], "invalid_input");
+  await check([...base, "--prompt", "p"], "config_error", { AGENT_MCP_CONFIG: broken });
+  // Other commands print the same fixed message for a config that does not parse.
+  const doctored = await exec([cli, "doctor"], { ...env, AGENT_MCP_CONFIG: broken }, root);
+  assert.equal(doctored.stderr, "agent-mcp doctor: the overlay file is invalid or unreadable\n");
+});
+
+test("a binary is resolved once to a real absolute file; relative paths are refused", async (t) => {
+  const { root, script } = await home(t);
+  const first = await script("first", "exit 0");
+  const second = await script("second", "exit 0");
+  const link = join(root, "tool");
+  await symlink(first, link);
+  const pinned = pinnedBinary("tool", { PATH: `relative:${root}` });
+  assert.equal(pinned(), await realpath(first));
+  await rm(link);
+  await symlink(second, link);
+  assert.equal(pinned(), await realpath(first));
+  assert.equal(pinnedBinary(link)(), await realpath(second));
+  for (const configured of ["./tool", "dir/tool", "absent-tool", join(root, "absent")]) {
+    assert.throws(pinnedBinary(configured, { PATH: root }), /not found/, configured);
+  }
+});
+
+test("concurrent probe writers keep every entry, and a stale lock expires", { timeout: 20_000 }, async (t) => {
+  const { stateDir } = await home(t);
+  const lock = join(stateDir, "probes.json.lock");
+  await mkdir(lock, { recursive: true });
+  const old = new Date(Date.now() - 120_000);
+  await utimes(lock, old, old);
+  const names = Array.from({ length: 25 }, (_, i) => `backend${i}`);
+  await Promise.all(names.flatMap((name) =>
+    [recordProbe(stateDir, name, "1.0.0", { ok: true }), recordHerdr(stateDir, "w", name, true)]));
+  const probes = readProbes(stateDir);
+  assert.deepEqual(Object.keys(probes.herdr!.labels).sort(), [...names].sort());
+  assert.ok(names.every((name) => (probes[name] as { ok?: boolean }).ok));
+  assert.deepEqual(await readdir(stateDir), ["probes.json"]);
+
+  // A fresh lock is waited for.
+  await mkdir(lock);
+  let written = false;
+  const waiting = recordProbe(stateDir, "late", "1.0.0", { ok: true }).then(() => { written = true; });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(written, false);
+  await rmdir(lock);
+  await waiting;
+
+  await writeFile(join(stateDir, "probes.json"), "{SENTINEL");
+  assert.throws(() => readProbes(stateDir), (error: Error) => error.message === "the probes file is invalid or unreadable");
+});
+
+async function home(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-cli-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = {
+    PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"),
+  };
+  const script = async (name: string, body: string) => {
+    const path = join(root, name);
+    await writeFile(path, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+    return path;
+  };
+  /** A binary that is the fake backend with fixed flags. */
+  const shim = (name: string, args: string[]) => script(name,
+    `export FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  return { root, env, stateDir: join(root, "state", "agent-mcp"), script, shim };
+}
+
+/** A CLI whose every answer carries an account id. */
+const fakeCodexCli = (version: string, status = "Logged in using ChatGPT") => `
+case "$*" in
+  --version) echo "codex-cli ${version}" ;;
+  "login status") echo "${status} SENTINEL@example.invalid" >&2 ;;
+  *) echo "SENTINEL@example.invalid" >&2; read line; echo '{"id":1,"result":{}}'; read line; read line;
+     echo '{"id":2,"result":{"data":[{"model":"m","supportedReasoningEfforts":[]}],"nextCursor":null}}'; cat >/dev/null ;;
+esac`;
+
+test("doctor passes a tested version and fails on an API key, a missing guard and a stale probe", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const binary = await script("codex", fakeCodexCli("0.172.0"));
+  await mkdir(join(root, ".codex", "skills"), { recursive: true });
+  const guard = await script("guard", "exit 0");
+  const run = async (config: object, extra: Record<string, string> = {}, codex = binary, probe = false) => {
+    const parsed = configSchema.parse({ backends: { codex: { binary: codex } }, ...config });
+    const checks = await doctor({
+      config: parsed, adapters: backendAdapters(parsed), stateDir, backend: "codex", env: { ...env, ...extra }, probe,
+    });
+    return Object.fromEntries(checks.map((check) => [check.check, check]));
+  };
+  const guarded = { policy: { required_guards: { codex: [{ path: guard, kind: "executable" }] } } };
+
+  const passing = await run(guarded);
+  assert.deepEqual(Object.values(passing).filter((check) => check.status !== "ok"), []);
+  assert.equal(passing["version-gate"].message, "tested version");
+  assert.equal(passing.login.message, "subscription login (ChatGPT)");
+  assert.equal(passing.models.message, "1 listed");
+
+  assert.equal((await run({})).guards.status, "warn");
+  // A key that only the server sees is stripped from children, so it only warns.
+  const keyed = await run(guarded, { OPENAI_API_KEY_FILE: "SENTINEL-KEY" });
+  assert.deepEqual([keyed["api-key"].status, keyed.login.status], ["warn", "ok"]);
+  assert.equal(keyed["api-key"].message, "OPENAI_API_KEY_FILE set in the server environment; stripped from every child");
+  const missing = await run({ policy: { required_guards: { codex: [{ path: join(root, "SENTINEL-absent"), kind: "file" }] } } });
+  assert.deepEqual([missing.guard.status, missing.guard.message], ["fail", "guard 1 missing"]);
+  assert.equal(passing.guard.message, "guard 1 present");
+  const keyLogin = await run(guarded, {}, await script("keyed", fakeCodexCli("0.172.0", "Logged in using an API key")));
+  assert.equal(keyLogin.login.status, "fail");
+  const both = fakeCodexCli("0.172.0", "Logged in using ChatGPT\nOPENAI API key configured");
+  assert.equal((await run(guarded, {}, await script("both", both))).login.status, "fail");
+
+  const newer = await script("newer", fakeCodexCli("0.999.0"));
+  assert.equal((await run(guarded, {}, newer))["version-gate"].status, "warn");
+  await recordProbe(stateDir, "codex", "0.998.0", { ok: true });
+  assert.equal((await run(guarded, {}, newer))["version-gate"].status, "fail");
+  await recordProbe(stateDir, "codex", "0.999.0", { ok: true });
+  assert.equal((await run(guarded, {}, newer))["version-gate"].status, "ok");
+  await recordProbe(stateDir, "codex", "0.999.0", { ok: false });
+  assert.equal((await run(guarded, {}, newer))["version-gate"].status, "fail");
+
+  // The guard probe runs only with --probe; otherwise its recorded result is reported.
+  const marker = join(root, "guard-ran");
+  const probing = await script("probing", `echo ran >> ${quote(marker)}`);
+  const withProbe = { policy: { guard_probe: { codex: [probing] } } };
+  const guardCheck = async (codex = binary, probe = false) => (await run(withProbe, {}, codex, probe))["guard-probe"];
+  assert.match((await guardCheck()).message, /^missing/);
+  assert.equal(existsSync(marker), false);
+  assert.equal((await guardCheck(binary, true)).status, "ok");
+  assert.deepEqual([(await guardCheck()).status, (await guardCheck()).message], ["ok", "present: passed (recorded)"]);
+  assert.equal(await readFile(marker, "utf8"), "ran\n");
+  assert.match((await guardCheck(newer)).message, /^stale/);
+
+  const record = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).codex;
+  assert.deepEqual([record.version, record.guard, "ok" in record], ["0.172.0", { version: "0.172.0", passed: true }, false]);
+  assert.equal((await stat(join(stateDir, "probes.json"))).mode & 0o777, 0o600);
+  assert.ok(!JSON.stringify([passing, keyed, keyLogin, missing]).includes("SENTINEL"));
+});
+
+test("doctor reports Claude interrupt support only for the tested version", { timeout: 30_000 }, async (t) => {
+  const { env, stateDir, script } = await home(t);
+  for (const [version, status] of [["2.1.332", "ok"], ["2.9.0", "warn"]]) {
+    const binary = await script(`claude-${status}`, `case "$1" in
+  --version) echo "${version} (Claude Code)" ;;
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai","email":"SENTINEL@example.invalid"}' ;;
+esac`);
+    const config = configSchema.parse({ backends: { claude: { binary } } });
+    await recordProbe(stateDir, "claude", version, { ok: true });
+    const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "claude", env });
+    const interrupt = checks.find(({ check }) => check === "interrupt")!;
+    assert.equal(interrupt.status, status);
+    if (status === "warn") assert.equal(interrupt.message, "untested on this version");
+    assert.ok(!JSON.stringify(checks).includes("SENTINEL"));
+  }
+});
+
+test("doctor --probe records the result of one read-only turn", { timeout: 30_000 }, async (t) => {
+  const { env, stateDir, script } = await home(t);
+  // agy 9.9.9 answers the probe with the recorded turn.
+  const args = ["--agy", replay];
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  const config = configSchema.parse({ backends: { agy: { binary } }, roles: { explorer: { agy: { model: "m" } } } });
+  const checks = await doctor({
+    config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true, env,
+  });
+  assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
+  assert.equal(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy.ok, true);
+});
+
+test("doctor clears a version only when every other check passed, in a single attempt", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const failing = join(root, "failing.ndjson");
+  await writeFile(failing, JSON.stringify(
+    { event: "result", result: { status: "ERROR", response: "", error: "connecting to sandbox server" } }));
+  const turns = join(root, "turns");
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
+case "$1" in models|agents) ;; *) echo turn >> ${quote(turns)} ;; esac
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", failing]))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  const gate = async (policy: object) => {
+    const config = configSchema.parse({
+      backends: { agy: { binary } }, roles: { explorer: { agy: { model: "m", sandbox: false } } }, policy,
+    });
+    const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true, env });
+    return checks.find(({ check }) => check === "version-gate")!;
+  };
+  const blocked = await gate({ required_guards: { agy: [{ path: join(root, "absent"), kind: "file" }] } });
+  assert.deepEqual([blocked.status, blocked.message], ["warn", "not probed: fix the failed checks first"]);
+  assert.equal(existsSync(turns), false);
+  assert.equal(existsSync(join(stateDir, "probes.json")), false);
+
+  assert.equal((await gate({})).status, "fail");
+  // The only launches are `mcp list` and one turn: the transient error is not retried.
+  assert.equal((await readFile(turns, "utf8")).trim().split("\n").length, 1);
+  assert.equal(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy.ok, false);
+});
+
+test("doctor --json prints one object without identifiers and exits nonzero on a failure", { timeout: 30_000 }, async (t) => {
+  const { root, env, script } = await home(t);
+  const binary = await script("codex", fakeCodexCli("0.172.0", "Logged in using an API key"));
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ backends: { codex: { binary } } }));
+  const result = await exec([cli, "doctor", "--backend", "codex", "--json"], { ...env, OPENAI_API_KEY: "SENTINEL-KEY" }, root);
+  assert.equal(result.code, 1);
+  assert.ok(!(result.stdout + result.stderr).includes("SENTINEL"));
+  assert.ok(JSON.parse(result.stdout).checks.length > 3);
+});
+
+function exec(args: string[], env: Record<string, string>, cwd: string) {
+  return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    execFile(process.execPath, args, { env, cwd }, (error, stdout, stderr) => {
+      resolve({ code: error ? Number(error.code) : 0, stdout, stderr });
+    });
+  });
+}
+
+test("the herdr probe passes only when stdio passes through, and launch uses the recorded result",
+  { timeout: 30_000 }, async (t) => {
+    const { root, env, stateDir, script, shim } = await home(t);
+    const log = join(root, "wrapped");
+    const through = await script("through", `printf '%s\\n' "$1 $2" >> ${quote(log)}\nshift\nexec "$@"`);
+    const holding = await script("holding", 'shift\ninput=$(cat)\nprintf \'%s\\n\' "$input" | "$@"');
+    const decorating = await script("decorating", 'shift\necho banner\nexec "$@"');
+    const regrouping = await script("regrouping", 'shift\nsetsid -w "$@"');
+    const pidFile = join(root, "stubborn.pid");
+    const stubborn = await script("stubborn", `trap '' TERM\necho $$ > ${quote(pidFile)}\nsleep 60`);
+    assert.equal(await probeHerdr(through, "agy", env), true);
+    for (const wrapper of [decorating, regrouping]) assert.equal(await probeHerdr(wrapper, "agy", env), false, wrapper);
+    assert.equal(await probeHerdr(holding, "agy", env, 500), false);
+    assert.equal(await probeHerdr(join(root, "absent"), "agy", env), false);
+    // Ignoring SIGTERM does not leave it behind.
+    assert.equal(await probeHerdr(stubborn, "agy", env, 500), false);
+    assert.throws(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0), { code: "ESRCH" });
+
+    const config = configSchema.parse({ herdr: { enabled: true, wrapper: through } });
+    const checks = await doctor({
+      config: configSchema.parse({ herdr: { enabled: true, wrapper: holding }, backends: { agy: { binary: "absent" } } }),
+      adapters: new Map([["agy", agyAdapter(config)]]), stateDir, env, herdrTimeoutMs: 500,
+    });
+    assert.equal(checks.find(({ check }) => check === "herdr")?.message, "herdr stdio not interactive, spawning directly");
+
+    const capture = join(root, "capture");
+    await mkdir(capture);
+    const binary = await realpath(await shim("agy", ["--capture", capture, "--agy", replay]));
+    const adapter = agyAdapter(configSchema.parse({ herdr: { enabled: true, wrapper: through }, backends: { agy: { binary } } }));
+    const spec: RunSpec = {
+      kind: "ask", cwd: root, runDir: root, prompt: "p", model: "m", timeout_s: 7, env: { PATH: env.PATH },
+      child_mcp: "inherit", depth: 1,
+    };
+    const saved = { HERDR_ENV: process.env.HERDR_ENV, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+    t.after(() => {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+    Object.assign(process.env, { HERDR_ENV: "1", XDG_STATE_HOME: env.XDG_STATE_HOME });
+    const warnings = t.mock.method(process.stderr, "write", () => true);
+    const run = async () => (await (await adapter.start(spec, () => {})).done).status;
+    await rm(log, { force: true });
+    // The recorded probe failed: spawn directly, and say so once.
+    assert.equal(await run(), "succeeded");
+    assert.equal(await run(), "succeeded");
+    assert.equal(existsSync(log), false);
+    assert.equal(warnings.mock.calls.filter((call) => String(call.arguments[0]).includes("directly")).length, 1);
+    warnings.mock.restore();
+
+    await recordHerdr(stateDir, through, "agy", true);
+    // Only the wrapper's own variables are passed on, and never an API key.
+    Object.assign(process.env, { HERDR_TAB_ID: "tab", HERDR_OTHER: "no", HERDR_OPENAI_API_KEY: "no" });
+    t.after(() => {
+      for (const name of ["HERDR_TAB_ID", "HERDR_OTHER", "HERDR_OPENAI_API_KEY"]) delete process.env[name];
+    });
+    spec.env.X_API_KEY = "no";
+    assert.equal(await run(), "succeeded");
+    assert.equal(await readFile(log, "utf8"), `agy ${binary}\n`);
+    const names: string[] = JSON.parse(await readFile(join(capture, "env.json"), "utf8"));
+    assert.ok(names.includes("HERDR_TAB_ID"));
+    assert.ok(!names.some((name) => name === "HERDR_OTHER" || name.endsWith("_API_KEY")));
+
+    // A wrapper that has disappeared falls back to a direct spawn.
+    const gone = await script("gone", 'shift\nexec "$@"');
+    await recordHerdr(stateDir, gone, "agy", true);
+    await rm(gone);
+    const without = agyAdapter(configSchema.parse({ herdr: { enabled: true, wrapper: gone }, backends: { agy: { binary } } }));
+    const fallback = t.mock.method(process.stderr, "write", () => true);
+    assert.equal((await (await without.start(spec, () => {})).done).status, "succeeded");
+    assert.equal((await (await without.start(spec, () => {})).done).status, "succeeded");
+    const said = fallback.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.includes("not found"));
+    fallback.mock.restore();
+    assert.equal(said.length, 1);
+  });
+
+async function installing(t: TestContext, config: object = {}) {
+  const made = await home(t);
+  const lines: string[] = [];
+  const skills = join(made.root, "package-skills");
+  await mkdir(join(skills, "agent-mcp-delegate"), { recursive: true });
+  const run = async (client: "claude" | "codex" | "agy", extra: object = {}) => {
+    lines.length = 0;
+    await install({ client, config: configSchema.parse(config), env: made.env, skills, out: (line) => lines.push(line), ...extra });
+    return lines.join("\n");
+  };
+  return { ...made, skills, run };
+}
+
+test("install codex writes only with --yes, keeps a backup, is idempotent and passes the depth", async (t) => {
+  const { root, run, skills } = await installing(t);
+  const path = join(root, ".codex", "config.toml");
+  const before = 'model = "x"\napi_token = "SENTINEL-SECRET"\n';
+  await mkdir(join(root, ".codex", "skills"), { recursive: true });
+  await writeFile(path, before, { mode: 0o600 });
+
+  const printed = await run("codex");
+  assert.match(printed, /env_vars = \["AGENT_MCP_DEPTH"\]/);
+  assert.match(printed, /\+\[mcp_servers\.agent_mcp\]/);
+  assert.match(printed, /Nothing was written/);
+  assert.ok(!printed.includes("SENTINEL"));
+  assert.equal(await readFile(path, "utf8"), before);
+  assert.deepEqual(await readdir(join(root, ".codex")), ["config.toml", "skills"]);
+  assert.deepEqual(await readdir(join(root, ".codex", "skills")), []);
+
+  await run("codex", { yes: true });
+  assert.equal(await readFile(path, "utf8"), `${before}\n${codexBlock}\n`);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const backups = (await readdir(join(root, ".codex"))).filter((name) => name.endsWith(".bak"));
+  assert.equal(await readFile(join(root, ".codex", backups[0]), "utf8"), before);
+  assert.ok(lstatSync(join(root, ".codex", "skills", "agent-mcp-delegate")).isSymbolicLink());
+
+  const again = await run("codex", { yes: true });
+  assert.match(again, /already up to date/);
+  assert.match(again, /agent-mcp-delegate: already linked/);
+  assert.match(again, /agent-mcp-review: not in this package yet/);
+  assert.equal((await readdir(join(root, ".codex"))).filter((name) => name.endsWith(".bak")).length, 1);
+  assert.ok(existsSync(skills));
+
+  // An existing table that differs, or another spelling of it, is never rewritten.
+  for (const existing of [
+    '[mcp_servers.agent_mcp]\ncommand = "old"\n\n[other]\nkey = 1\n', `${codexBlock}\nenabled = false\n`,
+    'mcp_servers.agent_mcp.command = "x"\n', '[mcp_servers."agent_mcp"]\n', "[mcp_servers.agent_mcp.env]\nA = \"1\"\n",
+  ]) {
+    await writeFile(path, existing);
+    const said: string[] = [];
+    await assert.rejects(run("codex", { yes: true, out: (line: string) => said.push(line) }), /agent_mcp/);
+    assert.ok(said.join("\n").includes(codexBlock) && said.join("\n").includes("left unchanged"));
+    assert.equal(await readFile(path, "utf8"), existing);
+  }
+  assert.equal((await readdir(join(root, ".codex"))).filter((name) => name.endsWith(".bak")).length, 1);
+});
+
+test("install never writes over or through an existing backup path", async (t) => {
+  const { root, run } = await installing(t);
+  const directory = join(root, ".codex");
+  const path = join(directory, "config.toml");
+  await mkdir(directory);
+  await writeFile(path, "a = 1\n");
+  const now = () => new Date(0);
+  const backup = `${path}.1970-01-01T00-00-00-000Z.bak`;
+  await writeFile(backup, "earlier");
+  await assert.rejects(run("codex", { yes: true, now }), /backup path already exists/);
+  assert.equal(await readFile(backup, "utf8"), "earlier");
+  await rm(backup);
+  const victim = join(root, "victim");
+  for (const target of [victim, join(root, "dangling")]) {
+    await rm(backup, { force: true });
+    await writeFile(victim, "keep");
+    await symlink(target, backup);
+    await assert.rejects(run("codex", { yes: true, now }), /backup path already exists/);
+    assert.equal(await readFile(victim, "utf8"), "keep");
+  }
+  assert.equal(await readFile(path, "utf8"), "a = 1\n");
+  assert.equal(existsSync(join(root, "dangling")), false);
+  assert.ok(!(await readdir(directory)).some((name) => name.endsWith(".tmp")));
+});
+
+test("install agy refuses unexpected shapes before writing anything", async (t) => {
+  const { root, run } = await installing(t);
+  const servers = join(root, ".gemini", "config", "mcp_config.json");
+  const settings = join(root, ".gemini", "antigravity-cli", "settings.json");
+  await mkdir(dirname(servers), { recursive: true });
+  await mkdir(dirname(settings), { recursive: true });
+  const refused = async (file: string, value: object) => {
+    await writeFile(servers, "{}");
+    await writeFile(settings, "{}");
+    await writeFile(file, JSON.stringify(value));
+    await assert.rejects(run("agy", { yes: true, allowTools: true }), /has an unexpected shape/);
+    assert.equal(await readFile(file, "utf8"), JSON.stringify(value));
+    assert.equal(await readFile(file === servers ? settings : servers, "utf8"), "{}");
+  };
+  for (const mcpServers of [null, [], "x", { "agent-mcp": "x" }, { "agent-mcp": { tools: [] } }]) {
+    await refused(servers, { mcpServers });
+  }
+  for (const permissions of [null, [], { allow: "command(ls)" }, { allow: [1] }, { allow: {} }]) {
+    await refused(settings, { permissions });
+  }
+});
+
+test("install agy merges its entry, allows tools only on request and masks other values", async (t) => {
+  const { root, run } = await installing(t);
+  const servers = join(root, ".gemini", "config", "mcp_config.json");
+  const settings = join(root, ".gemini", "antigravity-cli", "settings.json");
+  await mkdir(dirname(servers), { recursive: true });
+  await mkdir(dirname(settings), { recursive: true });
+  const other = { command: "x", args: ["--token", "SENTINEL-ARG"], env: { A: "SENTINEL-ENV" } };
+  await writeFile(servers, JSON.stringify({ mcpServers: { other } }));
+  await writeFile(settings, JSON.stringify({ model: "m", permissions: { allow: ["command(ls)"] } }));
+
+  const printed = await run("agy");
+  assert.ok(!printed.includes("SENTINEL") && !printed.includes("permissions"));
+  assert.match(printed, /skills skipped/);
+  // Our own lines are shown; every other line of the diff is a fixed marker.
+  const diff = printed.slice(printed.indexOf("@@"), printed.indexOf("\nSkills:")).trim().split("\n").slice(1);
+  assert.ok(diff.some((line) => line === '+      "timeoutSeconds": 300,'));
+  assert.ok(diff.filter((line) => line.startsWith(" ")).every((line) => line === " [unchanged line]"));
+  assert.ok(!printed.includes('"other"'));
+  await run("agy", { yes: true });
+  const written = JSON.parse(await readFile(servers, "utf8")).mcpServers;
+  assert.deepEqual(written.other, other);
+  assert.equal(written["agent-mcp"].timeoutSeconds, 300);
+  assert.deepEqual(Object.keys(written["agent-mcp"].tools),
+    ["agents_list", "run_start", "run_status", "run_result", "run_send", "run_cancel"]);
+  assert.deepEqual(written["agent-mcp"].tools.run_start, { eager: true });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")).permissions.allow, ["command(ls)"]);
+
+  await run("agy", { yes: true, allowTools: true });
+  const { model, permissions } = JSON.parse(await readFile(settings, "utf8"));
+  assert.equal(model, "m");
+  assert.equal(permissions.allow.length, 7);
+  assert.ok(permissions.allow.includes("mcp(agent-mcp/run_start)"));
+  const done = await run("agy", { yes: true, allowTools: true });
+  assert.equal(done.match(/already up to date/g)?.length, 2);
+
+  await writeFile(servers, '{"SENTINEL-BROKEN');
+  await assert.rejects(run("agy"), (error: Error) => !error.message.includes("SENTINEL"));
+});
+
+test("install claude only prints the command; protected and Nix-managed targets are refused", async (t) => {
+  const protectedDir = await mkdtemp(join(tmpdir(), "agent-mcp-protected-"));
+  t.after(() => rm(protectedDir, { recursive: true, force: true }));
+  const { root, run } = await installing(t, { policy: { protected_paths: [protectedDir] } });
+  assert.match(await run("claude", { yes: true }), /claude mcp add --scope user agent-mcp -- agent-mcp serve/);
+  assert.deepEqual(await readdir(root), ["package-skills"]);
+
+  await mkdir(join(root, ".codex"));
+  for (const target of [join(protectedDir, "config.toml"), join(root, ".config", "nixos", "config.toml"), "/nix/store/x"]) {
+    await rm(join(root, ".codex", "config.toml"), { force: true });
+    await symlink(target, join(root, ".codex", "config.toml"));
+    await assert.rejects(run("codex", { yes: true }), /Home Manager/, target);
+  }
+  assert.deepEqual(await readdir(protectedDir), []);
+
+  // A protected root of "/" covers everything.
+  const all = await installing(t, { policy: { protected_paths: ["/"] } });
+  await mkdir(join(all.root, ".codex"));
+  await assert.rejects(all.run("codex", { yes: true }), /Home Manager/);
+  assert.deepEqual(await readdir(join(all.root, ".codex")), []);
+});
+
+test("the unified diff is a single valid hunk", () => {
+  assert.equal(unifiedDiff("f", "a\nb\nc\nd\ne\n", "a\nb\nc\nX\ne\n"),
+    "--- f\n+++ f\n@@ -1,5 +1,5 @@\n a\n b\n c\n-d\n+X\n e");
+  assert.equal(unifiedDiff("f", "", "a\n"), "--- f\n+++ f\n@@ -0,0 +1,1 @@\n+a");
+  assert.equal(unifiedDiff("f", "a\n", "a\n"), "");
+});
+
+test("run prints one JSON line and exits by the verdict; runs list and show never print the prompt",
+  { timeout: 30_000 }, async (t) => {
+    const { root, env, script } = await home(t);
+    const failing = join(root, "failing.ndjson");
+    await writeFile(failing, JSON.stringify({ event: "result", result: { status: "ERROR", response: "" } }));
+    const config = async (trace: string) => {
+      const binary = await script("agy", `[ "$1" = --version ] && { echo 1.5.18; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", trace]))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+      await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+      await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+        backends: { agy: { binary } }, roles: { explorer: { agy: { model: "m" } } },
+      }));
+    };
+    const ask = ["run", "--backend", "agy", "--kind", "ask", "--prompt", "SENTINEL-PROMPT", "--cwd", root];
+    const line = (text: string) => {
+      assert.equal(text.trimEnd().split("\n").length, 1, text);
+      return JSON.parse(text);
+    };
+
+    await config(replay);
+    const passed = await exec([cli, ...ask], env, root);
+    assert.equal(passed.code, 0, passed.stderr);
+    const output = line(passed.stdout);
+    assert.deepEqual([output.state, output.verdict.status, output.changed_files], ["succeeded", "succeeded", []]);
+    assert.ok(output.run_id && output.session_id);
+
+    await config(failing);
+    const failed = await exec([cli, ...ask], env, root);
+    assert.equal(failed.code, 1);
+    assert.equal(line(failed.stdout).state, "failed");
+    const refused = await exec([cli, ...ask.slice(0, -1), "relative-is-resolved", "--timeout-s", "999999"], env, root);
+    assert.deepEqual([refused.code, line(refused.stdout)], [1, { state: "failed", reason: "invalid_timeout" }]);
+
+    const listed = await exec([cli, "runs"], env, root);
+    assert.equal(listed.stdout.trimEnd().split("\n").length, 2);
+    assert.equal(line((await exec([cli, "runs", "list", "--state", "succeeded", "--limit", "5"], env, root)).stdout).run_id,
+      output.run_id);
+    const shown = await exec([cli, "runs", "show", output.run_id], env, root);
+    assert.equal(line(shown.stdout).run_id, output.run_id);
+    assert.ok(!(listed.stdout + shown.stdout).includes("SENTINEL-PROMPT"));
+    assert.equal((await exec([cli, "runs", "show", "missing"], env, root)).code, 1);
+  });
+
+test("Ctrl-C cancels the run", { timeout: 30_000 }, async (t) => {
+  const { root, env, script } = await home(t);
+  const capture = join(root, "capture");
+  await mkdir(capture);
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 1.5.18; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--capture", capture, "--sleep", "60000"]))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { binary } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  const child = execFile(process.execPath,
+    [cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "p", "--cwd", root], { env });
+  t.after(() => { child.kill("SIGKILL"); });
+  let stdout = "";
+  child.stdout!.on("data", (chunk) => { stdout += chunk; });
+  const closed = new Promise<number | null>((resolve) => child.on("close", resolve));
+  while (!existsSync(join(capture, "spawns"))) await new Promise((resolve) => setTimeout(resolve, 25));
+  child.kill("SIGINT");
+  assert.equal(await closed, 1);
+  assert.equal(JSON.parse(stdout).state, "cancelled");
 });
