@@ -1,0 +1,94 @@
+{
+  "$schema": "../schema/config.schema.json",
+  "roles": {
+    "manager": {
+      "claude": {
+        "model": "opus",
+        "effort": "high"
+      },
+      "codex": {
+        "model": "gpt-6.2-astra",
+        "effort": "high"
+      },
+      "agy": {
+        "model": "gemini-4-neon-high"
+      }
+    },
+    "reviewer": {
+      "claude": {
+        "model": "opus",
+        "effort": "medium"
+      },
+      "codex": {
+        "model": "gpt-6.2-astra",
+        "effort": "medium"
+      },
+      "agy": {
+        "model": "gemini-4-neon-medium"
+      }
+    },
+    "worker": {
+      "claude": {
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "codex": {
+        "model": "gpt-6.2-sol",
+        "effort": "medium"
+      },
+      "agy": {
+        "model": "gemini-4-hydrogen-medium"
+      }
+    },
+    "explorer": {
+      "claude": {
+        "model": "haiku",
+        "effort": "low"
+      },
+      "codex": {
+        "model": "gpt-6-luna",
+        "effort": "low"
+      },
+      "agy": {
+        "model": "gemini-4-hydrogen-low"
+      }
+    }
+  },
+  "policy": {
+    "protected_paths": [
+      "~/.config/nixos"
+    ],
+    "required_guards": {
+      "claude": [
+        {
+          "path": "/etc/claude-code/hooks/coder-guard",
+          "kind": "executable"
+        }
+      ],
+      "codex": [
+        {
+          "path": "/etc/codex/hooks/coder-guard",
+          "kind": "executable"
+        }
+      ],
+      "agy": [
+        {
+          "path": "/etc/antigravity/hooks/coder-guard",
+          "kind": "executable"
+        }
+      ]
+    },
+    "coder_markers": {
+      "codex": {
+        "CODEX_CODER": "1"
+      },
+      "agy": {
+        "AGY_CODER": "1"
+      }
+    }
+  },
+  "herdr": {
+    "enabled": true,
+    "wrapper": "herdr-run"
+  }
+}

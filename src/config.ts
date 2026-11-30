@@ -1,0 +1,185 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { z } from "zod";
+
+const name = z.string().min(1);
+// A relative protected or guard path would silently match nothing.
+const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolute path or start with ~/");
+
+const roleBackend = z.strictObject({
+  model: name,
+  effort: name.optional(),
+  mode: name.optional(),
+  sandbox: z.union([name, z.boolean()]).optional(),
+  permission_mode: name.optional(),
+  agent: name.optional(),
+  profile: name.optional(),
+});
+
+const role = z
+  .object({
+    child_mcp: z.union([z.array(name), z.literal("inherit")]).default([]),
+    allow_delegate: z.boolean().default(false),
+    allowed_models: z.array(name).optional(),
+    claude: roleBackend.extend({ sandbox: z.never().optional() }).optional(),
+    codex: roleBackend
+      .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional() })
+      .optional(),
+    agy: roleBackend.extend({ sandbox: z.boolean().optional() }).optional(),
+  })
+  .catchall(roleBackend);
+
+const backend = z.strictObject({
+  enabled: z.boolean().default(true),
+  binary: name.optional(),
+  extra_env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
+  allow_unverified: z.boolean().default(false),
+});
+
+const backends = z
+  .object({
+    claude: backend.prefault({}),
+    codex: backend.extend({ profile_mode: z.enum(["app-server", "exec"]).default("app-server") }).prefault({}),
+    agy: backend.prefault({}),
+  })
+  .catchall(backend);
+
+const seconds = z.int().positive();
+
+const policy = z.strictObject({
+  protected_paths: z.array(absolutePath).default([]),
+  protected_branches: z.array(name).default(["main", "master"]),
+  max_depth: z.int().nonnegative().default(2),
+  default_timeout_s: seconds.default(1200),
+  max_timeout_s: seconds.default(3600),
+  max_concurrent_runs: z.int().positive().default(4),
+  required_guards: z
+    .record(name, z.array(z.strictObject({ path: absolutePath, kind: z.enum(["executable", "file"]) })))
+    .default({}),
+  guard_probe: z.record(name, z.array(name).min(1)).default({}),
+  // An empty string would make every error transient.
+  transient_errors: z.array(name).default(["connecting to sandbox server"]),
+  coder_markers: z.record(name, z.record(name, z.string())).default({}),
+});
+
+export const configSchema = z
+  .strictObject({
+    $schema: z.string().optional(),
+    roles: z
+      .strictObject({
+        manager: role.optional(),
+        reviewer: role.optional(),
+        worker: role.optional(),
+        explorer: role.optional(),
+      })
+      .prefault({}),
+    backends: backends.prefault({}),
+    policy: policy.prefault({}),
+    herdr: z
+      .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
+      .prefault({}),
+  })
+  .superRefine((config, ctx) => {
+    const { policy } = config;
+    if (policy.default_timeout_s > policy.max_timeout_s) {
+      ctx.addIssue({ code: "custom", path: ["policy", "default_timeout_s"], message: "exceeds max_timeout_s" });
+    }
+    // A misspelt backend name would silently drop its guards.
+    for (const key of ["required_guards", "guard_probe", "coder_markers"] as const) {
+      for (const id of Object.keys(policy[key])) {
+        if (!Object.hasOwn(config.backends, id)) {
+          ctx.addIssue({ code: "custom", path: ["policy", key, id], message: "unknown backend" });
+        }
+      }
+    }
+  });
+
+export type Config = z.infer<typeof configSchema>;
+
+export function renderSchema(): string {
+  return `${JSON.stringify(z.toJSONSchema(configSchema, { io: "input" }), null, 2)}\n`;
+}
+
+type Env = Record<string, string | undefined>;
+
+function home(env: Env): string {
+  return env.HOME || homedir();
+}
+
+// The XDG spec says to ignore relative values.
+function xdg(env: Env, variable: string, fallback: string): string {
+  const value = env[variable];
+  return join(value && isAbsolute(value) ? value : join(home(env), fallback), "agent-mcp");
+}
+
+export const configDir = (env: Env = process.env): string => xdg(env, "XDG_CONFIG_HOME", ".config");
+export const stateDir = (env: Env = process.env): string => xdg(env, "XDG_STATE_HOME", ".local/state");
+
+export function expandHome(path: string, env: Env = process.env): string {
+  return path === "~" || path.startsWith("~/") ? home(env) + path.slice(1) : path;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Objects merge; arrays and scalars replace.
+function merge(base: unknown, over: unknown): unknown {
+  if (!isObject(base) || !isObject(over)) return over;
+  const keys = new Set([...Object.keys(base), ...Object.keys(over)]);
+  return Object.fromEntries(
+    [...keys].map((key) => [
+      key,
+      !Object.hasOwn(over, key) ? base[key] : Object.hasOwn(base, key) ? merge(base[key], over[key]) : over[key],
+    ]),
+  );
+}
+
+function readJson(file: string): unknown {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`${file}: ${(error as Error).message}`);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${file}: invalid JSON: ${(error as Error).message}`);
+  }
+  if (!isObject(value)) throw new Error(`${file}: invalid config: expected a JSON object`);
+  return value;
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  const files = [join(configDir(env), "config.json")];
+  if (env.AGENT_MCP_CONFIG) files.push(resolve(expandHome(env.AGENT_MCP_CONFIG, env)));
+
+  let raw: unknown = {};
+  let config = configSchema.parse(raw);
+  // Validating after each file attributes an error to the file that introduced it.
+  for (const [i, file] of files.entries()) {
+    const value = readJson(file);
+    // The overlay was named explicitly; a typo must not silently drop guards and protected paths.
+    if (value === undefined && i > 0) throw new Error(`${file}: AGENT_MCP_CONFIG names a file that does not exist`);
+    if (value === undefined) continue;
+    raw = merge(raw, value);
+    const result = configSchema.safeParse(raw);
+    if (!result.success) throw new Error(`${file}: invalid config:\n${z.prettifyError(result.error)}`);
+    config = result.data;
+  }
+
+  const expand = (path: string) => expandHome(path, env);
+  const { policy } = config;
+  policy.protected_paths = policy.protected_paths.map(expand);
+  for (const guard of Object.values(policy.required_guards).flat()) guard.path = expand(guard.path);
+  for (const [id, command] of Object.entries(policy.guard_probe)) policy.guard_probe[id] = command.map(expand);
+  for (const entry of Object.values(config.backends) as Config["backends"]["claude"][]) {
+    if (entry.binary) entry.binary = expand(entry.binary);
+  }
+  config.herdr.wrapper = expand(config.herdr.wrapper);
+  return config;
+}

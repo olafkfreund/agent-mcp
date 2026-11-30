@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { configSchema, loadConfig, renderSchema, stateDir } from "../src/config.ts";
+
+const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const example = JSON.parse(read("examples/config.example.json"));
+const overlay = JSON.parse(read("examples/owner-overlay.example.json"));
+
+// A temporary HOME holding an optional base config and overlay.
+function setup(t: TestContext, base?: unknown, over?: unknown) {
+  const home = mkdtempSync(join(tmpdir(), "agent-mcp-config-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const text = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+  const env: Record<string, string> = { HOME: home };
+  if (base !== undefined) {
+    mkdirSync(join(home, ".config/agent-mcp"), { recursive: true });
+    writeFileSync(join(home, ".config/agent-mcp/config.json"), text(base));
+  }
+  if (over !== undefined) {
+    writeFileSync(join(home, "overlay.json"), text(over));
+    env.AGENT_MCP_CONFIG = "~/overlay.json";
+  }
+  return { home, env };
+}
+
+test("both examples validate", () => {
+  assert.deepEqual(configSchema.parse(example).policy.required_guards, {});
+  const owner = configSchema.parse(overlay);
+  assert.equal(owner.roles.worker?.codex?.model, "gpt-6.2-sol");
+  assert.equal(owner.roles.explorer?.agy?.model, "gemini-4-hydrogen-low");
+});
+
+test("missing files give the defaults", (t) => {
+  const { home, env } = setup(t);
+  const config = loadConfig(env);
+  assert.throws(() => loadConfig({ ...env, AGENT_MCP_CONFIG: join(home, "absent.json") }), /does not exist/);
+  assert.deepEqual(config.policy.protected_branches, ["main", "master"]);
+  assert.deepEqual(config.policy.transient_errors, ["connecting to sandbox server"]);
+  assert.equal(config.policy.max_depth, 2);
+  assert.equal(config.policy.default_timeout_s, 1200);
+  assert.equal(config.policy.max_concurrent_runs, 4);
+  assert.equal(config.backends.codex.profile_mode, "app-server");
+  assert.deepEqual(config.herdr, { enabled: false, wrapper: "herdr-run" });
+  assert.equal(stateDir(env), join(home, ".local/state/agent-mcp"));
+  assert.equal(stateDir({ ...env, XDG_STATE_HOME: "relative" }), stateDir(env));
+});
+
+test("the overlay wins; objects merge, arrays replace, ~ expands", (t) => {
+  const base = { ...example, policy: { ...example.policy, max_depth: 1, protected_branches: ["release"] } };
+  const { home, env } = setup(t, base, overlay);
+  const config = loadConfig(env);
+  assert.equal(config.roles.worker?.claude?.model, "sonnet");
+  assert.deepEqual(config.roles.worker?.child_mcp, []);
+  assert.equal(config.policy.max_depth, 1);
+  assert.deepEqual(config.policy.protected_branches, ["release"]);
+  assert.deepEqual(config.policy.protected_paths, [join(home, ".config/nixos")]);
+  assert.equal(config.herdr.enabled, true);
+
+  const replaced = setup(t, base, { policy: { protected_branches: ["trunk"] } });
+  assert.deepEqual(loadConfig(replaced.env).policy.protected_branches, ["trunk"]);
+});
+
+test("XDG_CONFIG_HOME, child_mcp inherit and extra backends are accepted", (t) => {
+  const { home, env } = setup(t);
+  mkdirSync(join(home, "xdg/agent-mcp"), { recursive: true });
+  writeFileSync(
+    join(home, "xdg/agent-mcp/config.json"),
+    JSON.stringify({
+      roles: { worker: { child_mcp: "inherit", other: { model: "m" } } },
+      backends: { other: { binary: "~/bin/other" } },
+    }),
+  );
+  const config = loadConfig({ ...env, XDG_CONFIG_HOME: join(home, "xdg") });
+  assert.equal(config.roles.worker?.child_mcp, "inherit");
+  assert.equal(config.backends.other?.binary, join(home, "bin/other"));
+});
+
+test("bad configs are rejected, naming the file and path", (t) => {
+  const cases: [unknown, RegExp][] = [
+    [{ roles: { boss: {} } }, /boss/],
+    [{ roles: { worker: { other: { effort: "low" } } } }, /roles\.worker\.other\.model/],
+    [{ roles: { worker: { codex: { model: "m", sandbox: "none" } } } }, /roles\.worker\.codex\.sandbox/],
+    [{ roles: { worker: { child_mcp: "all" } } }, /roles\.worker\.child_mcp/],
+    [{ roles: { worker: { alow_delegate: true } } }, /alow_delegate/],
+    [{ policy: { protected_paths: ["repo"] } }, /policy\.protected_paths/],
+    [{ policy: { required_guards: { codxe: [] } } }, /policy\.required_guards\.codxe/],
+    [{ policy: { default_timeout_s: 4000 } }, /policy\.default_timeout_s/],
+    [{ backends: { claude: { profile_mode: "exec" } } }, /profile_mode/],
+    ["{ nope", /invalid JSON/],
+    ["[]", /expected a JSON object/],
+  ];
+  for (const [bad, message] of cases) {
+    const { env } = setup(t, example, bad);
+    assert.throws(
+      () => loadConfig(env),
+      (error: Error) => error.message.includes("overlay.json:") && message.test(error.message),
+      String(message),
+    );
+  }
+  assert.throws(() => loadConfig(setup(t, { nope: 1 }, overlay).env), /config\.json: invalid config/);
+});
+
+test("the committed JSON Schema is current", () => {
+  assert.equal(read("schema/config.schema.json"), renderSchema());
+});

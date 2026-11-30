@@ -20,8 +20,8 @@
   ],
   "scripts": {
     "build": "tsc",
-    "check": "tsc --noEmit && node --test \"test/**/*.test.ts\"",
-    "schema": "echo 'schema: not yet implemented' >&2 && exit 1",
+    "check": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json && node --test \"test/**/*.test.ts\"",
+    "schema": "node src/schema.ts",
     "e2e": "echo 'e2e: not yet implemented' >&2 && exit 1"
   },
   "dependencies": {

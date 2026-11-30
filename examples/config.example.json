@@ -1,0 +1,96 @@
+{
+  "$schema": "../schema/config.schema.json",
+  "roles": {
+    "manager": {
+      "child_mcp": [],
+      "allow_delegate": false,
+      "claude": {
+        "model": "<claude-model>",
+        "effort": "high"
+      },
+      "codex": {
+        "model": "<codex-model>",
+        "effort": "high"
+      },
+      "agy": {
+        "model": "<agy-model>"
+      }
+    },
+    "reviewer": {
+      "child_mcp": [],
+      "allow_delegate": false,
+      "claude": {
+        "model": "<claude-model>",
+        "effort": "medium"
+      },
+      "codex": {
+        "model": "<codex-model>",
+        "effort": "medium"
+      },
+      "agy": {
+        "model": "<agy-model>"
+      }
+    },
+    "worker": {
+      "child_mcp": [],
+      "allow_delegate": false,
+      "claude": {
+        "model": "<claude-model>",
+        "effort": "medium"
+      },
+      "codex": {
+        "model": "<codex-model>",
+        "effort": "medium"
+      },
+      "agy": {
+        "model": "<agy-model>"
+      }
+    },
+    "explorer": {
+      "child_mcp": [],
+      "allow_delegate": false,
+      "claude": {
+        "model": "<claude-model>",
+        "effort": "low"
+      },
+      "codex": {
+        "model": "<codex-model>",
+        "effort": "low"
+      },
+      "agy": {
+        "model": "<agy-model>"
+      }
+    }
+  },
+  "backends": {
+    "claude": {
+      "enabled": true
+    },
+    "codex": {
+      "enabled": true,
+      "profile_mode": "app-server"
+    },
+    "agy": {
+      "enabled": true
+    }
+  },
+  "policy": {
+    "protected_paths": [],
+    "protected_branches": [
+      "main",
+      "master"
+    ],
+    "max_depth": 2,
+    "default_timeout_s": 1200,
+    "max_timeout_s": 3600,
+    "max_concurrent_runs": 4,
+    "required_guards": {},
+    "transient_errors": [
+      "connecting to sandbox server"
+    ]
+  },
+  "herdr": {
+    "enabled": false,
+    "wrapper": "herdr-run"
+  }
+}
