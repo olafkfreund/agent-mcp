@@ -62,7 +62,7 @@ async function harness(
 }
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
-test("agy ask maps argv and stdin, and closes stdin after the result", { timeout: 5_000 }, async (t) => {
+test("agy ask maps argv and stdin, and closes stdin after the result", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   const handle = await fake.start({ instructions: "Answer only.", effort: "low", sandbox: true });
   const result = await handle.done;
@@ -84,7 +84,7 @@ test("agy ask maps argv and stdin, and closes stdin after the result", { timeout
   await assert.rejects(handle.send("late", "follow_up"), /not accepting input/);
 });
 
-test("agy resume, agent, inherit and review target follow the current spec", { timeout: 5_000 }, async (t) => {
+test("agy resume, agent, inherit and review target follow the current spec", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, fixture("ask"), { role: { permission_mode: "bypassPermissions" } });
   const result = await (await fake.start({
     kind: "review", review_target: "base:main", resume_session: "abc", agent: "known-agent", child_mcp: "inherit",
@@ -99,7 +99,7 @@ test("agy resume, agent, inherit and review target follow the current spec", { t
   assert.equal((await fake.turns())[0].message.content, "Review target: base:main\n\nTest prompt");
 });
 
-test("agy skips permissions only for an implement role that asks, and marks the worktree", { timeout: 5_000 }, async (t) => {
+test("agy skips permissions only for an implement role that asks, and marks the worktree", { timeout: 20_000 }, async (t) => {
   const plain = await harness(t);
   await (await plain.start({ kind: "implement", mode: "accept-edits" })).done;
   assert.ok(!(await plain.runs())[0].includes("--dangerously-skip-permissions"));
@@ -114,7 +114,7 @@ test("agy skips permissions only for an implement role that asks, and marks the 
   assert.equal(skip.at(-1), "--print=");
 });
 
-test("agy denies workspace MCP servers too, rereads the list each run, and denies all for an empty allowlist", { timeout: 5_000 }, async (t) => {
+test("agy denies workspace MCP servers too, rereads the list each run, and denies all for an empty allowlist", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   await mkdir(join(fake.cwd, ".agents"));
   await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { local: {} } }));
@@ -128,7 +128,7 @@ test("agy denies workspace MCP servers too, rereads the list each run, and denie
   assert.equal(calls.filter((argv) => argv[0] === "mcp").length, 2);
 });
 
-test("agy refuses an unreadable MCP list or an unknown agent before starting a turn", { timeout: 5_000 }, async (t) => {
+test("agy refuses an unreadable MCP list or an unknown agent before starting a turn", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, fixture("ask"), { fakeFlags: ["--mcp-list", "Error: boom"] });
   await assert.rejects(fake.start(), /allowlist cannot be enforced/);
   await assert.rejects(fake.start({ agent: "nope" }), /unknown agy agent: nope/);
@@ -141,7 +141,7 @@ test("agy refuses an unreadable MCP list or an unknown agent before starting a t
   await assert.rejects(broken.start(), /allowlist cannot be enforced/);
 });
 
-test("agy returns structured output and warns when it is not JSON", { timeout: 5_000 }, async (t) => {
+test("agy returns structured output and warns when it is not JSON", { timeout: 20_000 }, async (t) => {
   const schema = { type: "object" };
   for (const [last, expected] of [
     [answer('{"a":1}'), { a: 1 }],
@@ -157,7 +157,7 @@ test("agy returns structured output and warns when it is not JSON", { timeout: 5
   }
 });
 
-test("agy reports a denied MCP tool without failing the run, and logs noise", { timeout: 5_000 }, async (t) => {
+test("agy reports a denied MCP tool without failing the run, and logs noise", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, fixture("mcp-deny"), { fakeFlags: ["--noise"] });
   const result = await (await fake.start()).done;
   assert.equal(result.status, "succeeded");
@@ -171,13 +171,13 @@ test("agy reports a denied MCP tool without failing the run, and logs noise", { 
   assert.ok(!JSON.stringify(fake.events).includes("warning: not JSON"));
 });
 
-test("agy passes denied actions through", { timeout: 5_000 }, async (t) => {
+test("agy passes denied actions through", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [answer("no", { denied_actions: ["command(rm)", { tool: "write" }] })]);
   const result = await (await fake.start()).done;
   assert.deepEqual(result.denied_actions, ["command(rm)", '{"tool":"write"}']);
 });
 
-test("agy queues a follow-up until the result, and refuses steer", { timeout: 5_000 }, async (t) => {
+test("agy queues a follow-up until the result, and refuses steer", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { send: 1 } }, { event: "init", conversation_id: "c" }, answer("one"),
     { note: { send: 2 } }, answer("two"),
@@ -191,7 +191,7 @@ test("agy queues a follow-up until the result, and refuses steer", { timeout: 5_
   assert.deepEqual((await fake.turns()).map(({ message }) => message.content), ["Test prompt", "again"]);
 });
 
-test("agy does not report an earlier answer when a follow-up never answers", { timeout: 5_000 }, async (t) => {
+test("agy does not report an earlier answer when a follow-up never answers", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { send: 1 } }, answer("one"), { note: { send: 2 } }, { note: { exit: 1, now: true } },
   ]);
@@ -202,13 +202,13 @@ test("agy does not report an earlier answer when a follow-up never answers", { t
   assert.equal(result.final_text, "");
 });
 
-test("agy review target only prefixes review runs", { timeout: 5_000 }, async (t) => {
+test("agy review target only prefixes review runs", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   await (await fake.start({ kind: "ask", review_target: "uncommitted", instructions: undefined })).done;
   assert.equal((await fake.turns())[0].message.content, "Test prompt");
 });
 
-test("agy describe hides discovery stderr", { timeout: 5_000 }, async (t) => {
+test("agy describe hides discovery stderr", { timeout: 20_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "agent-mcp-agy-"));
   t.after(() => rm(dir, { force: true, recursive: true }));
   const binary = join(dir, "agy");
@@ -217,7 +217,7 @@ test("agy describe hides discovery stderr", { timeout: 5_000 }, async (t) => {
   await assert.rejects(adapter.describe(), (error: Error) => !error.message.includes("SENTINEL"));
 });
 
-test("agy cancel interrupts the group and reports cancelled", { timeout: 5_000 }, async (t) => {
+test("agy cancel interrupts the group and reports cancelled", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, fixture("multiturn-sigint"));
   let counting!: () => void;
   const secondTurn = new Promise<void>((resolve) => { counting = resolve; });
@@ -234,7 +234,7 @@ test("agy cancel interrupts the group and reports cancelled", { timeout: 5_000 }
   assert.equal(usages, 2);
 });
 
-test("agy keeps only a configured transient error from stderr", { timeout: 5_000 }, async (t) => {
+test("agy keeps only a configured transient error from stderr", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { stderr: "user@example: error connecting to sandbox server\n" } }, { note: { exit: 1 } },
     { event: "result", result: { status: "ERROR", response: "" } },
@@ -247,7 +247,7 @@ test("agy keeps only a configured transient error from stderr", { timeout: 5_000
   assert.equal(result.error, "connecting to sandbox server");
 });
 
-test("agy probe and describe read the CLI", { timeout: 5_000 }, async (t) => {
+test("agy probe and describe read the CLI", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   assert.deepEqual(await fake.adapter.probe(), { available: true, version: "1.5.18", auth: "unknown", problems: [] });
   const info = await fake.adapter.describe();

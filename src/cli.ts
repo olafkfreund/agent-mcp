@@ -16,7 +16,7 @@ Options:
   --version   Show the version
 `;
 
-export function main(argv: string[]): number {
+export function main(argv: string[]): number | Promise<number> {
   const [command = "serve"] = argv;
   switch (command) {
     case "--help":
@@ -28,6 +28,11 @@ export function main(argv: string[]): number {
       return 0;
     }
     case "serve":
+      // Resolves once the server is listening; stdin keeps the process alive from then on.
+      return import("./server.ts").then(({ serve }) => serve()).then(() => 0, (error: Error) => {
+        process.stderr.write(`agent-mcp serve: ${error.message}\n`);
+        return 1;
+      });
     case "doctor":
     case "install":
     case "run":
@@ -42,5 +47,5 @@ export function main(argv: string[]): number {
 
 // realpath: npm and nix invoke the bin through a symlink.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = main(process.argv.slice(2));
+  process.exitCode = await main(process.argv.slice(2));
 }

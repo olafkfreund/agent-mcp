@@ -180,6 +180,21 @@ async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Pro
   return files;
 }
 
+/** A result carries a fixed code only: backend error text can name accounts. The text stays in the event log. */
+function errorCode(error: string, transient: string[]): string {
+  if (error.startsWith("unsupported:")) return "unsupported";
+  if (error.startsWith("owner_action:")) return "owner_action";
+  if (["approval_unanswered", "cleanup_failed", "interrupted"].includes(error)) return error;
+  if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
+    || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
+  return transient.find((pattern) => error.includes(pattern)) ?? "backend_error";
+}
+
+/** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
+function summary({ run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried }: Meta) {
+  return { run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried };
+}
+
 function redactPrompt(value: unknown, prompt: string): unknown {
   if (typeof value === "string") return value.replaceAll(prompt, "[redacted]");
   if (Array.isArray(value)) return value.map((item) => redactPrompt(item, prompt));
@@ -203,6 +218,7 @@ export class RunManager {
   private readonly queue: Run[] = [];
   private running = 0;
   private reaping?: Promise<void>;
+  private closed = false;
 
   constructor(options: {
     config: Config;
@@ -307,7 +323,9 @@ export class RunManager {
       if (config.policy.guard_probe[backend] && kind === "implement") {
         const cached = await readJson<Record<string, GuardProbes>>(join(this.directory, "..", "probes.json"));
         if (cached?.[backend]?.guard) {
-          const probe = await adapter.probe();
+          // Bounded so that a hung CLI cannot keep the worktree locked.
+          const probe = await this.within(adapter.probe(), at, () => undefined);
+          if (!probe) return;
           if (probe.available) guardProbes = { version: probe.version, guard: cached[backend].guard };
         }
       }
@@ -325,6 +343,7 @@ export class RunManager {
       await writeFile(join(runDir, "events.ndjson"), "", { mode: 0o600 });
       await atomicMeta(runDir, meta);
       if (expired()) return;
+      if (this.closed) return { reason: "server_exiting" };
       let resolveDone!: () => void;
       let resolveStopStarted!: () => void;
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
@@ -371,19 +390,22 @@ export class RunManager {
     try {
       await this.persist(run, { state: "running", started_at: this.now() });
       let outcome = emptyOutcome("failed");
+      const record = (event: RunEvent) => {
+        if (run.finishing) return;
+        run.writes = run.writes.then(() => appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`));
+        void run.writes.catch(() => {});
+      };
       while (!run.stop) {
         try {
-          const handle = await run.adapter.start(run.spec, (event) => {
-            if (run.finishing) return;
-            run.writes = run.writes.then(() => appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`));
-            void run.writes.catch(() => {});
-          });
+          const handle = await run.adapter.start(run.spec, record);
           run.handle = handle;
           void handle.done.catch(() => {});
           await this.persist(run, {
             pgid: handle.pid,
             pgid_start_time: handle.pid ? processIdentity(handle.pid)?.start_time : undefined,
           });
+          // A handle that arrives after shutdown gave up on the run is killed at once.
+          if (this.closed && run.finishing) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
           if (run.stop) this.stopHandle(run);
           outcome = await (run.stop ? run.stopping!.then(() => emptyOutcome(run.stop!)) : Promise.race([
             handle.done,
@@ -392,6 +414,7 @@ export class RunManager {
         } catch (error) {
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
             ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
+          if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
         }
         const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
         const error = outcome.error;
@@ -447,7 +470,7 @@ export class RunManager {
     await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
     await run.release?.();
     const result: ResultFields = {
-      ...(outcome.error && { error: outcome.error.replaceAll(prompt, "[redacted]") }),
+      ...(outcome.error && { error: errorCode(outcome.error, this.config.policy.transient_errors) }),
       structured_output: redactPrompt(outcome.structured_output, prompt),
       usage: outcome.usage && Object.fromEntries(
         (["input_tokens", "output_tokens", "total_tokens"] as const)
@@ -488,16 +511,95 @@ export class RunManager {
   async cancel(id: string, options: Deadline) {
     const at = this.deadline(options);
     const run = this.active.get(id);
-    if (this.now() >= at) return run ? { run_id: id, state: run.meta.state } : undefined;
     if (!run) {
-      const meta = await this.within(this.meta(id), at, () => undefined);
+      const meta = await this.get(id, options);
       return meta ? { run_id: id, state: meta.state, ...(terminal(meta.state) ? {} : { reason: "run_not_owned" }) }
         : undefined;
     }
+    if (this.now() >= at) return { run_id: id, state: run.meta.state };
     this.requestStop(run, "cancelled");
     const state = await this.within(run.done.then(() => run.meta.state), at,
       () => terminal(run.meta.state) ? run.meta.state : "cancelling" as const);
     return { run_id: id, state };
+  }
+
+  async send(id: string, message: string, how: "steer" | "follow_up", options: Deadline) {
+    const at = this.deadline(options);
+    const run = this.active.get(id);
+    if (!run) {
+      const meta = await this.get(id, options);
+      return meta && { run_id: id, state: meta.state, error: terminal(meta.state) ? "run_finished" : "run_not_owned" };
+    }
+    const answer = (error?: string) => ({ run_id: id, state: run.meta.state, ...(error && { error }) });
+    if (terminal(run.meta.state) || run.stop || run.finishing) return answer("run_finished");
+    if (!run.adapter.capabilities(run.spec)[how]) return answer("unsupported");
+    const handle = run.handle;
+    if (!handle) return answer("not_running");
+    if (this.now() >= at) return answer("deadline_exceeded");
+    // Fixed words only: a backend's rejection can quote its own protocol or the message.
+    const sent = handle.send(message, how).then(() => undefined,
+      (error: unknown) => error instanceof UnsupportedError ? "unsupported" : "not_accepting_input");
+    return answer(await this.within(sent, at, () => "deadline_exceeded"));
+  }
+
+  /** Undefined means there is no such run; a read that is too slow throws instead. */
+  async get(id: string, options?: Partial<Deadline>) {
+    if (!validId.test(id)) return;
+    const read = async () => {
+      const meta = await this.meta(id);
+      return meta && { ...summary(meta), caps: meta.caps, verdict: meta.verdict, session_id: meta.session_id };
+    };
+    return this.bounded(read(), options);
+  }
+
+  /** One page of a run's full event log, which holds transcript text. */
+  async events(id: string, after: number, limit: number, options?: Partial<Deadline>) {
+    if (!(await this.get(id, options))) return;
+    const lines = await this.bounded(this.log(id), options);
+    const events = lines.slice(after, after + limit).map((line) => JSON.parse(line) as RunEvent);
+    const next = after + events.length;
+    return { events, total: lines.length, ...(next < lines.length && { next }) };
+  }
+
+  /** Stops every run this server owns, because the stdio server is going away. */
+  async shutdown(options: Deadline): Promise<void> {
+    this.closed = true;
+    // All stops are requested before any slot frees up, so no queued run starts.
+    await Promise.allSettled([...this.active.keys()].map((id) => this.cancel(id, options)));
+    await Promise.allSettled([...this.active.values()].map((run) => this.abandon(run)));
+  }
+
+  /** A run that outlasted the shutdown budget is killed and recorded now, because this process is about to exit. */
+  private async abandon(run: Run): Promise<void> {
+    if (terminal(run.meta.state)) return;
+    run.stop ??= "cancelled";
+    run.finishing = true;
+    await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
+    // The adapter's own cleanup may not get to run, and reaping skips finished runs.
+    await rm(join(run.spec.runDir, "mcp.json"), { force: true }).catch(() => {});
+    await run.release?.();
+    const decision: Verdict = { status: "cancelled", reason: "cancelled", workspace_unverified: true };
+    Object.assign(run.meta, { state: "cancelled", reason: decision.reason, verdict: decision, finished_at: this.now() });
+    const meta = { ...run.meta };
+    run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
+    await run.writes;
+  }
+
+  private async bounded<T>(task: Promise<T>, options?: Partial<Deadline>): Promise<T> {
+    const late = Symbol();
+    const found = await this.within(task, this.deadline(options), () => late);
+    if (found === late) throw new PolicyError("deadline_exceeded", "the deadline passed");
+    return found as T;
+  }
+
+  private async log(id: string): Promise<string[]> {
+    const log = await readFile(join(this.dir(id), "events.ndjson"), "utf8").catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return "";
+    });
+    const lines = log.split("\n");
+    lines.pop(); // A concurrent append may still be writing its last line.
+    return lines;
   }
 
   async status(id: string, options: Deadline & { after_event?: number; wait_s?: number }) {
@@ -513,18 +615,14 @@ export class RunManager {
     do {
       const meta = await this.meta(id);
       if (!meta) return;
-      const log = await readFile(join(this.dir(id), "events.ndjson"), "utf8").catch((error) => {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        return "";
-      });
-      const lines = log.split("\n");
-      lines.pop(); // A concurrent append may still be writing its last line.
-      const events = lines.slice(cursor).map((line) => {
+      const lines = await this.log(id);
+      // At most 100 per call; the cursor carries on from there.
+      const events = lines.slice(cursor, cursor + 100).map((line) => {
         const { t, type } = JSON.parse(line) as RunEvent;
         return { t, type };
       });
       const status: Status = {
-        run_id: id, state: meta.state, reason: meta.reason, after_event: Math.max(cursor, lines.length), events,
+        run_id: id, state: meta.state, reason: meta.reason, after_event: cursor + events.length, events,
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
       };
       update(status);
@@ -561,8 +659,7 @@ export class RunManager {
       return records.filter((meta) => !options.state || meta.state === options.state)
         .sort((a, b) => b.created_at - a.created_at)
         .slice(0, Math.max(0, options.limit ?? 50))
-        .map(({ run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried }) =>
-          ({ run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried }));
+        .map(summary);
     };
     return this.within(read(), this.deadline(options), () => []);
   }

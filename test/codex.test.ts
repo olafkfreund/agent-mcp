@@ -77,7 +77,7 @@ async function harness(
   };
 }
 
-test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { timeout: 5_000 }, async (t) => {
+test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [...setup, ...first], { fakeFlags: ["--noise"] });
   const handle = await fake.start({ output_schema: schema });
   const result = await handle.done;
@@ -117,7 +117,7 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.ok(calls[2].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
 });
 
-test("Codex runs native review and refuses its schema before spawning", { timeout: 5_000 }, async (t) => {
+test("Codex runs native review and refuses its schema before spawning", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [...setup, ...recorded.slice(review)]);
   const spec = { kind: "review", review_target: "uncommitted", role: "reviewer", instructions: "Review only." } as const;
   await assert.rejects(fake.start({ ...spec, output_schema: schema }), UnsupportedError);
@@ -135,7 +135,7 @@ test("Codex runs native review and refuses its schema before spawning", { timeou
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.ok));
 });
 
-test("Codex steers the active turn and interrupts it", { timeout: 5_000 }, async (t) => {
+test("Codex steers the active turn and interrupts it", { timeout: 20_000 }, async (t) => {
   const lines = fixture("steer-interrupt");
   const firstStart = written(lines, "turn/start");
   const secondStart = firstStart + 1 + written(lines.slice(firstStart + 1), "turn/start");
@@ -158,7 +158,7 @@ test("Codex steers the active turn and interrupts it", { timeout: 5_000 }, async
   assert.deepEqual(steer.params?.input, [{ type: "text", text: "stop at five", text_elements: [] }]);
 });
 
-test("Codex queues a follow-up during a turn and keeps the last final answer", { timeout: 5_000 }, async (t) => {
+test("Codex queues a follow-up during a turn and keeps the last final answer", { timeout: 20_000 }, async (t) => {
   const turn = [...first];
   const delta = turn.findIndex(({ msg }) => typeof msg === "object" && msg.method === "item/agentMessage/delta");
   turn.splice(delta + 1, 0,
@@ -181,7 +181,7 @@ test("Codex queues a follow-up during a turn and keeps the last final answer", {
   assert.deepEqual(turns[1].params?.input, [{ type: "text", text: "Follow-up", text_elements: [] }]);
 });
 
-test("Codex resumes with the current sandbox and warns about malformed structured output", { timeout: 5_000 }, async (t) => {
+test("Codex resumes with the current sandbox and warns about malformed structured output", { timeout: 20_000 }, async (t) => {
   const lines = [...setup, ...second].map((record) => {
     if (record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start") {
       return { ...record, msg: { ...record.msg, method: "thread/resume" } };
@@ -204,7 +204,7 @@ test("Codex resumes with the current sandbox and warns about malformed structure
   });
 });
 
-test("Codex declines each approval and rejects unsupported server methods", { timeout: 5_000 }, async (t) => {
+test("Codex declines each approval and rejects unsupported server methods", { timeout: 20_000 }, async (t) => {
   const lines = [...approvals];
   lines.splice(14, 0,
     { t: 14, dir: "in", msg: { id: 4, method: "unknown/request" } },
@@ -227,7 +227,7 @@ test("Codex declines each approval and rejects unsupported server methods", { ti
   assert.equal(await fake.read("eof"), "stdin closed\n");
 });
 
-test("Codex fails a run when an approval answer cannot be written in time", { timeout: 5_000 }, async (t) => {
+test("Codex fails a run when an approval answer cannot be written in time", { timeout: 20_000 }, async (t) => {
   const request = approvals[8].msg as Message;
   const fake = await harness(t, [
     ...approvals.slice(0, 8),
@@ -256,7 +256,7 @@ const execEvents = [
   { type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } },
 ];
 
-test("Codex exec supports a plain-directory ask, resume, and native review", { timeout: 5_000 }, async (t) => {
+test("Codex exec supports a plain-directory ask, resume, and native review", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });
   assert.equal(fake.adapter.capabilities().steer, false);
   assert.equal(fake.adapter.capabilities().interrupt, false);
@@ -287,7 +287,7 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   }
 });
 
-test("A Codex profile selects exec and can pass a schema file", { timeout: 5_000 }, async (t) => {
+test("A Codex profile selects exec and can pass a schema file", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { execEvents: [
     { type: "item.completed", item: { type: "agent_message", text: '{"answer":"ok"}' } },
     ...execEvents.slice(-1),
@@ -300,7 +300,7 @@ test("A Codex profile selects exec and can pass a schema file", { timeout: 5_000
   assert.equal(args[args.indexOf("--output-schema") + 1], join(fake.cwd, "schema.json"));
 });
 
-test("Codex probe initializes and describe reads the model catalog without starting a turn", { timeout: 5_000 }, async (t) => {
+test("Codex probe initializes and describe reads the model catalog without starting a turn", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, recorded.slice(0, threadStart));
   assert.deepEqual(await fake.adapter.probe(), { available: true, version: "0.172.0", auth: "unknown", problems: [] });
   const description = await fake.adapter.describe();

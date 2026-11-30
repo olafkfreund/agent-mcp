@@ -135,14 +135,48 @@ test("cancel lets the graceful cancel run before signalling the group", { skip: 
   assert.equal(aliveAfterGrace, true);
 });
 
-test("an unsupported request fails as unsupported and keeps the adapter error", async (t) => {
+test("a hung guard probe ends with the deadline and releases the worktree lock", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter();
+  adapter.probe = () => new Promise(() => {});
+  const { root, cwd, stateDir, adapters, request } = await setup(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  const probed = configSchema.parse({ ...config, policy: { guard_probe: { agy: ["probe"] } } });
+  const manager = new RunManager({ config: probed, adapters, stateDir });
+  await manager.list(deadline());
+  await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { guard: { version: "1", passed: true } } }));
+  const keepAlive = sleep(900);
+  const expires = deadline(500);
+  assert.deepEqual(await manager.start({ ...request, cwd: linked, kind: "implement" }, expires),
+    { state: "failed", reason: "deadline_exceeded" });
+  assert.ok(Date.now() < expires.deadlineAt + 100);
+  await until(() => existsSync(lock), (held) => !held);
+  await keepAlive;
+});
+
+test("a read past its deadline is not reported as an unknown run", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const id = idOf(await manager.start({ ...request, wait_s: 2 }, deadline()));
+  const late = { deadlineAt: Date.now() - 1 };
+  for (const read of [manager.get(id, late), manager.events(id, 0, 1, late), manager.cancel(id, late)]) {
+    await assert.rejects(read, { reason: "deadline_exceeded" });
+  }
+  assert.equal(await manager.get("missing", deadline()), undefined);
+  assert.equal(await manager.cancel("missing", deadline()), undefined);
+});
+
+test("an unsupported request fails as unsupported and keeps the raw error in the event log only", async (t) => {
   const adapter = fakeAdapter();
   adapter.start = async () => { throw new UnsupportedError("no schema for reviews"); };
   const { manager, request } = await setup(t, adapter);
   const id = idOf(await manager.start(request, deadline()));
   const done = await statusIs(manager, id, "failed");
   assert.equal(done?.reason, "unsupported");
-  assert.equal((await manager.result(id, deadline()))?.error, "unsupported: no schema for reviews");
+  assert.equal((await manager.result(id, deadline()))?.error, "unsupported");
+  assert.match(JSON.stringify((await manager.events(id, 0, 10))?.events), /unsupported: no schema for reviews/);
 });
 
 test("every run carries the role contract for its role and kind", async (t) => {
@@ -334,5 +368,22 @@ test("only transient failures retry, at most once", async (t) => {
     const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
     assert.equal(meta.retried, expected === 2 ? true : undefined);
     assert.equal((await readFile(join(root, "spawns"), "utf8")).trim().split("\n").length, expected);
+  }
+});
+
+test("known adapter errors keep their code and everything else becomes backend_error", async (t) => {
+  const args: string[] = [];
+  const { root, manager, request } = await setup(t, fakeAdapter({ args }));
+  const fixture = join(root, "error.ndjson");
+  args.push("--replay", fixture);
+  for (const [error, code] of [
+    ["approval_unanswered", "approval_unanswered"], ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
+    ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
+    ["unknown agy agent: someone", "agent_selection"],
+    ["x: connecting to sandbox server: user@host", "connecting to sandbox server"], ["user@host refused", "backend_error"],
+  ]) {
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
+    const response = await manager.start({ ...request, wait_s: 3 }, deadline());
+    assert.equal("result" in response ? response.result?.error : undefined, code, error);
   }
 });

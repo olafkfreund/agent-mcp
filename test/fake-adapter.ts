@@ -15,6 +15,9 @@ export interface FakeOptions {
   args?: string[];
   startDelayMs?: number;
   cancelDelayMs?: number;
+  sendDelayMs?: number;
+  describeDelayMs?: number;
+  models?: string[];
   killAfterMs?: number;
 }
 
@@ -32,7 +35,10 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
   return {
     id: options.id ?? "fake",
     probe: async () => ({ available: true, version: "0.0.0", auth: "subscription", problems: [] }),
-    describe: async () => ({ models: ["fake-model"], efforts: ["low"], modes: [], agents: [] }),
+    async describe() {
+      if (options.describeDelayMs) await sleep(options.describeDelayMs, undefined, { ref: false });
+      return { models: options.models ?? ["fake-model"], efforts: ["low"], modes: [], agents: [] };
+    },
     capabilities: () => capabilities,
     async start(spec, sink) {
       if (options.startDelayMs) await sleep(options.startDelayMs, undefined, { ref: false });
@@ -91,6 +97,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
         done,
         async send(message, how) {
           if (!capabilities[how]) throw new UnsupportedError(`${how} is not supported`);
+          if (options.sendDelayMs) await sleep(options.sendDelayMs, undefined, { ref: false });
           if (!child.stdin.writable) throw new Error("run is not accepting input");
           write({ how, message });
         },

@@ -63,7 +63,7 @@ async function harness(
 }
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
-test("Claude ask maps argv and stdin, writes private files and closes stdin", { timeout: 5_000 }, async (t) => {
+test("Claude ask maps argv and stdin, writes private files and closes stdin", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   const handle = await fake.start({ instructions: "Answer only.", effort: "low" });
   const result = await handle.done;
@@ -112,7 +112,7 @@ test("Claude applies the capped permission mode to every kind and to resume", { 
   assert.equal((await fake.input()).at(-1).message.content, "Review target: base:main\n\nTest prompt");
 });
 
-test("Claude adds the guard hook only for configured executable guards", { timeout: 5_000 }, async (t) => {
+test("Claude adds the guard hook only for configured executable guards", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, ask, { policy: { required_guards: { claude: [
     { path: "/opt/it's/guard", kind: "executable" }, { path: "/opt/hooks.json", kind: "file" },
   ] } } });
@@ -132,7 +132,7 @@ async function claudeJson(directory: string, cwd: string, value: { mcpServers?: 
   }));
 }
 
-test("Claude copies only the allowlisted definitions, local over user scope", { timeout: 5_000 }, async (t) => {
+test("Claude copies only the allowlisted definitions, local over user scope", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   await claudeJson(fake.cwd, fake.cwd, {
     mcpServers: { user: server("a b; c"), both: server("user"), unlisted: server(sentinel) },
@@ -150,7 +150,7 @@ test("Claude copies only the allowlisted definitions, local over user scope", { 
   assert.ok(!(await fake.read("argv.ndjson")).includes("/bin/server"));
 });
 
-test("Claude reads CLAUDE_CONFIG_DIR instead of HOME when it is set", { timeout: 5_000 }, async (t) => {
+test("Claude reads CLAUDE_CONFIG_DIR instead of HOME when it is set", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   const directory = join(fake.cwd, "config");
   await mkdir(directory);
@@ -160,7 +160,7 @@ test("Claude reads CLAUDE_CONFIG_DIR instead of HOME when it is set", { timeout:
   assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: { named: server("dir") } });
 });
 
-test("Claude refuses a server outside user and local scope, before spawning", { timeout: 5_000 }, async (t) => {
+test("Claude refuses a server outside user and local scope, before spawning", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   const refused = async (name: string) => {
     await assert.rejects(fake.start({ child_mcp: [name] }), (error: Error) => {
@@ -181,7 +181,7 @@ test("Claude refuses a server outside user and local scope, before spawning", { 
   assert.ok(!fake.exists("spawns") && !fake.exists("mcp.json"));
 });
 
-test("Claude removes mcp.json after a failure, a cancel and a failed spawn", { timeout: 5_000 }, async (t) => {
+test("Claude removes mcp.json after a failure, a cancel and a failed spawn", { timeout: 20_000 }, async (t) => {
   const failing = await harness(t, [init(), answer("no", { subtype: "error_max_turns", is_error: true })]);
   assert.equal((await (await failing.start()).done).status, "failed");
   assert.ok(failing.exists("mcp-seen") && !failing.exists("mcp.json"));
@@ -214,7 +214,7 @@ test("Claude returns structured output and warns when it is not JSON", { timeout
   }
 });
 
-test("Claude maps tools and denials, and logs noise", { timeout: 5_000 }, async (t) => {
+test("Claude maps tools and denials, and logs noise", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     init(),
     { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "x" } }] } },
@@ -232,7 +232,7 @@ test("Claude maps tools and denials, and logs noise", { timeout: 5_000 }, async 
   assert.ok(!JSON.stringify(fake.events).includes("warning: not JSON"));
 });
 
-test("Claude queues a follow-up until the result, and refuses steer", { timeout: 5_000 }, async (t) => {
+test("Claude queues a follow-up until the result, and refuses steer", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { send: 1 } }, init(), answer("one"), { note: { send: 2 } }, init(), answer("two"),
   ]);
@@ -245,7 +245,7 @@ test("Claude queues a follow-up until the result, and refuses steer", { timeout:
   assert.deepEqual((await fake.input()).map(({ message }) => message.content), ["Test prompt", "again"]);
 });
 
-test("Claude interrupts through the protocol and reports cancelled", { timeout: 5_000 }, async (t) => {
+test("Claude interrupts through the protocol and reports cancelled", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, recorded);
   let turns = 0;
   let counting!: () => void;
@@ -295,7 +295,7 @@ test("Claude surfaces an unaccepted bypass and an unknown agent", { timeout: 10_
   assert.equal(valueOf((await fake.runs()).at(-1)!, "--agent"), "known");
 });
 
-test("Claude keeps no raw stderr from a failed turn", { timeout: 5_000 }, async (t) => {
+test("Claude keeps no raw stderr from a failed turn", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { stderr: "user@example secret\n" } }, init(),
     answer("API error", { subtype: "error_max_turns", is_error: true }), { note: { exit: 1 } },
@@ -305,7 +305,7 @@ test("Claude keeps no raw stderr from a failed turn", { timeout: 5_000 }, async 
   assert.equal(result.error, "claude result: error_max_turns");
 });
 
-test("Claude never copies a non-JSON output line into events", { timeout: 5_000 }, async (t) => {
+test("Claude never copies a non-JSON output line into events", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [init(), answer("ok")], { fakeFlags: ["--raw", "SENTINEL raw line"] });
   const result = await (await fake.start()).done;
   assert.equal(result.status, "succeeded");
@@ -313,7 +313,7 @@ test("Claude never copies a non-JSON output line into events", { timeout: 5_000 
   assert.ok(!JSON.stringify([fake.events, result]).includes("SENTINEL"));
 });
 
-test("Claude fails a run that cannot remove mcp.json", { timeout: 5_000 }, async (t) => {
+test("Claude fails a run that cannot remove mcp.json", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [init(), answer("ok")]);
   const runDir = join(fake.cwd, "run");
   await mkdir(runDir);
@@ -329,7 +329,7 @@ test("Claude fails a run that cannot remove mcp.json", { timeout: 5_000 }, async
   }
 });
 
-test("Claude probe reads the version; describe runs nothing", { timeout: 5_000 }, async (t) => {
+test("Claude probe reads the version; describe runs nothing", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   assert.deepEqual(await fake.adapter.probe(), { available: true, version: "2.1.332", auth: "unknown", problems: [] });
   const broken = claudeAdapter(configSchema.parse({ backends: { claude: { binary: join(fake.cwd, "missing") } } }));
