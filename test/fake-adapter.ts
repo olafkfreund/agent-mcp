@@ -1,0 +1,106 @@
+// An Adapter over fake-backend.ts. It understands the agy fixtures' stream-json shape.
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { UnsupportedError, type Adapter, type Capabilities } from "../src/backends/types.ts";
+
+export const fakeBackend = fileURLToPath(new URL("fake-backend.ts", import.meta.url));
+
+export interface FakeOptions {
+  id?: string;
+  capabilities?: Partial<Capabilities>;
+  /** fake-backend.ts flags; fixture and capture paths must be absolute. */
+  args?: string[];
+  startDelayMs?: number;
+  killAfterMs?: number;
+}
+
+export function fakeAdapter(options: FakeOptions = {}): Adapter {
+  const capabilities: Capabilities = {
+    steer: true,
+    follow_up: true,
+    resume: true,
+    native_review: false,
+    output_schema: true,
+    interrupt: false,
+    mcp_allowlist: "enforced",
+    ...options.capabilities,
+  };
+  return {
+    id: options.id ?? "fake",
+    probe: async () => ({ available: true, version: "0.0.0", auth: "subscription", problems: [] }),
+    describe: async () => ({ models: ["fake-model"], efforts: ["low"], modes: [], agents: [] }),
+    capabilities: () => capabilities,
+    async start(spec, sink) {
+      await sleep(options.startDelayMs ?? 0);
+      const child = spawn(process.execPath, [fakeBackend, ...(options.args ?? [])], {
+        cwd: spec.cwd,
+        env: spec.env,
+        detached: true,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      let sessionId = spec.resume_session;
+      let result: Record<string, any> | undefined;
+      let cancelled = false;
+
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        let event: Record<string, any>;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (event.event === "init") sessionId = event.conversation_id;
+        const delta = event.step_update?.text_delta;
+        if (delta) sink({ t: Date.now(), type: "message_delta", text: delta });
+        if (event.event === "result") {
+          result = event.result;
+          child.stdin.end();
+        }
+      });
+      await once(child, "spawn");
+      const done = once(child, "close").then(([code, signal]) => ({
+        status: cancelled
+          ? ("cancelled" as const)
+          : code === 0 && result?.status === "SUCCESS"
+            ? ("succeeded" as const)
+            : ("failed" as const),
+        exit_code: code as number | null,
+        signal: signal as string | null,
+        final_text: String(result?.response ?? ""),
+        structured_output: result?.structured_output,
+        denied_actions: (result?.denied_actions ?? []).map(String),
+        usage: result?.usage,
+        session_id: sessionId,
+        error: result?.error,
+      }));
+      // The child may exit before reading its input.
+      child.stdin.on("error", () => {});
+      const write = (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`);
+      write({ prompt: spec.prompt });
+
+      const signalGroup = (signal: NodeJS.Signals) => {
+        if (child.exitCode === null && child.signalCode === null) process.kill(-child.pid!, signal);
+      };
+      return {
+        pid: child.pid,
+        sessionId: () => sessionId,
+        done,
+        async send(message, how) {
+          if (!capabilities[how]) throw new UnsupportedError(`${how} is not supported`);
+          if (!child.stdin.writable) throw new Error("run is not accepting input");
+          write({ how, message });
+        },
+        async cancel() {
+          cancelled = true;
+          signalGroup("SIGTERM");
+          const timer = setTimeout(() => signalGroup("SIGKILL"), options.killAfterMs ?? 10_000);
+          await done;
+          clearTimeout(timer);
+        },
+      };
+    },
+  };
+}

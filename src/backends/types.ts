@@ -1,0 +1,122 @@
+// The contract between the run manager and a backend. Policy and the verdict live outside adapters.
+
+export type RunKind = "implement" | "review" | "ask";
+export type ReviewTarget = "uncommitted" | `base:${string}` | `commit:${string}`;
+
+/** One backend. A new backend is one file implementing this, plus its tests. */
+export interface Adapter {
+  readonly id: string;
+  /** Binary, version and login, for doctor and version gating. */
+  probe(): Promise<ProbeResult>;
+  /** What a caller may ask for. */
+  describe(): Promise<BackendInfo>;
+  /** Without a spec: the configured defaults. With one: what that run would get (e.g. exec mode). */
+  capabilities(spec?: RunSpec): Capabilities;
+  /** Spawns the backend; rejects if it cannot be started. */
+  start(spec: RunSpec, sink: EventSink): Promise<RunHandle>;
+}
+
+export interface RunHandle {
+  /** Process-group leader, recorded so an orphaned run can be terminated (A6). */
+  readonly pid: number | undefined;
+  /** Backend session id, once known; pass it back as `resume_session`. */
+  sessionId(): string | undefined;
+  /** Rejects with UnsupportedError for a `how` the backend lacks. */
+  send(message: string, how: "steer" | "follow_up"): Promise<void>;
+  /** Graceful stop, then process-group kill; resolves once the process has ended. */
+  cancel(): Promise<void>;
+  /** Always resolves, also for failed and cancelled runs. */
+  readonly done: Promise<BackendOutcome>;
+}
+
+/** A validated, policy-capped request. The adapter maps it and never widens it. */
+export interface RunSpec {
+  kind: RunKind;
+  prompt: string;
+  cwd: string;
+  /** Role name, if any (Codex turns memories off for reviewers). */
+  role?: string;
+  /** Role and reviewer contract text for the backend's system instructions. */
+  instructions?: string;
+  model: string;
+  effort?: string;
+  mode?: string;
+  sandbox?: string | boolean;
+  permission_mode?: string;
+  agent?: string;
+  profile?: string;
+  output_schema?: Record<string, unknown>;
+  resume_session?: string;
+  review_target?: ReviewTarget;
+  timeout_s: number;
+  /** The complete child environment; nothing else is inherited. */
+  env: Record<string, string>;
+  /** MCP servers the child may use (A1). */
+  child_mcp: string[] | "inherit";
+  /** The child's AGENT_MCP_DEPTH. */
+  depth: number;
+  /** Private directory for generated files (settings, MCP config, schema). */
+  runDir: string;
+}
+
+export interface Capabilities {
+  steer: boolean;
+  follow_up: boolean;
+  resume: boolean;
+  native_review: boolean;
+  output_schema: boolean;
+  /** Can stop a turn through the protocol rather than only by signal. */
+  interrupt: boolean;
+  mcp_allowlist: "enforced" | "unenforced";
+}
+
+export interface ProbeResult {
+  available: boolean;
+  version?: string;
+  /** Never carries account identifiers. */
+  auth?: "subscription" | "api_key" | "none" | "unknown";
+  problems: string[];
+}
+
+export interface BackendInfo {
+  models: string[];
+  efforts: string[];
+  modes: string[];
+  agents: string[];
+}
+
+export interface Usage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+}
+
+/** A backend event in common form; `t` is Unix time in milliseconds. */
+export type RunEvent = { t: number } & (
+  | { type: "message_delta" | "message" | "warning" | "error"; text: string }
+  | { type: "tool_call"; name: string; id?: string; input?: unknown }
+  | { type: "tool_result"; name: string; id?: string; ok: boolean; output?: string }
+  | { type: "subagent"; name: string; status: string }
+  | { type: "usage"; usage: Usage }
+  | { type: "status"; status: string }
+);
+
+export type EventSink = (event: RunEvent) => void;
+
+/** What the backend reported; the verdict decides whether the run really succeeded. */
+export interface BackendOutcome {
+  status: "succeeded" | "failed" | "cancelled" | "timed_out";
+  exit_code: number | null;
+  signal: string | null;
+  final_text: string;
+  structured_output?: unknown;
+  denied_actions: string[];
+  usage?: Usage;
+  session_id?: string;
+  /** Matched against `transient_errors` for the one retry. */
+  error?: string;
+}
+
+export class UnsupportedError extends Error {
+  override name = "UnsupportedError";
+}
