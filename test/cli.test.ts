@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -399,6 +399,32 @@ test("install codex writes only with --yes, keeps a backup, is idempotent and pa
     assert.equal(await readFile(path, "utf8"), existing);
   }
   assert.equal((await readdir(join(root, ".codex"))).filter((name) => name.endsWith(".bak")).length, 1);
+});
+
+test("install replaces a skill link into an older Nix build of ours, and no other link", async (t) => {
+  const { root, run, skills } = await installing(t);
+  const directory = join(root, ".claude", "skills");
+  await mkdir(directory, { recursive: true });
+  const link = join(directory, "agent-mcp-delegate");
+  const ours = join(skills, "agent-mcp-delegate");
+  const older = "/nix/store/abc123-agent-mcp-0.0.0/lib/node_modules/x/skills/agent-mcp-delegate";
+  await symlink(older, link);
+  assert.match(await run("claude"), /agent-mcp-delegate: would replace /);
+  assert.equal(await readlink(link), older);
+  assert.match(await run("claude", { yes: true }), /agent-mcp-delegate: replaced /);
+  assert.equal(await readlink(link), ours);
+  assert.match(await run("claude", { yes: true }), /agent-mcp-delegate: already linked/);
+  assert.deepEqual(await readdir(directory), ["agent-mcp-delegate"]);
+
+  for (const other of [
+    "/nix/store/abc123-home-manager-files/.claude/skills/agent-mcp-delegate", join(root, "agent-mcp", "skill"),
+    "/nix/store/abc123-agent-mcp-0.0.0/../abc123-other/skill", "/nix/store/abc123-other/agent-mcp/skill",
+  ]) {
+    await rm(link);
+    await symlink(other, link);
+    assert.match(await run("claude", { yes: true }), /left alone/, other);
+    assert.equal(await readlink(link), other);
+  }
 });
 
 test("install never writes over or through an existing backup path", async (t) => {

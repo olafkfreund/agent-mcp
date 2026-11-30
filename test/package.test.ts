@@ -1,9 +1,9 @@
 // The files other clients read: the skills, the Claude plugin and the registry metadata.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { lstat, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
+import { access, lstat, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -66,6 +66,51 @@ test("the plugin and the registry metadata agree with package.json", async () =>
   const [published] = server.packages;
   assert.deepEqual([server.version, published.version, published.identifier], [pkg.version, pkg.version, pkg.name]);
   assert.deepEqual([published.transport.type, published.packageArguments[0].value], ["stdio", "serve"]);
+});
+
+const docs = [
+  "README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
+  ...["install", "tools", "config", "security", "adapters"].map((name) => `docs/${name}.md`),
+];
+
+test("the install output in the docs is what install prints", { timeout: 30_000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "agent-mcp-docs-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const blocks = [...(await text("docs/install.md")).matchAll(/<!-- output: (.+) -->\n```text\n([\s\S]*?)```/g)];
+  assert.deepEqual(blocks.map(([, args]) => args), ["codex", "agy --allow-tools", "claude"]);
+  for (const [, args, documented] of blocks) {
+    const { stdout } = await exec(process.execPath, [join(root, "src/cli.ts"), "install", ...args.split(" "), "--print"],
+      { env: { PATH: process.env.PATH ?? "", HOME: home } });
+    assert.equal(stdout.replaceAll(home, "$HOME").replaceAll(root.replace(/\/$/, ""), "<package>"), documented, args);
+  }
+  assert.deepEqual(await readdir(home), []);
+});
+
+test("relative links in the docs resolve, and nothing names the owner's machines", async () => {
+  for (const doc of docs) {
+    const content = await text(doc);
+    for (const [, target] of content.matchAll(/\]\(([^)\s]+)\)/g)) {
+      if (/^(https?:|#)/.test(target)) continue;
+      await access(join(root, dirname(doc), target.split("#")[0])).catch(() => assert.fail(`${doc}: ${target}`));
+    }
+    if (doc === "docs/notes/spikes.md") continue;
+    assert.doesNotMatch(content, /\bp(510|620)\b|\/home\/|\/run\/agenix|[\w.+-]+@[\w-]+\.[a-z]{2,}/i, doc);
+  }
+});
+
+test("the config reference names every key in the schema", async () => {
+  const reference = await text("docs/config.md");
+  const keys = new Set<string>();
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "properties") for (const name of Object.keys(value as object)) keys.add(name);
+      walk(value);
+    }
+  };
+  walk(await json("schema/config.schema.json"));
+  keys.delete("$schema");
+  assert.deepEqual([...keys].filter((key) => !reference.includes(`\`${key}\``) && !reference.includes(`.${key}\``)), []);
 });
 
 test("the package holds the skills twice, as real files, and the repository keeps its symlink", { timeout: 60_000 }, async () => {

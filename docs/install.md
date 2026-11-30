@@ -1,0 +1,295 @@
+# Installing agent-mcp
+
+## From source
+
+```sh
+npm install && npm run build
+npm link
+agent-mcp --help
+agent-mcp doctor
+```
+
+`npm link` puts `agent-mcp` on your `PATH`. The registrations below start the
+server as `agent-mcp serve`.
+
+If npm's global prefix is read-only, as with Node from Nix, `npm link` fails:
+use the Nix route below, or point `npm_config_prefix` at a directory of your
+own and add its `bin` to your `PATH`.
+
+Without a link, run `node dist/cli.js` in place of `agent-mcp`. Client
+registrations still expect `agent-mcp` on the `PATH`.
+
+## With Nix
+
+From the repository:
+
+```sh
+nix build
+./result/bin/agent-mcp --help
+nix run . -- doctor
+```
+
+To put it on your `PATH`, use `nix profile add .` or add the flake to your
+Home Manager or NixOS configuration.
+
+## Check the backends
+
+```sh
+agent-mcp doctor
+agent-mcp doctor --backend codex --json
+```
+
+`doctor` prints one line per check (`ok`, `warn` or `fail`) and exits nonzero
+if any check fails. It checks the binary and its version, a handshake, the
+model list, API-key variables, the login method, guards, herdr when enabled,
+the skill directory and the version gate.
+
+- An API-key variable in your environment is a warning, because children never
+  receive it. A CLI that is logged in with an API key is a failure.
+- agy has no status command, so its login is always a warning.
+- `agent-mcp doctor --probe` also runs your configured `guard_probe` commands
+  and, for an untested version, one read-only model turn. It records the
+  results in `probes.json`. The model turn only runs when no other check for
+  that backend failed.
+
+## Register with a client
+
+`agent-mcp install <claude|codex|agy>` prints the change and a diff, and
+writes nothing without `--yes`. In a diff, only the lines agent-mcp adds or
+removes are shown; every other line appears as `[unchanged line]`, because
+these files can hold tokens.
+
+With `--yes`:
+
+- an existing file is first copied to `<file>.<timestamp>.bak`; an existing
+  backup path is never overwritten;
+- the new file replaces the old one atomically, keeping its mode;
+- the client's directory must already exist (run the client once);
+- targets under a protected path (your `protected_paths` entries, and a
+  built-in one for a NixOS configuration checkout) or in the Nix store are
+  refused: declare the registration in your own configuration instead.
+
+The output below is what a fresh home directory gives, with `$HOME` standing
+for that directory and `<package>` for where agent-mcp is installed. To see
+it yourself without touching your own files:
+
+```sh
+HOME="$(mktemp -d)" agent-mcp install codex --print
+```
+
+### Codex
+
+```sh
+agent-mcp install codex --print
+```
+
+<!-- output: codex -->
+```text
+
+$HOME/.codex/config.toml:
+[mcp_servers.agent_mcp]
+command = "agent-mcp"
+args = ["serve"]
+tool_timeout_sec = 60
+env_vars = ["AGENT_MCP_DEPTH"]
+
+--- $HOME/.codex/config.toml
++++ $HOME/.codex/config.toml
+@@ -0,0 +1,5 @@
++[mcp_servers.agent_mcp]
++command = "agent-mcp"
++args = ["serve"]
++tool_timeout_sec = 60
++env_vars = ["AGENT_MCP_DEPTH"]
+
+Skills:
+  $HOME/.codex/skills does not exist; skills skipped
+
+Nothing was written. Run again with --yes to apply.
+```
+
+`CODEX_HOME` is honoured. The table is only ever appended:
+
+- if an identical table is there, nothing changes;
+- if a different one is there, or `agent_mcp` is spelled another way, install
+  leaves the file alone, prints the wanted table and exits nonzero.
+
+`env_vars` matters: Codex passes no environment to MCP servers by default, and
+the delegation depth must reach a nested agent-mcp.
+
+### agy
+
+```sh
+agent-mcp install agy --allow-tools --print
+```
+
+<!-- output: agy --allow-tools -->
+```text
+
+$HOME/.gemini/config/mcp_config.json:
+{
+  "mcpServers": {
+    "agent-mcp": {
+      "command": "agent-mcp",
+      "args": [
+        "serve"
+      ],
+      "timeoutSeconds": 300,
+      "tools": {
+        "agents_list": {
+          "eager": true
+        },
+        "run_start": {
+          "eager": true
+        },
+        "run_status": {
+          "eager": true
+        },
+        "run_result": {
+          "eager": true
+        },
+        "run_send": {
+          "eager": true
+        },
+        "run_cancel": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
+
+--- $HOME/.gemini/config/mcp_config.json
++++ $HOME/.gemini/config/mcp_config.json
+@@ -0,0 +1,31 @@
++{
++  "mcpServers": {
++    "agent-mcp": {
++      "command": "agent-mcp",
++      "args": [
++        "serve"
++      ],
++      "timeoutSeconds": 300,
++      "tools": {
++        "agents_list": {
++          "eager": true
++        },
++        "run_start": {
++          "eager": true
++        },
++        "run_status": {
++          "eager": true
++        },
++        "run_result": {
++          "eager": true
++        },
++        "run_send": {
++          "eager": true
++        },
++        "run_cancel": {
++          "eager": true
++        }
++      }
++    }
++  }
++}
+
+$HOME/.gemini/antigravity-cli/settings.json:
+{
+  "permissions": {
+    "allow": [
+      "mcp(agent-mcp/agents_list)",
+      "mcp(agent-mcp/run_start)",
+      "mcp(agent-mcp/run_status)",
+      "mcp(agent-mcp/run_result)",
+      "mcp(agent-mcp/run_send)",
+      "mcp(agent-mcp/run_cancel)"
+    ]
+  }
+}
+
+--- $HOME/.gemini/antigravity-cli/settings.json
++++ $HOME/.gemini/antigravity-cli/settings.json
+@@ -0,0 +1,12 @@
++{
++  "permissions": {
++    "allow": [
++      "mcp(agent-mcp/agents_list)",
++      "mcp(agent-mcp/run_start)",
++      "mcp(agent-mcp/run_status)",
++      "mcp(agent-mcp/run_result)",
++      "mcp(agent-mcp/run_send)",
++      "mcp(agent-mcp/run_cancel)"
++    ]
++  }
++}
+
+Skills:
+  $HOME/.gemini/config/skills does not exist; skills skipped
+
+Nothing was written. Run again with --yes to apply.
+```
+
+`--allow-tools` is optional. Without it only `mcp_config.json` changes, and
+agy asks before each tool call (or denies it in print mode). With it, those six
+tools are added to `permissions.allow`, which lets an agy session start runs
+without asking. Add it only if you want that.
+
+The new entry is merged with what is there, and the file is rewritten with
+two-space indentation. A file of an unexpected shape is refused before
+anything is written.
+
+### Claude Code
+
+```sh
+agent-mcp install claude --print
+```
+
+<!-- output: claude -->
+```text
+Register agent-mcp with Claude Code by running:
+  claude mcp add --scope user agent-mcp -- agent-mcp serve
+or load the plugin directory from this package:
+  claude --plugin-dir <package>/plugins/claude
+
+Skills:
+  $HOME/.claude/skills does not exist; skills skipped
+
+Nothing was written. Run again with --yes to apply.
+```
+
+`install` never edits Claude Code's own configuration. Use one of:
+
+```sh
+claude mcp add --scope user agent-mcp -- agent-mcp serve
+```
+
+or load the plugin, which registers the server and brings the skills:
+
+```sh
+claude --plugin-dir plugins/claude
+```
+
+`install claude --yes` only links the skills. Don't combine it with the
+plugin, or both skills appear twice.
+
+## Skills
+
+`--yes` links each skill from the package into the client's skill directory,
+if that directory exists:
+
+| Client | Directory |
+| --- | --- |
+| Claude Code | `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`) |
+| Codex | `~/.codex/skills` (or `$CODEX_HOME/skills`) |
+| agy | `~/.gemini/config/skills` |
+
+Something already at that name is left alone, with one exception: a link into
+an older Nix store build of agent-mcp is replaced. Links made from a Nix build
+point into the store, so run `install` again after an upgrade.
+
+## Uninstall
+
+Restore the `.bak` file, or remove the `agent_mcp` table from the Codex config
+and the `agent-mcp` entries from the agy files, run
+`claude mcp remove agent-mcp`, and delete the skill links.

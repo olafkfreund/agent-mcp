@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { copyFile, lstat, readdir, readFile, readlink, realpath, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHome, type Config } from "./config.ts";
 import { skillDirectory } from "./doctor.ts";
@@ -12,6 +12,7 @@ export const clients = ["claude", "codex", "agy"] as const;
 export type Client = (typeof clients)[number];
 
 const skillNames = ["agent-mcp-delegate", "agent-mcp-review"];
+const olderBuild = /^\/nix\/store\/[^/]*agent-mcp[^/]*(\/|$)/;
 const eagerTools = ["agents_list", "run_start", "run_status", "run_result", "run_send", "run_cancel"];
 export const codexBlock = [
   "[mcp_servers.agent_mcp]",
@@ -274,13 +275,25 @@ async function linkSkills(
     const link = join(directory, name);
     const target = join(source, name);
     const present = await lstat(link).catch(() => undefined);
-    if (present) {
-      const same = present.isSymbolicLink() && await readlink(link) === target;
-      out(`  ${name}: ${same ? "already linked" : "something else is there; left alone"}`);
+    const current = present?.isSymbolicLink() ? await readlink(link) : undefined;
+    // A link into an older Nix build of this package is ours to update; anything else is left alone.
+    const outdated = current !== undefined && olderBuild.test(normalize(current));
+    if (present && !outdated) {
+      out(`  ${name}: ${current === target ? "already linked" : "something else is there; left alone"}`);
       continue;
     }
-    await writable(link, config, env);
-    if (yes) await symlink(target, link);
-    out(`  ${name}: ${yes ? "linked" : "would link"} ${link} -> ${target}`);
+    if (current === target) {
+      out(`  ${name}: already linked`);
+      continue;
+    }
+    // An existing link resolves into the store, so its directory is what must be writable.
+    await writable(outdated ? directory : link, config, env);
+    if (yes) {
+      const temp = `${link}.${randomUUID()}.tmp`;
+      await symlink(target, temp);
+      await rename(temp, link);
+    }
+    const action = outdated ? (yes ? "replaced" : "would replace") : yes ? "linked" : "would link";
+    out(`  ${name}: ${action} ${link} -> ${target}`);
   }
 }

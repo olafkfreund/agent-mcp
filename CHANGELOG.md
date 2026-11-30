@@ -1,0 +1,19 @@
+# Changelog
+
+## Unreleased
+
+Phase 1.
+
+- MCP server over stdio with seven tools (`agents_list`, `run_start`,
+  `run_status`, `run_result`, `run_send`, `run_cancel`, `runs_list`), run
+  resources and the `handoff` and `second-opinion` prompts.
+- Backends: Codex (app-server, with an exec fallback for profiles), agy and
+  Claude Code.
+- Kinds `implement`, `review` and `ask`, with per-role models and permissions.
+- Policy: workspace checks, environment allow-list, child MCP allowlist,
+  delegation depth, guards, version gate, retry, limits and a verdict based on
+  what changed.
+- Run store with queueing, timeouts, cancellation and orphan reaping.
+- Command line: `serve`, `doctor`, `install`, `run` and `runs`.
+- Optional spawning through herdr.
+- Two Agent Skills, a Claude Code plugin, registry metadata and a Nix flake.
