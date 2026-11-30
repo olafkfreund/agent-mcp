@@ -315,7 +315,7 @@ await mkdir(join(state, "agent-mcp"), { recursive: true });
 if (existsSync(join(realState, "probes.json"))) await copyFile(join(realState, "probes.json"), join(state, "agent-mcp", "probes.json"));
 try {
   if (!only || only === "install") await cleanInstall();
-  if (!existsSync(bin)) await exec("npm", ["run", "build"], { cwd: repo });
+  await exec("npm", ["run", "build"], { cwd: repo }); // never test a stale dist/
   if (!only || only === "targets") await targets();
   if (!only || only === "callers") await callers();
 } finally {
