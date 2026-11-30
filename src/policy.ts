@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
-import { access, copyFile, mkdtemp, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, readSync, rmdirSync, unlinkSync } from "node:fs";
+import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
@@ -12,7 +12,66 @@ type PermissionSettings = Pick<RunSpec, "mode" | "sandbox" | "permission_mode">;
 type ModelRequest = Partial<Pick<RunSpec, "model" | "effort">>;
 type Env = NodeJS.ProcessEnv;
 type Unverified = { workspace_unverified: true };
-type Workspace = Unverified | { workspace_unverified: false; release?: () => Promise<void> };
+type Workspace = Unverified | { workspace_unverified: false; lock?: string; release?: () => Promise<void> };
+export type ProcessOwner = { pid: number; start_time: string | null };
+type LockOwner = ProcessOwner & { run_id: string };
+
+export function processIdentity(pid: number) {
+  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { state: fields[0], pgid: Number(fields[2]), session: Number(fields[3]), start_time: fields[19] };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+export function ownerGone(owner: ProcessOwner): boolean {
+  if (process.platform !== "linux" || !owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
+    || typeof owner.start_time !== "string" || !/^\d+$/.test(owner.start_time)) return false;
+  try {
+    const identity = processIdentity(owner.pid);
+    return identity?.start_time !== owner.start_time || identity.state === "Z";
+  } catch {
+    return false;
+  }
+}
+
+export function removeStaleLock(lock: string, runId?: string): boolean {
+  const recovery = `${lock}.reap`;
+  // Serialize the stale-owner check and unlink across servers.
+  try {
+    mkdirSync(recovery, { mode: 0o700 });
+  } catch (error) {
+    if (["EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error;
+  }
+  try {
+    let owner: LockOwner;
+    try {
+      const fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const data = Buffer.alloc(1024);
+        const size = readSync(fd, data);
+        if (size === data.length) return false;
+        owner = JSON.parse(data.toString("utf8", 0, size));
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if (error instanceof SyntaxError || ["ENOENT", "ELOOP", "EISDIR", "EAGAIN"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+        return false;
+      }
+      throw error;
+    }
+    if (!owner || (runId !== undefined && owner.run_id !== runId) || !ownerGone(owner)) return false;
+    unlinkSync(lock);
+    return true;
+  } finally {
+    rmdirSync(recovery);
+  }
+}
 export type Snapshot = Unverified | {
   workspace_unverified: false;
   branch: string | null;
@@ -78,7 +137,9 @@ async function indexEmpty(cwd: string): Promise<boolean> {
   }
 }
 
-export async function checkWorkspace(kind: RunKind, path: string, config: Config): Promise<Workspace> {
+export async function checkWorkspace(
+  kind: RunKind, path: string, config: Config, owner?: LockOwner,
+): Promise<Workspace> {
   const cwd = await resolveCwd(path, config);
   if (!(await stat(cwd)).isDirectory()) throw new PolicyError("invalid_cwd", "cwd must be a directory");
   await access(cwd, constants.R_OK | constants.X_OK);
@@ -95,11 +156,25 @@ export async function checkWorkspace(kind: RunKind, path: string, config: Config
     throw new PolicyError("linked_worktree_required", "implement requires a linked git worktree");
   }
   const lock = join(gitDir, "agent-mcp.lock");
+  const temp = await mkdtemp(join(gitDir, "agent-mcp-lock-"));
   try {
-    await writeFile(lock, "", { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    throw new PolicyError("worktree_locked", "this worktree already has an implement lock");
+    const prepared = join(temp, "lock");
+    await writeFile(prepared, JSON.stringify(owner ?? {
+      pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null, run_id: null,
+    }), { mode: 0o600 });
+    while (true) {
+      try {
+        await link(prepared, lock);
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (!removeStaleLock(lock)) {
+          throw new PolicyError("worktree_locked", "this worktree already has an implement lock");
+        }
+      }
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true });
   }
   let release: Promise<void> | undefined;
   const releaseLock = () => release ??= unlink(lock);
@@ -110,7 +185,7 @@ export async function checkWorkspace(kind: RunKind, path: string, config: Config
       throw new PolicyError("protected_branch", "implement is forbidden on a protected branch");
     }
     if (!(await indexEmpty(cwd))) throw new PolicyError("staged_changes", "implement requires an empty index");
-    return { workspace_unverified: false, release: releaseLock };
+    return { workspace_unverified: false, lock, release: releaseLock };
   } catch (error) {
     await releaseLock();
     throw error;

@@ -14,6 +14,7 @@ export interface FakeOptions {
   /** fake-backend.ts flags; fixture and capture paths must be absolute. */
   args?: string[];
   startDelayMs?: number;
+  cancelDelayMs?: number;
   killAfterMs?: number;
 }
 
@@ -34,7 +35,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     describe: async () => ({ models: ["fake-model"], efforts: ["low"], modes: [], agents: [] }),
     capabilities: () => capabilities,
     async start(spec, sink) {
-      await sleep(options.startDelayMs ?? 0);
+      if (options.startDelayMs) await sleep(options.startDelayMs, undefined, { ref: false });
       const child = spawn(process.execPath, [fakeBackend, ...(options.args ?? [])], {
         cwd: spec.cwd,
         env: spec.env,
@@ -95,8 +96,9 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
         },
         async cancel() {
           cancelled = true;
+          if (options.cancelDelayMs) await sleep(options.cancelDelayMs, undefined, { ref: false });
           signalGroup("SIGTERM");
-          const timer = setTimeout(() => signalGroup("SIGKILL"), options.killAfterMs ?? 10_000);
+          const timer = setTimeout(() => signalGroup("SIGKILL"), options.killAfterMs ?? 10_000).unref();
           await done;
           clearTimeout(timer);
         },

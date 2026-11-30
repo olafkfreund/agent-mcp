@@ -1,0 +1,285 @@
+import assert from "node:assert/strict";
+import { execFile, fork } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import type { Adapter } from "../src/backends/types.ts";
+import { configSchema } from "../src/config.ts";
+import { processIdentity } from "../src/policy.ts";
+import { RunManager, type RunRequest, type RunState } from "../src/runs.ts";
+import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
+
+const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
+const config = configSchema.parse({
+  roles: {
+    explorer: { agy: { model: "fake-model" } },
+    worker: { agy: { model: "fake-model" } },
+  },
+});
+const exec = promisify(execFile);
+const deadline = (ms = 4000) => ({ deadlineAt: Date.now() + ms });
+const linux = process.platform === "linux";
+const live = (pid: number) => {
+  const identity = processIdentity(pid);
+  return !!identity && identity.state !== "Z";
+};
+
+async function setup(t: TestContext, adapter: Adapter) {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
+  const stateDir = join(root, "state");
+  const cwd = join(root, "workspace");
+  await mkdir(cwd);
+  const adapters = new Map([["agy", adapter]]);
+  const manager = new RunManager({ config, adapters, stateDir, serverId: "first", killAfterMs: 250 });
+  t.after(async () => {
+    for (const run of await manager.list(deadline())) {
+      await manager.cancel(run.run_id, deadline());
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const request: RunRequest = { backend: "agy", kind: "ask", prompt: "run manager test", cwd, wait_s: 0 };
+  return { root, stateDir, cwd, manager, adapters, request };
+}
+
+async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean): Promise<T> {
+  const stop = Date.now() + 6000;
+  do {
+    const value = await read();
+    if (done(value)) return value;
+    await sleep(15);
+  } while (Date.now() < stop);
+  assert.fail("condition did not arrive");
+}
+
+async function statusIs(manager: RunManager, id: string, state: RunState) {
+  return until(() => manager.status(id, deadline()), (status) => status?.state === state);
+}
+
+function idOf(started: Awaited<ReturnType<RunManager["start"]>>): string {
+  assert.ok("run_id" in started && started.run_id, JSON.stringify(started));
+  return started.run_id;
+}
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const { stdout } = await exec("git", [
+    "-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
+  ], { env });
+  return stdout.trim();
+}
+
+test("timeout kills the process group even when a grandchild ignores TERM", { skip: !linux }, async (t) => {
+  const args = ["--sleep", "60000"];
+  const { root, manager, request, stateDir } = await setup(t, fakeAdapter({ args }));
+  const grandchild = join(root, "grandchild");
+  args.push("--grandchild", grandchild);
+  const id = idOf(await manager.start({ ...request, timeout_s: 1 }, deadline()));
+  await until(() => existsSync(grandchild), Boolean);
+  const pid = Number(await readFile(grandchild, "utf8"));
+  t.after(() => { if (live(pid)) process.kill(pid, "SIGKILL"); });
+  assert.ok(live(pid));
+  const metaPath = join(stateDir, "runs", id, "meta.json");
+  const leader = await until(async () => JSON.parse(await readFile(metaPath, "utf8")).pgid as number, Boolean);
+  await statusIs(manager, id, "timed_out");
+  await until(() => [live(leader), live(pid)], (members) => members.every((member) => !member));
+});
+
+test("cancel completes and a slow cancellation returns before its deadline", async (t) => {
+  const args = ["--sleep", "60000"];
+  const { manager, request, stateDir, root } = await setup(t, fakeAdapter({ args }));
+  args.push("--capture", root);
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => existsSync(join(root, "spawns")), Boolean);
+  assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
+
+  const slow = new RunManager({
+    config, stateDir, adapters: new Map([["agy", fakeAdapter({ args, cancelDelayMs: 350 })]]), killAfterMs: 600,
+  });
+  const slowId = idOf(await slow.start(request, deadline()));
+  t.after(() => slow.cancel(slowId, deadline()).then(() => undefined));
+  await until(async () => (await readFile(join(root, "spawns"), "utf8")).trim().split("\n").length, (count) => count === 2);
+  const limit = deadline(60);
+  const keepAlive = sleep(450);
+  assert.equal((await slow.cancel(slowId, limit))?.state, "cancelling");
+  assert.ok(Date.now() < limit.deadlineAt + 40);
+  await statusIs(slow, slowId, "cancelled");
+  await keepAlive;
+});
+
+test("a full queue returns promptly and drains in FIFO order", async (t) => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const { manager, request } = await setup(t, adapter);
+  const running: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const started = await manager.start(request, deadline());
+    assert.equal(started.state, "running");
+    running.push(idOf(started));
+  }
+  const expires = deadline(180);
+  const fifth = await manager.start({ ...request, wait_s: 50 }, expires);
+  assert.equal(fifth.state, "queued");
+  assert.ok(Date.now() < expires.deadlineAt + 40);
+  const sixth = await manager.start(request, deadline());
+  assert.equal(sixth.state, "queued");
+  const pollDeadline = deadline(60);
+  assert.equal((await manager.status(idOf(fifth), { ...pollDeadline, wait_s: 10 }))?.state, "queued");
+  assert.ok(Date.now() < pollDeadline.deadlineAt + 40);
+  const poll = manager.status(idOf(fifth), { ...deadline(), wait_s: 2 });
+  await sleep(50);
+  await manager.cancel(running[0], deadline());
+  assert.equal((await poll)?.state, "running");
+  assert.equal((await manager.status(idOf(sixth), deadline()))?.state, "queued");
+});
+
+test("slow spawn answers before the deadline and can be cancelled before its handle arrives", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter({ startDelayMs: 400, args: ["--sleep", "60000"] }));
+  const keepAlive = sleep(600);
+  const expires = deadline(100);
+  const started = await manager.start({ ...request, wait_s: 50 }, expires);
+  assert.equal(started.state, "running");
+  assert.ok(Date.now() < expires.deadlineAt + 40);
+  const id = idOf(started);
+  assert.equal((await manager.cancel(id, deadline(50)))?.state, "cancelling");
+  await statusIs(manager, id, "cancelled");
+  await keepAlive;
+});
+
+test("two managers see shared records and leave live owners alone", async (t) => {
+  const { manager, request, adapters, stateDir } = await setup(t, fakeAdapter({ args: ["--sleep", "60000"] }));
+  const id = idOf(await manager.start(request, deadline()));
+  const other = new RunManager({ config, adapters, stateDir, serverId: "second" });
+  await other.reconcile();
+  assert.equal((await other.status(id, deadline()))?.state, "running");
+  assert.equal((await other.cancel(id, deadline()))?.reason, "run_not_owned");
+  assert.equal((await other.list({ ...deadline(), state: "running", limit: 1 }))[0]?.run_id, id);
+  assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
+  assert.equal((await other.status(id, deadline()))?.state, "cancelled");
+});
+
+test("reconciliation terminates an orphan group and removes its worktree lock", { skip: !linux }, async (t) => {
+  const { root, adapters, stateDir, request } = await setup(t, fakeAdapter());
+  const helper = join(root, "owner.mjs");
+  const grandchild = join(root, "grandchild");
+  const lock = join(root, "agent-mcp.lock");
+  const id = "orphan";
+  await writeFile(helper, `
+    import { spawn } from "node:child_process";
+    const child = spawn(process.execPath, [process.argv[2], "--sleep", "60000", "--grandchild", process.argv[3]], {
+      detached: true, stdio: ["pipe", "ignore", "ignore"],
+    });
+    child.once("spawn", () => process.send(child.pid));
+    process.once("message", () => process.exit(0));
+  `);
+  const ownerProcess = fork(helper, [fakeBackend, grandchild], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const exited = once(ownerProcess, "exit");
+  t.after(() => { ownerProcess.kill(); });
+  const [pgid] = await once(ownerProcess, "message") as [number];
+  t.after(() => {
+    if (live(pgid)) process.kill(-pgid, "SIGKILL");
+  });
+  const owner = { pid: ownerProcess.pid!, start_time: processIdentity(ownerProcess.pid!)!.start_time };
+  const pgid_start_time = processIdentity(pgid)!.start_time;
+  await until(() => existsSync(grandchild), Boolean);
+  const grandchildPid = Number(await readFile(grandchild, "utf8"));
+  t.after(() => { if (live(grandchildPid)) process.kill(grandchildPid, "SIGKILL"); });
+  const dir = join(stateDir, "runs", id);
+  await mkdir(dir, { mode: 0o700 });
+  await writeFile(lock, JSON.stringify({ ...owner, run_id: id }));
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: id, request, state: "running", owner, pgid, pgid_start_time, worktree_lock: lock, created_at: Date.now(),
+  }));
+  ownerProcess.send("exit");
+  await exited;
+  assert.ok(live(grandchildPid));
+  const keepAlive = sleep(450);
+  const manager = new RunManager({ config, adapters, stateDir, killAfterMs: 150 });
+  await manager.reconcile();
+  assert.equal((await manager.status(id, deadline()))?.reason, "server_exited");
+  assert.equal((await manager.status(id, deadline()))?.state, "failed");
+  assert.equal(existsSync(lock), false);
+  await until(() => [live(pgid), live(grandchildPid)], (members) => members.every((member) => !member));
+  await keepAlive;
+});
+
+test("implement takes a worktree lock, rejects concurrent access and replaces a stale lock", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay, "--sleep", "250"] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await writeFile(join(spec.cwd, "changed"), "work\n");
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request } = await setup(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  // A reused pid with a different start time is also stale.
+  await writeFile(lock, JSON.stringify({ pid: process.pid, start_time: "0", run_id: "old" }));
+  const input = { ...request, cwd: linked, kind: "implement" };
+  const id = idOf(await manager.start(input, deadline()));
+  const lockOwner = JSON.parse(await readFile(lock, "utf8"));
+  assert.deepEqual(lockOwner, { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: id });
+  assert.deepEqual(await manager.start(input, deadline()), { state: "failed", reason: "worktree_locked" });
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [{ status: "A", path: "changed" }]);
+  assert.equal(existsSync(lock), false);
+  assert.equal((await manager.list(deadline())).length, 1);
+});
+
+test("an inline result persists privately without leaking the prompt to metadata or status", async (t) => {
+  const args: string[] = [];
+  const { root, manager, request, stateDir, adapters } = await setup(t, fakeAdapter({ args }));
+  const prompt = "SENTINEL_PROMPT_DO_NOT_PERSIST";
+  const fixture = join(root, "fixture.ndjson");
+  await writeFile(fixture, [
+    { event: "init", conversation_id: "session-test" },
+    { step_update: { text_delta: prompt } },
+    { event: "result", result: { status: "SUCCESS", response: prompt, structured_output: { echo: prompt }, usage: { input_tokens: 2 } } },
+  ].map((line) => JSON.stringify(line)).join("\n"));
+  args.push("--replay", fixture);
+  const started = await manager.start({ ...request, prompt, wait_s: 2 }, deadline());
+  const id = idOf(started);
+  assert.ok("result" in started && started.result);
+  assert.equal(started.result.final_text, prompt);
+  assert.deepEqual(started.result.structured_output, { echo: "[redacted]" });
+  assert.equal(started.result.session_id, "session-test");
+  assert.equal(started.result.usage?.input_tokens, 2);
+  const runsDir = join(stateDir, "runs");
+  const dir = join(runsDir, id);
+  for (const path of [stateDir, runsDir, dir]) assert.equal((await stat(path)).mode & 0o777, 0o700);
+  assert.ok(!(await readFile(join(dir, "meta.json"), "utf8")).includes(prompt));
+  assert.ok((await readFile(join(dir, "events.ndjson"), "utf8")).includes(prompt));
+  const status = await manager.status(id, deadline());
+  assert.equal(status?.after_event, 1);
+  assert.equal(status?.events[0]?.type, "message_delta");
+  assert.ok(!JSON.stringify(status).includes(prompt));
+  assert.deepEqual((await manager.status(id, { ...deadline(), after_event: 1, wait_s: 2 }))?.events, []);
+  const other = new RunManager({ config, adapters, stateDir });
+  assert.deepEqual(await other.result(id, deadline()), started.result);
+  assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.equal((await manager.list(deadline())).length, 1);
+});
+
+test("only transient failures retry, at most once", async (t) => {
+  for (const [error, expected] of [["connecting to sandbox server", 2], ["other failure", 1]] as const) {
+    const args: string[] = [];
+    const { root, manager, request, stateDir } = await setup(t, fakeAdapter({ args }));
+    const fixture = join(root, "failed.ndjson");
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
+    args.push("--capture", root, "--replay", fixture);
+    const response = await manager.start({ ...request, wait_s: 2 }, deadline());
+    const id = idOf(response);
+    assert.equal(response.state, "failed");
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    assert.equal(meta.retried, expected === 2 ? true : undefined);
+    assert.equal((await readFile(join(root, "spawns"), "utf8")).trim().split("\n").length, expected);
+  }
+});
