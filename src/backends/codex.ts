@@ -1,0 +1,574 @@
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFile, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
+import type { Config } from "../config.ts";
+import { childEnv } from "../policy.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunHandle, type RunSpec } from "./types.ts";
+import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.172/ApplyPatchApprovalResponse.ts";
+import type { ExecCommandApprovalResponse } from "./codex-protocol/0.172/ExecCommandApprovalResponse.ts";
+import type { InitializeParams } from "./codex-protocol/0.172/InitializeParams.ts";
+import type { AgentMessageDeltaNotification } from "./codex-protocol/0.172/v2/AgentMessageDeltaNotification.ts";
+import type { CommandExecutionRequestApprovalResponse } from "./codex-protocol/0.172/v2/CommandExecutionRequestApprovalResponse.ts";
+import type { ErrorNotification } from "./codex-protocol/0.172/v2/ErrorNotification.ts";
+import type { FileChangeRequestApprovalResponse } from "./codex-protocol/0.172/v2/FileChangeRequestApprovalResponse.ts";
+import type { ItemCompletedNotification } from "./codex-protocol/0.172/v2/ItemCompletedNotification.ts";
+import type { ItemStartedNotification } from "./codex-protocol/0.172/v2/ItemStartedNotification.ts";
+import type { McpServerElicitationRequestResponse } from "./codex-protocol/0.172/v2/McpServerElicitationRequestResponse.ts";
+import type { ModelListResponse } from "./codex-protocol/0.172/v2/ModelListResponse.ts";
+import type { PermissionsRequestApprovalResponse } from "./codex-protocol/0.172/v2/PermissionsRequestApprovalResponse.ts";
+import type { ReviewStartParams } from "./codex-protocol/0.172/v2/ReviewStartParams.ts";
+import type { ReviewStartResponse } from "./codex-protocol/0.172/v2/ReviewStartResponse.ts";
+import type { ThreadResumeParams } from "./codex-protocol/0.172/v2/ThreadResumeParams.ts";
+import type { ThreadResumeResponse } from "./codex-protocol/0.172/v2/ThreadResumeResponse.ts";
+import type { ThreadStartParams } from "./codex-protocol/0.172/v2/ThreadStartParams.ts";
+import type { ThreadStartResponse } from "./codex-protocol/0.172/v2/ThreadStartResponse.ts";
+import type { ThreadTokenUsageUpdatedNotification } from "./codex-protocol/0.172/v2/ThreadTokenUsageUpdatedNotification.ts";
+import type { TurnCompletedNotification } from "./codex-protocol/0.172/v2/TurnCompletedNotification.ts";
+import type { TurnInterruptParams } from "./codex-protocol/0.172/v2/TurnInterruptParams.ts";
+import type { TurnStartParams } from "./codex-protocol/0.172/v2/TurnStartParams.ts";
+import type { TurnStartResponse } from "./codex-protocol/0.172/v2/TurnStartResponse.ts";
+import type { TurnSteerParams } from "./codex-protocol/0.172/v2/TurnSteerParams.ts";
+
+export const codexTestedVersion = "0.172.0";
+
+const exec = promisify(execFile);
+const login = ["-c", "forced_login_method=chatgpt"];
+const input = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+type Launch = { cwd?: string; env: Record<string, string> };
+type RpcId = string | number;
+type RpcMessage = {
+  id?: RpcId;
+  method?: string;
+  params?: unknown;
+  error?: { message: string };
+  result?: unknown;
+};
+type ActiveTurn = { id?: string };
+
+function sandboxFor(spec: RunSpec): NonNullable<ThreadStartParams["sandbox"]> {
+  if (spec.kind !== "implement") return "read-only";
+  const sandbox = spec.sandbox ?? "read-only";
+  if (sandbox === "read-only" || sandbox === "workspace-write" || sandbox === "danger-full-access") return sandbox;
+  throw new Error("invalid Codex sandbox");
+}
+
+function reviewTarget(spec: RunSpec): ReviewStartParams["target"] {
+  const target = spec.review_target;
+  if (!target) return { type: "custom", instructions: spec.prompt };
+  if (target === "uncommitted") return { type: "uncommittedChanges" };
+  if (target.startsWith("base:")) return { type: "baseBranch", branch: target.slice(5) };
+  return { type: "commit", sha: target.slice(7), title: null };
+}
+
+function parseStructured(text: string, schema: RunSpec["output_schema"], sink: EventSink): unknown {
+  if (!schema) return;
+  try {
+    return JSON.parse(text);
+  } catch {
+    sink({ t: Date.now(), type: "warning", text: "Codex final message is not valid JSON" });
+  }
+}
+
+async function launch<T>(binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void) {
+  const child = spawn(binary, argv, { ...options, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+  child.stdin.on("error", () => {});
+  await once(child, "spawn");
+  let exited = false;
+  let exitTimer: NodeJS.Timeout | undefined;
+  let killTimer: NodeJS.Timeout | undefined;
+  const closed = new Promise<Pick<BackendOutcome, "exit_code" | "signal">>((resolve) => {
+    child.on("error", () => {});
+    child.once("exit", () => {
+      exited = true;
+      clearTimeout(exitTimer);
+      clearTimeout(killTimer);
+    });
+    child.once("close", (exit_code, signal) => resolve({ exit_code, signal }));
+  });
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    let message: T;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      sink({ t: Date.now(), type: "warning", text: line });
+      return;
+    }
+    if (message && typeof message === "object") receive(message);
+  });
+
+  function signalGroup(signal: NodeJS.Signals) {
+    if (exited || !child.pid) return;
+    try {
+      process.kill(-child.pid, signal);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  }
+
+  function terminate() {
+    if (exited || killTimer) return;
+    signalGroup("SIGTERM");
+    killTimer = setTimeout(() => signalGroup("SIGKILL"), 10_000).unref();
+  }
+
+  function shutdown() {
+    if (exited || exitTimer) return false;
+    child.stdin.end();
+    exitTimer = setTimeout(terminate, 5_000).unref();
+    return true;
+  }
+
+  return { pid: child.pid, stdin: child.stdin, closed, shutdown, terminate };
+}
+
+async function connect(
+  binary: string, overrides: string[], options: Launch, sink: EventSink,
+  notify: (message: RpcMessage) => void,
+) {
+  let nextId = 0;
+  const pending = new Map<RpcId, { resolve: (result: unknown) => void; reject: (error: Error) => void }>();
+  const child = await launch<RpcMessage>(binary, [...login, ...overrides, "app-server", "--listen", "stdio://"], options, sink, (msg) => {
+    if (typeof msg.method === "string") {
+      notify(msg);
+    } else if (msg.id !== undefined) {
+      const request = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) request?.reject(new Error(msg.error.message));
+      else request?.resolve(msg.result);
+    }
+  });
+  void child.closed.then(() => {
+    for (const request of pending.values()) request.reject(new Error("Codex app-server exited"));
+    pending.clear();
+  });
+
+  function write(fields: object, callback: (error?: Error | null) => void = () => {}) {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...fields })}\n`, callback);
+  }
+
+  function request<T>(method: string, params: object): Promise<T> {
+    const id = ++nextId;
+    return new Promise<T>((resolve, reject) => {
+      pending.set(id, { resolve: (result) => resolve(result as T), reject });
+      write({ id, method, params }, (error) => {
+        if (!error) return;
+        pending.delete(id);
+        reject(error);
+      });
+    });
+  }
+
+  async function initialize() {
+    const clientInfo: Omit<InitializeParams["clientInfo"], "title"> = { name: "agent-mcp", version: "0.0.0" };
+    await request("initialize", { clientInfo, capabilities: null });
+    write({ method: "initialized" });
+  }
+
+  return { ...child, initialize, request, write };
+}
+
+const decline = { decision: "decline" } satisfies CommandExecutionRequestApprovalResponse & FileChangeRequestApprovalResponse;
+const noPermissions = { permissions: {}, scope: "turn" } satisfies PermissionsRequestApprovalResponse;
+const legacyDecline = { decision: "abort" } satisfies ExecCommandApprovalResponse & ApplyPatchApprovalResponse;
+const noElicitation = { action: "decline", content: null, _meta: null } satisfies McpServerElicitationRequestResponse;
+const declines = new Map<string, object>([
+  ["item/commandExecution/requestApproval", decline],
+  ["item/fileChange/requestApproval", decline],
+  ["item/permissions/requestApproval", noPermissions],
+  ["execCommandApproval", legacyDecline],
+  ["applyPatchApproval", legacyDecline],
+  ["mcpServer/elicitation/request", noElicitation],
+]);
+
+async function startAppServer(
+  binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
+): Promise<RunHandle> {
+  const sandbox = sandboxFor(spec);
+  let sessionId: string | undefined;
+  let active: ActiveTurn | undefined;
+  let cancelled = false;
+  let interruptTimer: NodeJS.Timeout | undefined;
+  let interruptSent = false;
+  let terminal = false;
+  let shuttingDown = false;
+  const queued: string[] = [];
+  const approvalTimers = new Set<NodeJS.Timeout>();
+  let completedTurn: TurnCompletedNotification["turn"] | undefined;
+  const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
+
+  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env }, sink, (msg) => {
+    try {
+      receive(msg);
+    } catch (error) {
+      finish("failed", errorText(error));
+    }
+  });
+
+  function finish(status: BackendOutcome["status"], error?: string) {
+    if (terminal) return;
+    terminal = true;
+    clearTimeout(interruptTimer);
+    for (const timer of approvalTimers) clearTimeout(timer);
+    if (error) sink({ t: Date.now(), type: "error", text: error });
+    outcome.status = status;
+    outcome.error = error;
+    shuttingDown = rpc.shutdown();
+  }
+
+  function answer(id: RpcId, method: string) {
+    const result = declines.get(method);
+    const reply = result ? { id, result } : { id, error: { code: -32601, message: "Method not supported" } };
+    const timer = setTimeout(() => finish("failed", "approval_unanswered"), approvalTimeoutMs).unref();
+    approvalTimers.add(timer);
+    if (result) outcome.denied_actions.push(method);
+    rpc.write(reply, (error) => {
+      if (error) return; // Failed writes leave the request unanswered.
+      clearTimeout(timer);
+      approvalTimers.delete(timer);
+      if (!terminal && !approvalTimers.size && completedTurn) completeTurn(completedTurn);
+    });
+  }
+
+  function completeTurn(turn: TurnCompletedNotification["turn"]) {
+    completedTurn = undefined;
+    active = undefined;
+    if (turn.error) finish(cancelled ? "cancelled" : "failed", turn.error.message);
+    else if (cancelled || turn.status === "interrupted") finish("cancelled");
+    else if (turn.status !== "completed") finish("failed", `Codex turn status: ${turn.status}`);
+    else if (queued.length) startTurn(queued.shift()!);
+    else {
+      outcome.structured_output = parseStructured(outcome.final_text, spec.output_schema, sink);
+      finish("succeeded");
+    }
+  }
+
+  function receive(msg: RpcMessage) {
+    const method = msg.method!;
+    if (typeof msg.id === "number" || typeof msg.id === "string") {
+      if (!terminal) answer(msg.id, method);
+      return;
+    }
+    if (terminal || !active || !sessionId || !msg.params || typeof msg.params !== "object") return;
+    const params = msg.params as { threadId?: string; turnId?: string };
+    if (params.threadId !== sessionId || (active.id && params.turnId && params.turnId !== active.id)) return;
+    const t = Date.now();
+    switch (method) {
+      case "turn/started": {
+        const { turn } = msg.params as TurnCompletedNotification;
+        active.id ??= turn.id;
+        if (cancelled) interrupt();
+        break;
+      }
+      case "item/agentMessage/delta":
+        sink({ t, type: "message_delta", text: (msg.params as AgentMessageDeltaNotification).delta });
+        break;
+      case "item/started":
+      case "item/completed": {
+        const { item } = msg.params as ItemStartedNotification | ItemCompletedNotification;
+        if (method === "item/completed" && item.type === "agentMessage") {
+          outcome.final_text = item.text;
+          sink({ t, type: "message", text: item.text });
+        }
+        if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall") {
+          const name = item.type === "mcpToolCall" ? `${item.server}/${item.tool}` : item.type;
+          if (method === "item/started") sink({ t, type: "tool_call", name, id: item.id });
+          else sink({ t, type: "tool_result", name, id: item.id, ok: item.status === "completed" });
+        }
+        break;
+      }
+      case "thread/tokenUsage/updated": {
+        const { total } = (msg.params as ThreadTokenUsageUpdatedNotification).tokenUsage;
+        outcome.usage = { input_tokens: total.inputTokens, output_tokens: total.outputTokens, total_tokens: total.totalTokens };
+        sink({ t, type: "usage", usage: outcome.usage });
+        break;
+      }
+      case "error": {
+        const { error, willRetry } = msg.params as ErrorNotification;
+        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message);
+        break;
+      }
+      case "turn/completed": {
+        const { turn } = msg.params as TurnCompletedNotification;
+        if (active.id && turn.id !== active.id) return;
+        if (approvalTimers.size && !cancelled) completedTurn = turn;
+        else completeTurn(turn);
+        break;
+      }
+    }
+  }
+
+  function interrupt() {
+    if (interruptSent || !active?.id || !sessionId) return;
+    interruptSent = true;
+    const params: TurnInterruptParams = { threadId: sessionId, turnId: active.id };
+    void rpc.request("turn/interrupt", params).catch(() => {});
+  }
+
+  function startTurn(prompt: string, review = false) {
+    if (terminal || cancelled || !sessionId) return;
+    const turn: ActiveTurn = {};
+    active = turn;
+    outcome.final_text = "";
+    const params: TurnStartParams = {
+      threadId: sessionId, input: input(prompt), effort: spec.effort as TurnStartParams["effort"],
+      outputSchema: spec.output_schema as TurnStartParams["outputSchema"],
+    };
+    const reviewParams: ReviewStartParams = { threadId: sessionId, target: reviewTarget(spec) };
+    const request = review ? rpc.request<ReviewStartResponse>("review/start", reviewParams)
+      : rpc.request<TurnStartResponse>("turn/start", params);
+    void request.then(({ turn: started }) => {
+      if (active !== turn || terminal) return;
+      turn.id ??= started.id;
+      if (cancelled) interrupt();
+    }).catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
+  }
+
+  void (async () => {
+    await rpc.initialize();
+    if (terminal) return;
+    const params: ThreadStartParams = {
+      model: spec.model, cwd: spec.cwd, sandbox, approvalPolicy: "never", developerInstructions: spec.instructions,
+      config: spec.role === "reviewer" ? { "memories.use_memories": false, "memories.generate_memories": false } : {},
+    };
+    const resume: ThreadResumeParams | undefined = spec.resume_session
+      ? { ...params, threadId: spec.resume_session, excludeTurns: true } : undefined;
+    const { thread } = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
+      : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
+    sessionId = thread.id;
+    startTurn(spec.prompt, spec.kind === "review");
+  })().catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
+
+  const done = rpc.closed.then((exit): BackendOutcome => {
+    if (!terminal) {
+      if (approvalTimers.size) finish("failed", "approval_unanswered");
+      else if (cancelled) finish("cancelled");
+      else finish("failed", "Codex app-server exited before the turn completed");
+    }
+    return { ...outcome, ...exit, exit_code: shuttingDown ? 0 : exit.exit_code, session_id: sessionId };
+  });
+
+  return {
+    pid: rpc.pid, sessionId: () => sessionId, done,
+    async send(message, how) {
+      if (terminal || cancelled) throw new Error("run is not accepting input");
+      if (how === "follow_up") {
+        queued.push(message);
+        return;
+      }
+      if (!active?.id || !sessionId || completedTurn) throw new UnsupportedError("steer requires an active Codex turn");
+      const params: TurnSteerParams = { threadId: sessionId, expectedTurnId: active.id, input: input(message) };
+      await rpc.request("turn/steer", params);
+    },
+    async cancel() {
+      if (!terminal && !cancelled) {
+        cancelled = true;
+        if (active && !completedTurn) {
+          interrupt();
+          interruptTimer = setTimeout(() => finish("cancelled"), 5_000).unref();
+        } else {
+          finish("cancelled");
+        }
+      }
+      await done;
+    },
+  };
+}
+
+type ExecEvent =
+  | { type: "thread.started"; thread_id: string }
+  | { type: "item.completed"; item: { type: string; text?: string } }
+  | { type: "turn.completed"; usage: BackendOutcome["usage"] }
+  | { type: "turn.failed"; error: { message: string } }
+  | { type: "error"; message: string };
+
+async function startExec(binary: string, overrides: string[], spec: RunSpec, sink: EventSink): Promise<RunHandle> {
+  const launchOptions = { cwd: spec.cwd, env: spec.env };
+  const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], launchOptions)
+    .then(({ stdout }) => stdout.trim() === "true", () => false);
+  const last = join(spec.runDir, "last.md");
+  const schema = join(spec.runDir, "schema.json");
+  if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });
+
+  const argv = [...login, ...overrides, "-c", `sandbox_mode=${JSON.stringify(sandboxFor(spec))}`, "-c", 'approval_policy="never"'];
+  if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);
+  if (spec.effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(spec.effort)}`);
+  if (spec.role === "reviewer") argv.push("-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");
+  argv.push("exec");
+  if (spec.profile) argv.push("-p", spec.profile);
+  argv.push("-C", spec.cwd);
+  if (spec.kind === "review") argv.push("review");
+  else if (spec.resume_session) argv.push("resume", spec.resume_session);
+  argv.push("--json", "-m", spec.model, "-o", last);
+  if (spec.output_schema) argv.push("--output-schema", schema);
+  if (!inGit) argv.push("--skip-git-repo-check");
+  const target = spec.kind === "review" ? reviewTarget(spec) : undefined;
+  if (target?.type === "uncommittedChanges") argv.push("--uncommitted");
+  else if (target?.type === "baseBranch") argv.push("--base", target.branch);
+  else if (target?.type === "commit") argv.push("--commit", target.sha);
+  else argv.push("-");
+
+  let sessionId = spec.resume_session;
+  let finalText = "";
+  let completed = false;
+  let cancelled = false;
+  let error: string | undefined;
+  let usage: BackendOutcome["usage"];
+  const child = await launch<ExecEvent>(binary, argv, launchOptions, sink, (event) => {
+    const t = Date.now();
+    switch (event.type) {
+      case "thread.started": sessionId = event.thread_id; break;
+      case "item.completed":
+        if (event.item?.type === "agent_message" && typeof event.item.text === "string") {
+          finalText = event.item.text;
+          sink({ t, type: "message", text: finalText });
+        }
+        break;
+      case "turn.completed":
+        completed = true;
+        usage = event.usage;
+        if (usage) sink({ t, type: "usage", usage });
+        break;
+      case "turn.failed":
+      case "error":
+        error = event.type === "error" ? event.message : event.error?.message;
+        if (error) sink({ t, type: "error", text: error });
+        break;
+    }
+  });
+  child.stdin.end(argv.at(-1) === "-" ? spec.prompt : undefined);
+  const done = child.closed.then(async (exit): Promise<BackendOutcome> => {
+    const status = cancelled ? "cancelled" : completed && exit.exit_code === 0 ? "succeeded" : "failed";
+    if (status === "succeeded" && !finalText) finalText = await readFile(last, "utf8").catch(() => "");
+    return {
+      ...exit, status, error, usage, final_text: finalText, session_id: sessionId, denied_actions: [],
+      structured_output: status === "succeeded" ? parseStructured(finalText, spec.output_schema, sink) : undefined,
+    };
+  });
+
+  return {
+    pid: child.pid, sessionId: () => sessionId, done,
+    async send(_message, how) { throw new UnsupportedError(`${how} is not supported in Codex exec mode`); },
+    async cancel() {
+      cancelled = true;
+      child.terminate();
+      await done;
+    },
+  };
+}
+
+type McpServer = { name: string; transport: { command?: string; args?: string[] } };
+
+export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number } = {}): Adapter {
+  const settings = config.backends.codex;
+  const binary = settings.binary ?? "codex";
+  const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
+  const discovery = new Map<string, Promise<McpServer[]>>();
+
+  async function mcpOverrides(spec: RunSpec) {
+    const key = JSON.stringify([spec.cwd, spec.profile, spec.env.HOME, spec.env.CODEX_HOME, spec.env.PATH]);
+    let servers = discovery.get(key);
+    if (!servers) {
+      const profile = spec.profile ? ["-p", spec.profile] : [];
+      servers = exec(binary, [...login, ...profile, "mcp", "list", "--json"], {
+        cwd: spec.cwd, env: spec.env, timeout: 5_000,
+      }).then(({ stdout }) => {
+        const entries = JSON.parse(stdout) as McpServer[];
+        if (!Array.isArray(entries) || entries.some((entry) => !entry || typeof entry.name !== "string"
+          || !/^[a-zA-Z0-9_-]+$/.test(entry.name) || !entry.transport)) throw new Error("invalid MCP server list");
+        return entries;
+      }).catch(() => {
+        discovery.delete(key);
+        throw new Error("Codex MCP server discovery failed");
+      });
+      discovery.set(key, servers);
+    }
+    // Codex Apps is built in and absent from "mcp list".
+    const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
+      ? ["-c", "features.apps=false"] : [];
+    for (const { name, transport } of await servers) {
+      const path = `mcp_servers.${name}`;
+      if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) overrides.push("-c", `${path}.enabled=false`);
+      if (basename(transport.command ?? "") === "agent-mcp" || transport.args?.some((arg) => arg.includes("agent-mcp"))) {
+        overrides.push("-c", `${path}.env.AGENT_MCP_DEPTH=${JSON.stringify(spec.env.AGENT_MCP_DEPTH ?? String(spec.depth))}`);
+      }
+    }
+    return overrides;
+  }
+
+  const probeEnv = () => childEnv(process.env, "codex", config, 0);
+  async function inspect<T>(env: Launch["env"], read: (rpc: Awaited<ReturnType<typeof connect>>) => Promise<T>) {
+    const rpc = await connect(binary, [], { env }, () => {}, () => {});
+    const timeout = new AbortController();
+    try {
+      return await Promise.race([
+        rpc.initialize().then(() => read(rpc)),
+        sleep(5_000, undefined, { signal: timeout.signal, ref: false }).then(() => {
+          throw new Error("Codex app-server inspection timed out");
+        }),
+      ]);
+    } finally {
+      timeout.abort();
+      rpc.shutdown();
+      await rpc.closed;
+    }
+  }
+
+  return {
+    id: "codex",
+    capabilities(spec) {
+      const app = !useExec(spec);
+      return {
+        steer: app, interrupt: app, follow_up: app, resume: true, native_review: true, output_schema: true,
+        mcp_allowlist: "enforced",
+      };
+    },
+    async probe() {
+      const env = probeEnv();
+      let version: string | undefined;
+      try {
+        const { stdout } = await exec(binary, ["--version"], { env, timeout: 5_000 });
+        version = /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1];
+        if (!version) throw new Error("unexpected version");
+      } catch {
+        return { available: false, problems: ["Codex version check failed"] };
+      }
+      try {
+        await inspect(env, async () => {});
+        return { available: true, version, auth: "unknown", problems: [] };
+      } catch {
+        return { available: false, version, problems: ["Codex initialize failed"] };
+      }
+    },
+    async describe() {
+      return inspect(probeEnv(), async (rpc) => {
+        const models = new Set<string>();
+        const efforts = new Set<string>();
+        let cursor: string | null = null;
+        do {
+          const page: ModelListResponse = await rpc.request("model/list", cursor ? { cursor } : {});
+          for (const model of page.data) {
+            models.add(model.model);
+            for (const choice of model.supportedReasoningEfforts) efforts.add(choice.reasoningEffort);
+          }
+          cursor = page.nextCursor;
+        } while (cursor);
+        return { models: [...models], efforts: [...efforts], modes: [], agents: [] };
+      });
+    },
+    async start(spec, sink) {
+      if (spec.kind === "review" && spec.output_schema) throw new UnsupportedError("Codex review does not support an output schema");
+      if (useExec(spec) && spec.kind === "review" && spec.resume_session) {
+        throw new UnsupportedError("Codex exec review does not support resuming a session");
+      }
+      const overrides = await mcpOverrides(spec);
+      return useExec(spec) ? startExec(binary, overrides, spec, sink)
+        : startAppServer(binary, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000);
+    },
+  };
+}

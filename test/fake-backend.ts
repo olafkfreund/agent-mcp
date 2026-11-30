@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Stand-in for an agent CLI. Flags come from argv, or from FAKE_BACKEND_ARGS (a JSON array)
-// when an adapter owns the argv. Order: capture, sleep, replay; exits once stdin has ended.
+// when an adapter owns the argv. JSON-RPC replay waits for the client's side of the fixture.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
@@ -14,6 +14,8 @@ const { values } = parseArgs({
   strict: false,
   options: {
     replay: { type: "string" },
+    jsonrpc: { type: "string" },
+    codex: { type: "boolean" },
     capture: { type: "string" },
     sleep: { type: "string" },
     exit: { type: "string" },
@@ -41,9 +43,50 @@ if (capture) {
   // Names only: values may be secrets.
   writeFileSync(join(capture, "env.json"), JSON.stringify(Object.keys(process.env).sort()));
 }
-createInterface({ input: process.stdin }).on("line", (line) => {
+if (values.codex && argv.includes("--version")) {
+  console.log("codex-cli 0.172.0");
+  process.exit(0);
+}
+if (values.codex && argv.includes("mcp") && argv.includes("list")) {
+  console.log(JSON.stringify([
+    { name: "allowed", transport: { command: "server" } },
+    { name: "blocked", transport: { command: "server" } },
+    { name: "nested", transport: { command: "/bin/agent-mcp" } },
+    { name: "wrapper", transport: { command: "/bin/sh", args: ["-c", "exec agent-mcp serve"] } },
+  ]));
+  process.exit(0);
+}
+
+const stdin = createInterface({ input: process.stdin });
+stdin.on("line", (line) => {
   if (capture) appendFileSync(join(capture, "stdin.ndjson"), `${line}\n`);
 });
+stdin.on("close", () => {
+  if (capture && values.codex) appendFileSync(join(capture, "eof"), "stdin closed\n");
+});
+
+if (typeof values.jsonrpc === "string") {
+  const lines = stdin[Symbol.asyncIterator]();
+  const ids = new Map<number | string, number | string>();
+  for (const line of readFileSync(values.jsonrpc, "utf8").split("\n").filter(Boolean)) {
+    const { dir, msg } = JSON.parse(line);
+    if (dir === "out") {
+      const next = await lines.next();
+      if (next.done) break;
+      const actual = JSON.parse(next.value);
+      const matches = msg.method ? actual.method === msg.method : !actual.method && actual.id === msg.id;
+      if (!matches) throw new Error(`unexpected JSON-RPC input, expected ${msg.method ?? "response"}`);
+      if (msg.method && msg.id !== undefined) ids.set(msg.id, actual.id);
+    } else if (dir === "in") {
+      if (msg.id !== undefined && !msg.method && ids.has(msg.id)) msg.id = ids.get(msg.id);
+      if (values.noise) process.stdout.write("warning: not JSON {\n");
+      process.stdout.write(`${JSON.stringify(msg)}\n`);
+    } else if (dir === "note" && msg === "pause stdin") {
+      stdin.pause();
+      setTimeout(() => stdin.resume(), 250);
+    }
+  }
+}
 
 await sleep(Number(values.sleep ?? 0));
 

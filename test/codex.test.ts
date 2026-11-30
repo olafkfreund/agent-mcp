@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { codexAdapter } from "../src/backends/codex.ts";
+import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
+import { configSchema } from "../src/config.ts";
+import { fakeBackend } from "./fake-adapter.ts";
+
+type Message = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown };
+type RecordLine = { t: number; dir: string; msg: Message | string };
+const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const fixture = (name: string) => ndjson<RecordLine>(readFileSync(new URL(`fixtures/codex/${name}.ndjson`, import.meta.url), "utf8"));
+const written = (lines: RecordLine[], method: string) => lines.findIndex(({ dir, msg }) => dir === "out" &&
+  typeof msg === "object" && msg.method === method);
+const recorded = fixture("ask-schema-review");
+const firstTurn = written(recorded, "turn/start");
+const secondTurn = firstTurn + 1 + written(recorded.slice(firstTurn + 1), "turn/start");
+const review = written(recorded, "review/start");
+const modelList = written(recorded, "model/list");
+const threadStart = written(recorded, "thread/start");
+const initialize = recorded.slice(0, modelList);
+const setup = [...initialize, ...recorded.slice(threadStart, firstTurn)];
+const first = recorded.slice(firstTurn, secondTurn);
+const second = recorded.slice(secondTurn, review);
+const approvals = fixture("approvals");
+const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
+const schema = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"], additionalProperties: false };
+
+async function harness(
+  t: TestContext,
+  records: RecordLine[] = [],
+  { mode = "app-server", approvalTimeoutMs, fakeFlags = [], execEvents }: {
+    mode?: "app-server" | "exec";
+    approvalTimeoutMs?: number;
+    fakeFlags?: string[];
+    execEvents?: object[];
+  } = {},
+) {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  const handles: RunHandle[] = [];
+  t.after(async () => {
+    await Promise.all(handles.map((handle) => handle.cancel()));
+    await rm(cwd, { force: true, recursive: true });
+  });
+  const binary = join(cwd, "codex");
+  const trace = join(cwd, "fixture.ndjson");
+  const fixtureLines = execEvents ?? records;
+  await writeFile(trace, fixtureLines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  const args = ["--codex", "--capture", cwd, execEvents ? "--replay" : "--jsonrpc", trace, ...fakeFlags];
+  await writeFile(binary, `#!/bin/sh\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
+    { mode: 0o700 });
+  const config = configSchema.parse({ backends: { codex: { binary, profile_mode: mode } } });
+  const adapter = codexAdapter(config, { approvalTimeoutMs });
+  const spec: RunSpec = {
+    kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "gpt-6-luna", effort: "low",
+    timeout_s: 5, env: { PATH: process.env.PATH ?? "", HOME: cwd, AGENT_MCP_DEPTH: "2" },
+    child_mcp: ["allowed", "nested"], depth: 2, sandbox: "read-only",
+  };
+  const events: RunEvent[] = [];
+  return {
+    adapter, spec, cwd, events,
+    exists: (name: string) => existsSync(join(cwd, name)),
+    read: (name: string) => readFile(join(cwd, name), "utf8"),
+    async argv() { return ndjson<string[]>(await this.read("argv.ndjson")); },
+    async messages() { return ndjson<Message>(await this.read("stdin.ndjson")); },
+    async start(overrides: Partial<RunSpec> = {}, event?: (event: RunEvent) => void) {
+      const handle = await adapter.start({ ...spec, ...overrides }, (value) => {
+        events.push(value);
+        event?.(value);
+      });
+      handles.push(handle);
+      return handle;
+    },
+  };
+}
+
+test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...first], { fakeFlags: ["--noise"] });
+  const handle = await fake.start({ output_schema: schema });
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.signal, null);
+  assert.equal(result.final_text, '{"answer":"ok"}');
+  assert.deepEqual(result.structured_output, { answer: "ok" });
+  assert.ok(result.session_id);
+  assert.equal(handle.sessionId(), result.session_id);
+  assert.ok(fake.events.some((event) => event.type === "message_delta"));
+  assert.ok(fake.events.some((event) => event.type === "usage"));
+  assert.ok(fake.events.some((event) => event.type === "warning" && event.text === "warning: not JSON {"));
+  assert.equal(await fake.read("eof"), "stdin closed\n");
+  const [, argv] = await fake.argv();
+  assert.deepEqual(argv.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);
+  assert.deepEqual(argv.slice(-3), ["app-server", "--listen", "stdio://"]);
+  assert.ok(!argv.includes("-p"));
+  assert.ok(argv.includes("mcp_servers.blocked.enabled=false"));
+  assert.ok(argv.includes("mcp_servers.wrapper.enabled=false"));
+  assert.ok(argv.includes("features.apps=false"));
+  assert.ok(!argv.some((arg) => /mcp_servers\.(allowed|nested)\.enabled=false/.test(arg)));
+  assert.ok(argv.includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="2"'));
+  assert.ok(argv.includes('mcp_servers.wrapper.env.AGENT_MCP_DEPTH="2"'));
+  assert.equal(fake.adapter.capabilities().mcp_allowlist, "enforced");
+  const messages = await fake.messages();
+  assert.deepEqual(messages[0].params, { clientInfo: { name: "agent-mcp", version: "0.0.0" }, capabilities: null });
+  assert.deepEqual(messages.find(({ method }) => method === "turn/start")?.params?.outputSchema, schema);
+
+  const inheriting = await fake.start({ child_mcp: "inherit", env: { ...fake.spec.env, AGENT_MCP_DEPTH: "4" } });
+  assert.equal((await inheriting.done).status, "succeeded");
+  const calls = await fake.argv();
+  assert.equal(calls.filter((args) => args.includes("mcp") && args.includes("list")).length, 1);
+  assert.ok(!calls[2].some((arg) => arg.endsWith(".enabled=false")));
+  assert.ok(!calls[2].includes("features.apps=false"));
+  assert.ok(calls[2].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
+});
+
+test("Codex runs native review and refuses its schema before spawning", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...recorded.slice(review)]);
+  const spec = { kind: "review", review_target: "uncommitted", role: "reviewer", instructions: "Review only." } as const;
+  await assert.rejects(fake.start({ ...spec, output_schema: schema }), UnsupportedError);
+  assert.ok(!fake.exists("spawns"));
+  const result = await (await fake.start(spec)).done;
+  assert.equal(result.status, "succeeded");
+  assert.match(result.final_text, /f\.txt/);
+  const messages = await fake.messages();
+  assert.deepEqual(messages.find(({ method }) => method === "review/start")?.params?.target, { type: "uncommittedChanges" });
+  assert.deepEqual(messages.find(({ method }) => method === "thread/start")?.params, {
+    cwd: fake.cwd, model: "gpt-6-luna", sandbox: "read-only", approvalPolicy: "never", ephemeral: false,
+    developerInstructions: "Review only.", config: { "memories.use_memories": false, "memories.generate_memories": false },
+  });
+  assert.ok(fake.events.some((event) => event.type === "tool_call"));
+  assert.ok(fake.events.some((event) => event.type === "tool_result" && event.ok));
+});
+
+test("Codex steers the active turn and interrupts it", { timeout: 5_000 }, async (t) => {
+  const lines = fixture("steer-interrupt");
+  const firstStart = written(lines, "turn/start");
+  const secondStart = firstStart + 1 + written(lines.slice(firstStart + 1), "turn/start");
+  const fake = await harness(t, [...lines.slice(0, firstStart), ...lines.slice(secondStart)]);
+  let ready!: () => void;
+  const active = new Promise<void>((resolve) => { ready = resolve; });
+  const handle = await fake.start({}, (event) => {
+    if (event.type === "message_delta") ready();
+  });
+  await assert.rejects(handle.send("too early", "steer"), UnsupportedError);
+  await active;
+  await handle.send("stop at five", "steer");
+  await handle.cancel();
+  assert.equal((await handle.done).status, "cancelled");
+  const messages = await fake.messages();
+  const steer = messages.find(({ method }) => method === "turn/steer")!;
+  const interrupt = messages.find(({ method }) => method === "turn/interrupt")!;
+  assert.equal(steer.params?.expectedTurnId, "01a22c98-6aca-7a01-a024-0957476084f6");
+  assert.equal(interrupt.params?.turnId, steer.params.expectedTurnId);
+  assert.deepEqual(steer.params?.input, [{ type: "text", text: "stop at five", text_elements: [] }]);
+});
+
+test("Codex queues a follow-up during a turn and keeps the last final answer", { timeout: 5_000 }, async (t) => {
+  const turn = [...first];
+  const delta = turn.findIndex(({ msg }) => typeof msg === "object" && msg.method === "item/agentMessage/delta");
+  turn.splice(delta + 1, 0,
+    { t: 0, dir: "out", msg: { id: 91, method: "turn/steer" } },
+    { t: 0, dir: "in", msg: { id: 91, result: {} } },
+  );
+  const fake = await harness(t, [...setup, ...turn, ...second]);
+  let followUp: Promise<void> | undefined;
+  const handle = await fake.start({}, (event) => {
+    if (event.type === "message_delta" && !followUp) {
+      followUp = handle.send("Follow-up", "follow_up").then(() => handle.send("Continue", "steer"));
+    }
+  });
+  const result = await handle.done;
+  await followUp;
+  assert.equal(result.status, "succeeded");
+  assert.match(result.final_text, /read-only/);
+  const turns = (await fake.messages()).filter(({ method }) => method === "turn/start");
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[1].params?.input, [{ type: "text", text: "Follow-up", text_elements: [] }]);
+});
+
+test("Codex resumes with the current sandbox and warns about malformed structured output", { timeout: 5_000 }, async (t) => {
+  const lines = [...setup, ...second].map((record) => {
+    if (record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start") {
+      return { ...record, msg: { ...record.msg, method: "thread/resume" } };
+    }
+    return record;
+  });
+  const fake = await harness(t, lines);
+  const session = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const result = await (await fake.start({
+    kind: "implement", resume_session: session, sandbox: "workspace-write", instructions: "Current role.", output_schema: schema,
+  })).done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.session_id, session);
+  assert.equal(result.structured_output, undefined);
+  assert.ok(fake.events.some((event) => event.type === "warning" && /valid JSON/.test(event.text)));
+  const resume = (await fake.messages()).find(({ method }) => method === "thread/resume")!;
+  assert.deepEqual(resume.params, {
+    threadId: session, cwd: fake.cwd, sandbox: "workspace-write", approvalPolicy: "never",
+    model: "gpt-6-luna", developerInstructions: "Current role.", config: {}, excludeTurns: true,
+  });
+});
+
+test("Codex declines each approval and rejects unsupported server methods", { timeout: 5_000 }, async (t) => {
+  const lines = [...approvals];
+  lines.splice(14, 0,
+    { t: 14, dir: "in", msg: { id: 4, method: "unknown/request" } },
+    { t: 14, dir: "out", msg: { id: 4 } },
+  );
+  const fake = await harness(t, lines, { fakeFlags: ["--exit", "7"] });
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.exit_code, 0);
+  assert.deepEqual(result.denied_actions, [
+    "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval",
+  ]);
+  const replies = (await fake.messages()).filter(({ method }) => !method);
+  assert.deepEqual(replies, [
+    { jsonrpc: "2.0", id: "command-approval", result: { decision: "decline" } },
+    { jsonrpc: "2.0", id: "file-approval", result: { decision: "decline" } },
+    { jsonrpc: "2.0", id: "permissions-approval", result: { permissions: {}, scope: "turn" } },
+    { jsonrpc: "2.0", id: 4, error: { code: -32601, message: "Method not supported" } },
+  ]);
+  assert.equal(await fake.read("eof"), "stdin closed\n");
+});
+
+test("Codex fails a run when an approval answer cannot be written in time", { timeout: 5_000 }, async (t) => {
+  const request = approvals[8].msg as Message;
+  const fake = await harness(t, [
+    ...approvals.slice(0, 8),
+    { t: 8, dir: "note", msg: "pause stdin" },
+    { t: 8, dir: "in", msg: { ...request, id: "x".repeat(1024 * 1024) } },
+    ...approvals.slice(14, 16),
+  ], { approvalTimeoutMs: 25 });
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "approval_unanswered");
+  assert.ok(fake.events.some((event) => event.type === "error" && event.text === "approval_unanswered"));
+});
+
+test("Codex sends SIGTERM if app-server stays open after EOF", { timeout: 9_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...first], { fakeFlags: ["--sleep", "15000"] });
+  const result = await (await fake.start()).done;
+  assert.equal(await fake.read("eof"), "stdin closed\n");
+  assert.equal(result.signal, "SIGTERM");
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.status, "succeeded");
+});
+
+const execEvents = [
+  { type: "thread.started", thread_id: "exec-session" },
+  { type: "item.completed", item: { type: "agent_message", text: "Exec answer" } },
+  { type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } },
+];
+
+test("Codex exec supports a plain-directory ask, resume, and native review", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [], { mode: "exec", execEvents });
+  assert.equal(fake.adapter.capabilities().steer, false);
+  assert.equal(fake.adapter.capabilities().interrupt, false);
+  const handle = await fake.start({ profile: "test" });
+  await assert.rejects(handle.send("steer", "steer"), UnsupportedError);
+  const ask = await handle.done;
+  assert.equal(ask.status, "succeeded");
+  assert.equal(ask.final_text, "Exec answer");
+  assert.equal(ask.structured_output, undefined);
+  assert.equal(await fake.read("stdin.ndjson"), "Test prompt\n");
+  assert.ok(!fake.exists("schema.json"));
+  const resumed = await fake.start({ resume_session: ask.session_id, profile: "test" });
+  assert.equal((await resumed.done).status, "succeeded");
+  const reviewed = await fake.start({ kind: "review", review_target: "base:main", profile: "test" });
+  assert.equal((await reviewed.done).status, "succeeded");
+  const [discovery, first, second, third] = await fake.argv();
+  assert.deepEqual(discovery.slice(-5), ["-p", "test", "mcp", "list", "--json"]);
+  assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")), ["exec", "-p", "test", "-C", fake.cwd]);
+  assert.deepEqual(second.slice(second.indexOf("resume"), second.indexOf("--json")), ["resume", "exec-session"]);
+  assert.deepEqual(third.slice(-2), ["--base", "main"]);
+  for (const argv of [first, second, third]) {
+    assert.deepEqual(argv.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);
+    assert.ok(argv.includes("--skip-git-repo-check"));
+    assert.ok(argv.includes('sandbox_mode="read-only"'));
+    assert.ok(argv.includes(join(fake.cwd, "last.md")));
+    assert.ok(!argv.includes("--output-schema"));
+    assert.ok(!argv.includes("app-server"));
+  }
+});
+
+test("A Codex profile selects exec and can pass a schema file", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, [], { execEvents: [
+    { type: "item.completed", item: { type: "agent_message", text: '{"answer":"ok"}' } },
+    ...execEvents.slice(-1),
+  ] });
+  assert.equal(fake.adapter.capabilities({ ...fake.spec, profile: "test" }).steer, false);
+  const outcome = await (await fake.start({ profile: "test", output_schema: schema })).done;
+  assert.deepEqual(outcome.structured_output, { answer: "ok" });
+  assert.deepEqual(JSON.parse(await fake.read("schema.json")), schema);
+  const [, args] = await fake.argv();
+  assert.equal(args[args.indexOf("--output-schema") + 1], join(fake.cwd, "schema.json"));
+});
+
+test("Codex probe initializes and describe reads the model catalog without starting a turn", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, recorded.slice(0, threadStart));
+  assert.deepEqual(await fake.adapter.probe(), { available: true, version: "0.172.0", auth: "unknown", problems: [] });
+  const description = await fake.adapter.describe();
+  assert.ok(description.models.includes("gpt-6-luna"));
+  assert.ok(description.efforts.includes("low"));
+  assert.deepEqual((await fake.messages()).map(({ method }) => method), ["initialize", "initialized", "initialize", "initialized", "model/list"]);
+});
