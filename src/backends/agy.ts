@@ -117,7 +117,8 @@ export function agyAdapter(config: Config): Adapter {
     if (spec.sandbox === true) argv.push("--sandbox");
     if (spec.agent) argv.push("--agent", spec.agent);
     if (spec.resume_session) argv.push("--conversation", spec.resume_session);
-    if (spec.output_schema) argv.push("--json-schema", JSON.stringify(spec.output_schema));
+    // No --json-schema: agy 1.5.20 wraps the model's whole reply into the schema's first string field
+    // and appends that to the response. The schema goes in the first turn and the reply is parsed.
     if (deny.length) argv.push("--settings", JSON.stringify({ permissions: { deny } }));
     argv.push("--disable-slash-commands");
     // A5: review, ask and plan mode never skip permissions, whatever the role says.
@@ -192,7 +193,8 @@ export function agyAdapter(config: Config): Adapter {
     }
 
     // agy has no flag for appended system instructions, nor a native review.
-    write([spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`, spec.prompt]
+    write([spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`,
+      spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
       .filter(Boolean).join("\n\n"));
 
     const done = child.closed.then((exit): BackendOutcome => {
@@ -202,8 +204,8 @@ export function agyAdapter(config: Config): Adapter {
       const exit_code = answered && child.terminated() && exit.signal ? 0 : exit.exit_code;
       const status = cancelled ? "cancelled" : answered && exit_code === 0 ? "succeeded" : "failed";
       const final_text = result?.response ?? "";
-      let structured_output = result?.structured_output;
-      if (spec.output_schema && structured_output === undefined && status === "succeeded") {
+      let structured_output: unknown;
+      if (spec.output_schema && status === "succeeded") {
         try {
           // agy has no native schema output and often fences its JSON.
           structured_output = JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(final_text)?.[1] ?? final_text);

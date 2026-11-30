@@ -146,14 +146,16 @@ test("agy returns structured output and warns when it is not JSON", { timeout: 2
   for (const [last, expected] of [
     [answer('{"a":1}'), { a: 1 }],
     [answer('```json\n{"c":3}\n```'), { c: 3 }],
-    [answer("prose", { structured_output: { b: 2 } }), { b: 2 }],
+    // agy's own structured_output wraps the reply text; it is ignored in favour of the reply.
+    [answer('{"b":2}', { structured_output: { answer: '{"b":2}' } }), { b: 2 }],
     [answer("prose"), undefined],
   ] as const) {
     const fake = await harness(t, [last]);
     const result = await (await fake.start({ output_schema: schema })).done;
     assert.equal(result.status, "succeeded");
     assert.deepEqual(result.structured_output, expected);
-    assert.equal(valueOf((await fake.runs())[0], "--json-schema"), JSON.stringify(schema));
+    assert.ok(!(await fake.runs())[0].includes("--json-schema"));
+    assert.match((await fake.turns())[0].message.content, /Output JSON schema: \{"type":"object"\}/);
     assert.equal(fake.events.some((event) => event.type === "warning"), expected === undefined);
   }
 });

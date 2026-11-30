@@ -25,7 +25,7 @@
     "schema": "node src/schema.ts",
     "prepack": "node scripts/plugin-skills.mjs copy",
     "postpack": "node scripts/plugin-skills.mjs link",
-    "e2e": "echo 'e2e: not yet implemented' >&2 && exit 1"
+    "e2e": "node scripts/e2e.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
