@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import type { Adapter } from "../src/backends/types.ts";
+import { UnsupportedError, type Adapter } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
 import { RunManager, type RunRequest, type RunState } from "../src/runs.ts";
@@ -113,6 +113,38 @@ test("cancel completes and a slow cancellation returns before its deadline", asy
   await keepAlive;
 });
 
+test("cancel lets the graceful cancel run before signalling the group", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const start = adapter.start;
+  let aliveAfterGrace: boolean | undefined;
+  adapter.start = async (spec, sink) => {
+    const handle = await start(spec, sink);
+    const cancel = handle.cancel;
+    handle.cancel = async () => {
+      await sleep(100);
+      aliveAfterGrace = live(handle.pid!);
+      await cancel();
+    };
+    return handle;
+  };
+  const { manager, request } = await setup(t, adapter);
+  const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "running");
+  await manager.cancel(id, deadline());
+  await statusIs(manager, id, "cancelled");
+  assert.equal(aliveAfterGrace, true);
+});
+
+test("an unsupported request fails as unsupported and keeps the adapter error", async (t) => {
+  const adapter = fakeAdapter();
+  adapter.start = async () => { throw new UnsupportedError("no schema for reviews"); };
+  const { manager, request } = await setup(t, adapter);
+  const id = idOf(await manager.start(request, deadline()));
+  const done = await statusIs(manager, id, "failed");
+  assert.equal(done?.reason, "unsupported");
+  assert.equal((await manager.result(id, deadline()))?.error, "unsupported: no schema for reviews");
+});
+
 test("a full queue returns promptly and drains in FIFO order", async (t) => {
   const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
   const { manager, request } = await setup(t, adapter);
@@ -163,7 +195,7 @@ test("two managers see shared records and leave live owners alone", async (t) =>
   assert.equal((await other.status(id, deadline()))?.state, "cancelled");
 });
 
-test("reconciliation terminates an orphan group and removes its worktree lock", { skip: !linux }, async (t) => {
+for (const leaderGone of [false, true]) test(`reconciliation terminates an orphan group${leaderGone ? " whose leader exited" : ""} and removes its worktree lock`, { skip: !linux }, async (t) => {
   const { root, adapters, stateDir, request } = await setup(t, fakeAdapter());
   const helper = join(root, "owner.mjs");
   const grandchild = join(root, "grandchild");
@@ -197,6 +229,10 @@ test("reconciliation terminates an orphan group and removes its worktree lock", 
   }));
   ownerProcess.send("exit");
   await exited;
+  if (leaderGone) {
+    process.kill(pgid, "SIGKILL");
+    await until(() => live(pgid), (alive) => !alive);
+  }
   assert.ok(live(grandchildPid));
   const keepAlive = sleep(450);
   const manager = new RunManager({ config, adapters, stateDir, killAfterMs: 150 });

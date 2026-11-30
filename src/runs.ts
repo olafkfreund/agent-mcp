@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { Adapter, BackendOutcome, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
+import { UnsupportedError } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError,
@@ -42,6 +43,7 @@ type ResultFields = {
   structured_output?: unknown;
   usage?: Usage;
   changed_files: { status: string; path: string; from?: string }[];
+  error?: string;
 };
 type RunResult = ResultFields & { final_text: string; verdict?: Verdict; session_id?: string; log: string };
 type Status = {
@@ -156,7 +158,9 @@ async function stopGroup(pgid: number | undefined, startTime: string | undefined
     await sleep(Math.min(50, Math.max(0, killAt - Date.now())), undefined, { ref: false });
   }
   if (!sameGroup() || !signalGroup(pgid, "SIGKILL")) return;
-  while (sameGroup()) await sleep(25, undefined, { ref: false });
+  // Bounded: a member stuck in uninterruptible sleep must not hold the worktree lock forever.
+  const giveUpAt = Date.now() + grace;
+  while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
 }
 
 async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Promise<ResultFields["changed_files"]> {
@@ -385,7 +389,8 @@ export class RunManager {
             run.stopStarted.then(() => run.stopping!).then(() => emptyOutcome(run.stop!)),
           ]));
         } catch (error) {
-          outcome = emptyOutcome("failed", error instanceof Error ? error.message : undefined);
+          outcome = emptyOutcome("failed", error instanceof UnsupportedError
+            ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
         }
         const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
         const error = outcome.error;
@@ -419,12 +424,10 @@ export class RunManager {
   private stopHandle(run: Run): void {
     if (run.stopping) return;
     const handle = run.handle!;
-    // The handle may wait on exit itself, so TERM/KILL must proceed independently.
+    // Graceful cancel first (bounded: the handle may wait on exit itself), then TERM/KILL the group.
     const graceful = Promise.resolve().then(() => handle.cancel()).catch(() => {});
-    run.stopping = Promise.all([
-      this.within(graceful, this.now() + this.killAfterMs, () => undefined),
-      stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs),
-    ]).then(() => undefined);
+    run.stopping = this.within(graceful, this.now() + this.killAfterMs, () => undefined)
+      .then(() => stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs));
     void run.stopping.catch(() => {});
     run.resolveStopStarted();
   }
@@ -443,6 +446,7 @@ export class RunManager {
     await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
     await run.release?.();
     const result: ResultFields = {
+      ...(outcome.error && { error: outcome.error.replaceAll(prompt, "[redacted]") }),
       structured_output: redactPrompt(outcome.structured_output, prompt),
       usage: outcome.usage && Object.fromEntries(
         (["input_tokens", "output_tokens", "total_tokens"] as const)
@@ -582,9 +586,8 @@ export class RunManager {
     if (process.platform !== "linux") return;
     await Promise.all((await this.records()).filter((meta) => !terminal(meta.state) && ownerGone(meta.owner)).map(async (meta) => {
       const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
-      if (pgid && pgid_start_time && processIdentity(pgid)?.start_time === pgid_start_time) {
-        await stopGroup(pgid, pgid_start_time, this.killAfterMs);
-      }
+      // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
+      if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
       if (worktree_lock) removeStaleLock(worktree_lock, run_id);
       const current = await this.meta(run_id);
       if (!current || terminal(current.state)) return;

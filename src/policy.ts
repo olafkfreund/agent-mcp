@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { closeSync, constants, mkdirSync, openSync, readFileSync, readSync, rmdirSync, unlinkSync } from "node:fs";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
@@ -41,11 +41,21 @@ export function ownerGone(owner: ProcessOwner): boolean {
 export function removeStaleLock(lock: string, runId?: string): boolean {
   const recovery = `${lock}.reap`;
   // Serialize the stale-owner check and unlink across servers.
-  try {
-    mkdirSync(recovery, { mode: 0o700 });
-  } catch (error) {
-    if (["EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
-    throw error;
+  const take = () => {
+    try {
+      mkdirSync(recovery, { mode: 0o700 });
+      return true;
+    } catch (error) {
+      if (["EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+      throw error;
+    }
+  };
+  if (!take()) {
+    // shortcut: a .reap dir older than 60 s is taken as left by a killed server; a reap running longer could race.
+    try {
+      if (Date.now() - statSync(recovery).mtimeMs > 60_000) rmdirSync(recovery);
+    } catch {}
+    if (!take()) return false;
   }
   try {
     let owner: LockOwner;
@@ -92,8 +102,10 @@ export class PolicyError extends Error {
 }
 
 export async function resolveCwd(path: string, config: Config): Promise<string> {
-  const cwd = await realpath(path);
   if (!isAbsolute(path)) throw new PolicyError("invalid_cwd", "cwd must be absolute");
+  const cwd = await realpath(path).catch(() => {
+    throw new PolicyError("invalid_cwd", "cwd does not exist");
+  });
   for (const entry of config.policy.protected_paths) {
     const protectedPath = await realpath(entry).catch(() => {
       throw new PolicyError("protected_path_unresolved", "a configured protected path could not be resolved");
@@ -241,7 +253,9 @@ export function capFor(
     return { sandbox: codexSandboxes[Math.min(ceiling, ...requested)] };
   }
   if (backend === "agy") {
-    if (kind !== "implement") return { mode: "plan" };
+    if (kind !== "implement") {
+      return { mode: "plan", ...((request.sandbox === true || roleSettings.sandbox === true) && { sandbox: true }) };
+    }
     const mode = request.mode === "plan" ? "plan" : roleSettings.mode ?? "accept-edits";
     const sandbox = request.sandbox === true ? true : roleSettings.sandbox;
     return { mode, sandbox };
@@ -353,6 +367,7 @@ export function verdict(before: Snapshot, after: Snapshot, outcome: BackendOutco
   if (outcome.status === "cancelled" || outcome.status === "timed_out") {
     return { status: outcome.status, reason: outcome.status, workspace_unverified };
   }
+  if (outcome.error?.startsWith("unsupported:")) return failed("unsupported");
   if (outcome.exit_code !== 0) return failed("exit_nonzero");
   if (outcome.status !== "succeeded") return failed("backend_failed");
   if (outcome.denied_actions.length) return failed("denied_actions");

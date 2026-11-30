@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdirSync, utimesSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,8 @@ import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, resolveCwd, resolveModel, snapshot, verdict,
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, removeStaleLock, resolveCwd, resolveModel, snapshot,
+  verdict,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
 
@@ -95,7 +97,8 @@ test("preflight refuses unsafe workspaces and recursion before starting a backen
   await assert.rejects(start(cwd, {}, protectedConfig), { reason: "protected_path" });
   assert.equal(await resolveCwd(primary, protectedConfig), primary);
   await assert.rejects(resolveCwd(".", defaults), { reason: "invalid_cwd" });
-  await assert.rejects(resolveCwd(join(root, "absent"), defaults), { code: "ENOENT" });
+  await assert.rejects(resolveCwd(join(root, "absent"), defaults), { reason: "invalid_cwd" });
+  await assert.rejects(resolveCwd("absent", defaults), { reason: "invalid_cwd" });
   await assert.rejects(start(cwd, { AGENT_MCP_DEPTH: "2" }), { reason: "max_depth" });
   assert.throws(() => checkDepth({ AGENT_MCP_DEPTH: "-1" }, defaults), { reason: "invalid_depth" });
   assert.equal(checkDepth({}, defaults), 0);
@@ -117,6 +120,19 @@ test("preflight refuses unsafe workspaces and recursion before starting a backen
   await git(cwd, "add", "tracked");
   await assert.rejects(start(cwd), { reason: "staged_changes" });
   await assert.rejects(spawnCount(), { code: "ENOENT" });
+});
+
+test("a reap marker left by a killed server is recovered after 60 s", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-reap-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lock = join(root, "agent-mcp.lock");
+  // Our own pid with a start time it never had: an owner that is gone.
+  await writeFile(lock, JSON.stringify({ pid: process.pid, start_time: "1", run_id: "r" }));
+  mkdirSync(`${lock}.reap`);
+  assert.equal(removeStaleLock(lock, "r"), false);
+  const old = (Date.now() - 120_000) / 1000;
+  utimesSync(`${lock}.reap`, old, old);
+  assert.equal(removeStaleLock(lock, "r"), true);
 });
 
 test("a worktree lock is exclusive and its release is idempotent", async (t) => {
@@ -202,6 +218,8 @@ test("verdict preserves cancellation and prioritizes backend failures and denial
   assert.equal(verdict(before, before, { ...success, final_text: " \n" }, "ask").reason, "empty_response");
   assert.equal(verdict(before, before, { ...denied, exit_code: 1 }, "ask").reason, "exit_nonzero");
   assert.equal(verdict(before, before, { ...denied, status: "failed" }, "ask").reason, "backend_failed");
+  const unsupported = { ...denied, status: "failed" as const, exit_code: null, error: "unsupported: no schema" };
+  assert.equal(verdict(before, before, unsupported, "review").reason, "unsupported");
   assert.equal(verdict(before, before, { ...denied, status: "cancelled", exit_code: 1 }, "ask").status, "cancelled");
   assert.equal(verdict(before, before, { ...denied, status: "timed_out", exit_code: null }, "ask").status, "timed_out");
 });
@@ -214,7 +232,8 @@ test("permission caps apply to fresh runs and resumed sessions", () => {
   assert.deepEqual(capFor("implement", "codex", codex, { mode: "read-only" }), { sandbox: "read-only" });
   const agy = { mode: "accept-edits", sandbox: true };
   assert.deepEqual(capFor("implement", "agy", agy, { sandbox: false }), agy);
-  assert.deepEqual(capFor("ask", "agy", agy, agy), { mode: "plan" });
+  assert.deepEqual(capFor("ask", "agy", agy, agy), { mode: "plan", sandbox: true });
+  assert.deepEqual(capFor("ask", "agy", { mode: "accept-edits" }, {}), { mode: "plan" });
   const claude = { permission_mode: "acceptEdits" };
   assert.deepEqual(capFor("implement", "claude", claude, { mode: "bypassPermissions" }), claude);
   assert.deepEqual(capFor("implement", "claude", claude, { mode: "default" }), { permission_mode: "default" });
