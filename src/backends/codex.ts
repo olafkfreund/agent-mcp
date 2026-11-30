@@ -52,7 +52,7 @@ type RpcMessage = {
   error?: { message: string };
   result?: unknown;
 };
-type ActiveTurn = { id?: string };
+type ActiveTurn = { id?: string; review?: boolean };
 
 function sandboxFor(spec: RunSpec): NonNullable<ThreadStartParams["sandbox"]> {
   if (spec.kind !== "implement") return "read-only";
@@ -289,7 +289,8 @@ async function startAppServer(
     switch (method) {
       case "turn/started": {
         const { turn } = msg.params as TurnCompletedNotification;
-        active.id ??= turn.id;
+        // A review's turn/started names another turn; its id comes from the review/start reply.
+        if (!active.review) active.id ??= turn.id;
         if (cancelled) interrupt();
         break;
       }
@@ -340,7 +341,7 @@ async function startAppServer(
 
   function startTurn(prompt: string, review = false) {
     if (terminal || cancelled || !sessionId) return;
-    const turn: ActiveTurn = {};
+    const turn: ActiveTurn = { review };
     active = turn;
     outcome.final_text = "";
     const params: TurnStartParams = {

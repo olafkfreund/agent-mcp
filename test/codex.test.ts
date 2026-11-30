@@ -138,6 +138,17 @@ test("Codex runs native review and refuses its schema before spawning", { timeou
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.ok));
 });
 
+test("Codex review ignores the other turn id in turn/started, whatever arrives first", { timeout: 20_000 }, async (t) => {
+  const lines = recorded.slice(review);
+  const started = lines.findIndex((line) => line.dir === "in" && (line.msg as Message).method === "turn/started");
+  // turn/started before the review/start reply: the adapter used to keep its (other) turn id and never finished.
+  const reordered = [lines[0], lines[started], ...lines.slice(1, started), ...lines.slice(started + 1)];
+  const fake = await harness(t, [...setup, ...reordered]);
+  const result = await (await fake.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
+  assert.equal(result.status, "succeeded");
+  assert.match(result.final_text, /f\.txt/);
+});
+
 test("Codex steers the active turn and interrupts it", { timeout: 20_000 }, async (t) => {
   const lines = fixture("steer-interrupt");
   const firstStart = written(lines, "turn/start");
