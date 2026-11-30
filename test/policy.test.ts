@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
+import { configSchema } from "../src/config.ts";
+import {
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, resolveCwd, resolveModel, snapshot, verdict,
+} from "../src/policy.ts";
+import { fakeAdapter } from "./fake-adapter.ts";
+
+const exec = promisify(execFile);
+const defaults = configSchema.parse({});
+const success: BackendOutcome = {
+  status: "succeeded", exit_code: 0, signal: null, final_text: "Done", denied_actions: [],
+};
+
+async function scratch(t: TestContext): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-policy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+  const { stdout } = await exec("git", [
+    "-C", cwd, "-c", "user.name=Policy Test", "-c", "user.email=policy@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args,
+  ], { env });
+  return stdout.trimEnd();
+}
+
+async function repo(t: TestContext) {
+  const root = await scratch(t);
+  const primary = join(root, "primary");
+  const cwd = join(root, "linked");
+  await git(root, "init", "--initial-branch=base", primary);
+  await writeFile(join(primary, "tracked"), "original\n");
+  await writeFile(join(primary, ".gitignore"), "ignored\n");
+  await git(primary, "add", "-A");
+  await git(primary, "commit", "-m", "baseline");
+  await git(primary, "worktree", "add", "-b", "worker", cwd);
+  return { root, primary, cwd, tracked: join(cwd, "tracked") };
+}
+
+function capture(cwd: string) {
+  const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
+  const adapter = fakeAdapter({ args: ["--capture", cwd, "--replay", replay] });
+  const spec: RunSpec = {
+    cwd, runDir: cwd, kind: "implement", prompt: "test", model: "fake-model",
+    timeout_s: 10, env: {}, child_mcp: [], depth: 1,
+  };
+  return { adapter, spec, spawnCount: () => readFile(join(cwd, "spawns"), "utf8") };
+}
+
+test("preflight refuses unsafe workspaces and recursion before starting a backend", async (t) => {
+  const { root, primary, cwd, tracked } = await repo(t);
+  const { adapter, spec, spawnCount } = capture(root);
+  const guard = join(root, "guard");
+  const config = configSchema.parse({ policy: {
+    required_guards: { codex: [{ path: guard, kind: "executable" }] },
+    guard_probe: { codex: [guard] },
+  } });
+  const start = async (path: string, env = {}, settings = defaults) => {
+    const depth = checkDepth(env, settings);
+    const workspace = await checkWorkspace("implement", path, settings);
+    try {
+      await checkGuards("codex", "implement", settings, { version: "1" });
+      const handle = await adapter.start({ ...spec, cwd: path, depth: depth + 1 }, () => {});
+      await handle.done;
+    } finally {
+      if (!workspace.workspace_unverified) await workspace.release?.();
+    }
+  };
+
+  await assert.rejects(start(primary), { reason: "linked_worktree_required" });
+  const main = join(root, "main");
+  await git(primary, "worktree", "add", "-b", "main", main);
+  await assert.rejects(start(main), { reason: "protected_branch" });
+  const detached = join(root, "detached");
+  await git(primary, "worktree", "add", "--detach", detached);
+  await assert.rejects(start(detached), { reason: "detached_head" });
+  const alias = join(root, "alias");
+  const protectedAlias = join(root, "protected-alias");
+  const nested = join(cwd, "nested");
+  await mkdir(nested);
+  await symlink(nested, alias);
+  await symlink(cwd, protectedAlias);
+  const protectedConfig = configSchema.parse({ policy: { protected_paths: [protectedAlias] } });
+  await assert.rejects(start(alias, {}, protectedConfig), { reason: "protected_path" });
+  await assert.rejects(start(cwd, {}, protectedConfig), { reason: "protected_path" });
+  assert.equal(await resolveCwd(primary, protectedConfig), primary);
+  await assert.rejects(resolveCwd(".", defaults), { reason: "invalid_cwd" });
+  await assert.rejects(resolveCwd(join(root, "absent"), defaults), { code: "ENOENT" });
+  await assert.rejects(start(cwd, { AGENT_MCP_DEPTH: "2" }), { reason: "max_depth" });
+  assert.throws(() => checkDepth({ AGENT_MCP_DEPTH: "-1" }, defaults), { reason: "invalid_depth" });
+  assert.equal(checkDepth({}, defaults), 0);
+
+  await assert.rejects(start(cwd, {}, config), { reason: "guard_missing" });
+  await writeFile(guard, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+  await assert.rejects(start(cwd, {}, config), { reason: "guard_missing" });
+  await chmod(guard, 0o700);
+  await assert.rejects(start(cwd, {}, config), { reason: "guard_unprobed" });
+  await assert.rejects(checkGuards("codex", "implement", config, {
+    version: "2", guard: { version: "1", passed: true },
+  }), { reason: "guard_unprobed" });
+  await checkGuards("codex", "implement", config, { version: "1", guard: { version: "1", passed: true } });
+  const noProbe = configSchema.parse({ policy: { required_guards: config.policy.required_guards } });
+  await checkGuards("codex", "implement", noProbe, {});
+  await checkGuards("codex", "review", config, {});
+
+  await writeFile(tracked, "staged\n");
+  await git(cwd, "add", "tracked");
+  await assert.rejects(start(cwd), { reason: "staged_changes" });
+  await assert.rejects(spawnCount(), { code: "ENOENT" });
+});
+
+test("a worktree lock is exclusive and its release is idempotent", async (t) => {
+  const { cwd } = await repo(t);
+  const first = await checkWorkspace("implement", cwd, defaults);
+  assert.ok(!first.workspace_unverified && first.release);
+  try {
+    await assert.rejects(checkWorkspace("implement", cwd, defaults), { reason: "worktree_locked" });
+  } finally {
+    await first.release();
+  }
+  const next = await checkWorkspace("implement", cwd, defaults);
+  assert.ok(!next.workspace_unverified && next.release);
+  try {
+    await first.release();
+    await assert.rejects(checkWorkspace("implement", cwd, defaults), { reason: "worktree_locked" });
+  } finally {
+    await next.release();
+  }
+});
+
+test("verdict uses the content baseline and checks the branch, HEAD and real index", async (t) => {
+  const { cwd, tracked } = await repo(t);
+  const clean = await snapshot(cwd);
+  assert.ok(!clean.workspace_unverified);
+  assert.equal(clean.branch, "worker");
+  assert.ok(clean.head);
+  assert.equal(clean.indexEmpty, true);
+  assert.equal(verdict(clean, clean, success, "implement").reason, "empty_diff");
+
+  await writeFile(tracked, "inherited\n");
+  const inherited = await snapshot(cwd);
+  assert.equal(verdict(clean, inherited, success, "implement").status, "succeeded");
+  assert.equal(verdict(inherited, await snapshot(cwd), success, "implement").reason, "empty_diff");
+
+  await git(cwd, "add", "tracked");
+  const gitIndex = await git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index");
+  const stagedIndex = await readFile(gitIndex);
+  const staged = await snapshot(cwd);
+  assert.deepEqual(await readFile(gitIndex), stagedIndex);
+  assert.equal(verdict(inherited, staged, success, "implement").reason, "staged_changes");
+
+  await git(cwd, "commit", "-m", "move HEAD");
+  const moved = await snapshot(cwd);
+  assert.equal(verdict(staged, moved, success, "implement").reason, "head_moved");
+  await git(cwd, "branch", "-m", "renamed");
+  assert.equal(verdict(clean, await snapshot(cwd), success, "implement").reason, "branch_changed");
+});
+
+test("review detects changes to dirty tracked files and untracked files, but ignores ignored files", async (t) => {
+  const { cwd, tracked } = await repo(t);
+  const untracked = join(cwd, "untracked");
+  const ignored = join(cwd, "ignored");
+  await writeFile(tracked, "already dirty\n");
+  await writeFile(untracked, "untracked baseline\n");
+  const before = await snapshot(cwd);
+  await writeFile(ignored, "ignored\n");
+  assert.equal(verdict(before, await snapshot(cwd), success, "review").status, "succeeded");
+  await writeFile(tracked, "review edited tracked\n");
+  const afterTracked = await snapshot(cwd);
+  assert.equal(verdict(before, afterTracked, success, "review").reason, "modified_workspace");
+  await writeFile(untracked, "review edited untracked\n");
+  const afterUntracked = await snapshot(cwd);
+  assert.equal(verdict(afterTracked, afterUntracked, success, "review").reason, "modified_workspace");
+  // Staging without changing content is still a modification; pre-existing staged changes are not.
+  await git(cwd, "add", "untracked");
+  const afterStage = await snapshot(cwd);
+  assert.equal(afterStage.workspace_unverified === false && afterStage.tree, afterUntracked.workspace_unverified === false && afterUntracked.tree);
+  assert.equal(verdict(afterUntracked, afterStage, success, "review").reason, "modified_workspace");
+  assert.equal(verdict(afterStage, await snapshot(cwd), success, "review").status, "succeeded");
+});
+
+test("verdict preserves cancellation and prioritizes backend failures and denials", async (t) => {
+  const cwd = await scratch(t);
+  const before = await snapshot(cwd);
+  assert.deepEqual(await checkWorkspace("review", cwd, defaults), { workspace_unverified: true });
+  assert.deepEqual(await checkWorkspace("ask", cwd, defaults), { workspace_unverified: true });
+  assert.deepEqual(verdict(before, before, success, "review"), {
+    status: "succeeded", workspace_unverified: true,
+  });
+  const denied = { ...success, denied_actions: ["write"], final_text: "" };
+  assert.equal(verdict(before, before, denied, "ask").reason, "denied_actions");
+  assert.equal(verdict(before, before, { ...success, final_text: " \n" }, "ask").reason, "empty_response");
+  assert.equal(verdict(before, before, { ...denied, exit_code: 1 }, "ask").reason, "exit_nonzero");
+  assert.equal(verdict(before, before, { ...denied, status: "failed" }, "ask").reason, "backend_failed");
+  assert.equal(verdict(before, before, { ...denied, status: "cancelled", exit_code: 1 }, "ask").status, "cancelled");
+  assert.equal(verdict(before, before, { ...denied, status: "timed_out", exit_code: null }, "ask").status, "timed_out");
+});
+
+test("permission caps apply to fresh runs and resumed sessions", () => {
+  const resume = { resume_session: "write-created-session", mode: "danger-full-access", agent: "writer" };
+  const codex = { sandbox: "workspace-write" };
+  assert.deepEqual(capFor("implement", "codex", codex, resume), codex);
+  assert.deepEqual(capFor("review", "codex", codex, resume), { sandbox: "read-only" });
+  assert.deepEqual(capFor("implement", "codex", codex, { mode: "read-only" }), { sandbox: "read-only" });
+  const agy = { mode: "accept-edits", sandbox: true };
+  assert.deepEqual(capFor("implement", "agy", agy, { sandbox: false }), agy);
+  assert.deepEqual(capFor("ask", "agy", agy, agy), { mode: "plan" });
+  const claude = { permission_mode: "acceptEdits" };
+  assert.deepEqual(capFor("implement", "claude", claude, { mode: "bypassPermissions" }), claude);
+  assert.deepEqual(capFor("implement", "claude", claude, { mode: "default" }), { permission_mode: "default" });
+  assert.deepEqual(capFor("review", "claude", claude, { mode: "bypassPermissions" }), { permission_mode: "plan" });
+});
+
+test("model and MCP overrides stay within the role policy", () => {
+  const config = configSchema.parse({ roles: { worker: {
+    codex: { model: "configured", effort: "high" },
+    allowed_models: ["alternate"],
+    child_mcp: ["docs", "agent-mcp", "agent_mcp"],
+  } } });
+  assert.deepEqual(resolveModel(config, "worker", "codex"), { model: "configured", effort: "high" });
+  assert.deepEqual(resolveModel(config, "worker", "codex", { model: "alternate", effort: "low" }), {
+    model: "alternate", effort: "low",
+  });
+  assert.throws(() => resolveModel(config, "worker", "agy", { model: "alternate" }), { reason: "role_backend_missing" });
+  assert.throws(() => resolveModel(config, "worker", "codex", { model: "unknown" }), { reason: "model_not_allowed" });
+  const role = config.roles.worker!;
+  assert.deepEqual(childMcp(role, "implement"), ["docs"]);
+  assert.deepEqual(childMcp({ ...role, allow_delegate: true }, "review"), role.child_mcp);
+  assert.throws(() => childMcp(role, "ask", "unenforced"), { reason: "mcp_allowlist_unenforced" });
+  assert.throws(() => childMcp({ ...role, child_mcp: "inherit" }, "ask"), { reason: "delegation_unenforced" });
+  assert.equal(childMcp({ child_mcp: "inherit", allow_delegate: true }, "ask", "unenforced"), "inherit");
+});
+
+test("secret names never reach the fake backend, even through markers or extra_env", async (t) => {
+  const cwd = await scratch(t);
+  const { adapter, spec } = capture(cwd);
+  const secrets = { X_API_KEY: "sentinel", X_API_KEY_FILE: "sentinel", ANTHROPIC_AUTH_TOKEN: "sentinel" };
+  const config = configSchema.parse({
+    backends: { agy: { extra_env: [...Object.keys(secrets), "EXTRA"] } },
+    policy: { coder_markers: { agy: { AGY_CODER: "1", ...secrets } } },
+  });
+  const parent = { ...secrets, LANG: "C", LC_ALL: "C", EXTRA: "allowed", UNLISTED: "denied", AGENT_MCP_DEPTH: "1" };
+  const depth = checkDepth(parent, config);
+  const env = childEnv(parent, "agy", config, depth, "implement");
+  assert.equal(env.AGY_CODER, "1");
+  assert.equal(env.AGENT_MCP_DEPTH, "2");
+  assert.equal(childEnv(parent, "agy", config, depth, "review").AGY_CODER, undefined);
+  const handle = await adapter.start({ ...spec, env, depth: depth + 1 }, () => {});
+  assert.equal((await handle.done).status, "succeeded");
+  assert.deepEqual(JSON.parse(await readFile(join(cwd, "env.json"), "utf8")), [
+    "AGENT_MCP_DEPTH", "AGY_CODER", "EXTRA", "LANG", "LC_ALL",
+  ]);
+});
