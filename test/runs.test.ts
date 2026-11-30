@@ -17,6 +17,7 @@ import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
 const config = configSchema.parse({
+  backends: { agy: { enabled: true } },
   roles: {
     explorer: { agy: { model: "fake-model" } },
     worker: { agy: { model: "fake-model" } },
@@ -170,7 +171,7 @@ test("an unprobed version is refused; allow_unverified lets only review and ask 
   await git(cwd, "worktree", "add", "-b", "worker", linked);
   const roles = { explorer: { agy: { model: "m" } }, reviewer: { agy: { model: "m" } }, worker: { agy: { model: "m" } } };
   const lenient = new RunManager({
-    config: configSchema.parse({ roles, backends: { agy: { allow_unverified: true } } }), adapters, stateDir,
+    config: configSchema.parse({ roles, backends: { agy: { enabled: true, allow_unverified: true } } }), adapters, stateDir,
   });
   for (const kind of ["ask", "review"] as const) {
     assert.ok("run_id" in await lenient.start({ ...request, kind, wait_s: 3 }, deadline()), kind);

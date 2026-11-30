@@ -16,4 +16,5 @@ Phase 1.
 - Run store with queueing, timeouts, cancellation and orphan reaping.
 - Command line: `serve`, `doctor`, `install`, `run` and `runs`.
 - Optional spawning through herdr.
+- agy is off by default (Google's Antigravity terms); README vendor terms notes.
 - Two Agent Skills, a Claude Code plugin, registry metadata and a Nix flake.

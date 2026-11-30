@@ -111,11 +111,26 @@ On any other version `run_start` answers `backend_unverified` until
 `agent-mcp doctor --probe` has passed for that exact version. The probe
 spends one model turn.
 
-## Vendor terms: to verify before release
+## Vendor terms
 
-Driving these CLIs from another agent must be checked against Anthropic's,
-OpenAI's and Google's terms before any public release. That check has not been
-recorded yet. A backend can be disabled in the config.
+agent-mcp is not affiliated with or endorsed by Anthropic, OpenAI or Google.
+It runs each vendor's unmodified, official CLI on your machine, under the login
+you made in that CLI. It never reads, stores or forwards credentials, and it
+does not share, resell or proxy any account. You are responsible for following
+each vendor's terms. This is not legal advice; checked on 2026-11-30.
+
+- **Claude Code.** Anthropic allows signing in to the unmodified Claude Code
+  binary with your own subscription, and says usage limits assume "ordinary,
+  individual usage". Products built for other people should use API keys
+  ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+- **Codex.** Signing in with ChatGPT is supported; OpenAI recommends API keys
+  for automation ([authentication](https://learn.chatgpt.com/docs/auth)).
+- **agy.** Off by default. Google's [Antigravity terms](https://antigravity.google/terms)
+  say using third-party tools to access the service is a breach that can lead
+  to suspension of your Antigravity and Gemini CLI accounts. Turn it on with
+  `"backends": {"agy": {"enabled": true}}` only if you accept that risk.
+
+Before any public release, written confirmation is sought from each vendor.
 
 ## Documentation
 

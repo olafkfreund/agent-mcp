@@ -43,6 +43,8 @@ test("missing files give the defaults", (t) => {
   assert.equal(config.policy.default_timeout_s, 1200);
   assert.equal(config.policy.max_concurrent_runs, 4);
   assert.equal(config.backends.codex.profile_mode, "app-server");
+  assert.equal(config.backends.claude.enabled, true);
+  assert.equal(config.backends.agy.enabled, false); // Google's terms: opt-in only
   assert.deepEqual(config.herdr, { enabled: false, wrapper: "herdr-run" });
   assert.equal(stateDir(env), join(home, ".local/state/agent-mcp"));
   assert.equal(stateDir({ ...env, XDG_STATE_HOME: "relative" }), stateDir(env));

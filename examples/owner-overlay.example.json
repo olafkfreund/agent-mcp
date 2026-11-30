@@ -54,6 +54,11 @@
       }
     }
   },
+  "backends": {
+    "agy": {
+      "enabled": true
+    }
+  },
   "policy": {
     "protected_paths": [
       "~/.config/nixos"

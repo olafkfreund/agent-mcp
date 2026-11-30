@@ -41,7 +41,8 @@ const backends = z
   .object({
     claude: backend.prefault({}),
     codex: backend.extend({ profile_mode: z.enum(["app-server", "exec"]).default("app-server") }).prefault({}),
-    agy: backend.prefault({}),
+    // Off by default: Google's Antigravity terms bar third-party tools from driving agy (README, vendor terms).
+    agy: backend.extend({ enabled: z.boolean().default(false) }).prefault({}),
   })
   .catchall(backend);
 

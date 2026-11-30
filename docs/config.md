@@ -70,7 +70,7 @@ Per backend:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | |
+| `enabled` | `true`; `false` for agy | agy must be turned on explicitly; see the README's vendor terms |
 | `binary` | the backend's name | an absolute path, or a name looked up on `PATH`; resolved once to a real file |
 | `extra_env` | `[]` | extra variable names passed to the child; API keys are removed anyway |
 | `allow_unverified` | `false` | lets `review` and `ask` run on an unverified version |
