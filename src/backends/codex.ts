@@ -498,14 +498,11 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   const settings = config.backends.codex;
   const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
-  const discovery = new Map<string, Promise<McpServer[]>>();
 
   async function mcpOverrides(spec: RunSpec) {
-    const key = JSON.stringify([spec.cwd, spec.profile, spec.env.HOME, spec.env.CODEX_HOME, spec.env.PATH]);
-    let servers = discovery.get(key);
-    if (!servers) {
-      const profile = spec.profile ? ["-p", spec.profile] : [];
-      servers = exec(binary(), [...login, ...profile, "mcp", "list", "--json"], {
+    // Fresh on every launch: a server added since the last run must be disabled too (A1).
+    const profile = spec.profile ? ["-p", spec.profile] : [];
+    const servers = exec(binary(), [...login, ...profile, "mcp", "list", "--json"], {
         cwd: spec.cwd, env: spec.env, timeout: 5_000,
       }).then(({ stdout }) => {
         const entries = JSON.parse(stdout) as McpServer[];
@@ -513,11 +510,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
           || !/^[a-zA-Z0-9_-]+$/.test(entry.name) || !entry.transport)) throw new Error("invalid MCP server list");
         return entries;
       }).catch(() => {
-        discovery.delete(key);
         throw new Error("Codex MCP server discovery failed");
       });
-      discovery.set(key, servers);
-    }
     // Codex Apps is built in and absent from "mcp list".
     const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
       ? ["-c", "features.apps=false"] : [];

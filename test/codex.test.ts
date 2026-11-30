@@ -111,10 +111,13 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   const inheriting = await fake.start({ child_mcp: "inherit", env: { ...fake.spec.env, AGENT_MCP_DEPTH: "4" } });
   assert.equal((await inheriting.done).status, "succeeded");
   const calls = await fake.argv();
-  assert.equal(calls.filter((args) => args.includes("mcp") && args.includes("list")).length, 1);
-  assert.ok(!calls[2].some((arg) => arg.endsWith(".enabled=false")));
-  assert.ok(!calls[2].includes("features.apps=false"));
-  assert.ok(calls[2].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
+  const isList = (args: string[]) => args.includes("mcp") && args.includes("list");
+  // Rediscovered for every launch (A1: a server added later must be disabled too).
+  assert.equal(calls.filter(isList).length, 2);
+  const launched = calls.filter((args) => !isList(args));
+  assert.ok(!launched[1].some((arg) => arg.endsWith(".enabled=false")));
+  assert.ok(!launched[1].includes("features.apps=false"));
+  assert.ok(launched[1].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
 });
 
 test("Codex runs native review and refuses its schema before spawning", { timeout: 20_000 }, async (t) => {
@@ -272,7 +275,8 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   assert.equal((await resumed.done).status, "succeeded");
   const reviewed = await fake.start({ kind: "review", review_target: "base:main", profile: "test" });
   assert.equal((await reviewed.done).status, "succeeded");
-  const [discovery, first, second, third] = await fake.argv();
+  const calls = await fake.argv();
+  const [discovery, first, second, third] = [calls[0], ...calls.filter((args) => !args.includes("list"))];
   assert.deepEqual(discovery.slice(-5), ["-p", "test", "mcp", "list", "--json"]);
   assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")), ["exec", "-p", "test", "-C", fake.cwd]);
   assert.deepEqual(second.slice(second.indexOf("resume"), second.indexOf("--json")), ["resume", "exec-session"]);

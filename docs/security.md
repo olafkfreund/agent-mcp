@@ -44,7 +44,7 @@ overrides.
 | --- | --- | --- |
 | Codex | sandbox `read-only` | sandbox `workspace-write` |
 | agy | `--mode plan` | `--mode accept-edits` |
-| Claude | `--permission-mode plan` | `--permission-mode default` |
+| Claude | `--permission-mode plan` | `--permission-mode acceptEdits` (role default) |
 
 A role may set a stronger or weaker permission for `implement`. A request can
 only lower it. Codex approval requests are declined without asking anyone.
