@@ -1,0 +1,35 @@
+{
+  "name": "@olafkfreund/agent-mcp",
+  "version": "0.0.0",
+  "description": "An MCP server for cross-agent subagents",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "agent-mcp": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "schema",
+    "plugins",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit && node --test \"test/**/*.test.ts\"",
+    "schema": "echo 'schema: not yet implemented' >&2 && exit 1",
+    "e2e": "echo 'e2e: not yet implemented' >&2 && exit 1"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2"
+  }
+}
