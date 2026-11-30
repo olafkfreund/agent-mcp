@@ -2,6 +2,7 @@
   "name": "@olafkfreund/agent-mcp",
   "version": "0.0.0",
   "description": "An MCP server for cross-agent subagents",
+  "mcpName": "io.github.olafkfreund/agent-mcp",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -22,6 +23,8 @@
     "build": "tsc",
     "check": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json && node --test \"test/**/*.test.ts\"",
     "schema": "node src/schema.ts",
+    "prepack": "node scripts/plugin-skills.mjs copy",
+    "postpack": "node scripts/plugin-skills.mjs link",
     "e2e": "echo 'e2e: not yet implemented' >&2 && exit 1"
   },
   "dependencies": {
