@@ -154,6 +154,20 @@ test("a worktree lock is exclusive and its release is idempotent", async (t) => 
   }
 });
 
+test("the snapshot sees a same-size edit made in the same second as the index (racy git)", async (t) => {
+  const { cwd, tracked } = await repo(t);
+  await writeFile(tracked, "racy-a\n");
+  await git(cwd, "add", "tracked");
+  await git(cwd, "commit", "-qm", "racy");
+  const clean = await snapshot(cwd);
+  await writeFile(tracked, "racy-b\n");
+  // Later than the index write, so only the index's own mtime marks the entry as racy.
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  const edited = await snapshot(cwd);
+  assert.ok(!clean.workspace_unverified && !edited.workspace_unverified);
+  assert.notEqual(edited.tree, clean.tree);
+});
+
 test("verdict uses the content baseline and checks the branch, HEAD and real index", async (t) => {
   const { cwd, tracked } = await repo(t);
   const clean = await snapshot(cwd);

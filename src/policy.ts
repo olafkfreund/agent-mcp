@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { closeSync, constants, mkdirSync, openSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
-import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
@@ -221,6 +221,10 @@ export async function snapshot(cwd: string): Promise<Snapshot> {
     const index = join(temp, "index");
     try {
       await copyFile(realIndex, index);
+      // Keep the index mtime: git trusts cached stat data for files older than the index ("racy git"),
+      // so a fresh mtime would hide a same-size edit made in the same second.
+      const { atime, mtime } = await stat(realIndex);
+      await utimes(index, atime, mtime);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
