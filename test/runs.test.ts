@@ -440,3 +440,18 @@ test("known adapter errors keep their code and everything else becomes backend_e
     assert.equal("result" in response ? response.result?.error : undefined, code, error);
   }
 });
+
+test("a run with an output schema asks for the bare JSON instead of a summary", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  const seen: (string | undefined)[] = [];
+  adapter.start = async (spec, sink) => {
+    seen.push(spec.instructions);
+    return start(spec, sink);
+  };
+  const { manager, request } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, output_schema: { type: "object" } }, deadline()));
+  await until(() => manager.status(id, deadline()), (status) => status?.state !== "queued" && status?.state !== "running");
+  assert.match(seen[0] ?? "", /only the JSON value/);
+  assert.doesNotMatch(seen[0] ?? "", /short summary/);
+});

@@ -58,7 +58,7 @@ Per backend:
 | `effort` | reasoning effort; agy model names usually carry it |
 | `mode` | agy `--mode` for `implement` (default `accept-edits`) |
 | `sandbox` | Codex: `read-only`, `workspace-write` (default for `implement`) or `danger-full-access`. agy: `true` or `false`. Not accepted for Claude |
-| `permission_mode` | Claude permission mode for `implement` (default `default`). For agy, `bypassPermissions` skips permission prompts on `implement` |
+| `permission_mode` | Claude permission mode for `implement` (default `acceptEdits`, because headless `default` mode denies every edit). For agy, `bypassPermissions` skips permission prompts on `implement` |
 | `agent` | a named agent of the backend |
 | `profile` | Codex profile; selects exec mode |
 

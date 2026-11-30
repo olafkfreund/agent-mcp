@@ -252,6 +252,9 @@ test("permission caps apply to fresh runs and resumed sessions", () => {
   assert.deepEqual(capFor("implement", "claude", claude, { mode: "bypassPermissions" }), claude);
   assert.deepEqual(capFor("implement", "claude", claude, { mode: "default" }), { permission_mode: "default" });
   assert.deepEqual(capFor("review", "claude", claude, { mode: "bypassPermissions" }), { permission_mode: "plan" });
+  // Headless "default" denies every edit, so an unset role mode is acceptEdits for implement only.
+  assert.deepEqual(capFor("implement", "claude", {}, {}), { permission_mode: "acceptEdits" });
+  assert.deepEqual(capFor("ask", "claude", {}, {}), { permission_mode: "plan" });
 });
 
 test("model and MCP overrides stay within the role policy", () => {

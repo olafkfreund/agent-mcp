@@ -145,6 +145,7 @@ test("agy returns structured output and warns when it is not JSON", { timeout: 2
   const schema = { type: "object" };
   for (const [last, expected] of [
     [answer('{"a":1}'), { a: 1 }],
+    [answer('```json\n{"c":3}\n```'), { c: 3 }],
     [answer("prose", { structured_output: { b: 2 } }), { b: 2 }],
     [answer("prose"), undefined],
   ] as const) {

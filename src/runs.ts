@@ -330,7 +330,7 @@ export class RunManager {
       const settings = roleSettings[backend];
       const caps = capFor(kind, backend, settings, request);
       const spec: RunSpec = {
-        kind, prompt, cwd, role, instructions: roleContract(role, kind), ...model, ...caps, agent: request.agent ?? settings.agent,
+        kind, prompt, cwd, role, instructions: roleContract(role, kind, request.output_schema !== undefined), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         depth: depth + 1, runDir,

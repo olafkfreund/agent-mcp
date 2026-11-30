@@ -266,7 +266,8 @@ export function capFor(
   }
   if (backend === "claude") {
     if (kind !== "implement") return { permission_mode: "plan" };
-    const configured = roleSettings.permission_mode ?? "default";
+    // Headless "default" mode can't ask, so it denies every edit: an implement run needs acceptEdits.
+    const configured = roleSettings.permission_mode ?? "acceptEdits";
     if (request.permission_mode === "plan" || request.mode === "plan") return { permission_mode: "plan" };
     const requested = request.permission_mode ?? request.mode;
     // Only lower to modes with a known permission relationship.

@@ -205,7 +205,8 @@ export function agyAdapter(config: Config): Adapter {
       let structured_output = result?.structured_output;
       if (spec.output_schema && structured_output === undefined && status === "succeeded") {
         try {
-          structured_output = JSON.parse(final_text);
+          // agy has no native schema output and often fences its JSON.
+          structured_output = JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(final_text)?.[1] ?? final_text);
         } catch {
           sink({ t: Date.now(), type: "warning", text: "agy final message is not valid JSON" });
         }
