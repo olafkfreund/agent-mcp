@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 5
 intent: intent/2026-12-01-5-guided-config.md
 ---
@@ -191,3 +191,67 @@ list.
   - Claude Code and Codex interactive sessions see the form;
   - the owner runs the agy chat path;
   - on p620 the setup reports `managed` and writes nothing.
+
+## Amendments after plan review (2026-12-01, Codex, NOT READY)
+
+### A1. Owner confirmation boundary and threat model
+
+A loosening change is written only after one of these:
+
+- **(a) An accepted form** whose boolean `confirm` is exactly `true`, answered
+  for this preview and this server.
+- **(b) The CLI**, `agent-mcp config apply <id>`, under all of these
+  conditions:
+  - stdin and stdout are both a TTY;
+  - `AGENT_MCP_DEPTH` is unset or 0;
+  - the person types back the preview's short code, which `config apply`
+    shows on the terminal.
+
+  `--yes` applies only to previews with no loosening changes.
+
+Agents' shell tools (Claude Code's Bash tool, `codex exec`, agent-mcp
+children) have no TTY, so they cannot take path (b).
+
+**Threat model, stated in the docs.** This rule stops an agent from approving
+its own loosening through agent-mcp's tools and CLI. It cannot stop a process
+with unrestricted shell access (for example `bypassPermissions` or
+`danger-full-access`) from editing the file directly. That is the job of
+worker permissions and guards.
+
+### A2. Creating a role/backend binding is loosening
+
+A change to `model` or `effort` is safe only when `roles.<role>.<backend>`
+already existed before the patch. A binding that didn't exist makes a backend
+available to that role, so it counts as loosening. The same applies to
+creating a new role.
+
+### A3. Elicitation through `inputRequired`
+
+The tools return `inputRequired(...)`, the SDK's multi-round-trip mechanism.
+It serves the 2026-07-28 protocol and, through the SDK's legacy shim, older
+clients too. (`ctx.mcpReq.elicitInput` throws on 2026-era requests.)
+
+The write is authorised only by an accepted response whose `confirm` is
+exactly `true` and which is bound to the preview being confirmed. Any of these
+writes nothing and returns `owner_action` with the CLI path:
+
+- `confirm` is `false`;
+- the form is declined or cancelled;
+- the client has no elicitation handler;
+- the answer times out.
+
+### A4. What is patched, checked and written
+
+- **Patch and write.** The patch applies to the raw base file's JSON, or `{}`
+  if there is none. Only the raw base file is written, always at
+  `configDir()/agent-mcp/config.json`. A preview stores no target path. Its ID
+  is a server-issued UUID, checked against the UUID format.
+- **Validation.** The new raw base, merged with the unchanged overlay, must
+  validate with the config schema.
+- **Classification.** Run the classifier on both the raw base (before and
+  after) and the effective config (before and after). The loosening list is
+  the union of the two, so a base change that an overlay hides is still
+  caught.
+- **Hash check timing.** Check the target's hash when the preview is made, and
+  again just before the write, after confirmation. A concurrent edit during
+  the form therefore gives `target_changed`.
