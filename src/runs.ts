@@ -19,6 +19,8 @@ import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 const name = z.string().min(1);
 const waitSeconds = z.number().min(0).max(50);
 const validId = /^[A-Za-z0-9_-]{1,128}$/;
+const validTier = /^[A-Za-z0-9._-]{1,64}$/;
+const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
 export const runRequestSchema = z.strictObject({
   backend: name,
   kind: z.enum(["implement", "review", "ask"]),
@@ -27,7 +29,7 @@ export const runRequestSchema = z.strictObject({
   role: z.enum(["manager", "reviewer", "worker", "explorer"]).optional(),
   model: name.optional(),
   effort: name.optional(),
-  tier: z.string().refine((value) => /^[A-Za-z0-9._-]{1,64}$/.test(value)).optional(),
+  tier: z.string().refine((value) => validTier.test(value)).optional(),
   escalated_from: z.string().refine((value) => validId.test(value)).optional(),
   mode: name.optional(),
   agent: name.optional(),
@@ -50,6 +52,16 @@ type ResultFields = {
   usage?: Usage;
   changed_files: { status: string; path: string; from?: string }[];
   error?: string;
+};
+type TokenTotal = { sum: number | null; observed_runs: number };
+type UsageGroup = {
+  backend: string;
+  model: string;
+  tier: string | null;
+  runs: number;
+  passed: number;
+  escalations: number;
+  tokens: Record<(typeof tokenFields)[number], TokenTotal>;
 };
 type RunResult = ResultFields & RunLabels & { final_text: string; verdict?: Verdict; session_id?: string; log: string };
 type Status = {
@@ -102,6 +114,7 @@ type Run = {
 };
 const terminal = (state: RunState): state is Verdict["status"] =>
   state !== "queued" && state !== "running" && state !== "cancelling";
+const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 const VERSION_TTL_MS = 30_000;
 const exec = promisify(execFile);
 
@@ -236,6 +249,7 @@ export class RunManager {
     now?: () => number;
     serverId?: string;
     killAfterMs?: number;
+    reconcileOnStart?: boolean;
   }) {
     this.config = options.config;
     this.adapters = options.adapters;
@@ -246,8 +260,8 @@ export class RunManager {
     this.killAfterMs = options.killAfterMs ?? 10_000;
     this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
     this.ready = mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
-    // Startup reconciliation runs even if the first call is a read.
-    void this.reconcile().catch(() => {});
+    // Inspection reconciles by default. A report counts only already-published terminal records.
+    if (options.reconcileOnStart !== false) void this.reconcile().catch(() => {});
   }
 
   private dir(id: string): string {
@@ -504,7 +518,7 @@ export class RunManager {
       ...(outcome.error && { error: errorCode(outcome.error, this.config.policy.transient_errors) }),
       structured_output: redactPrompt(outcome.structured_output, prompt),
       usage: outcome.usage && Object.fromEntries(
-        (["input_tokens", "output_tokens", "total_tokens"] as const)
+        tokenFields
           .filter((key) => Number.isFinite(outcome.usage?.[key]))
           .map((key) => [key, outcome.usage?.[key]]),
       ),
@@ -695,12 +709,69 @@ export class RunManager {
     return this.within(read(), this.deadline(options), () => []);
   }
 
-  private async records(): Promise<Meta[]> {
+  async report(options: Partial<Deadline> & { since: number; until: number }) {
+    const deadlineAt = this.deadline(options);
+    const read = async () => {
+      await this.ready;
+      const { since, until } = options;
+      const groups = new Map<string, UsageGroup>();
+      for (const meta of await this.records({ deadlineAt })) {
+        if (!terminal(meta.state)) continue;
+        const { finished_at, model, state, tier, escalated_from } = meta;
+        const backend = meta.request?.backend;
+        if (!["succeeded", "failed", "cancelled", "timed_out"].includes(state)
+          || finished_at === undefined || !Number.isInteger(finished_at)
+          || !Number.isFinite(new Date(finished_at).getTime())
+          || typeof backend !== "string" || !backend || typeof model !== "string" || !model
+          || (tier !== undefined && (typeof tier !== "string" || !validTier.test(tier)))
+          || (escalated_from !== undefined && (typeof escalated_from !== "string" || !validId.test(escalated_from)))) {
+          throw new Error("invalid terminal run metadata");
+        }
+        if (finished_at < since || finished_at >= until) continue;
+
+        const key = JSON.stringify([backend, model, tier ?? null]);
+        let group = groups.get(key);
+        if (!group) {
+          group = {
+            backend, model, tier: tier ?? null, runs: 0, passed: 0, escalations: 0,
+            tokens: {
+              input_tokens: { sum: null, observed_runs: 0 },
+              output_tokens: { sum: null, observed_runs: 0 },
+              total_tokens: { sum: null, observed_runs: 0 },
+            },
+          };
+          groups.set(key, group);
+        }
+        group.runs++;
+        if (state === "succeeded") group.passed++;
+        if (escalated_from !== undefined) group.escalations++;
+        for (const field of tokenFields) {
+          const value = meta.result?.usage?.[field];
+          if (typeof value !== "number" || !Number.isInteger(value) || value < 0) continue;
+          const total = group.tokens[field];
+          total.sum = (total.sum ?? 0) + value;
+          total.observed_runs++;
+        }
+      }
+      return {
+        since: new Date(since).toISOString(),
+        until: new Date(until).toISOString(),
+        groups: [...groups.values()].sort((a, b) =>
+          compare(a.backend, b.backend) || compare(a.model, b.model) || compare(a.tier ?? "", b.tier ?? ""))
+          .map((group) => ({ ...group, pass_rate: group.passed / group.runs, escalation_rate: group.escalations / group.runs })),
+      };
+    };
+    return this.bounded(read(), { deadlineAt });
+  }
+
+  private async records(report?: Deadline): Promise<Meta[]> {
     const result: Meta[] = [];
     for (const entry of await readdir(this.directory, { withFileTypes: true })) {
+      if (report && this.now() >= report.deadlineAt) throw new PolicyError("deadline_exceeded", "the deadline passed");
       if (!entry.isDirectory() || !validId.test(entry.name)) continue;
       const meta = await this.meta(entry.name);
       if (meta?.run_id === entry.name) result.push(meta);
+      else if (report && meta !== undefined) throw new Error("invalid run id in metadata");
     }
     return result;
   }

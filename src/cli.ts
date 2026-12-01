@@ -9,15 +9,17 @@ Commands:
   doctor    Check backends, auth and guards
   install   Register agent-mcp with a client
   run       Run one agent and print a JSON verdict
-  runs      List or show runs
+  runs      List, show or report on runs
 
   doctor  [--backend X] [--json] [--probe]
   install <claude|codex|agy> [--print] [--yes] [--allow-tools]
   run     --backend X --kind implement|review|ask (--prompt P | --prompt-file F)
           [--cwd D] [--role R] [--model M] [--effort E] [--mode M] [--agent A]
+          [--tier T] [--escalated-from ID]
           [--review-target T] [--resume-session S] [--output-schema F]
           [--timeout-s N] [--wait-s N]
   runs    [list [--state S] [--limit N]] | show <id>
+  runs    report --since <UTC timestamp> [--until <UTC timestamp>]
 
 Options:
   --help      Show this help

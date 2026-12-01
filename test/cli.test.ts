@@ -36,6 +36,8 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   // `run` answers every failure with its JSON line and exit 1.
   assert.deepEqual(codes, [0, 2, 1, 2, 2, 2]);
   assert.match(usage, /^Usage: agent-mcp/);
+  assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
+  assert.match(usage, /\[--tier T\] \[--escalated-from ID\]/);
   assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
 });
 
@@ -597,6 +599,69 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     }
     assert.ok(!(listed.stdout + shown.stdout).includes("SENTINEL-PROMPT"));
     assert.equal((await exec([cli, "runs", "show", "missing"], env, root)).code, 1);
+
+    const before = Date.now();
+    const reported = await exec([cli, "runs", "report", "--since", "2000-01-01T00:00:00Z"], env, root);
+    assert.equal(reported.code, 0, reported.stderr);
+    const report = line(reported.stdout);
+    assert.equal(report.since, "2000-01-01T00:00:00.000Z");
+    assert.ok(Date.parse(report.until) >= before && Date.parse(report.until) <= Date.now());
+    assert.deepEqual(report.groups.map(({ backend, model, tier, runs, passed, escalations }: Record<string, unknown>) =>
+      [backend, model, tier, runs, passed, escalations]), [
+      ["agy", "m", null, 1, 0, 0], ["agy", "m", labels.tier, 1, 1, 1],
+    ]);
+    assert.deepEqual(report.groups[1].tokens, {
+      input_tokens: { sum: 28696, observed_runs: 1 },
+      output_tokens: { sum: 77, observed_runs: 1 },
+      total_tokens: { sum: 28773, observed_runs: 1 },
+    });
+    assert.ok(!reported.stdout.includes("SENTINEL-PROMPT"));
+  });
+
+test("runs report validates UTC bounds and fails without totals when the store cannot be scanned",
+  { timeout: 30_000 }, async (t) => {
+    const { root, env, stateDir } = await home(t);
+    const report = (...args: string[]) => exec([cli, "runs", "report", ...args], env, root);
+    const since = "2026-11-01T00:00:00Z";
+    const until = "2026-11-01T00:00:00.12Z";
+    for (const args of [
+      [], ["--since", "2026-11-01T00:00:00"], ["--since", "2026-11-01T00:00:00+00:00"],
+      ["--since", "2026-02-30T00:00:00Z"], ["--since", "2026-11-01T00:00:00.1234Z"],
+      ["--since", since, "--until", "2026-11-01T00:00:00.0Z"],
+      ["--since", until, "--until", since], ["--since", since, "--until", "2026-11-01T24:00:00Z"],
+    ]) {
+      const result = await report(...args);
+      assert.equal(result.code, 2, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /^agent-mcp runs:/);
+    }
+
+    const metaPath = async (id: string) => {
+      const dir = join(stateDir, "runs", id);
+      await mkdir(dir, { recursive: true });
+      return join(dir, "meta.json");
+    };
+    const orphanPath = await metaPath("orphan");
+    const orphan = { run_id: "orphan", state: "running", owner: { pid: process.pid, start_time: "0" } };
+    await writeFile(orphanPath, JSON.stringify(orphan));
+    const empty = await report("--since", "2026-11-01T00:00:00.0Z", "--until", until);
+    assert.equal(empty.code, 0, empty.stderr);
+    assert.equal(empty.stdout, '{"since":"2026-11-01T00:00:00.000Z","until":"2026-11-01T00:00:00.120Z","groups":[]}\n');
+    assert.deepEqual(JSON.parse(await readFile(orphanPath, "utf8")), orphan);
+
+    const record = {
+      state: "succeeded", request: { backend: "agy" }, model: "fake-model", finished_at: Date.parse(since),
+      result: { structured_output: "SENTINEL-ACCOUNT@example.invalid" },
+    };
+    await writeFile(await metaPath("valid"), JSON.stringify({ ...record, run_id: "valid" }));
+    const broken = await metaPath("broken");
+    for (const content of ['{"SENTINEL-ACCOUNT":',
+      JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" })]) {
+      await writeFile(broken, content);
+      assert.deepEqual(await report("--since", since, "--until", until), {
+        code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
+      });
+    }
   });
 
 test("Ctrl-C cancels the run", { timeout: 30_000 }, async (t) => {
