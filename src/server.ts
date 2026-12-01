@@ -80,6 +80,9 @@ const startInput = z.object({
   review_target: z.string().regex(/^(uncommitted|(base|commit):[^\s\0]+)$/)
     .describe("uncommitted | base:<ref> | commit:<sha>").optional(),
   cwd: z.string().min(1).describe("Absolute path. implement needs a linked git worktree"),
+  // Gemini (agy) rejects an object with no properties and then hides the whole tool.
+  output_schema: z.looseObject({ type: z.string().optional() })
+    .describe("JSON Schema for the final answer").optional(),
   wait_s: waitSeconds.default(20).describe("Seconds to wait for the result"),
 });
 
