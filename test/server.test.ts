@@ -130,13 +130,18 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
     [0, 2, "claude", ["fake-model"]]);
   assert.equal((await server.call("agents_list", { backend: "nope" })).reason, "backend_unavailable");
 
-  const started = await server.call("run_start", server.request("claude", { wait_s: 4 }));
+  const labels = { tier: "small.v1_preview-1", escalated_from: "retired-run_1" };
+  const started = await server.call("run_start", server.request("claude", { ...labels, wait_s: 4 }));
   assert.equal(started.state, "succeeded");
   assert.equal(started.result.final_text, "ok\n");
+  assert.deepEqual({ tier: started.result.tier, escalated_from: started.result.escalated_from }, labels);
   const { run_id } = started;
   // What a text-only caller gets: state, run id and the answer.
   assert.equal(server.text(), `succeeded, run_id: ${run_id}\nok\n`);
-  assert.equal((await server.call("run_result", { run_id })).final_text, "ok\n");
+  const result = await server.call("run_result", { run_id });
+  assert.equal(result.final_text, "ok\n");
+  assert.deepEqual({ tier: result.tier, escalated_from: result.escalated_from }, labels);
+  assert.equal(result.verdict.status, "succeeded");
   assert.equal(server.text(), `succeeded, run_id: ${run_id}\nok\n`);
   const status = await server.call("run_status", { run_id, wait_s: 0 });
   assert.equal(status.state, "succeeded");
@@ -144,7 +149,13 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
   assert.deepEqual((await server.call("run_status", { run_id, after_event: status.after_event, wait_s: 0 })).events, []);
   assert.equal((await server.call("run_cancel", { run_id })).state, "succeeded");
   assert.equal((await server.call("run_send", { run_id, message: "m", how: "follow_up" })).error, "run_finished");
-  assert.deepEqual((await server.call("runs_list", { state: "succeeded" })).runs.map((run: Output) => run.run_id), [run_id]);
+  const { runs } = await server.call("runs_list", { state: "succeeded" });
+  assert.equal(runs.length, 1);
+  const [run] = runs;
+  assert.equal(run.run_id, run_id);
+  assert.equal(run.model, "m");
+  assert.deepEqual({ tier: run.tier, escalated_from: run.escalated_from }, labels);
+  assert.ok(!Object.hasOwn(run, "retried"));
 
   for (const [name, input] of [
     ["run_status", {}], ["run_result", {}], ["run_cancel", {}], ["run_send", { message: "m", how: "steer" }],
@@ -402,9 +413,11 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
   assert.equal((await server.call("runs_list", { "SENTINEL-KEY": "SENTINEL-VALUE" })).runs.length, 0);
   const ignored = await server.call("run_start", server.request("claude", { "SENTINEL-KEY": 1, wait_s: 4 }));
   assert.equal(ignored.state, "succeeded");
+  assert.ok(!Object.hasOwn(ignored.result, "tier") && !Object.hasOwn(ignored.result, "escalated_from"));
   for (const input of [
     { kind: "SENTINEL-VALUE" }, { review_target: "SENTINEL-VALUE" }, { role: "SENTINEL-VALUE" },
     { wait_s: "SENTINEL-VALUE" }, { timeout_s: 1.5 }, { output_schema: "SENTINEL-VALUE" },
+    { tier: "SENTINEL/VALUE" }, { escalated_from: "../SENTINEL" },
   ]) {
     const result = await server.client.callTool({ name: "run_start", arguments: server.request("claude", input) });
     assert.equal(result.isError, true, JSON.stringify(input));

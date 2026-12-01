@@ -18,6 +18,7 @@ import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 
 const name = z.string().min(1);
 const waitSeconds = z.number().min(0).max(50);
+const validId = /^[A-Za-z0-9_-]{1,128}$/;
 export const runRequestSchema = z.strictObject({
   backend: name,
   kind: z.enum(["implement", "review", "ask"]),
@@ -26,6 +27,8 @@ export const runRequestSchema = z.strictObject({
   role: z.enum(["manager", "reviewer", "worker", "explorer"]).optional(),
   model: name.optional(),
   effort: name.optional(),
+  tier: z.string().refine((value) => /^[A-Za-z0-9._-]{1,64}$/.test(value)).optional(),
+  escalated_from: z.string().refine((value) => validId.test(value)).optional(),
   mode: name.optional(),
   agent: name.optional(),
   output_schema: z.record(z.string(), z.unknown()).optional(),
@@ -36,6 +39,7 @@ export const runRequestSchema = z.strictObject({
   wait_s: waitSeconds.default(20),
 });
 export type RunRequest = z.input<typeof runRequestSchema>;
+type RunLabels = Pick<RunRequest, "tier" | "escalated_from">;
 
 type Verdict = ReturnType<typeof verdict>;
 type Stopped = "cancelled" | "timed_out";
@@ -47,7 +51,7 @@ type ResultFields = {
   changed_files: { status: string; path: string; from?: string }[];
   error?: string;
 };
-type RunResult = ResultFields & { final_text: string; verdict?: Verdict; session_id?: string; log: string };
+type RunResult = ResultFields & RunLabels & { final_text: string; verdict?: Verdict; session_id?: string; log: string };
 type Status = {
   run_id: string;
   state: RunState;
@@ -56,7 +60,7 @@ type Status = {
   events: Pick<RunEvent, "t" | "type">[];
   elapsed_s: number;
 };
-type Meta = {
+type Meta = RunLabels & {
   run_id: string;
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string };
   model: string;
@@ -98,7 +102,6 @@ type Run = {
 };
 const terminal = (state: RunState): state is Verdict["status"] =>
   state !== "queued" && state !== "running" && state !== "cancelling";
-const validId = /^[A-Za-z0-9_-]{1,128}$/;
 const VERSION_TTL_MS = 30_000;
 const exec = promisify(execFile);
 
@@ -195,8 +198,8 @@ function errorCode(error: string, transient: string[]): string {
 }
 
 /** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
-function summary({ run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried }: Meta) {
-  return { run_id, request, state, reason, model, effort, created_at, started_at, finished_at, retried };
+function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried }: Meta) {
+  return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried };
 }
 
 function redactPrompt(value: unknown, prompt: string): unknown {
@@ -341,7 +344,8 @@ export class RunManager {
       const before = await snapshot(cwd);
       if (expired()) return;
       const meta: Meta = {
-        run_id, request: { backend, kind, cwd, role, timeout_s }, ...model, caps, state: "queued",
+        run_id, request: { backend, kind, cwd, role, timeout_s }, ...model,
+        tier: request.tier, escalated_from: request.escalated_from, caps, state: "queued",
         created_at: this.now(), owner: this.owner, server_id: this.serverId,
         worktree_lock: workspace.workspace_unverified ? undefined : workspace.lock,
       };
@@ -659,10 +663,10 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult(meta: Meta, final_text: string): RunResult {
+  private toResult({ run_id, verdict, session_id, tier, escalated_from, result }: Meta, final_text: string): RunResult {
     return {
-      final_text, verdict: meta.verdict, session_id: meta.session_id, changed_files: [],
-      ...meta.result, log: `agent-mcp://runs/${meta.run_id}/events`,
+      final_text, verdict, session_id, changed_files: [],
+      ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
     };
   }
 

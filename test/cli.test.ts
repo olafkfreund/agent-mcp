@@ -563,7 +563,8 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     };
 
     await config(replay);
-    const passed = await exec([cli, ...ask], env, root);
+    const labels = { tier: "economy.v1_test-1", escalated_from: "missing-parent_1" };
+    const passed = await exec([cli, ...ask, "--tier", labels.tier, "--escalated-from", labels.escalated_from], env, root);
     assert.equal(passed.code, 0, passed.stderr);
     const output = line(passed.stdout);
     assert.deepEqual([output.state, output.verdict.status, output.changed_files], ["succeeded", "succeeded", []]);
@@ -575,13 +576,25 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     assert.equal(line(failed.stdout).state, "failed");
     const refused = await exec([cli, ...ask.slice(0, -1), "relative-is-resolved", "--timeout-s", "999999"], env, root);
     assert.deepEqual([refused.code, line(refused.stdout)], [1, { state: "failed", reason: "invalid_timeout" }]);
+    for (const invalid of [["--tier", "bad/label"], ["--escalated-from", "../previous"]]) {
+      const rejected = await exec([cli, ...ask, ...invalid], env, root);
+      assert.deepEqual([rejected.code, line(rejected.stdout)], [1, { state: "failed", reason: "invalid_request" }]);
+    }
 
     const listed = await exec([cli, "runs"], env, root);
     assert.equal(listed.stdout.trimEnd().split("\n").length, 2);
-    assert.equal(line((await exec([cli, "runs", "list", "--state", "succeeded", "--limit", "5"], env, root)).stdout).run_id,
-      output.run_id);
+    const summary = line((await exec([cli, "runs", "list", "--state", "succeeded", "--limit", "5"], env, root)).stdout);
+    assert.equal(summary.run_id, output.run_id);
     const shown = await exec([cli, "runs", "show", output.run_id], env, root);
-    assert.equal(line(shown.stdout).run_id, output.run_id);
+    const details = line(shown.stdout);
+    assert.equal(details.run_id, output.run_id);
+    assert.equal(details.verdict.status, "succeeded");
+    assert.ok(!Object.hasOwn(details, "final_text"));
+    for (const run of [summary, details]) {
+      assert.equal(run.model, "m");
+      assert.deepEqual({ tier: run.tier, escalated_from: run.escalated_from }, labels);
+      assert.ok(!Object.hasOwn(run, "retried"));
+    }
     assert.ok(!(listed.stdout + shown.stdout).includes("SENTINEL-PROMPT"));
     assert.equal((await exec([cli, "runs", "show", "missing"], env, root)).code, 1);
   });

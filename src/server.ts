@@ -32,6 +32,8 @@ const runResult = {
   error: maybe,
   usage: z.strictObject({ input_tokens: count, output_tokens: count, total_tokens: count }).optional(),
   session_id: maybe,
+  tier: maybe,
+  escalated_from: maybe,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };
@@ -65,6 +67,7 @@ export const outputSchemas = {
   runs_list: z.strictObject({
     runs: z.array(z.strictObject({
       run_id: text, state, reason: maybe, model: text, effort: maybe,
+      tier: maybe, escalated_from: maybe,
       request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number() }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),

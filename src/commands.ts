@@ -91,6 +91,7 @@ async function runOnce(args: string[]): Promise<number> {
   const text = { type: "string" } as const;
   const { values } = parse(args, {
     backend: text, kind: text, prompt: text, "prompt-file": text, cwd: text, role: text, model: text, effort: text,
+    tier: text, "escalated-from": text,
     mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
     "timeout-s": text, "wait-s": text,
   });
@@ -104,6 +105,7 @@ async function runOnce(args: string[]): Promise<number> {
   const request = {
     backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
     role: values.role, model: values.model, effort: values.effort, mode: values.mode, agent: values.agent,
+    tier: values.tier, escalated_from: values["escalated-from"],
     review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
     timeout_s: integer(values["timeout-s"], "timeout-s"),
     wait_s: Math.min(50, integer(values["wait-s"], "wait-s") ?? 50),
