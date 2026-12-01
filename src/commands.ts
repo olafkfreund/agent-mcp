@@ -125,6 +125,9 @@ async function runOnce(args: string[]): Promise<number> {
   const stop = () => { void manager.shutdown({ deadlineAt: Date.now() + 1_500 }); };
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const signal of signals) process.on(signal, stop);
+  // The manager's waits use unref'd timers; without a ref'd handle Node can exit mid-await
+  // once the backend child is gone, before the verdict is printed (#7).
+  const keepAlive = setInterval(() => {}, 60_000);
   try {
     const started = await manager.start(request, deadline());
     if (!("run_id" in started)) {
@@ -145,6 +148,7 @@ async function runOnce(args: string[]): Promise<number> {
     });
     return run?.state === "succeeded" ? 0 : 1;
   } finally {
+    clearInterval(keepAlive);
     for (const signal of signals) process.off(signal, stop);
   }
 }
