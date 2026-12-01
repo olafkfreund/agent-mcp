@@ -137,4 +137,6 @@ No run history migration is required.
 
 ## Deviations
 
-None yet.
+- The report disables startup reconciliation so its counts only reflect
+  already-published terminal records. Existing commands still reconcile on
+  startup. The CLI test verifies an orphan run is left untouched.

@@ -32,7 +32,7 @@ function integer(value: string | undefined, name: string): number | undefined {
 
 function utcTimestamp(value: string, option: string): number {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
-  if (match?.[0] === value) {
+  if (match) {
     const normalized = `${match[1]}.${(match[2] ?? "").padEnd(3, "0")}Z`;
     const date = new Date(normalized);
     if (Number.isFinite(date.getTime()) && date.toISOString() === normalized) return date.getTime();
@@ -163,8 +163,9 @@ async function runsCommand(args: string[]): Promise<number> {
     const since = utcTimestamp(values.since, "since");
     const until = values.until === undefined ? Date.now() : utcTimestamp(values.until, "until");
     if (since >= until) throw new UsageError("--since must be before --until");
+    const { manager } = manage({ reconcileOnStart: false });
     try {
-      print(await manage({ reconcileOnStart: false }).manager.report({ since, until }));
+      print(await manager.report({ since, until }));
       return 0;
     } catch {
       process.stderr.write("agent-mcp runs report: could not read the run store\n");

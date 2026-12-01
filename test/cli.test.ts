@@ -662,6 +662,13 @@ test("runs report validates UTC bounds and fails without totals when the store c
         code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
       });
     }
+    const config = join(root, "broken-config.json");
+    await writeFile(config, '{"SENTINEL-ACCOUNT":');
+    const invalidConfig = await exec([cli, "runs", "report", "--since", since, "--until", until],
+      { ...env, AGENT_MCP_CONFIG: config }, root);
+    assert.equal(invalidConfig.code, 1);
+    assert.equal(invalidConfig.stdout, "");
+    assert.equal(invalidConfig.stderr, "agent-mcp runs: the overlay file is invalid or unreadable\n");
   });
 
 test("Ctrl-C cancels the run", { timeout: 30_000 }, async (t) => {
