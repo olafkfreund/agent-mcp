@@ -8,11 +8,13 @@ Commands:
   serve     Run the MCP server on stdio (default)
   doctor    Check backends, auth and guards
   install   Register agent-mcp with a client
+  config    Show, preview or apply agent-mcp settings
   run       Run one agent and print a JSON verdict
   runs      List, show or report on runs
 
   doctor  [--backend X] [--json] [--probe]
   install <claude|codex|agy> [--print] [--yes] [--allow-tools]
+  config  show | preview <patch.json> | apply <preview_id> [--yes]
   run     --backend X --kind implement|review|ask (--prompt P | --prompt-file F)
           [--cwd D] [--role R] [--model M] [--effort E] [--mode M] [--agent A]
           [--tier T] [--escalated-from ID]
@@ -48,6 +50,7 @@ export function main(argv: string[]): number | Promise<number> {
       });
     case "doctor":
     case "install":
+    case "config":
     case "run":
     case "runs":
       return import("./commands.ts").then(async ({ commands, UsageError }) => {

@@ -350,4 +350,10 @@ delete.
 
 ## Deviations
 
-None yet.
+- **Step 3 (manager fix).** The shared delegated check in
+  `src/configure.ts` failed open on a malformed `AGENT_MCP_DEPTH`, because
+  `Number("x") > 0` is false. It now treats any value other than unset,
+  empty or `0` as delegated.
+- **Step 3 (Codex).** The preview and apply logic moved from `src/server.ts`
+  into `src/configure.ts`, so the tool and the CLI share one writer, one
+  backup and one set of re-checks.

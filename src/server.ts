@@ -1,9 +1,7 @@
 // The MCP surface over the run manager. stdout carries protocol traffic only.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
+import { join } from "node:path";
 import {
   acceptedContent, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
   McpServer, ResourceNotFoundError, ResourceTemplate, type ClientCapabilities, type InputRequiredResult, type ServerContext,
@@ -14,9 +12,8 @@ import { agyAdapter } from "./backends/agy.ts";
 import { claudeAdapter } from "./backends/claude.ts";
 import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
-import { configDir, configSchema, expandHome, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
-import { isManaged, loadPreview, loosening, mergePatch, redact, savePreview, sha256 } from "./configure.ts";
-import { apply, unifiedDiff, writable } from "./install.ts";
+import { configDir, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
+import { isManaged, prepareConfigApply, previewConfig, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { RunManager, runRequestSchema } from "./runs.ts";
@@ -139,7 +136,6 @@ const configQuestions = [
   "Maximum delegation depth? (max_depth, a nonnegative integer)",
 ];
 const confirmation = z.object({ confirm: z.boolean() });
-const settingsJson = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 
 function formPatch(answers: z.output<typeof configForm>, config: Config): unknown {
   const backends = Object.fromEntries((["claude", "codex", "agy"] as const).flatMap((backend) => {
@@ -165,45 +161,6 @@ function formPatch(answers: z.output<typeof configForm>, config: Config): unknow
     ...Object.keys(backends).length && { backends },
     ...Object.keys(worker).length && { roles: { worker } },
     ...Object.keys(policy).length && { policy },
-  };
-}
-
-// Like loadConfig, overlay objects merge and arrays and scalars replace.
-const object = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-function mergeOverlay(base: unknown, overlay: unknown, overrides?: string[], path = ""): unknown {
-  if (!object(overlay) || (Object.keys(overlay).length === 0 && !object(base))) {
-    if (!isDeepStrictEqual(base, overlay)) overrides?.push(path);
-    return overlay;
-  }
-  const previous = object(base) ? base : {};
-  return {
-    ...previous,
-    ...Object.fromEntries(Object.entries(overlay).map(([key, value]) => [
-      key, mergeOverlay(Object.hasOwn(previous, key) ? previous[key] : undefined, value, overrides, path ? `${path}.${key}` : key),
-    ])),
-  };
-}
-
-function readOverlay(): Record<string, unknown> {
-  const path = process.env.AGENT_MCP_CONFIG;
-  if (!path) return {};
-  const overlay: unknown = JSON.parse(readFileSync(expandHome(path), "utf8"));
-  if (!object(overlay)) throw new Error("invalid overlay");
-  return overlay;
-}
-
-function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, overlay: Record<string, unknown>, target: string) {
-  const raw = mergePatch(base.raw, patch);
-  const before = configSchema.safeParse(mergeOverlay(base.raw, overlay));
-  const overlay_overrides: string[] = [];
-  const after = configSchema.safeParse(mergeOverlay(raw, overlay, overlay_overrides));
-  // loadConfig validates the base on its own before loading an overlay.
-  if (!configSchema.safeParse(raw).success || !before.success || !after.success) return undefined;
-  return {
-    raw, before: before.data, after: after.data, overlay_overrides,
-    diff: unifiedDiff(target, settingsJson(redact(base.raw)), settingsJson(redact(raw))),
-    loosening: [...new Set([...loosening(base.raw, raw), ...loosening(before.data, after.data)])],
   };
 }
 
@@ -441,40 +398,19 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
         if (!answers) return { reason: "declined" };
         value = formPatch(answers, configSchema.parse(loadRawBase().raw));
       }
-      const base = loadRawBase();
-      const change = configChange(base, value, readOverlay(), target);
-      if (!change) return { reason: "invalid_patch" };
-      const { before, after, diff, loosening, overlay_overrides } = change;
-      const managed = await isManaged(target, before);
-      const preview_id = await savePreview({ patch: value, sha256_of_base_bytes: sha256(base.bytes), loosening });
-      return {
-        preview_id, target, managed, config: redact(after) as z.infer<ReturnType<typeof z.json>>, diff, loosening,
-        next: managed ? "Call config_apply to get settings for the configuration manager."
-          : "Call config_apply with this preview_id to continue.",
-        overlay_overrides: overlay_overrides.length ? overlay_overrides : undefined,
-      };
+      return previewConfig(value);
     },
     (_input, reason) => ({ reason }));
 
   tool("config_apply", "Apply a saved configuration preview with owner confirmation.",
     z.object({ preview_id: text }),
     async ({ preview_id }, at, ctx) => {
-      if (Number(process.env.AGENT_MCP_DEPTH ?? "0") > 0) return { reason: "delegated" };
-      const preview = await loadPreview(preview_id);
-      if (!preview) return { reason: "preview_expired" };
-      const target = join(configDir(), "config.json");
-      const base = loadRawBase();
-      if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" };
-      const overlay = readOverlay();
-      const change = configChange(base, preview.patch, overlay, target);
-      if (!change) return { reason: "invalid_patch" };
-      const managed = { reason: "managed", config: settingsJson(redact(change.raw)) };
-      if (await isManaged(target, change.before)) return managed;
-
+      const prepared = await prepareConfigApply(preview_id);
+      if ("reason" in prepared) return prepared;
+      const { change, loosening, digest } = prepared;
+      if (await isManaged(prepared.target, change.before)) return prepared.managed;
       const command = `agent-mcp config apply ${preview_id}`;
       const owner = { reason: "owner_action", command };
-      const loosening = [...new Set([...preview.loosening, ...change.loosening])];
-      const digest = sha256(Buffer.from(JSON.stringify([preview, overlay])));
       const expected = ctx.mcpReq.requestState<PendingConfirmation | null>();
       if (expected !== undefined || ctx.mcpReq.inputResponses || ctx.mcpReq.droppedInputResponseKeys?.length) {
         if (!expected || expected.previewId !== preview_id || expected.digest !== digest || Date.now() >= expected.at
@@ -497,24 +433,8 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
         return owner;
       }
 
-      const write = configWrite.then(async () => {
-        if (await isManaged(target, change.before)) return managed;
-        const policy = {
-          ...change.before.policy, protected_paths: change.before.policy.protected_paths.map((path) => expandHome(path)),
-        };
-        const destination = await writable(target, { ...change.before, policy }, process.env).catch(() => undefined);
-        if (!destination) return managed;
-        if (ctx.mcpReq.signal.aborted || Date.now() >= at) return owner;
-        await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
-        if (ctx.mcpReq.signal.aborted || Date.now() >= at) return owner;
-        if (!isDeepStrictEqual(readOverlay(), overlay) || sha256(loadRawBase().bytes) !== preview.sha256_of_base_bytes) {
-          return { reason: "target_changed" };
-        }
-        const backup = await apply({
-          path: target, before: base.bytes.toString("utf8"), after: settingsJson(change.raw), snippet: "",
-        }, destination, new Date());
-        return { backup };
-      });
+      const write = configWrite.then(async () =>
+        await writeConfigPreview(prepared, () => ctx.mcpReq.signal.aborted || Date.now() >= at) ?? owner);
       configWrite = write.then(() => {}, () => {});
       return write;
     },

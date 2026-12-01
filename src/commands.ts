@@ -1,8 +1,11 @@
-// The argument handling of `doctor`, `install`, `run` and `runs`.
+// The argument handling of `doctor`, `install`, `config`, `run` and `runs`.
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
+import { isManaged, prepareConfigApply, previewConfig, redact, writeConfigPreview } from "./configure.ts";
 import { doctor } from "./doctor.ts";
 import { clients, install, type Client } from "./install.ts";
 import { RunManager, type RunState } from "./runs.ts";
@@ -191,6 +194,59 @@ async function runsCommand(args: string[]): Promise<number> {
   return 0;
 }
 
+async function configCommand([action, ...args]: string[]): Promise<number> {
+  if (action === "show") {
+    parse(args, {});
+    print(redact(loadConfig()));
+    return 0;
+  }
+  if (action === "preview") {
+    const [path] = parse(args, {}, 1).positionals;
+    if (!path) throw new UsageError("config preview needs a JSON patch file");
+    let patch: unknown;
+    try {
+      patch = JSON.parse(await readFile(path, "utf8"));
+    } catch {
+      print({ reason: "invalid_patch" });
+      return 1;
+    }
+    const result = await previewConfig(patch).catch(() => ({ reason: "internal_error" }));
+    print(result);
+    return result.reason ? 1 : 0;
+  }
+  if (action !== "apply") throw new UsageError("config takes show, preview or apply");
+  const { values, positionals: [id] } = parse(args, { yes: { type: "boolean" } }, 1);
+  if (!id) throw new UsageError("config apply needs a preview id");
+  const prepared = await prepareConfigApply(id);
+  if (prepared.reason) throw new Error(prepared.reason);
+  const { change, loosening, target } = prepared;
+  const summary = [
+    change.diff || "No visible changes in the redacted diff.",
+    ...(loosening.length ? loosening.map((key) => `Loosening: ${JSON.stringify(key)}`) : ["Loosening: none"]),
+  ].join("\n");
+  // Config strings can contain terminal control characters.
+  process.stdout.write(summary.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`) + "\n");
+  if (await isManaged(target, change.before)) throw new Error("managed");
+  if (values.yes && loosening.length) throw new Error("--yes cannot confirm loosening changes");
+  if (!values.yes) {
+    if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("confirmation requires a TTY on stdin and stdout");
+    const code = loosening.length ? randomBytes(3).toString("hex") : undefined;
+    const lines = createInterface({ input: process.stdin });
+    try {
+      process.stdout.write(code ? `Type ${code} to apply this preview: ` : "Apply this preview? [y/N] ");
+      const { value } = await lines[Symbol.asyncIterator]().next();
+      if (code ? value !== code : !/^y(es)?$/i.test(value?.trim() ?? "")) throw new Error("confirmation refused");
+    } finally {
+      lines.close();
+    }
+  }
+  const result = await writeConfigPreview(prepared);
+  if (result?.reason) throw new Error(result.reason);
+  print(result);
+  return 0;
+}
+
 export const commands: Record<string, (args: string[]) => Promise<number>> = {
-  doctor: doctorCommand, install: installCommand, run: runCommand, runs: runsCommand,
+  doctor: doctorCommand, install: installCommand, config: configCommand, run: runCommand, runs: runsCommand,
 };

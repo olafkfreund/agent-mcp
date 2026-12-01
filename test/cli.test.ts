@@ -28,14 +28,15 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   const err = t.mock.method(process.stderr, "write", () => true);
   const codes = [
     await main(["--help"]), await main(["nope"]), await main(["run"]), await main(["install", "emacs"]),
-    await main(["doctor", "--nope"]), await main(["runs", "remove"]),
+    await main(["doctor", "--nope"]), await main(["runs", "remove"]), await main(["config", "apply"]),
   ];
   const [usage, runLine] = out.mock.calls.map((call) => String(call.arguments[0]));
   out.mock.restore();
   err.mock.restore();
   // `run` answers every failure with its JSON line and exit 1.
-  assert.deepEqual(codes, [0, 2, 1, 2, 2, 2]);
+  assert.deepEqual(codes, [0, 2, 1, 2, 2, 2, 2]);
   assert.match(usage, /^Usage: agent-mcp/);
+  assert.match(usage, /config +show \| preview <patch\.json> \| apply <preview_id> \[--yes\]/);
   assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
   assert.match(usage, /\[--tier T\] \[--escalated-from ID\]/);
   assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
@@ -261,13 +262,112 @@ test("doctor --json prints one object without identifiers and exits nonzero on a
   assert.ok(JSON.parse(result.stdout).checks.length > 3);
 });
 
-function exec(args: string[], env: Record<string, string>, cwd: string) {
+function exec(args: string[], env: Record<string, string>, cwd: string, input?: string) {
   return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
-    execFile(process.execPath, args, { env, cwd }, (error, stdout, stderr) => {
+    const child = execFile(process.execPath, args, { env, cwd }, (error, stdout, stderr) => {
       resolve({ code: error ? Number(error.code) : 0, stdout, stderr });
     });
+    if (input !== undefined) child.stdin?.end(input);
   });
 }
+
+async function configHome(t: TestContext) {
+  const { root, env } = await home(t);
+  const directory = join(env.XDG_CONFIG_HOME, "agent-mcp");
+  const target = join(directory, "config.json");
+  const original = JSON.stringify({ policy: { max_depth: 1, guard_probe: { codex: ["probe", "SECRET-SENTINEL"] } } });
+  await mkdir(directory, { recursive: true });
+  await writeFile(target, original, { mode: 0o640 });
+  const run = (...args: string[]) => exec([cli, "config", ...args], env, root);
+  const preview = async (depth: number) => {
+    const patch = join(root, "patch.json");
+    await writeFile(patch, JSON.stringify({ policy: { max_depth: depth } }));
+    const result = await run("preview", patch);
+    assert.equal(result.code, 0, result.stderr);
+    assert.doesNotMatch(result.stdout + result.stderr, /SECRET-SENTINEL/);
+    return JSON.parse(result.stdout);
+  };
+  return { root, env, directory, target, original, run, preview };
+}
+
+test("config apply refuses a managed target and leaves it unchanged", async (t) => {
+  const { root, directory, target, original, run, preview } = await configHome(t);
+  const managed = join(root, ".config", "nixos", "config.json");
+  await mkdir(dirname(managed), { recursive: true });
+  await writeFile(managed, original);
+  await rm(target);
+  await symlink(managed, target);
+  const result = await preview(0);
+  assert.equal(result.managed, true);
+  const applied = await run("apply", result.preview_id, "--yes");
+  assert.equal(applied.code, 1);
+  assert.match(applied.stderr, /managed/);
+  assert.equal(await readFile(managed, "utf8"), original);
+  assert.deepEqual(await readdir(directory), ["config.json"]);
+  assert.deepEqual(await readdir(dirname(managed)), ["config.json"]);
+});
+
+test("config apply --yes writes a safe preview, creates a backup and preserves the mode", async (t) => {
+  const { directory, target, original, run, preview } = await configHome(t);
+  const result = await preview(0);
+  assert.deepEqual(result.loosening, []);
+  const applied = await run("apply", result.preview_id, "--yes");
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.ok(applied.stdout.startsWith(result.diff + "\nLoosening: none\n"));
+  const backup = JSON.parse(applied.stdout.trimEnd().split("\n").at(-1)!).backup;
+  assert.match(backup, /\.bak$/);
+  assert.equal(await readFile(backup, "utf8"), original);
+  assert.equal((await stat(target)).mode & 0o777, 0o640);
+  assert.equal(JSON.parse(await readFile(target, "utf8")).policy.max_depth, 0);
+  assert.equal((await readdir(directory)).length, 2);
+  assert.doesNotMatch(applied.stdout + applied.stderr, /SECRET-SENTINEL/);
+});
+
+test("config apply refuses --yes on a loosening preview, missing TTYs, delegation and a wrong code", async (t) => {
+  const { root, env, directory, target, original, run, preview } = await configHome(t);
+  const result = await preview(2);
+  const args = ["apply", result.preview_id];
+  const tty = `
+    process.stdin.isTTY = process.stdout.isTTY = true;
+    const { main } = await import(${JSON.stringify(new URL("../src/cli.ts", import.meta.url).href)});
+    process.exitCode = await main(${JSON.stringify(["config", ...args])});
+  `;
+  for (const [attempt, refusal, prompt] of [
+    [() => run(...args, "--yes"), /--yes cannot confirm loosening changes/],
+    [() => run(...args), /requires a TTY on stdin and stdout/],
+    [() => exec([cli, "config", ...args], { ...env, AGENT_MCP_DEPTH: "1" }, root), /delegated/],
+    [() => exec(["--input-type=module", "--eval", tty], env, root, "wrong-code\n"), /confirmation refused/,
+      /Type [0-9a-f]{6} to apply this preview/],
+  ] as const) {
+    const denied = await attempt();
+    assert.equal(denied.code, 1, denied.stderr);
+    assert.match(denied.stderr, refusal);
+    if (prompt) assert.match(denied.stdout, prompt);
+    assert.doesNotMatch(denied.stdout + denied.stderr, /SECRET-SENTINEL/);
+    assert.equal(await readFile(target, "utf8"), original);
+    assert.deepEqual(await readdir(directory), ["config.json"]);
+  }
+});
+
+test("config show prints the effective config and config commands redact secret values", async (t) => {
+  const { root, env, preview } = await configHome(t);
+  const overlay = join(root, "overlay.json");
+  await writeFile(overlay, JSON.stringify({ policy: { max_depth: 2, coder_markers: { codex: { KEY: "SECRET-SENTINEL" } } } }));
+  const shown = await exec([cli, "config", "show"], { ...env, AGENT_MCP_CONFIG: overlay }, root);
+  assert.equal(shown.code, 0, shown.stderr);
+  assert.doesNotMatch(shown.stdout + shown.stderr, /SECRET-SENTINEL/);
+  const { policy } = JSON.parse(shown.stdout);
+  assert.equal(policy.max_depth, 2);
+  assert.equal(policy.guard_probe.codex, "[redacted]");
+  assert.deepEqual(policy.coder_markers.codex, ["KEY"]);
+  assert.match((await preview(0)).diff, /max_depth/);
+
+  await writeFile(overlay, "{SECRET-SENTINEL");
+  const failed = await exec([cli, "config", "preview", join(root, "patch.json")], { ...env, AGENT_MCP_CONFIG: overlay }, root);
+  assert.equal(failed.code, 1);
+  assert.deepEqual(JSON.parse(failed.stdout), { reason: "internal_error" });
+  assert.doesNotMatch(failed.stdout + failed.stderr, /SECRET-SENTINEL/);
+});
 
 test("the herdr probe passes only when stdio passes through, and launch uses the recorded result",
   { timeout: 30_000 }, async (t) => {

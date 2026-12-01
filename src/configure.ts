@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { access, chmod, lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { configSchema, expandHome, stateDir, type Config } from "./config.ts";
-import { writable } from "./install.ts";
+import { ConfigError, configDir, configSchema, expandHome, loadRawBase, stateDir, type Config } from "./config.ts";
+import { apply, unifiedDiff, writable } from "./install.ts";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -167,4 +167,106 @@ export async function loadPreview(id: string, now = new Date(), env = process.en
 
 export function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+const settingsJson = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
+
+// Like loadConfig, overlay objects merge and arrays and scalars replace.
+function mergeOverlay(base: unknown, overlay: unknown, overrides?: string[], path = ""): unknown {
+  if (!isObject(overlay) || (Object.keys(overlay).length === 0 && !isObject(base))) {
+    if (!isDeepStrictEqual(base, overlay)) overrides?.push(path);
+    return overlay;
+  }
+  const previous = isObject(base) ? base : {};
+  return {
+    ...previous,
+    ...Object.fromEntries(Object.entries(overlay).map(([key, value]) => [
+      key, mergeOverlay(Object.hasOwn(previous, key) ? previous[key] : undefined, value, overrides, path ? `${path}.${key}` : key),
+    ])),
+  };
+}
+
+function readOverlay(): Record<string, unknown> {
+  const path = process.env.AGENT_MCP_CONFIG;
+  if (!path) return {};
+  try {
+    const overlay: unknown = JSON.parse(readFileSync(expandHome(path), "utf8"));
+    if (!isObject(overlay)) throw new Error("expected a JSON object");
+    return overlay;
+  } catch (error) {
+    throw new ConfigError("overlay", (error as Error).message);
+  }
+}
+
+function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, overlay: Record<string, unknown>, target: string) {
+  const raw = mergePatch(base.raw, patch);
+  const before = configSchema.safeParse(mergeOverlay(base.raw, overlay));
+  const overlay_overrides: string[] = [];
+  const after = configSchema.safeParse(mergeOverlay(raw, overlay, overlay_overrides));
+  // loadConfig validates the base on its own before loading an overlay.
+  if (!configSchema.safeParse(raw).success || !before.success || !after.success) return undefined;
+  return {
+    raw, before: before.data, after: after.data, overlay_overrides,
+    diff: unifiedDiff(target, settingsJson(redact(base.raw)), settingsJson(redact(raw))),
+    loosening: [...new Set([...loosening(base.raw, raw), ...loosening(before.data, after.data)])],
+  };
+}
+
+export async function previewConfig(patch: unknown) {
+  const target = join(configDir(), "config.json");
+  const base = loadRawBase();
+  const change = configChange(base, patch, readOverlay(), target);
+  if (!change) return { reason: "invalid_patch" };
+  const { before, after, diff, loosening, overlay_overrides } = change;
+  const managed = await isManaged(target, before);
+  const preview_id = await savePreview({ patch, sha256_of_base_bytes: sha256(base.bytes), loosening });
+  return {
+    preview_id, target, managed, config: redact(after) as z.infer<ReturnType<typeof z.json>>, diff, loosening,
+    next: managed ? "Call config_apply to get settings for the configuration manager."
+      : "Call config_apply with this preview_id to continue.",
+    overlay_overrides: overlay_overrides.length ? overlay_overrides : undefined,
+  };
+}
+
+export async function prepareConfigApply(id: string) {
+  // Fail closed: any depth other than unset, empty or 0, malformed values included, is a delegated run.
+  if (!["", "0"].includes(process.env.AGENT_MCP_DEPTH ?? "")) return { reason: "delegated" } as const;
+  const preview = await loadPreview(id);
+  if (!preview) return { reason: "preview_expired" } as const;
+  const target = join(configDir(), "config.json");
+  const base = loadRawBase();
+  if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" } as const;
+  const overlay = readOverlay();
+  const change = configChange(base, preview.patch, overlay, target);
+  if (!change) return { reason: "invalid_patch" } as const;
+  const managed = { reason: "managed", config: settingsJson(redact(change.raw)) } as const;
+  return {
+    target, base, preview, overlay, change, managed,
+    loosening: [...new Set([...preview.loosening, ...change.loosening])],
+    digest: sha256(Buffer.from(JSON.stringify([preview, overlay]))),
+  };
+}
+
+type PreparedConfigApply = Exclude<Awaited<ReturnType<typeof prepareConfigApply>>, { reason: string }>;
+
+export async function writeConfigPreview(
+  { target, base, preview, overlay, change, managed }: PreparedConfigApply,
+  cancelled = () => false,
+) {
+  if (await isManaged(target, change.before)) return managed;
+  const policy = {
+    ...change.before.policy, protected_paths: change.before.policy.protected_paths.map((path) => expandHome(path)),
+  };
+  const destination = await writable(target, { ...change.before, policy }, process.env).catch(() => undefined);
+  if (!destination) return managed;
+  if (cancelled()) return;
+  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+  if (cancelled()) return;
+  if (!isDeepStrictEqual(readOverlay(), overlay) || sha256(loadRawBase().bytes) !== preview.sha256_of_base_bytes) {
+    return { reason: "target_changed" };
+  }
+  const backup = await apply({
+    path: target, before: base.bytes.toString("utf8"), after: settingsJson(change.raw), snippet: "",
+  }, destination, new Date());
+  return { backup };
 }
