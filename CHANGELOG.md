@@ -4,6 +4,8 @@
 
 - Fix: agy hid `run_start` because `output_schema` was an object with no
   properties, which Gemini rejects. It now declares `type` (#8).
+- Fix: `review_target` publishes no regex pattern. agy compiles patterns
+  as Go RE2, which rejects `\0`, and hid `run_start` (#10).
 - Children never get `NIX_CONFIG`, which can carry a GitHub token (#3).
 
 Phase 1.
