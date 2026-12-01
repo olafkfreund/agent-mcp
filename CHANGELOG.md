@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix: agy hid `run_start` because `output_schema` was an object with no
+  properties, which Gemini rejects. It now declares `type` (#8).
 - Children never get `NIX_CONFIG`, which can carry a GitHub token (#3).
 
 Phase 1.

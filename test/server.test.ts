@@ -109,6 +109,11 @@ test("the seven tools carry exact annotations, output schemas and small input sc
     run_cancel: hints(false, true, true, false),
     runs_list: hints(true, false, true, false),
   });
+  // Gemini hides a tool whose schema has an object with no properties (agy, #8).
+  const emptyObjects = (node: unknown): number => !node || typeof node !== "object" ? 0
+    : Object.values(node).reduce((n: number, v) => n + emptyObjects(v),
+      (node as { type?: unknown }).type === "object" && !Object.keys((node as { properties?: object }).properties ?? {}).length ? 1 : 0);
+  for (const tool of tools) assert.equal(emptyObjects(tool.inputSchema.properties), 0, tool.name);
   for (const tool of tools) {
     assert.equal(tool.outputSchema?.type, "object", tool.name);
     assert.ok(JSON.stringify(tool.inputSchema).length < 3_000, `${tool.name} input schema is too large`);
