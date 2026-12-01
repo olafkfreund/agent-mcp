@@ -49,7 +49,10 @@ recorded zeroes.
    (lines 92–110) parse `--tier` and `--escalated-from` using the existing
    CLI parser and pass them into the same manager validation. Inspect
    `runs list` and `runs show` to confirm the shared summary exposes both
-   labels without serializing answer text from `runs show`.
+   labels. Preserve the existing `runs show` behavior of omitting answer
+   text. Keep the new labels outside `Meta.result`, so the old result
+   builder's spread of that field cannot carry unknown keys into its
+   strict MCP schema.
 
    Extend the fake-backend tests in `test/server.test.ts` near the existing
    start/result/list round trip (lines 123–181), `test/cli.test.ts` near
@@ -61,26 +64,38 @@ recorded zeroes.
    Run `node --test test/runs.test.ts test/server.test.ts test/cli.test.ts`.
 2. In `src/commands.ts` (`runsCommand`, lines 140–161) add
    `runs report --since <UTC timestamp> [--until <UTC timestamp>]`.
-   Require a UTC ISO 8601 date and time ending in `Z`. Accept whole or
-   fractional seconds and reject invalid calendar dates. Default the end
+   Require a UTC ISO 8601 date and time ending in `Z`. Accept whole seconds
+   or one to three fractional digits, reject finer precision, and compare
+   the parsed UTC date back to the normalized input to reject calendar
+   rollover. Default the end
    to the current time captured once, require start before end and return
    the normalized bounds. Update CLI help in `src/cli.ts` (lines 10–20)
    and the run option, reporting and compatibility notes in `docs/tools.md`
    (run inspection around lines 60–118 and CLI examples around 166–175).
+   Tell callers to use routing names for tier labels and keep account and
+   task data out of the labels.
 
    In `src/runs.ts`, next to `list` and `records` (lines 682–703), add a
    report method that reuses the existing metadata scan and deadline.
-   Count terminal records whose `finished_at` lies in `[since, until)`.
+   `readJson` already propagates invalid JSON and I/O failures. Let the
+   report alone reject a published record with a mismatched ID or invalid
+   terminal `finished_at`, backend, or model. Run creation assigns the
+   model and terminal transitions assign `finished_at`. Skip directories
+   without a published `meta.json`, as a concurrent writer may still be
+   creating one. Preserve list and reconciliation behavior. Count terminal
+   records whose `finished_at` lies in `[since, until)`.
    Use one group per backend, model and tier, with `null` for unlabelled
-   records. Sort by backend, then model, then tier, with `null` first.
+   records. Sort by backend, then model, then tier, with `null` first and
+   timezone- and locale-independent string ordering.
    Emit one JSON object with `since`, `until` and `groups`. Each group has
    `backend`, `model`, `tier`, `runs`, `passed`, `escalations`, `pass_rate`
    and `escalation_rate`. Divide both rates by `runs`, counting `succeeded`
    as a pass and a present `escalated_from` as an escalation. Include
    `tokens.input_tokens`, `tokens.output_tokens` and `tokens.total_tokens`,
-   each with `sum` and `observed_runs`. Sum reported numeric fields
-   independently, including zero, and use `null` for an unobserved sum.
-   Read only metadata and usage. A deadline or I/O failure prints a fixed
+   each with `sum` and `observed_runs`. Read `Meta.result.usage` and sum
+   each finite nonnegative integer independently, including zero. Treat
+   invalid or missing fields as unobserved, and use `null` for a sum with
+   no observations. A deadline or I/O failure prints a fixed
    error to stderr and exits nonzero with no aggregate on stdout. Report
    an empty successful window as `groups: []`.
 
@@ -90,11 +105,19 @@ recorded zeroes.
    records, failure/cancel/timeout, stable ordering across several groups,
    a missing parent, an internal retry that is not an escalation, legacy
    records, zero/partial/no usage, an empty window, and a match beyond the
-   recent-list limit. Use a deliberately unreadable or corrupt metadata
-   fixture for the failed-scan assertion. Assert no stored prompt, answer,
-   event data or account names appear. Reuse the fake backends and private
-   `HOME`/XDG test helpers. Verify the compiled CLI with the same fixture.
-3. Run `npm run check`, `npm run build` and `git diff --check`. Run the
+   recent-list limit. Use corrupt JSON and a terminal record with an
+   invalid finish timestamp to verify scan failures with no totals on
+   stdout. Test missing `--since`, absent or offset timezone, February 30,
+   more than three fractional digits, and equal or reversed bounds.
+   Assert no stored prompt, answer, event data or account names appear.
+   Reuse the fake backends and private `HOME`/XDG test helpers. Run
+   `node --test test/runs.test.ts test/cli.test.ts`.
+3. Run `npm run check`, `npm run build` and `git diff --check`. Verify the
+   compiled CLI against the same fixture. Check baseline compatibility
+   with a labelled record by inspecting it through the pre-change
+   `runs list` and `run_result` in a private store. The baseline uses a
+   plain JSON read, an explicit summary and a result assembled from
+   `Meta.result`, so old schemas receive only their existing fields. Run the
    fresh independent diff review against this plan. Open the PR with links
    to intent, spec and plan, and `Closes #6`. Wait for CI before merge.
 
