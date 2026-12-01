@@ -32,7 +32,7 @@ export const runRequestSchema = z.strictObject({
   resume_session: name.optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
-  timeout_s: z.int().min(1).optional(), // min, not positive: agy rejects exclusiveMinimum (#14)
+  timeout_s: z.int().min(1).optional(), // min, not positive: agy rejects exclusiveMinimum (#15)
   wait_s: waitSeconds.default(20),
 });
 export type RunRequest = z.input<typeof runRequestSchema>;

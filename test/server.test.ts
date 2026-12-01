@@ -115,7 +115,7 @@ test("the seven tools carry exact annotations, output schemas and small input sc
       (node as { type?: unknown }).type === "object" && !Object.keys((node as { properties?: object }).properties ?? {}).length ? 1 : 0);
   for (const tool of tools) assert.equal(emptyObjects(tool.inputSchema.properties), 0, tool.name);
   // agy compiles patterns as Go RE2: no \0-style escapes (#10).
-  // agy hides a tool whose schema uses any keyword Gemini lacks (#8, #10, #12, #14): allow-list them.
+  // agy hides a tool whose schema uses any keyword Gemini lacks (#8, #10, #12, #15): allow-list them.
   const gemini = new Set(["$schema", "type", "properties", "required", "description", "enum", "default",
     "minimum", "maximum", "minLength", "maxLength", "items", "minItems", "maxItems", "format", "nullable", "anyOf"]);
   const keywords = (node: unknown, out: Set<string>): Set<string> => {
