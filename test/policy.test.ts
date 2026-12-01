@@ -288,12 +288,12 @@ test("a backend's relocated config directory reaches only that backend", () => {
 test("secret names never reach the fake backend, even through markers or extra_env", async (t) => {
   const cwd = await scratch(t);
   const { adapter, spec } = capture(cwd);
-  const secrets = { X_API_KEY: "sentinel", X_API_KEY_FILE: "sentinel", ANTHROPIC_AUTH_TOKEN: "sentinel" };
+  const secrets = { X_API_KEY: "sentinel", X_API_KEY_FILE: "sentinel", ANTHROPIC_AUTH_TOKEN: "sentinel", NIX_CONFIG: "sentinel" };
   const config = configSchema.parse({
     backends: { agy: { extra_env: [...Object.keys(secrets), "EXTRA"] } },
     policy: { coder_markers: { agy: { AGY_CODER: "1", ...secrets } } },
   });
-  const parent = { ...secrets, LANG: "C", LC_ALL: "C", EXTRA: "allowed", UNLISTED: "denied", AGENT_MCP_DEPTH: "1" };
+  const parent = { ...secrets, LANG: "C", LC_ALL: "C", NIX_PATH: "allowed", EXTRA: "allowed", UNLISTED: "denied", AGENT_MCP_DEPTH: "1" };
   const depth = checkDepth(parent, config);
   const env = childEnv(parent, "agy", config, depth, "implement");
   assert.equal(env.AGY_CODER, "1");
@@ -302,6 +302,6 @@ test("secret names never reach the fake backend, even through markers or extra_e
   const handle = await adapter.start({ ...spec, env, depth: depth + 1 }, () => {});
   assert.equal((await handle.done).status, "succeeded");
   assert.deepEqual(JSON.parse(await readFile(join(cwd, "env.json"), "utf8")), [
-    "AGENT_MCP_DEPTH", "AGY_CODER", "EXTRA", "LANG", "LC_ALL",
+    "AGENT_MCP_DEPTH", "AGY_CODER", "EXTRA", "LANG", "LC_ALL", "NIX_PATH",
   ]);
 });
