@@ -115,7 +115,7 @@ test("the seven tools carry exact annotations, output schemas and small input sc
       (node as { type?: unknown }).type === "object" && !Object.keys((node as { properties?: object }).properties ?? {}).length ? 1 : 0);
   for (const tool of tools) assert.equal(emptyObjects(tool.inputSchema.properties), 0, tool.name);
   // agy compiles patterns as Go RE2: no \0-style escapes (#10).
-  for (const tool of tools) assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"pattern"/, tool.name);
+  for (const tool of tools) assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"pattern"|"additionalProperties":\{/, tool.name);
   for (const tool of tools) {
     assert.equal(tool.outputSchema?.type, "object", tool.name);
     assert.ok(JSON.stringify(tool.inputSchema).length < 3_000, `${tool.name} input schema is too large`);
