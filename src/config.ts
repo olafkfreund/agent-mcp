@@ -148,22 +148,30 @@ export class ConfigError extends Error {
   }
 }
 
-function readJson(file: string, kind: "config" | "overlay"): unknown {
-  let text: string;
+function readJsonBytes(file: string, kind: "config" | "overlay") {
+  let bytes: Buffer;
   try {
-    text = readFileSync(file, "utf8");
+    bytes = readFileSync(file);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new ConfigError(kind, `${file}: ${(error as Error).message}`);
   }
   let value: unknown;
   try {
-    value = JSON.parse(text);
+    value = JSON.parse(bytes.toString("utf8"));
   } catch (error) {
     throw new ConfigError(kind, `${file}: invalid JSON: ${(error as Error).message}`);
   }
   if (!isObject(value)) throw new ConfigError(kind, `${file}: invalid config: expected a JSON object`);
-  return value;
+  return { raw: value, bytes };
+}
+
+function readJson(file: string, kind: "config" | "overlay"): unknown {
+  return readJsonBytes(file, kind)?.raw;
+}
+
+export function loadRawBase(env: Env = process.env): { raw: Record<string, unknown>; bytes: Buffer } {
+  return readJsonBytes(join(configDir(env), "config.json"), "config") ?? { raw: {}, bytes: Buffer.alloc(0) };
 }
 
 export function loadConfig(env: Env = process.env): Config {
