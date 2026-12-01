@@ -76,8 +76,8 @@ const waitSeconds = z.number().min(0).max(50);
 // Input objects are not strict: unknown keys are dropped, so their names are never echoed back.
 const startInput = z.object({
   ...runRequestSchema.shape,
-  // The manager's own check is a custom validator, which JSON Schema cannot express.
-  review_target: z.string().regex(/^(uncommitted|(base|commit):[^\s\0]+)$/)
+  // A refine, not a regex: agy compiles a published pattern as Go RE2, which rejects \0 (#10).
+  review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v))
     .describe("uncommitted | base:<ref> | commit:<sha>").optional(),
   cwd: z.string().min(1).describe("Absolute path. implement needs a linked git worktree"),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
