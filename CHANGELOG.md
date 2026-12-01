@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix: `agent-mcp run` no longer exits before printing the verdict when a
+  long run finishes during a status wait (#7).
 - Fix: agy hid `run_start` because `output_schema` was an object with no
   properties, which Gemini rejects. It now declares `type` (#8).
 - Fix: `review_target` publishes no regex pattern. agy compiles patterns
