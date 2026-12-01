@@ -14,7 +14,12 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const text = (path: string) => readFile(join(root, path), "utf8");
 const json = async (path: string) => JSON.parse(await text(path));
 const exec = promisify(execFile);
-const skills = ["agent-mcp-delegate", "agent-mcp-review"];
+const skillTools = {
+  "agent-mcp-configure": ["config_apply", "config_preview"],
+  "agent-mcp-delegate": ["agents_list", "run_cancel", "run_result", "run_send", "run_start", "run_status", "runs_list"],
+  "agent-mcp-review": ["agents_list", "run_result", "run_start", "run_status"],
+};
+const skills = Object.keys(skillTools);
 
 test("each skill has plain frontmatter, no client syntax and only registered tool names", { timeout: 20_000 }, async (t) => {
   assert.deepEqual((await readdir(join(root, "skills"))).sort(), skills);
@@ -30,7 +35,7 @@ test("each skill has plain frontmatter, no client syntax and only registered too
   }));
   const tools = (await client.listTools()).tools.map(({ name }) => name);
 
-  for (const skill of skills) {
+  for (const [skill, expectedTools] of Object.entries(skillTools)) {
     const content = await text(`skills/${skill}/SKILL.md`);
     assert.ok(content.split("\n").length <= 150, `${skill} is too long`);
     const [, frontmatter, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(content) ?? [];
@@ -47,10 +52,11 @@ test("each skill has plain frontmatter, no client syntax and only registered too
 
     assert.ok(!content.includes("mcp__"), `${skill} uses a client's tool prefix`);
     assert.doesNotMatch(content, /(^|[\s`("])\/[a-z][\w:-]*/m, `${skill} uses slash-command syntax`);
-    const named = new Set(content.match(/\b(?:agents|runs?)_[a-z_]+\b/g));
+    const named = new Set(content.match(/\b(?:agents|runs?|config)_[a-z_]+\b/g));
     // `run_id` is the one field that looks like a tool.
-    assert.deepEqual([...named].filter((name) => name !== "run_id" && !tools.includes(name)), [], skill);
-    assert.ok(named.has("run_start") && named.has("run_result"), skill);
+    named.delete("run_id");
+    assert.deepEqual([...named].sort(), expectedTools, skill);
+    assert.ok(expectedTools.every((name) => tools.includes(name)), skill);
   }
 });
 
@@ -70,7 +76,7 @@ test("the plugin and the registry metadata agree with package.json", async () =>
 
 const docs = [
   "README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
-  ...["install", "tools", "config", "security", "adapters"].map((name) => `docs/${name}.md`),
+  ...["install", "tools", "config", "guided-setup", "security", "adapters"].map((name) => `docs/${name}.md`),
 ];
 
 test("the install output in the docs is what install prints", { timeout: 30_000 }, async (t) => {
