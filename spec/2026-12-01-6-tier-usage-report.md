@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 6
 intent: intent/2026-12-01-6-tier-usage-report.md
 ---
