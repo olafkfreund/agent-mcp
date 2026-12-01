@@ -298,6 +298,100 @@ test("two managers see shared records and leave live owners alone", async (t) =>
   assert.equal((await other.status(id, deadline()))?.state, "cancelled");
 });
 
+test("usage report aggregates the whole retained window by backend, model and tier", async (t) => {
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const started = await manager.start(
+    { ...request, wait_s: 2, prompt: "PRIVATE-PROMPT" }, deadline(),
+  );
+  assert.equal(started.state, "succeeded");
+  const id = idOf(started);
+  const runs = join(stateDir, "runs");
+  const meta = JSON.parse(await readFile(join(runs, id, "meta.json"), "utf8"));
+  const since = Date.parse("2026-11-01T00:00:00Z");
+  const until = since + 1000;
+  const write = async (id: string, fields: object) => {
+    const dir = join(runs, id);
+    await mkdir(dir);
+    await writeFile(join(dir, "meta.json"), JSON.stringify({
+      ...meta, run_id: id, created_at: since - 1000, finished_at: since + 1,
+      result: { structured_output: "PRIVATE-ACCOUNT@example.invalid" }, ...fields,
+    }));
+    return dir;
+  };
+  const oldest = await write("oldest", {
+    tier: "economy", escalated_from: "absent-parent", finished_at: since,
+    request: { ...meta.request, prompt: "PRIVATE-PROMPT" },
+    result: { usage: { input_tokens: 0, total_tokens: 8 } },
+  });
+  await writeFile(join(oldest, "final.md"), "PRIVATE-ANSWER");
+  await writeFile(join(oldest, "events.ndjson"), "PRIVATE-EVENT");
+  await write("failed", {
+    state: "failed", tier: "economy", retried: true,
+    result: { usage: { input_tokens: 7, output_tokens: 2, total_tokens: -1 } },
+  });
+  await write("cancelled", {
+    state: "cancelled", tier: "economy",
+    result: { usage: { input_tokens: -1, output_tokens: 0, total_tokens: 2.5 } },
+  });
+  await write("timeout", {
+    state: "timed_out", tier: "economy",
+    result: { usage: { input_tokens: 1.5, output_tokens: "3", total_tokens: null } },
+  });
+  await write("legacy", {});
+  await write("upper-tier", { tier: "Z", result: { usage: { input_tokens: 0 } } });
+  await write("upper-model", { model: "Z" });
+  await write("codex", { request: { ...meta.request, backend: "codex" } });
+  await write("exclusive-end", { finished_at: until });
+  for (const state of ["queued", "running", "cancelling"]) await write(state, { state });
+  await mkdir(join(runs, "unpublished"));
+  await Promise.all(Array.from({ length: 50 }, (_, i) =>
+    write(`recent-${i}`, { created_at: since - 2, finished_at: since - 1 })));
+  const listed = await manager.list();
+  assert.equal(listed.length, 50);
+  assert.ok(listed.every(({ run_id }) => run_id !== "oldest"));
+
+  const report = await manager.report({ since, until });
+  const absent = { sum: null, observed_runs: 0 };
+  const single = (backend: string, model: string, tier: string | null) => ({
+    backend, model, tier, runs: 1, passed: 1, escalations: 0, pass_rate: 1, escalation_rate: 0,
+    tokens: { input_tokens: absent, output_tokens: absent, total_tokens: absent },
+  });
+  const zero = single("agy", "fake-model", "Z");
+  assert.deepEqual(report, {
+    since: "2026-11-01T00:00:00.000Z",
+    until: "2026-11-01T00:00:01.000Z",
+    groups: [
+      single("agy", "Z", null), single("agy", "fake-model", null),
+      { ...zero, tokens: { ...zero.tokens, input_tokens: { sum: 0, observed_runs: 1 } } },
+      {
+        backend: "agy", model: "fake-model", tier: "economy",
+        runs: 4, passed: 1, escalations: 1, pass_rate: 0.25, escalation_rate: 0.25,
+        tokens: {
+          input_tokens: { sum: 7, observed_runs: 2 }, output_tokens: { sum: 2, observed_runs: 2 },
+          total_tokens: { sum: 8, observed_runs: 1 },
+        },
+      },
+      single("codex", "fake-model", null),
+    ],
+  });
+  assert.ok(!JSON.stringify(report).includes("PRIVATE"));
+  assert.deepEqual((await manager.report({ since: until + 1, until: until + 2 })).groups, []);
+  await assert.rejects(manager.report({ since, until, deadlineAt: 0 }), { reason: "deadline_exceeded" });
+
+  for (const fields of [
+    { run_id: "other" }, { finished_at: null }, { request: {} }, { model: "" }, { state: "unknown" },
+    { tier: { private: "PRIVATE-ACCOUNT" } }, { escalated_from: "invalid parent" },
+  ]) {
+    const invalid = await write("invalid", fields);
+    try {
+      await assert.rejects(manager.report({ since, until }), /invalid .* metadata/);
+      assert.ok((await manager.list()).length);
+    } finally {
+      await rm(invalid, { recursive: true });
+    }
+  }
+});
+
 for (const leaderGone of [false, true]) test(`reconciliation terminates an orphan group${leaderGone ? " whose leader exited" : ""} and removes its worktree lock`, { skip: !linux }, async (t) => {
   const { root, adapters, stateDir, request } = await setup(t, fakeAdapter());
   const helper = join(root, "owner.mjs");
@@ -377,8 +471,11 @@ test("implement takes a worktree lock, rejects concurrent access and replaces a 
 
 test("an inline result persists privately without leaking the prompt to metadata or status", async (t) => {
   const args: string[] = [];
-  const { root, manager, request, stateDir, adapters } = await setup(t, fakeAdapter({ args }));
+  const adapter = fakeAdapter({ args });
+  const start = t.mock.method(adapter, "start");
+  const { root, manager, request, stateDir, adapters } = await setup(t, adapter);
   const prompt = "SENTINEL_PROMPT_DO_NOT_PERSIST";
+  const labels = { tier: `cheap.v2_test-${"t".repeat(50)}`, escalated_from: `missing-parent_${"r".repeat(113)}` };
   const fixture = join(root, "fixture.ndjson");
   await writeFile(fixture, [
     { event: "init", conversation_id: "session-test" },
@@ -386,17 +483,27 @@ test("an inline result persists privately without leaking the prompt to metadata
     { event: "result", result: { status: "SUCCESS", response: prompt, structured_output: { echo: prompt }, usage: { input_tokens: 2 } } },
   ].map((line) => JSON.stringify(line)).join("\n"));
   args.push("--replay", fixture);
-  const started = await manager.start({ ...request, prompt, wait_s: 2 }, deadline());
+  const started = await manager.start({ ...request, ...labels, prompt, wait_s: 2 }, deadline());
   const id = idOf(started);
   assert.ok("result" in started && started.result);
+  const [spec] = start.mock.calls[0].arguments;
+  assert.equal(spec.model, "fake-model");
+  assert.ok(!Object.hasOwn(spec, "tier") && !Object.hasOwn(spec, "escalated_from"));
   assert.equal(started.result.final_text, prompt);
+  assert.equal(started.result.verdict?.status, "succeeded");
+  assert.deepEqual({ tier: started.result.tier, escalated_from: started.result.escalated_from }, labels);
   assert.deepEqual(started.result.structured_output, { echo: "[redacted]" });
   assert.equal(started.result.session_id, "session-test");
   assert.equal(started.result.usage?.input_tokens, 2);
   const runsDir = join(stateDir, "runs");
   const dir = join(runsDir, id);
   for (const path of [stateDir, runsDir, dir]) assert.equal((await stat(path)).mode & 0o777, 0o700);
-  assert.ok(!(await readFile(join(dir, "meta.json"), "utf8")).includes(prompt));
+  const stored = await readFile(join(dir, "meta.json"), "utf8");
+  assert.ok(!stored.includes(prompt));
+  const { tier, escalated_from, ...legacy } = JSON.parse(stored);
+  assert.deepEqual({ tier, escalated_from }, labels);
+  assert.ok(!Object.hasOwn(legacy.result, "tier") && !Object.hasOwn(legacy.result, "escalated_from"));
+  assert.equal(legacy.retried, undefined);
   assert.ok((await readFile(join(dir, "events.ndjson"), "utf8")).includes(prompt));
   const status = await manager.status(id, deadline());
   assert.equal(status?.after_event, 1);
@@ -405,8 +512,28 @@ test("an inline result persists privately without leaking the prompt to metadata
   assert.deepEqual((await manager.status(id, { ...deadline(), after_event: 1, wait_s: 2 }))?.events, []);
   const other = new RunManager({ config, adapters, stateDir });
   assert.deepEqual(await other.result(id, deadline()), started.result);
+  const [listed] = await other.list(deadline());
+  assert.deepEqual({ tier: listed.tier, escalated_from: listed.escalated_from }, labels);
+  assert.equal(listed.model, "fake-model");
+  assert.equal(listed.retried, undefined);
   assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request" });
+  for (const invalid of [{ tier: "" }, { tier: "pro/fast" }, { tier: "x".repeat(65) },
+    { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) }]) {
+    assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request" });
+  }
   assert.equal((await manager.list(deadline())).length, 1);
+
+  const legacyDir = join(runsDir, "legacy");
+  await mkdir(legacyDir, { mode: 0o700 });
+  await writeFile(join(legacyDir, "meta.json"), JSON.stringify({ ...legacy, run_id: "legacy" }), { mode: 0o600 });
+  const legacyResult = await other.result("legacy", deadline());
+  const legacySummary = await other.get("legacy", deadline());
+  assert.equal(legacyResult?.verdict?.status, "succeeded");
+  assert.equal(legacySummary?.model, "fake-model");
+  for (const response of [legacyResult, legacySummary]) {
+    const wire = JSON.parse(JSON.stringify(response));
+    assert.ok(!Object.hasOwn(wire, "tier") && !Object.hasOwn(wire, "escalated_from"));
+  }
 });
 
 test("only transient failures retry, at most once", async (t) => {
@@ -421,6 +548,7 @@ test("only transient failures retry, at most once", async (t) => {
     assert.equal(response.state, "failed");
     const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
     assert.equal(meta.retried, expected === 2 ? true : undefined);
+    assert.ok(!Object.hasOwn(meta, "escalated_from"));
     assert.equal((await readFile(join(root, "spawns"), "utf8")).trim().split("\n").length, expected);
   }
 });

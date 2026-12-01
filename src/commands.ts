@@ -30,11 +30,21 @@ function integer(value: string | undefined, name: string): number | undefined {
   return Number(value);
 }
 
+function utcTimestamp(value: string, option: string): number {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
+  if (match) {
+    const normalized = `${match[1]}.${(match[2] ?? "").padEnd(3, "0")}Z`;
+    const date = new Date(normalized);
+    if (Number.isFinite(date.getTime()) && date.toISOString() === normalized) return date.getTime();
+  }
+  throw new UsageError(`--${option} must be an ISO 8601 UTC timestamp ending in Z`);
+}
+
 /** The same construction as `serve`. */
-function manage() {
+function manage({ reconcileOnStart }: { reconcileOnStart?: boolean } = {}) {
   const config = loadConfig();
   const adapters = backendAdapters(config);
-  return { config, adapters, manager: new RunManager({ config, adapters, stateDir: stateDir() }) };
+  return { config, adapters, manager: new RunManager({ config, adapters, stateDir: stateDir(), reconcileOnStart }) };
 }
 
 async function doctorCommand(args: string[]): Promise<number> {
@@ -91,6 +101,7 @@ async function runOnce(args: string[]): Promise<number> {
   const text = { type: "string" } as const;
   const { values } = parse(args, {
     backend: text, kind: text, prompt: text, "prompt-file": text, cwd: text, role: text, model: text, effort: text,
+    tier: text, "escalated-from": text,
     mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
     "timeout-s": text, "wait-s": text,
   });
@@ -104,6 +115,7 @@ async function runOnce(args: string[]): Promise<number> {
   const request = {
     backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
     role: values.role, model: values.model, effort: values.effort, mode: values.mode, agent: values.agent,
+    tier: values.tier, escalated_from: values["escalated-from"],
     review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
     timeout_s: integer(values["timeout-s"], "timeout-s"),
     wait_s: Math.min(50, integer(values["wait-s"], "wait-s") ?? 50),
@@ -145,7 +157,22 @@ async function runsCommand(args: string[]): Promise<number> {
     for (const run of await manage().manager.list({ state: values.state as RunState | undefined, limit })) print(run);
     return 0;
   }
-  if (action !== "show") throw new UsageError("runs takes list or show");
+  if (action === "report") {
+    const { values } = parse(rest, { since: { type: "string" }, until: { type: "string" } });
+    if (values.since === undefined) throw new UsageError("runs report needs --since");
+    const since = utcTimestamp(values.since, "since");
+    const until = values.until === undefined ? Date.now() : utcTimestamp(values.until, "until");
+    if (since >= until) throw new UsageError("--since must be before --until");
+    const { manager } = manage({ reconcileOnStart: false });
+    try {
+      print(await manager.report({ since, until }));
+      return 0;
+    } catch {
+      process.stderr.write("agent-mcp runs report: could not read the run store\n");
+      return 1;
+    }
+  }
+  if (action !== "show") throw new UsageError("runs takes list, show or report");
   const [id] = parse(rest, {}, 1).positionals;
   if (!id) throw new UsageError("runs show needs a run id");
   const { manager } = manage();

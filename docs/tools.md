@@ -67,6 +67,8 @@ Listing entries that aren't plain names are dropped.
 | `cwd` | yes | absolute path; `implement` needs a linked git worktree |
 | `role` | no | `manager`, `reviewer`, `worker`, `explorer`; default `worker`, `reviewer` or `explorer` by kind |
 | `model`, `effort` | no | override the role; `model` must be in `allowed_models` when that is set |
+| `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
+| `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained |
 | `mode` | no | can only lower the role's permissions |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
@@ -82,6 +84,11 @@ request has `state: failed`, a `reason` and no `run_id`.
 doesn't accept `output_schema`. Leave it out when the reviewer must follow your
 instructions. On agy and Claude the target is added to the prompt.
 
+Use routing names such as `economy` or `premium` for tiers. Keep account names,
+task data and other private details out of labels. Both labels are optional
+for older callers and records. They leave model selection, permissions and
+verdicts as before.
+
 ### run_status
 
 Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20).
@@ -95,8 +102,9 @@ Input: `run_id`.
 
 Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `verdict` (`status`, `reason?`, `workspace_unverified`), `error?`, `usage?`,
-`session_id?`, `changed_files` (`status`, `path`, `from?`) and `log` (the
-events resource). A run that hasn't finished gives `reason: not_finished`.
+`session_id?`, `tier?`, `escalated_from?`, `changed_files` (`status`, `path`,
+`from?`) and `log` (the events resource). A run that hasn't finished gives
+`reason: not_finished`.
 
 ### run_send
 
@@ -118,7 +126,9 @@ Input: `run_id`. Output: `run_id`, `state` (final, or `cancelling`),
 
 Input: `state?`, `limit?` (at most 200, default 50). Output: `runs`, newest
 first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
-(`backend`, `kind`, `cwd`, `role`, `timeout_s`), the times and `retried?`.
+(`backend`, `kind`, `cwd`, `role`, `timeout_s`), the times, `tier?`,
+`escalated_from?` and `retried?`. The retry flag refers to an internal
+backend retry.
 
 ## Reasons and error codes
 
@@ -169,13 +179,37 @@ give state, reason, error and run id on one line.
 ```sh
 agent-mcp runs
 agent-mcp runs list --state failed --limit 5
+agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
 ```
 
 - `agent-mcp runs show <id>` prints one run as a JSON line, without the answer
-  or structured output.
+  or structured output. Both `runs list` and `runs show` include saved labels
+  when present.
 - `agent-mcp run --backend codex --kind ask --prompt "…"` starts a run,
   waits for it and prints exactly one JSON line. It exits 0 only for
   `succeeded`; Ctrl-C cancels. It spends model turns. Other options:
-  `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--mode`,
-  `--agent`, `--review-target`, `--resume-session`, `--output-schema` (a
-  file), `--timeout-s` and `--wait-s`.
+  `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--tier`,
+  `--escalated-from`, `--mode`, `--agent`, `--review-target`,
+  `--resume-session`, `--output-schema` (a file), `--timeout-s` and `--wait-s`.
+
+### Usage reports
+
+`runs report` reads retained metadata, including runs outside the recent-list
+limit. Both bounds use ISO 8601 UTC timestamps ending in `Z`, with whole
+seconds or up to three fractional digits. `--since` must precede `--until`,
+which defaults to the time the command runs. The report includes succeeded,
+failed, cancelled and timed-out runs that finished at or after `--since`
+and before `--until`.
+
+The command prints one JSON object with normalized `since` and `until` and
+a `groups` array sorted by `backend`, `model` and `tier`. Unlabelled runs
+have a `null` tier, sorted first within their backend and model. In each
+group, `runs` counts all included outcomes, `passed` counts successes and
+`escalations` counts runs with an `escalated_from` link. `pass_rate` and
+`escalation_rate` are fractions of `runs`.
+
+Under `tokens`, each of `input_tokens`, `output_tokens` and `total_tokens`
+has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
+integers separately, including recorded zeroes. A field with no observations
+has a `null` sum. An empty window returns `groups: []`. A scan error or
+deadline exits nonzero with an error on stderr and no totals on stdout.

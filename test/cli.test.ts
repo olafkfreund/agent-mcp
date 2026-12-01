@@ -36,6 +36,8 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   // `run` answers every failure with its JSON line and exit 1.
   assert.deepEqual(codes, [0, 2, 1, 2, 2, 2]);
   assert.match(usage, /^Usage: agent-mcp/);
+  assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
+  assert.match(usage, /\[--tier T\] \[--escalated-from ID\]/);
   assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
 });
 
@@ -563,7 +565,8 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     };
 
     await config(replay);
-    const passed = await exec([cli, ...ask], env, root);
+    const labels = { tier: "economy.v1_test-1", escalated_from: "missing-parent_1" };
+    const passed = await exec([cli, ...ask, "--tier", labels.tier, "--escalated-from", labels.escalated_from], env, root);
     assert.equal(passed.code, 0, passed.stderr);
     const output = line(passed.stdout);
     assert.deepEqual([output.state, output.verdict.status, output.changed_files], ["succeeded", "succeeded", []]);
@@ -575,15 +578,97 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     assert.equal(line(failed.stdout).state, "failed");
     const refused = await exec([cli, ...ask.slice(0, -1), "relative-is-resolved", "--timeout-s", "999999"], env, root);
     assert.deepEqual([refused.code, line(refused.stdout)], [1, { state: "failed", reason: "invalid_timeout" }]);
+    for (const invalid of [["--tier", "bad/label"], ["--escalated-from", "../previous"]]) {
+      const rejected = await exec([cli, ...ask, ...invalid], env, root);
+      assert.deepEqual([rejected.code, line(rejected.stdout)], [1, { state: "failed", reason: "invalid_request" }]);
+    }
 
     const listed = await exec([cli, "runs"], env, root);
     assert.equal(listed.stdout.trimEnd().split("\n").length, 2);
-    assert.equal(line((await exec([cli, "runs", "list", "--state", "succeeded", "--limit", "5"], env, root)).stdout).run_id,
-      output.run_id);
+    const summary = line((await exec([cli, "runs", "list", "--state", "succeeded", "--limit", "5"], env, root)).stdout);
+    assert.equal(summary.run_id, output.run_id);
     const shown = await exec([cli, "runs", "show", output.run_id], env, root);
-    assert.equal(line(shown.stdout).run_id, output.run_id);
+    const details = line(shown.stdout);
+    assert.equal(details.run_id, output.run_id);
+    assert.equal(details.verdict.status, "succeeded");
+    assert.ok(!Object.hasOwn(details, "final_text"));
+    for (const run of [summary, details]) {
+      assert.equal(run.model, "m");
+      assert.deepEqual({ tier: run.tier, escalated_from: run.escalated_from }, labels);
+      assert.ok(!Object.hasOwn(run, "retried"));
+    }
     assert.ok(!(listed.stdout + shown.stdout).includes("SENTINEL-PROMPT"));
     assert.equal((await exec([cli, "runs", "show", "missing"], env, root)).code, 1);
+
+    const before = Date.now();
+    const reported = await exec([cli, "runs", "report", "--since", "2000-01-01T00:00:00Z"], env, root);
+    assert.equal(reported.code, 0, reported.stderr);
+    const report = line(reported.stdout);
+    assert.equal(report.since, "2000-01-01T00:00:00.000Z");
+    assert.ok(Date.parse(report.until) >= before && Date.parse(report.until) <= Date.now());
+    assert.deepEqual(report.groups.map(({ backend, model, tier, runs, passed, escalations }: Record<string, unknown>) =>
+      [backend, model, tier, runs, passed, escalations]), [
+      ["agy", "m", null, 1, 0, 0], ["agy", "m", labels.tier, 1, 1, 1],
+    ]);
+    assert.deepEqual(report.groups[1].tokens, {
+      input_tokens: { sum: 28696, observed_runs: 1 },
+      output_tokens: { sum: 77, observed_runs: 1 },
+      total_tokens: { sum: 28773, observed_runs: 1 },
+    });
+    assert.ok(!reported.stdout.includes("SENTINEL-PROMPT"));
+  });
+
+test("runs report validates UTC bounds and fails without totals when the store cannot be scanned",
+  { timeout: 30_000 }, async (t) => {
+    const { root, env, stateDir } = await home(t);
+    const report = (...args: string[]) => exec([cli, "runs", "report", ...args], env, root);
+    const since = "2026-11-01T00:00:00Z";
+    const until = "2026-11-01T00:00:00.12Z";
+    for (const args of [
+      [], ["--since", "2026-11-01T00:00:00"], ["--since", "2026-11-01T00:00:00+00:00"],
+      ["--since", "2026-02-30T00:00:00Z"], ["--since", "2026-11-01T00:00:00.1234Z"],
+      ["--since", since, "--until", "2026-11-01T00:00:00.0Z"],
+      ["--since", until, "--until", since], ["--since", since, "--until", "2026-11-01T24:00:00Z"],
+    ]) {
+      const result = await report(...args);
+      assert.equal(result.code, 2, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /^agent-mcp runs:/);
+    }
+
+    const metaPath = async (id: string) => {
+      const dir = join(stateDir, "runs", id);
+      await mkdir(dir, { recursive: true });
+      return join(dir, "meta.json");
+    };
+    const orphanPath = await metaPath("orphan");
+    const orphan = { run_id: "orphan", state: "running", owner: { pid: process.pid, start_time: "0" } };
+    await writeFile(orphanPath, JSON.stringify(orphan));
+    const empty = await report("--since", "2026-11-01T00:00:00.0Z", "--until", until);
+    assert.equal(empty.code, 0, empty.stderr);
+    assert.equal(empty.stdout, '{"since":"2026-11-01T00:00:00.000Z","until":"2026-11-01T00:00:00.120Z","groups":[]}\n');
+    assert.deepEqual(JSON.parse(await readFile(orphanPath, "utf8")), orphan);
+
+    const record = {
+      state: "succeeded", request: { backend: "agy" }, model: "fake-model", finished_at: Date.parse(since),
+      result: { structured_output: "SENTINEL-ACCOUNT@example.invalid" },
+    };
+    await writeFile(await metaPath("valid"), JSON.stringify({ ...record, run_id: "valid" }));
+    const broken = await metaPath("broken");
+    for (const content of ['{"SENTINEL-ACCOUNT":',
+      JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" })]) {
+      await writeFile(broken, content);
+      assert.deepEqual(await report("--since", since, "--until", until), {
+        code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
+      });
+    }
+    const config = join(root, "broken-config.json");
+    await writeFile(config, '{"SENTINEL-ACCOUNT":');
+    const invalidConfig = await exec([cli, "runs", "report", "--since", since, "--until", until],
+      { ...env, AGENT_MCP_CONFIG: config }, root);
+    assert.equal(invalidConfig.code, 1);
+    assert.equal(invalidConfig.stdout, "");
+    assert.equal(invalidConfig.stderr, "agent-mcp runs: the overlay file is invalid or unreadable\n");
   });
 
 test("Ctrl-C cancels the run", { timeout: 30_000 }, async (t) => {
