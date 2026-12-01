@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 6
 spec: spec/2026-12-01-6-tier-usage-report.md
 coders:
