@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 5
 spec: spec/2026-12-01-5-guided-config.md
 coders:
