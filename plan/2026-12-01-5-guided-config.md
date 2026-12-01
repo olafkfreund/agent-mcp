@@ -357,3 +357,22 @@ delete.
 - **Step 3 (Codex).** The preview and apply logic moved from `src/server.ts`
   into `src/configure.ts`, so the tool and the CLI share one writer, one
   backup and one set of re-checks.
+- **Fixes from the Claude diff review (manager, 2026-12-01).** Verdict NOT
+  READY, with one medium finding and five lower ones.
+  - **Fixed.**
+    - Loosening keys are JSON-quoted in the form, the fallback text and the
+      CLI through one `looseningLines()`. The diff goes through one
+      `printable()`, which escapes C0, DEL and C1. A model-written key can no
+      longer add its own lines to the confirmation form (medium). There is a
+      regression test in `test/configure.test.ts`.
+    - A symlinked `config.json` counts as managed, so the setup never writes
+      through a link to a dotfiles checkout or another file.
+      `docs/guided-setup.md` is updated.
+    - A preview whose `created_at` is more than 60 s in the future is
+      rejected.
+    - A preview is deleted after a successful write, so a replay gives
+      `preview_expired`.
+    - Codex's unrequested change to the `run_send` description is reverted.
+  - **Accepted.** Another process can write between the last hash check and
+    the rename. That write survives in the `.bak`. This is noted as a
+    `shortcut:` comment in `writeConfigPreview`.

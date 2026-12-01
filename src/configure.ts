@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, readFileSync } from "node:fs";
-import { access, chmod, lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -100,6 +100,8 @@ export function redact(config: unknown): unknown {
 
 export async function isManaged(target: string, config: Config, env = process.env): Promise<boolean> {
   try {
+    // A symlinked config belongs to whatever manages the link (Home Manager, a dotfiles checkout).
+    if ((await lstat(target).catch(() => undefined))?.isSymbolicLink()) return true;
     const protected_paths = config.policy.protected_paths.map((path) => expandHome(path, env));
     const path = await writable(target, { ...config, policy: { ...config.policy, protected_paths } }, env);
     let current = path;
@@ -159,11 +161,20 @@ export async function loadPreview(id: string, now = new Date(), env = process.en
     if (!(await lstat(directory)).isDirectory()) return undefined;
     const bytes = await readFile(join(directory, id + ".json"), { flag: constants.O_RDONLY | constants.O_NOFOLLOW });
     const preview = previewSchema.parse(JSON.parse(bytes.toString("utf8")));
-    if (now.getTime() - Date.parse(preview.created_at) <= 60 * 60 * 1000) return preview;
+    const age = now.getTime() - Date.parse(preview.created_at);
+    if (age >= -60_000 && age <= 60 * 60 * 1000) return preview;
   } catch {
     // Treat an unreadable or malformed preview the same as a missing one.
   }
 }
+
+/** Text a config value controls, made safe for a form or terminal: no control characters (C0, DEL, C1). */
+export function printable(text: string): string {
+  return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** One line per loosening key; JSON quoting keeps a key with newlines on its own line. */
+export const looseningLines = (keys: string[]) => keys.map((key) => `Loosening: ${JSON.stringify(key)}`);
 
 export function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -241,7 +252,7 @@ export async function prepareConfigApply(id: string) {
   if (!change) return { reason: "invalid_patch" } as const;
   const managed = { reason: "managed", config: settingsJson(redact(change.raw)) } as const;
   return {
-    target, base, preview, overlay, change, managed,
+    id, target, base, preview, overlay, change, managed,
     loosening: [...new Set([...preview.loosening, ...change.loosening])],
     digest: sha256(Buffer.from(JSON.stringify([preview, overlay]))),
   };
@@ -250,7 +261,7 @@ export async function prepareConfigApply(id: string) {
 type PreparedConfigApply = Exclude<Awaited<ReturnType<typeof prepareConfigApply>>, { reason: string }>;
 
 export async function writeConfigPreview(
-  { target, base, preview, overlay, change, managed }: PreparedConfigApply,
+  { id, target, base, preview, overlay, change, managed }: PreparedConfigApply,
   cancelled = () => false,
 ) {
   if (await isManaged(target, change.before)) return managed;
@@ -268,5 +279,7 @@ export async function writeConfigPreview(
   const backup = await apply({
     path: target, before: base.bytes.toString("utf8"), after: settingsJson(change.raw), snippet: "",
   }, destination, new Date());
+  // shortcut: another process can write between the hash check above and the rename; its write survives in the .bak.
+  await unlink(join(stateDir(), "config-previews", `${id}.json`)).catch(() => {});
   return { backup };
 }

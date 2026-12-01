@@ -196,7 +196,8 @@ for (const mode of ["legacy", "auto"] as const) {
     const { backup } = await server.call("config_apply", { preview_id });
     assert.equal(await readFile(backup, "utf8"), original);
     assert.equal(JSON.parse(await readFile(server.configPath, "utf8")).backends.agy.enabled, true);
-    assert.equal((await server.call("config_apply", { preview_id })).reason, "target_changed");
+    // A used preview is deleted, so replaying it is refused.
+    assert.equal((await server.call("config_apply", { preview_id })).reason, "preview_expired");
     answer = { action: "accept", content: { extra_protected_paths: sentinel } };
     assert.equal((await server.call("config_preview")).reason, "invalid_patch");
     assert.equal((await server.call("config_preview", { patch: `{${sentinel}` })).reason, "invalid_patch");

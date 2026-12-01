@@ -13,7 +13,7 @@ import { claudeAdapter } from "./backends/claude.ts";
 import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
 import { configDir, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
-import { isManaged, prepareConfigApply, previewConfig, writeConfigPreview } from "./configure.ts";
+import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { RunManager, runRequestSchema } from "./runs.ts";
@@ -358,7 +358,7 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     },
     failedRun);
 
-  tool("run_send", "Steer a Codex turn or queue a follow-up on a running agent.",
+  tool("run_send", "Send a message to a running run: steer the turn (Codex only) or queue a follow_up.",
     z.object({ run_id: runId, message: z.string().min(1), how: z.enum(["steer", "follow_up"]) }),
     async ({ run_id, message, how }, at) =>
       await manager.send(run_id, message, how, { deadlineAt: at }) ?? unknown(run_id),
@@ -422,8 +422,8 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
         setTimeout(() => confirmations.delete(requestState), Math.max(0, at - Date.now())).unref();
         return inputRequired({ requestState, inputRequests: { confirm: inputRequired.elicit({
           message: [
-            ...loosening.map((key) => `Loosening: ${key}`),
-            change.diff || "No visible changes in the redacted diff.",
+            ...looseningLines(loosening),
+            printable(change.diff || "No visible changes in the redacted diff."),
             `Apply preview ${preview_id}?`,
             `To confirm in your terminal, run ${command}`,
           ].join("\n"),
@@ -507,7 +507,7 @@ function fallbackText(name: keyof typeof outputSchemas, output: Record<string, a
     return [
       output.reason, output.target && `Target: ${output.target}`, output.managed && "Managed configuration",
       output.preview_id && `Preview: ${output.preview_id}`, ...(output.questions ?? []),
-      ...((output.loosening ?? []) as string[]).map((key) => `Loosening: ${key}`), output.diff,
+      ...looseningLines(output.loosening ?? []), output.diff && printable(output.diff),
       output.overlay_overrides?.length && `Overlay overrides: ${output.overlay_overrides.join(", ")}`, output.next,
     ].filter(Boolean).join("\n");
   }

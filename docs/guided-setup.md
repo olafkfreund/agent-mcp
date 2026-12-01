@@ -55,8 +55,9 @@ successful write backs up an existing file and replaces it atomically.
 
 ## Managed configuration
 
-If the target resolves into `/nix/store`, falls under `~/.config/nixos` or
-another protected path, or is unwritable, apply leaves the file in place.
+If the target is a symlink (for example a Home Manager or dotfiles link),
+resolves into `/nix/store`, falls under `~/.config/nixos` or another
+protected path, or is unwritable, apply leaves the file in place.
 The MCP tool returns redacted JSON for the base settings. Use it to update
 the declaration in the owning configuration manager, for example the Nix
 configuration that generated a Home Manager symlink. Preserve any values

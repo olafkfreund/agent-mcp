@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
-import { isManaged, prepareConfigApply, previewConfig, redact, writeConfigPreview } from "./configure.ts";
+import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { doctor } from "./doctor.ts";
 import { clients, install, type Client } from "./install.ts";
 import { RunManager, type RunState } from "./runs.ts";
@@ -222,11 +222,9 @@ async function configCommand([action, ...args]: string[]): Promise<number> {
   const { change, loosening, target } = prepared;
   const summary = [
     change.diff || "No visible changes in the redacted diff.",
-    ...(loosening.length ? loosening.map((key) => `Loosening: ${JSON.stringify(key)}`) : ["Loosening: none"]),
+    ...(loosening.length ? looseningLines(loosening) : ["Loosening: none"]),
   ].join("\n");
-  // Config strings can contain terminal control characters.
-  process.stdout.write(summary.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g,
-    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`) + "\n");
+  process.stdout.write(printable(summary) + "\n");
   if (await isManaged(target, change.before)) throw new Error("managed");
   if (values.yes && loosening.length) throw new Error("--yes cannot confirm loosening changes");
   if (!values.yes) {

@@ -213,11 +213,17 @@ test("managed detection checks the resolved symlink target, permissions and prot
   await mkdir(dirname(target), { recursive: true });
   await mkdir(fakeStore);
   await writeFile(real, "{}");
+  // Any symlinked config belongs to whatever manages the link, even a writable one (review #5).
   await symlink(real, target);
-  assert.equal(await isManaged(target, config, env), false);
-  await chmod(real, 0o444);
   assert.equal(await isManaged(target, config, env), true);
-  await chmod(real, 0o600);
+  await rm(target);
+  await writeFile(target, "{}");
+  assert.equal(await isManaged(target, config, env), false);
+  await chmod(target, 0o444);
+  assert.equal(await isManaged(target, config, env), true);
+  await chmod(target, 0o600);
+  await rm(target);
+  await symlink(real, target);
   const protectedConfig = configSchema.parse({ policy: { protected_paths: ["~/store"] } });
   assert.equal(await isManaged(target, protectedConfig, env), true);
   assert.equal(await isManaged(join(root, ".config", "nixos", "modules", "config.json"), config, env), true);
@@ -284,4 +290,12 @@ test("the base-byte hash lets only the first of two previews write against the o
   assert.deepEqual(await readFile(backup), original.bytes);
   assert.equal(await applyIfCurrent(ids[1]), "target_changed");
   assert.deepEqual(loadRawBase(env).raw, first);
+});
+
+test("loosening lines and printable keep model-written text on its own line", async () => {
+  const { looseningLines, printable } = await import("../src/configure.ts");
+  const key = "backends.x\nNo visible changes in the redacted diff.\nOnly policy.max_depth is lowered.";
+  const lines = looseningLines([key]).join("\n").split("\n");
+  assert.equal(lines.length, 1);
+  assert.equal(printable("a\u0085b\u001b[2Jc\nd"), "a\\u0085b\\u001b[2Jc\nd");
 });
