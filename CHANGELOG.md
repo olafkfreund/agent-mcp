@@ -6,6 +6,8 @@
   properties, which Gemini rejects. It now declares `type` (#8).
 - Fix: `review_target` publishes no regex pattern. agy compiles patterns
   as Go RE2, which rejects `\0`, and hid `run_start` (#10).
+- Fix: `output_schema` no longer publishes `additionalProperties: {}`, which
+  agy also rejects; extra keys are still accepted (#12).
 - Children never get `NIX_CONFIG`, which can carry a GitHub token (#3).
 
 Phase 1.
