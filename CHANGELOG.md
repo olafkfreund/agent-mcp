@@ -8,6 +8,8 @@
   as Go RE2, which rejects `\0`, and hid `run_start` (#10).
 - Fix: `output_schema` no longer publishes `additionalProperties: {}`, which
   agy also rejects; extra keys are still accepted (#12).
+- Fix: no `exclusiveMinimum` in input schemas (agy rejects it); a test
+  allow-lists the JSON Schema keywords Gemini supports (#14).
 - Children never get `NIX_CONFIG`, which can carry a GitHub token (#3).
 
 Phase 1.

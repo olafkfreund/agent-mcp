@@ -275,7 +275,7 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     failedRun);
 
   tool("runs_list", "List recent runs, newest first.",
-    z.object({ state: state.optional(), limit: z.int().positive().max(200).optional() }),
+    z.object({ state: state.optional(), limit: z.int().min(1).max(200).optional() }),
     async ({ state, limit }, at) => ({ runs: await manager.list({ state, limit, deadlineAt: at }) }),
     () => ({ runs: [] }));
 

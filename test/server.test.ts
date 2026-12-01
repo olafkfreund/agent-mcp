@@ -115,7 +115,22 @@ test("the seven tools carry exact annotations, output schemas and small input sc
       (node as { type?: unknown }).type === "object" && !Object.keys((node as { properties?: object }).properties ?? {}).length ? 1 : 0);
   for (const tool of tools) assert.equal(emptyObjects(tool.inputSchema.properties), 0, tool.name);
   // agy compiles patterns as Go RE2: no \0-style escapes (#10).
-  for (const tool of tools) assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"pattern"|"additionalProperties":\{/, tool.name);
+  // agy hides a tool whose schema uses any keyword Gemini lacks (#8, #10, #12, #14): allow-list them.
+  const gemini = new Set(["$schema", "type", "properties", "required", "description", "enum", "default",
+    "minimum", "maximum", "minLength", "maxLength", "items", "minItems", "maxItems", "format", "nullable", "anyOf"]);
+  const keywords = (node: unknown, out: Set<string>): Set<string> => {
+    if (node && typeof node === "object") {
+      for (const [key, value] of Object.entries(node)) {
+        out.add(key);
+        if (key === "properties") for (const child of Object.values(value as object)) keywords(child, out);
+        else if (!["enum", "required", "default"].includes(key)) keywords(value, out);
+      }
+    }
+    return out;
+  };
+  for (const tool of tools) {
+    assert.deepEqual([...keywords(tool.inputSchema, new Set())].filter((k) => !gemini.has(k)), [], tool.name);
+  }
   for (const tool of tools) {
     assert.equal(tool.outputSchema?.type, "object", tool.name);
     assert.ok(JSON.stringify(tool.inputSchema).length < 3_000, `${tool.name} input schema is too large`);
