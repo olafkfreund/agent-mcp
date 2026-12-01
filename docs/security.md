@@ -26,8 +26,9 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
 A child gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`,
 `TZ`, `XDG_*`, `SHELL`, `TMPDIR`, `NIX_*`, `SSH_AUTH_SOCK`, the backend's
 config directory variable, your `extra_env` names, any coder markers and
-`AGENT_MCP_DEPTH`. Variables ending in `_API_KEY` or `_API_KEY_FILE`, and
-`ANTHROPIC_AUTH_TOKEN`, are always removed. Codex is also started with
+`AGENT_MCP_DEPTH`. Variables ending in `_API_KEY` or `_API_KEY_FILE`,
+`ANTHROPIC_AUTH_TOKEN` and `NIX_CONFIG` (which can carry a GitHub token) are
+always removed. Codex is also started with
 `forced_login_method=chatgpt`.
 
 Note that `SSH_AUTH_SOCK` is passed through, so a child that may run commands

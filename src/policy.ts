@@ -296,7 +296,8 @@ export function resolveModel(
 }
 
 const baseEnv = /^(?:PATH|HOME|USER|LOGNAME|LANG|LC_.*|TERM|TZ|XDG_.*|SHELL|TMPDIR|NIX_.*|SSH_AUTH_SOCK)$/;
-const strippedEnv = /(?:_API_KEY(?:_FILE)?$|^ANTHROPIC_AUTH_TOKEN$)/;
+// NIX_CONFIG can carry `access-tokens = github.com=<token>` from a login shell; children read nix.conf instead.
+const strippedEnv = /(?:_API_KEY(?:_FILE)?$|^ANTHROPIC_AUTH_TOKEN$|^NIX_CONFIG$)/;
 // A relocated config directory holds the backend's login and MCP servers, so the child must see the same one.
 const configDirEnv: Record<string, string> = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" };
 
