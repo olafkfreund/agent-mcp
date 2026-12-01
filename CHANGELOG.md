@@ -10,6 +10,9 @@
   agy also rejects; extra keys are still accepted (#12).
 - Fix: no `exclusiveMinimum` in input schemas (agy rejects it); a test
   allow-lists the JSON Schema keywords Gemini supports (#15).
+- Fix: `run_start` publishes no property descriptions (docs/tools.md has
+  them). agy 1.5.20 drops a tool whose declaration passes a size budget; a
+  test keeps each declaration at 1000 bytes or less (#17).
 - Children never get `NIX_CONFIG`, which can carry a GitHub token (#3).
 
 Phase 1.

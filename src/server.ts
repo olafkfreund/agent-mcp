@@ -77,17 +77,17 @@ export const outputSchemas = {
 const runId = z.string().min(1).max(128);
 const waitSeconds = z.number().min(0).max(50);
 // Input objects are not strict: unknown keys are dropped, so their names are never echoed back.
+// No property descriptions (docs/tools.md has them): agy 1.5.20 drops a tool whose declaration
+// (description + input schema) passes its size budget (#17).
 const startInput = z.object({
   ...runRequestSchema.shape,
   // A refine, not a regex: agy compiles a published pattern as Go RE2, which rejects \0 (#10).
-  review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v))
-    .describe("uncommitted | base:<ref> | commit:<sha>").optional(),
-  cwd: z.string().min(1).describe("Absolute path. implement needs a linked git worktree"),
+  review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
+  cwd: z.string().min(1),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
   // Extra keys are kept, but not published: agy rejects `additionalProperties: {}` (#12).
-  output_schema: z.looseObject({ type: z.string().optional() }).meta({ additionalProperties: undefined })
-    .describe("JSON Schema for the final answer").optional(),
-  wait_s: waitSeconds.default(20).describe("Seconds to wait for the result"),
+  output_schema: z.looseObject({ type: z.string().optional() }).meta({ additionalProperties: undefined }).optional(),
+  wait_s: waitSeconds.default(20),
 });
 
 const local = (readOnly: boolean) => ({

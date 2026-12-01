@@ -131,6 +131,10 @@ test("the seven tools carry exact annotations, output schemas and small input sc
   for (const tool of tools) {
     assert.deepEqual([...keywords(tool.inputSchema, new Set())].filter((k) => !gemini.has(k)), [], tool.name);
   }
+  // agy 1.5.20 silently drops a tool whose declaration passes a size budget; ~1055 bytes loaded, ~1255 did not (#17).
+  for (const tool of tools) {
+    assert.ok((tool.description ?? "").length + JSON.stringify(tool.inputSchema).length <= 1000, tool.name);
+  }
   for (const tool of tools) {
     assert.equal(tool.outputSchema?.type, "object", tool.name);
     assert.ok(JSON.stringify(tool.inputSchema).length < 3_000, `${tool.name} input schema is too large`);
