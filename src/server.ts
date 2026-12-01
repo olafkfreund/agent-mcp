@@ -1,13 +1,22 @@
 // The MCP surface over the run manager. stdout carries protocol traffic only.
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { McpServer, ResourceNotFoundError, ResourceTemplate, type ServerContext } from "@modelcontextprotocol/server";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import {
+  acceptedContent, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
+  McpServer, ResourceNotFoundError, ResourceTemplate, type ClientCapabilities, type InputRequiredResult, type ServerContext,
+} from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { agyAdapter } from "./backends/agy.ts";
 import { claudeAdapter } from "./backends/claude.ts";
 import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
-import { loadConfig, stateDir, type Config } from "./config.ts";
+import { configDir, configSchema, expandHome, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
+import { isManaged, loadPreview, loosening, mergePatch, redact, savePreview, sha256 } from "./configure.ts";
+import { apply, unifiedDiff, writable } from "./install.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { RunManager, runRequestSchema } from "./runs.ts";
@@ -72,6 +81,12 @@ export const outputSchemas = {
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
   }),
+  config_preview: z.strictObject({
+    preview_id: maybe, target: maybe, managed: z.boolean().optional(), config: z.json().optional(),
+    diff: maybe, loosening: names.optional(), next: maybe, questions: names.optional(),
+    overlay_overrides: names.optional(), reason: maybe,
+  }),
+  config_apply: z.strictObject({ reason: maybe, command: maybe, config: maybe, backup: maybe }),
 };
 
 const runId = z.string().min(1).max(128);
@@ -102,7 +117,95 @@ const annotations = {
   run_send: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   run_cancel: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   runs_list: local(true),
+  config_preview: local(true),
+  config_apply: { ...local(false), destructiveHint: true },
 };
+
+const configForm = z.object({
+  claude_enabled: z.boolean().optional(),
+  codex_enabled: z.boolean().optional(),
+  agy_enabled: z.boolean().optional(),
+  claude_worker_permission: z.enum(["acceptEdits", "bypassPermissions"]).optional(),
+  codex_worker_sandbox: z.enum(["workspace-write", "danger-full-access"]).optional(),
+  extra_protected_paths: text.optional(),
+  extra_protected_branches: text.optional(),
+  max_depth: z.int().nonnegative().optional(),
+});
+const configQuestions = [
+  "Which backends should be enabled? (claude_enabled, codex_enabled, agy_enabled)",
+  "Claude worker permission? (claude_worker_permission: acceptEdits or bypassPermissions)",
+  "Codex worker sandbox? (codex_worker_sandbox: workspace-write or danger-full-access)",
+  "Extra protected paths and branches, comma-separated? (extra_protected_paths, extra_protected_branches)",
+  "Maximum delegation depth? (max_depth, a nonnegative integer)",
+];
+const confirmation = z.object({ confirm: z.boolean() });
+const settingsJson = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
+
+function formPatch(answers: z.output<typeof configForm>, config: Config): unknown {
+  const backends = Object.fromEntries((["claude", "codex", "agy"] as const).flatMap((backend) => {
+    const enabled = answers[`${backend}_enabled`];
+    return enabled === undefined ? [] : [[backend, { enabled }]];
+  }));
+  const worker = {
+    ...answers.claude_worker_permission && { claude: { permission_mode: answers.claude_worker_permission } },
+    ...answers.codex_worker_sandbox && { codex: { sandbox: answers.codex_worker_sandbox } },
+  };
+  const add = (existing: string[], extra: string) =>
+    [...new Set([...existing, ...extra.split(",").map((item) => item.trim()).filter(Boolean)])];
+  const policy = {
+    ...answers.extra_protected_paths?.trim() && {
+      protected_paths: add(config.policy.protected_paths, answers.extra_protected_paths),
+    },
+    ...answers.extra_protected_branches?.trim() && {
+      protected_branches: add(config.policy.protected_branches, answers.extra_protected_branches),
+    },
+    ...answers.max_depth !== undefined && { max_depth: answers.max_depth },
+  };
+  return {
+    ...Object.keys(backends).length && { backends },
+    ...Object.keys(worker).length && { roles: { worker } },
+    ...Object.keys(policy).length && { policy },
+  };
+}
+
+// Like loadConfig, overlay objects merge and arrays and scalars replace.
+const object = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+function mergeOverlay(base: unknown, overlay: unknown, overrides?: string[], path = ""): unknown {
+  if (!object(overlay) || (Object.keys(overlay).length === 0 && !object(base))) {
+    if (!isDeepStrictEqual(base, overlay)) overrides?.push(path);
+    return overlay;
+  }
+  const previous = object(base) ? base : {};
+  return {
+    ...previous,
+    ...Object.fromEntries(Object.entries(overlay).map(([key, value]) => [
+      key, mergeOverlay(Object.hasOwn(previous, key) ? previous[key] : undefined, value, overrides, path ? `${path}.${key}` : key),
+    ])),
+  };
+}
+
+function readOverlay(): Record<string, unknown> {
+  const path = process.env.AGENT_MCP_CONFIG;
+  if (!path) return {};
+  const overlay: unknown = JSON.parse(readFileSync(expandHome(path), "utf8"));
+  if (!object(overlay)) throw new Error("invalid overlay");
+  return overlay;
+}
+
+function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, overlay: Record<string, unknown>, target: string) {
+  const raw = mergePatch(base.raw, patch);
+  const before = configSchema.safeParse(mergeOverlay(base.raw, overlay));
+  const overlay_overrides: string[] = [];
+  const after = configSchema.safeParse(mergeOverlay(raw, overlay, overlay_overrides));
+  // loadConfig validates the base on its own before loading an overlay.
+  if (!configSchema.safeParse(raw).success || !before.success || !after.success) return undefined;
+  return {
+    raw, before: before.data, after: after.data, overlay_overrides,
+    diff: unifiedDiff(target, settingsJson(redact(base.raw)), settingsJson(redact(raw))),
+    loosening: [...new Set([...loosening(base.raw, raw), ...loosening(before.data, after.data)])],
+  };
+}
 
 const log = (error: unknown) => {
   process.stderr.write(`agent-mcp: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -155,14 +258,43 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
 }
 
 function createServer({ config, adapters, manager, version, deadlineMs, progressMs }: Context): McpServer {
-  const server = new McpServer({ name: "agent-mcp", version });
+  type PendingConfirmation = { previewId: string; digest: string; at: number };
+  const confirmations = new Map<string, PendingConfirmation>();
+  const server = new McpServer({ name: "agent-mcp", version }, {
+    inputRequired: { roundTimeoutMs: Math.max(1, deadlineMs) },
+    requestState: { verify: (token) => {
+      // A one-use nonce maps to the exact preview and overlay shown to the owner.
+      const pending = confirmations.get(token);
+      confirmations.delete(token);
+      return pending ?? null;
+    } },
+  });
+  // Let the legacy shim re-enter the tool when the elicitation request fails or times out.
+  server.server.request = new Proxy(server.server.request, {
+    apply: async (request, receiver, args) => {
+      if (args[0]?.method !== "elicitation/create" || args[0].params?.mode !== "form") {
+        return Reflect.apply(request, receiver, args);
+      }
+      try {
+        return await Reflect.apply(request, receiver, args);
+      } catch {
+        return { action: "cancel" };
+      }
+    },
+  });
+  const supportsForm = (ctx: ServerContext) => {
+    const envelope = ctx.mcpReq.envelope as { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined;
+    return (envelope?.[CLIENT_CAPABILITIES_META_KEY] ?? server.server.getClientCapabilities())?.elicitation?.form;
+  };
+  let configWrite = Promise.resolve();
 
   /** Registers a tool whose every answer, failures included, matches its output schema. */
   function tool<Name extends keyof typeof outputSchemas, Input extends z.ZodObject>(
     name: Name,
     description: string,
     inputSchema: Input,
-    handle: (input: z.output<Input>, at: number) => Promise<z.input<(typeof outputSchemas)[Name]>>,
+    handle: (input: z.output<Input>, at: number, ctx: ServerContext) =>
+      Promise<z.input<(typeof outputSchemas)[Name]> | InputRequiredResult>,
     failure: (input: z.output<Input>, reason: string) => z.input<(typeof outputSchemas)[Name]>,
   ) {
     const outputSchema: z.ZodObject = outputSchemas[name];
@@ -170,16 +302,19 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     server.registerTool(name, config, async (input, ctx: ServerContext) => {
       const at = Date.now() + deadlineMs;
       const done = progress(ctx, name);
-      let output: z.input<(typeof outputSchemas)[Name]>;
+      let output: z.input<(typeof outputSchemas)[Name]> | InputRequiredResult;
       try {
-        output = await handle(input as z.output<Input>, at);
+        output = await handle(input as z.output<Input>, at, ctx);
       } catch (error) {
         const reason = error instanceof PolicyError ? error.reason : "internal_error";
-        if (reason === "internal_error") log(error);
+        if (reason === "internal_error") {
+          log(name === "config_preview" || name === "config_apply" ? `${name} failed` : error);
+        }
         output = failure(input as z.output<Input>, reason);
       } finally {
         done();
       }
+      if (isInputRequiredResult(output)) return output;
       // Drops undefined fields, so the wire form is what the schema describes.
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
       return { content: [{ type: "text", text: fallbackText(name, structuredContent) }], structuredContent };
@@ -266,7 +401,7 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     },
     failedRun);
 
-  tool("run_send", "Send a message to a running run: steer the turn (Codex only) or queue a follow_up.",
+  tool("run_send", "Steer a Codex turn or queue a follow-up on a running agent.",
     z.object({ run_id: runId, message: z.string().min(1), how: z.enum(["steer", "follow_up"]) }),
     async ({ run_id, message, how }, at) =>
       await manager.send(run_id, message, how, { deadlineAt: at }) ?? unknown(run_id),
@@ -281,6 +416,109 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     z.object({ state: state.optional(), limit: z.int().min(1).max(200).optional() }),
     async ({ state, limit }, at) => ({ runs: await manager.list({ state, limit, deadlineAt: at }) }),
     () => ({ runs: [] }));
+
+  tool("config_preview", "Preview a JSON merge patch or ask for guided configuration.",
+    z.object({ patch: text.optional() }),
+    async ({ patch }, _at, ctx) => {
+      const target = join(configDir(), "config.json");
+      let value: unknown;
+      if (patch !== undefined) {
+        try {
+          value = JSON.parse(patch);
+        } catch {
+          return { reason: "invalid_patch" };
+        }
+      } else if (!supportsForm(ctx)) {
+        return { target, questions: configQuestions, next: "Ask these questions in chat, then preview a JSON merge patch." };
+      } else if (!ctx.mcpReq.inputResponses && !ctx.mcpReq.droppedInputResponseKeys?.length) {
+        return inputRequired({ inputRequests: { settings: inputRequired.elicit({
+          message: "Choose agent-mcp settings. Leave fields blank to keep the current settings. "
+            + "Set worker permissions or sandbox only for a worker with that backend configured.",
+          requestedSchema: configForm,
+        }) } });
+      } else {
+        const answers = acceptedContent(ctx.mcpReq.inputResponses, "settings", configForm);
+        if (!answers) return { reason: "declined" };
+        value = formPatch(answers, configSchema.parse(loadRawBase().raw));
+      }
+      const base = loadRawBase();
+      const change = configChange(base, value, readOverlay(), target);
+      if (!change) return { reason: "invalid_patch" };
+      const { before, after, diff, loosening, overlay_overrides } = change;
+      const managed = await isManaged(target, before);
+      const preview_id = await savePreview({ patch: value, sha256_of_base_bytes: sha256(base.bytes), loosening });
+      return {
+        preview_id, target, managed, config: redact(after) as z.infer<ReturnType<typeof z.json>>, diff, loosening,
+        next: managed ? "Call config_apply to get settings for the configuration manager."
+          : "Call config_apply with this preview_id to continue.",
+        overlay_overrides: overlay_overrides.length ? overlay_overrides : undefined,
+      };
+    },
+    (_input, reason) => ({ reason }));
+
+  tool("config_apply", "Apply a saved configuration preview with owner confirmation.",
+    z.object({ preview_id: text }),
+    async ({ preview_id }, at, ctx) => {
+      if (Number(process.env.AGENT_MCP_DEPTH ?? "0") > 0) return { reason: "delegated" };
+      const preview = await loadPreview(preview_id);
+      if (!preview) return { reason: "preview_expired" };
+      const target = join(configDir(), "config.json");
+      const base = loadRawBase();
+      if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" };
+      const overlay = readOverlay();
+      const change = configChange(base, preview.patch, overlay, target);
+      if (!change) return { reason: "invalid_patch" };
+      const managed = { reason: "managed", config: settingsJson(redact(change.raw)) };
+      if (await isManaged(target, change.before)) return managed;
+
+      const command = `agent-mcp config apply ${preview_id}`;
+      const owner = { reason: "owner_action", command };
+      const loosening = [...new Set([...preview.loosening, ...change.loosening])];
+      const digest = sha256(Buffer.from(JSON.stringify([preview, overlay])));
+      const expected = ctx.mcpReq.requestState<PendingConfirmation | null>();
+      if (expected !== undefined || ctx.mcpReq.inputResponses || ctx.mcpReq.droppedInputResponseKeys?.length) {
+        if (!expected || expected.previewId !== preview_id || expected.digest !== digest || Date.now() >= expected.at
+          || acceptedContent(ctx.mcpReq.inputResponses, "confirm", confirmation)?.confirm !== true) return owner;
+        at = expected.at;
+      } else if (supportsForm(ctx)) {
+        const requestState = randomUUID();
+        confirmations.set(requestState, { previewId: preview_id, digest, at });
+        setTimeout(() => confirmations.delete(requestState), Math.max(0, at - Date.now())).unref();
+        return inputRequired({ requestState, inputRequests: { confirm: inputRequired.elicit({
+          message: [
+            ...loosening.map((key) => `Loosening: ${key}`),
+            change.diff || "No visible changes in the redacted diff.",
+            `Apply preview ${preview_id}?`,
+            `To confirm in your terminal, run ${command}`,
+          ].join("\n"),
+          requestedSchema: confirmation,
+        }) } });
+      } else if (loosening.length) {
+        return owner;
+      }
+
+      const write = configWrite.then(async () => {
+        if (await isManaged(target, change.before)) return managed;
+        const policy = {
+          ...change.before.policy, protected_paths: change.before.policy.protected_paths.map((path) => expandHome(path)),
+        };
+        const destination = await writable(target, { ...change.before, policy }, process.env).catch(() => undefined);
+        if (!destination) return managed;
+        if (ctx.mcpReq.signal.aborted || Date.now() >= at) return owner;
+        await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+        if (ctx.mcpReq.signal.aborted || Date.now() >= at) return owner;
+        if (!isDeepStrictEqual(readOverlay(), overlay) || sha256(loadRawBase().bytes) !== preview.sha256_of_base_bytes) {
+          return { reason: "target_changed" };
+        }
+        const backup = await apply({
+          path: target, before: base.bytes.toString("utf8"), after: settingsJson(change.raw), snippet: "",
+        }, destination, new Date());
+        return { backup };
+      });
+      configWrite = write.then(() => {}, () => {});
+      return write;
+    },
+    (_input, reason) => ({ reason }));
 
   const json = (uri: URL, value: unknown) =>
     ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(value) }] });
@@ -332,12 +570,31 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     "",
     `Review target: ${target}`,
   ].join("\n")));
+  server.registerPrompt("configure", { description: "Guide the owner through agent-mcp configuration" }, () => prompt([
+    "Call config_preview without a patch to start guided setup.",
+    "If it returns questions, ask them in chat one topic at a time, then call config_preview with a JSON merge patch string.",
+    "Show the diff and any loosening changes to the owner before calling config_apply with the preview_id.",
+    "If it returns owner_action, relay the command for the owner to run in their terminal.",
+    "If it returns managed, give the settings JSON to the owner for their configuration manager.",
+  ].join("\n")));
 
   return server;
 }
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
 function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>): string {
+  if (name === "config_preview") {
+    return [
+      output.reason, output.target && `Target: ${output.target}`, output.managed && "Managed configuration",
+      output.preview_id && `Preview: ${output.preview_id}`, ...(output.questions ?? []),
+      ...((output.loosening ?? []) as string[]).map((key) => `Loosening: ${key}`), output.diff,
+      output.overlay_overrides?.length && `Overlay overrides: ${output.overlay_overrides.join(", ")}`, output.next,
+    ].filter(Boolean).join("\n");
+  }
+  if (name === "config_apply") {
+    return [output.reason ?? "Configuration written", output.command, output.config,
+      output.backup && `Backup: ${output.backup}`].filter(Boolean).join("\n");
+  }
   if (name === "runs_list") return [`${output.runs.length} runs`, output.reason].filter(Boolean).join(", ");
   if (name === "agents_list") {
     return [

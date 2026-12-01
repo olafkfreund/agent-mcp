@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { Client } from "@modelcontextprotocol/client";
+import { Client, isInputRequiredResult, type ElicitResult } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { processIdentity } from "../src/policy.ts";
 import { outputSchemas } from "../src/server.ts";
@@ -26,7 +26,9 @@ async function setup(
   { fakes = [fake("claude")], real = [] as string[], deadlineMs = 5_000, config = {} as Output, /** Backend binaries: flags for the fake backend, or a shell script body. */
     shims = {} as Record<string, string[] | string>,
     env = {} as Record<string, string>, mode = "legacy" as "legacy" | "auto", backendExtra = {} as Record<string, Output>,
-    shutdownMs = undefined as number | undefined } = {},
+    shutdownMs = undefined as number | undefined,
+    elicit = undefined as ((message: string) => ElicitResult | Promise<ElicitResult>) | undefined,
+    advertiseForm = Boolean(elicit) } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-server-"));
   const cwd = join(root, "workspace");
@@ -53,7 +55,15 @@ async function setup(
     command: process.execPath, args: [file("fake-server.ts"), JSON.stringify(options)], env: environment, stderr: "pipe",
   });
   transport.stderr!.on("data", () => {});
-  const client = new Client({ name: "test", version: "0" }, { versionNegotiation: { mode } });
+  const client = new Client({ name: "test", version: "0" }, {
+    versionNegotiation: { mode }, capabilities: advertiseForm ? { elicitation: { form: {} } } : undefined,
+  });
+  const forms: string[] = [];
+  if (elicit) client.setRequestHandler("elicitation/create", ({ params }) => {
+    assert.ok(params && "requestedSchema" in params);
+    forms.push(params.message);
+    return elicit(params.message);
+  });
   t.after(async () => {
     await client.close();
     await rm(root, { recursive: true, force: true });
@@ -75,8 +85,9 @@ async function setup(
     assert.equal(content.type, "text");
     latest = content.text;
     assert.ok(latest);
-    // Only the two calls that carry a run's answer may go beyond one short line.
-    if (name !== "run_start" && name !== "run_result") assert.ok(!latest.includes("\n") && latest.length < 300);
+    if (!["run_start", "run_result", "config_preview", "config_apply"].includes(name)) {
+      assert.ok(!latest.includes("\n") && latest.length < 300);
+    }
     return outputSchemas[name].parse(result.structuredContent) as Output;
   }
   const request = (backend = "claude", extra: Output = {}) =>
@@ -93,10 +104,11 @@ async function setup(
     const { contents } = await client.readResource({ uri });
     return JSON.parse((contents[0] as { text: string }).text);
   }
-  return { root, cwd, client, tools, call, request, finished, read, seen, text: () => latest };
+  return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
+    text: () => latest };
 }
 
-test("the seven tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
+test("the nine tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
   const { tools } = await setup(t);
   const hints = (readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean) =>
     ({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint });
@@ -108,6 +120,8 @@ test("the seven tools carry exact annotations, output schemas and small input sc
     run_send: hints(false, true, false, true),
     run_cancel: hints(false, true, true, false),
     runs_list: hints(true, false, true, false),
+    config_preview: hints(true, false, true, false),
+    config_apply: hints(false, true, false, false),
   });
   // Gemini hides a tool whose schema has an object with no properties (agy, #8).
   const emptyObjects = (node: unknown): number => !node || typeof node !== "object" ? 0
@@ -133,12 +147,190 @@ test("the seven tools carry exact annotations, output schemas and small input sc
   }
   // agy 1.5.20 silently drops a tool whose declaration passes a size budget; ~1055 bytes loaded, ~1255 did not (#17).
   for (const tool of tools) {
-    assert.ok((tool.description ?? "").length + JSON.stringify(tool.inputSchema).length <= 1000, tool.name);
+    const bytes = Buffer.byteLength(tool.description ?? "") + Buffer.byteLength(JSON.stringify(tool.inputSchema));
+    assert.ok(bytes <= 1000, `${tool.name}: ${bytes} bytes`);
   }
   for (const tool of tools) {
     assert.equal(tool.outputSchema?.type, "object", tool.name);
     assert.ok(JSON.stringify(tool.inputSchema).length < 3_000, `${tool.name} input schema is too large`);
   }
+});
+
+for (const mode of ["legacy", "auto"] as const) {
+  test(`configuration forms with the ${mode} protocol`, { timeout: 15_000 }, async (t) => {
+    let answer: ElicitResult = { action: "decline" };
+    const sentinel = "GUARD-ARG-SENTINEL";
+    const server = await setup(t, {
+      mode, elicit: () => answer,
+      config: { policy: { guard_probe: { codex: ["probe", sentinel] } } },
+    });
+    assert.match(server.client.getNegotiatedProtocolVersion() ?? "", mode === "auto" ? /^2026-07-28$/ : /^2025-/);
+    assert.equal((await server.call("config_preview")).reason, "declined");
+    answer = {
+      action: "accept", content: {
+        claude_enabled: false, codex_enabled: true, agy_enabled: true,
+        claude_worker_permission: "acceptEdits", codex_worker_sandbox: "workspace-write",
+        extra_protected_paths: " /tmp/a, /tmp/b, /tmp/a ", extra_protected_branches: "release, main", max_depth: 0,
+      },
+    };
+    const { preview_id, config, diff } = await server.call("config_preview");
+    assert.ok(preview_id);
+    assert.equal(config.backends.agy.enabled, true);
+    assert.equal(config.backends.claude.enabled, false);
+    assert.equal(config.roles.worker.claude.permission_mode, "acceptEdits");
+    assert.equal(config.roles.worker.codex.sandbox, "workspace-write");
+    assert.deepEqual(config.policy.protected_paths, ["/tmp/a", "/tmp/b"]);
+    assert.deepEqual(config.policy.protected_branches, ["main", "master", "release"]);
+    assert.equal(config.policy.max_depth, 0);
+    assert.match(diff, /workspace-write/);
+    const original = await readFile(server.configPath, "utf8");
+    for (const refused of [{ action: "accept", content: { confirm: false } }, { action: "decline" }, { action: "cancel" }] as const) {
+      answer = refused;
+      assert.deepEqual(await server.call("config_apply", { preview_id, confirm: true }), {
+        reason: "owner_action", command: `agent-mcp config apply ${preview_id}`,
+      });
+      assert.equal(await readFile(server.configPath, "utf8"), original);
+    }
+    assert.match(server.forms.at(-1)!, new RegExp(`^Loosening:[\\s\\S]*--- [\\s\\S]*Apply preview ${preview_id}`));
+    answer = { action: "accept", content: { confirm: true } };
+    const { backup } = await server.call("config_apply", { preview_id });
+    assert.equal(await readFile(backup, "utf8"), original);
+    assert.equal(JSON.parse(await readFile(server.configPath, "utf8")).backends.agy.enabled, true);
+    assert.equal((await server.call("config_apply", { preview_id })).reason, "target_changed");
+    answer = { action: "accept", content: { extra_protected_paths: sentinel } };
+    assert.equal((await server.call("config_preview")).reason, "invalid_patch");
+    assert.equal((await server.call("config_preview", { patch: `{${sentinel}` })).reason, "invalid_patch");
+    assert.equal((await server.call("config_preview", { patch: JSON.stringify({ policy: { guard_probe: { codex: [false, sentinel] } } }) })).reason,
+      "invalid_patch");
+    assert.ok(![...server.seen, ...server.forms].join().includes(sentinel));
+  });
+
+  test(`configuration without an elicitation handler with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+    const server = await setup(t, { mode, config: { policy: { max_depth: 2 } } });
+    const chat = await server.call("config_preview");
+    assert.ok(chat.questions.length && !chat.preview_id);
+    assert.match(server.text(), /claude_enabled[\s\S]*max_depth/);
+    const preview = async (max_depth: number) => server.call("config_preview", { patch: JSON.stringify({ policy: { max_depth } }) });
+    const safe = await preview(1);
+    assert.deepEqual(safe.loosening, []);
+    assert.ok((await server.call("config_apply", { preview_id: safe.preview_id })).backup);
+    const loose = await preview(3);
+    assert.deepEqual(loose.loosening, ["policy.max_depth"]);
+    const original = await readFile(server.configPath, "utf8");
+    assert.deepEqual(await server.call("config_apply", { preview_id: loose.preview_id }), {
+      reason: "owner_action", command: `agent-mcp config apply ${loose.preview_id}`,
+    });
+    assert.match(server.text(), /owner_action\nagent-mcp config apply /);
+    assert.equal(await readFile(server.configPath, "utf8"), original);
+  });
+
+  test(`configuration rechecks the target and confirmation deadline with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+    let respond: () => Promise<void> = async () => {};
+    const server = await setup(t, {
+      mode, deadlineMs: 700, config: { policy: { max_depth: 2 } },
+      elicit: async () => { await respond(); return { action: "accept", content: { confirm: true } }; },
+    });
+    const patch = { patch: '{"policy":{"max_depth":1}}' };
+    const first = await server.call("config_preview", patch);
+    const changed = '{"policy":{"max_depth":3}}';
+    respond = () => writeFile(server.configPath, changed);
+    assert.equal((await server.call("config_apply", { preview_id: first.preview_id })).reason, "target_changed");
+    assert.equal(await readFile(server.configPath, "utf8"), changed);
+    const second = await server.call("config_preview", patch);
+    // The legacy shim times out while waiting. The modern handler re-enters on a late reply.
+    respond = () => sleep(800);
+    assert.deepEqual(await server.call("config_apply", { preview_id: second.preview_id }), {
+      reason: "owner_action", command: `agent-mcp config apply ${second.preview_id}`,
+    });
+    assert.equal(await readFile(server.configPath, "utf8"), changed);
+  });
+}
+
+test("legacy elicitation failures return the owner's command", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t, { advertiseForm: true });
+  const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":3}}' });
+  const original = await readFile(server.configPath, "utf8");
+  assert.deepEqual(await server.call("config_apply", { preview_id }), {
+    reason: "owner_action", command: `agent-mcp config apply ${preview_id}`,
+  });
+  assert.equal(await readFile(server.configPath, "utf8"), original);
+});
+
+test("modern confirmation must match an issued preview", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t, { mode: "auto", advertiseForm: true });
+  const first = await server.call("config_preview", { patch: '{"policy":{"max_depth":3}}' });
+  const second = await server.call("config_preview", { patch: '{"policy":{"max_depth":4}}' });
+  const original = await readFile(server.configPath, "utf8");
+  const request = (preview_id: string) => ({
+    method: "tools/call" as const, params: { name: "config_apply", arguments: { preview_id } },
+  });
+  const form = await server.client.request(request(first.preview_id), { allowInputRequired: true });
+  assert.ok(isInputRequiredResult(form) && form.requestState);
+  const response = { inputResponses: { confirm: { action: "accept", content: { confirm: true } } } };
+  for (const [preview_id, requestState, inputResponses] of [
+    [first.preview_id, undefined, response],
+    [second.preview_id, form.requestState, response],
+    [first.preview_id, form.requestState, response],
+  ] as const) {
+    const call = request(preview_id);
+    const result = await server.client.request({ ...call, params: { ...call.params, requestState, ...inputResponses } });
+    assert.deepEqual(result.structuredContent, { reason: "owner_action", command: `agent-mcp config apply ${preview_id}` });
+    assert.equal(await readFile(server.configPath, "utf8"), original);
+  }
+  const unanswered = await server.client.request(request(first.preview_id), { allowInputRequired: true });
+  assert.ok(isInputRequiredResult(unanswered) && unanswered.requestState);
+  const call = request(first.preview_id);
+  const result = await server.client.request({ ...call, params: { ...call.params, requestState: unanswered.requestState } });
+  assert.deepEqual(result.structuredContent, {
+    reason: "owner_action", command: `agent-mcp config apply ${first.preview_id}`,
+  });
+  assert.equal(await readFile(server.configPath, "utf8"), original);
+});
+
+test("configuration apply refuses delegated or managed targets", { timeout: 10_000 }, async (t) => {
+  const patch = { patch: '{"backends":{"agy":{"enabled":true}}}' };
+  const child = await setup(t, { env: { AGENT_MCP_DEPTH: "1" } });
+  const childPreview = await child.call("config_preview", patch);
+  assert.equal((await child.call("config_apply", { preview_id: childPreview.preview_id })).reason, "delegated");
+  const sentinel = "GUARD-MANAGED-SENTINEL";
+  const server = await setup(t, { config: { policy: { guard_probe: { codex: ["probe", sentinel] } } } });
+  const original = await readFile(server.configPath, "utf8");
+  const store = join(server.root, ".config", "nixos", "store");
+  await mkdir(store, { recursive: true });
+  const managedPath = join(store, "config.json");
+  await rename(server.configPath, managedPath);
+  await symlink(managedPath, server.configPath);
+  const { preview_id, managed } = await server.call("config_preview", patch);
+  assert.equal(managed, true);
+  const result = await server.call("config_apply", { preview_id });
+  assert.equal(result.reason, "managed");
+  assert.equal(JSON.parse(result.config).backends.agy.enabled, true);
+  assert.equal(await readFile(managedPath, "utf8"), original);
+  assert.ok(!server.seen.join().includes(sentinel));
+  assert.equal((await server.call("config_apply", { preview_id: "../invalid" })).reason, "preview_expired");
+});
+
+test("preview patches the base and reports keys overridden by the overlay", { timeout: 10_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-overlay-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const overlay = join(root, "overlay.json");
+  await writeFile(overlay, '{"policy":{"max_depth":0}}');
+  const server = await setup(t, { env: { AGENT_MCP_CONFIG: overlay }, config: { policy: { max_depth: 1 } } });
+  const preview = await server.call("config_preview", { patch: '{"policy":{"max_depth":2}}' });
+  assert.equal(preview.target, server.configPath);
+  assert.equal(preview.config.policy.max_depth, 0);
+  assert.deepEqual(preview.overlay_overrides, ["policy.max_depth"]);
+  assert.deepEqual(preview.loosening, ["policy.max_depth"]);
+  assert.match(preview.diff, /-.*"max_depth": 1\n\+.*"max_depth": 2/);
+  assert.equal((await server.call("config_apply", { preview_id: preview.preview_id })).reason, "owner_action");
+});
+
+test("configuration apply creates the first base file without a backup", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t, { elicit: () => ({ action: "accept", content: { confirm: true } }) });
+  await rm(dirname(server.configPath), { recursive: true });
+  const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":0}}' });
+  assert.deepEqual(await server.call("config_apply", { preview_id }), {});
+  assert.deepEqual(JSON.parse(await readFile(server.configPath, "utf8")), { policy: { max_depth: 0 } });
 });
 
 test("a run goes from start to result, resources and the list", { timeout: 15_000 }, async (t) => {
@@ -205,13 +397,15 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
   assert.deepEqual([last.events.length, last.next], [50, undefined]);
 
   const { prompts } = await server.client.listPrompts();
-  assert.deepEqual(prompts.map(({ name }) => name).sort(), ["handoff", "second-opinion"]);
+  assert.deepEqual(prompts.map(({ name }) => name).sort(), ["configure", "handoff", "second-opinion"]);
   for (const [name, args] of [["handoff", { task: "TASK-X" }], ["second-opinion", { target: "TASK-X" }]] as const) {
     const { messages } = await server.client.getPrompt({ name, arguments: args });
     const content = (messages[0].content as { text: string }).text;
     assert.match(content, /run_start[\s\S]*run_status[\s\S]*run_result[\s\S]*TASK-X/);
     if (name === "second-opinion") assert.match(content, /review_target only for a plain native review/);
   }
+  const configure = await server.client.getPrompt({ name: "configure" });
+  assert.match((configure.messages[0].content as { text: string }).text, /config_preview[\s\S]*config_apply[\s\S]*owner_action/);
 });
 
 for (const [label, withProgress] of [["with", true], ["without", false]] as const) {
