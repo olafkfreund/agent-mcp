@@ -155,4 +155,4 @@ only.
 
 ## Vendor terms
 
-See the [README](../README.md#vendor-terms). agy is off by default because of Google's terms.
+See the [README](../README.md#vendor-terms).

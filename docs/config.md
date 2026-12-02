@@ -123,8 +123,8 @@ configuration references. Removing a backend entry is **loosening**.
 
 ### `enabled`
 
-Defaults to `true`, or `false` for agy. See the
-[vendor terms](../README.md#vendor-terms) before enabling agy. Switching
+Defaults to `true`. See the
+[vendor terms](../README.md#vendor-terms) for each backend. Switching
 from `true` to `false` is **safe**. Other changes are **loosening**.
 
 ### `binary`

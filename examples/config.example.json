@@ -71,7 +71,7 @@
       "profile_mode": "app-server"
     },
     "agy": {
-      "enabled": false
+      "enabled": true
     }
   },
   "policy": {

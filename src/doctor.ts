@@ -22,6 +22,12 @@ const apiKeys: Record<string, RegExp> = {
   agy: /^(GEMINI_API_KEY|GOOGLE_API_KEY)/,
   claude: /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN$)/,
 };
+// A Map, so a backend named like an Object.prototype property gets no line.
+const terms = new Map<string, [Check["status"], string]>([
+  ["claude", ["warn", "subscription use by other agents is unclear under Anthropic's terms; see README#vendor-terms"]],
+  ["codex", ["ok", "ChatGPT login: personal use on your own machine; see README#vendor-terms"]],
+  ["agy", ["ok", "headless use as a subagent is permitted by Google's terms; see README#vendor-terms"]],
+]);
 const handshake: Record<string, string> = { codex: "initialize", agy: "--version", claude: "--version" };
 
 export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
@@ -137,6 +143,8 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (version) {
       add("login", ...await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars));
     }
+    const note = terms.get(backend);
+    if (note) add("terms", ...note);
 
     const guards = config.policy.required_guards[backend] ?? [];
     if (noGuards) add("guards", "warn", "no guards are configured");
