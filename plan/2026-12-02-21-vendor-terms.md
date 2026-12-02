@@ -23,6 +23,8 @@ files:
   - docs/security.md
   - src/doctor.ts
   - test/cli.test.ts
+  - test/server.test.ts
+  - docs/install.md
   - README.md
   - skills/agent-mcp-configure/SKILL.md
   - CHANGELOG.md
@@ -106,32 +108,45 @@ commit, push or deploy; the manager commits each step.
    `enabled` default changing; `grep -rn "off by default" README.md docs src`
    returns nothing about agy outside step 3's README rewrite.
 
-   Traps: the schema is generated, never hand-edited. Tests that build a
-   config with agy expecting it disabled (grep `agy` in `test/`) must be
-   checked; `test/server.test.ts:171` sets flags explicitly and is fine.
+   - `test/server.test.ts:290-292` ("configuration apply refuses delegated
+     or managed targets"): its patch turns agy on, which is now a no-op on
+     the effective config. Start that test's config with
+     `backends.agy.enabled: false` so the patch is still a real
+     enablement (loosening) that delegated and managed callers cannot
+     apply.
+
+   Traps: the schema is generated, never hand-edited. Other tests that
+   build a config with agy (grep `agy` in `test/`) must be checked;
+   `test/server.test.ts:171` sets flags explicitly and is fine.
 
 2. **`doctor` terms line.**
    - `src/doctor.ts`: a module-level
-     `const terms: Record<string, [Check["status"], string]>` holding the
-     table above. In the per-backend loop, right after the `login` check
-     (`src/doctor.ts:137-139`, outside the `if (version)` so it prints
-     even when the binary is missing), add
-     `if (terms[backend]) add("terms", ...terms[backend]);`.
+     `const terms = new Map<string, [Check["status"], string]>([...])`
+     holding the table above (a `Map`, so a backend named like an
+     `Object.prototype` property gets no line). In the per-backend loop,
+     right after the `login` check (`src/doctor.ts:137-139`, outside the
+     `if (version)` so it prints even when the binary is missing), add
+     `const note = terms.get(backend); if (note) add("terms", ...note);`.
      Disabled backends `continue` earlier and get no line.
-   - `test/cli.test.ts` (the doctor test at line 134): assert
-     `passing.terms` is `ok` with the codex message. Add a short case
-     that runs `doctor` for claude and agy with fake binaries (reuse the
-     file's `script` helper; a binary that fails `--version` is enough)
-     and asserts their `terms` status and message, and that a claude
-     `warn` alone leaves the CLI exit code at 0 (or assert through the
-     function result if the exit code path is not reachable in that
-     test; state which).
+   - `test/cli.test.ts`:
+     - the doctor test at line 134: assert `passing.terms` is `ok` with
+       the codex message;
+     - the Claude doctor test at line 194 (tested version, subscription
+       login): assert `terms` is `warn` with the claude message;
+     - a new subprocess case using `exec` (line 265): `doctor --backend
+       claude --json` with the tested-version, subscription-login fake
+       Claude binary and a config where the claude `terms` warning is the
+       only non-`ok` check that matters (no `fail`); assert exit code 0.
+       Keep the existing failure-exit assertion near line 260;
+     - agy: a fake agy binary answering `--version` with the tested
+       version; assert `terms` is `ok` with the agy message.
 
    → Verify: `npm run check`; `node --test test/cli.test.ts`.
 
    Traps: `passing` asserts every check is `ok` for codex, so codex's
    line must be `ok`. No network calls. Keep messages exactly as in the
-   table.
+   table. The exit rule at `src/commands.ts:65` (exit 1 only on `fail`)
+   stays unchanged.
 
 3. **README, skill and changelog.**
    - `README.md:114-133`: rewrite "Vendor terms" per the approved
@@ -145,16 +160,25 @@ commit, push or deploy; the manager commits each step.
    - `skills/agent-mcp-configure/SKILL.md`: one sentence: when a preview
      turns a backend on, ask the person to read that backend's entry in
      the README's vendor terms first.
-   - `CHANGELOG.md` under Unreleased: agy is on by default (existing
-     users with agy installed get it after upgrading); vendor terms
-     rewritten; `doctor` prints a `terms` line per backend.
+   - `CHANGELOG.md` under Unreleased: **replace** the bullet at line 36
+     ("agy is off by default …") with: agy is on by default (existing
+     users with agy installed get it after upgrading; without agy
+     installed, an unfiltered `agent-mcp doctor` now reports a `fail` for
+     its binary and exits 1, so set `backends.agy.enabled: false` if you
+     do not use agy); vendor terms rewritten; `doctor` prints a `terms`
+     line per backend.
+   - `docs/install.md:42-46` (doctor section): add `terms` to the list
+     of checks, and one bullet: a backend whose CLI is not installed is a
+     failure; turn it off with `backends.<name>.enabled: false`.
 
-   → Verify: `npm run check` (the package test reads skills);
-   `grep -o '](\S*)' README.md` links resolve; no owner hostnames,
-   emails or secret paths.
+   → Verify: `npm run check` (the package test reads skills); the
+   manager opens each of the four vendor URLs and confirms it reaches
+   the intended page; no owner hostnames, emails or secret paths.
 
    Traps: quote only the verified text above; OpenAI lines are
-   paraphrased. SKILL.md stays client-neutral.
+   paraphrased, with no quotation marks (including "trusted private
+   automation"). SKILL.md stays client-neutral. `scripts/e2e.ts:66`
+   rejects any `fail` line from `doctor`; do not weaken that.
 
 ## Tests
 
