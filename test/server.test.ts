@@ -294,7 +294,7 @@ test("configuration apply refuses delegated or managed targets", { timeout: 10_0
   const childPreview = await child.call("config_preview", patch);
   assert.equal((await child.call("config_apply", { preview_id: childPreview.preview_id })).reason, "delegated");
   const sentinel = "GUARD-MANAGED-SENTINEL";
-  const server = await setup(t, { config: { policy: { guard_probe: { codex: ["probe", sentinel] } } } });
+  const server = await setup(t, { config: { backends: { agy: { enabled: false } }, policy: { guard_probe: { codex: ["probe", sentinel] } } } });
   const original = await readFile(server.configPath, "utf8");
   const store = join(server.root, ".config", "nixos", "store");
   await mkdir(store, { recursive: true });
