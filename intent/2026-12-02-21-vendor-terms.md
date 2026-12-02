@@ -23,8 +23,8 @@ parts of it are now wrong or incomplete:
   The same page forbids third-party developers to "route requests through
   Free, Pro, Max, or Ultra plan credentials on behalf of their users", and
   says products should use API keys. Another agent driving `claude -p` on
-  the user's subscription may fall on either side of that line. Yet the
-  Claude backend is on by default in the public config.
+  the user's subscription may fall on either side of that line, and the
+  Claude backend is on by default without saying so.
 - **Codex.** OpenAI recommends API keys for automation. It supports
   ChatGPT login and limits that workflow to private, trusted use.
 
@@ -36,30 +36,27 @@ that push users into the unclear case without telling them.
 - The README states each vendor's current terms with verified quotes,
   links and the date checked. It says plainly what agent-mcp does and
   does not do with credentials.
-- **Claude is off by default** in the public defaults, as agy already is.
-  Turning it on is a deliberate step, and the docs say when the
-  subscription use is the clear case (your own login, for yourself).
+- **Claude stays on by default** (owner decision). Instead of a default
+  change, users are told what Anthropic's terms say: the docs say when the
+  subscription use is the clear case (your own login, for yourself), and
+  where it is unclear.
 - **Codex keeps using the ChatGPT subscription login** (owner decision).
   agent-mcp still strips API keys for every backend and still forces
   `forced_login_method=chatgpt`. The docs describe it as personal use on
   your own machine, not shared runners or public-repo CI.
 - Users are warned where it matters, not only in the README: `doctor`
-  and the guided setup point to the vendor terms when Claude or agy is
-  turned on.
+  and the guided setup point to the vendor terms for each enabled Claude
+  or agy backend.
 - The owner's setup is unchanged and keeps using subscription logins for
-  all three backends: the owner overlay and the nixos_config module turn
-  Claude on explicitly.
+  all three backends. No nixos_config change is needed.
 
 ## Affected users and systems
 
-- agent-mcp: `src/config.ts` (default), `schema/config.schema.json`,
-  `examples/*.json`, `README.md`, `docs/config.md`, `docs/security.md`,
-  the guided-setup classifier (turning a backend on is already
-  "loosening"), tests, `CHANGELOG.md`.
-- nixos_config: `home/development/agent-mcp.nix` must set
-  `backends.claude.enabled = true` **before** the agent-mcp pin is bumped,
-  or Claude stops working as a target on p620 (and razer, p510).
-- New public users: Claude needs one config change to use.
+- agent-mcp: `README.md`, `docs/config.md`, `docs/security.md`,
+  `doctor` output, the guided-setup text, tests, `CHANGELOG.md`.
+  No change to config defaults or the schema.
+- nixos_config: only the usual pin bump afterwards.
+- Users: no behaviour change; they see the warnings.
 
 ## Constraints
 
