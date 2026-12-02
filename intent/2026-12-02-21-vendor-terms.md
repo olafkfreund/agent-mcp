@@ -44,6 +44,12 @@ that push users into the unclear case without telling them.
   agent-mcp still strips API keys for every backend and still forces
   `forced_login_method=chatgpt`. The docs describe it as personal use on
   your own machine, not shared runners or public-repo CI.
+- **agy is on by default** too (owner decision), because the current
+  Antigravity terms permit calling the unmodified CLI headless as a tool
+  or subagent. All three backends are then on by default.
+- **The owner's team uses agy as a target again:** nixos_config sets
+  `agyTarget = true`, so Claude and Codex can hand steps and reviews to
+  agy through agent-mcp, and agy appears in the tier tables.
 - Users are warned where it matters, not only in the README: `doctor`
   and the guided setup point to the vendor terms for each enabled Claude
   or agy backend.
@@ -52,18 +58,23 @@ that push users into the unclear case without telling them.
 
 ## Affected users and systems
 
-- agent-mcp: `README.md`, `docs/config.md`, `docs/security.md`,
+- agent-mcp: `src/config.ts` (agy default), `schema/config.schema.json`,
+  `examples/*.json`, `README.md`, `docs/config.md`, `docs/security.md`,
   `doctor` output, the guided-setup text, tests, `CHANGELOG.md`.
-  No change to config defaults or the schema.
-- nixos_config: only the usual pin bump afterwards.
-- Users: no behaviour change; they see the warnings.
+- nixos_config: `modules/programs/agent-team.nix` (`agyTarget = true`),
+  which also turns the agy backend on in the owner overlay; plus the pin
+  bump. Its own issue, rolled out after this one.
+- Users: agy becomes available as a target where `agy` is installed and
+  signed in; they see the warnings.
 
 ## Constraints
 
 - Subscription logins only; no API-key mode for any backend in this task.
 - No change to credential handling: never read, store or forward tokens.
-- The owner's rule that only the owner runs agy stays as it is (no owner
-  decision to change it). agy stays off by default.
+- The owner's earlier rule that only the owner runs agy is lifted (owner
+  decision, 2026-12-02), on the basis of the current Antigravity terms.
+  agent-mcp still never reads or forwards agy's tokens and never acts as
+  a model proxy.
 - The README's release gate ("written confirmation is sought from each
   vendor") stays as it is (no owner decision to change it).
 - Not legal advice; say so.
