@@ -289,6 +289,7 @@ test("slow spawn answers before the deadline and can be cancelled before its han
 test("two managers see shared records and leave live owners alone", async (t) => {
   const { manager, request, adapters, stateDir } = await setup(t, fakeAdapter({ args: ["--sleep", "60000"] }));
   const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "running");
   const other = new RunManager({ config, adapters, stateDir, serverId: "second" });
   await other.reconcile();
   assert.equal((await other.status(id, deadline()))?.state, "running");
