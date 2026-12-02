@@ -141,7 +141,7 @@ async function resolved(path: string): Promise<string> {
 }
 
 /** The path to write, refusing anything the owner manages declaratively or has protected. */
-async function writable(path: string, config: Config, env: NodeJS.ProcessEnv): Promise<string> {
+export async function writable(path: string, config: Config, env: NodeJS.ProcessEnv): Promise<string> {
   const target = await resolved(path);
   const roots = [expandHome("~/.config/nixos", env), ...config.policy.protected_paths];
   for (const root of [...roots, ...await Promise.all(roots.map(resolved)), "/nix/store"]) {
@@ -152,7 +152,7 @@ async function writable(path: string, config: Config, env: NodeJS.ProcessEnv): P
   return target;
 }
 
-async function apply(change: Change, target: string, now: Date): Promise<string | undefined> {
+export async function apply(change: Change, target: string, now: Date): Promise<string | undefined> {
   const existing = await stat(target).catch(() => undefined);
   let backup: string | undefined;
   if (existing) {

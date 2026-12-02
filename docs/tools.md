@@ -31,7 +31,7 @@ queued → running → succeeded | failed | cancelled | timed_out
 ## Tools
 
 Every tool returns `structuredContent` that matches its output schema, and a
-short text for clients that only read text. Unknown input keys are ignored.
+text for clients that only read text. Unknown input keys are ignored.
 Other invalid input gives an MCP error result that names the field and the
 rule, not the value.
 
@@ -44,6 +44,8 @@ rule, not the value.
 | `run_send` | no | yes | no | yes |
 | `run_cancel` | no | yes | yes | no |
 | `runs_list` | yes | no | yes | no |
+| `config_preview` | yes | no | yes | no |
+| `config_apply` | no | yes | no | no |
 
 ### agents_list
 
@@ -130,6 +132,33 @@ first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 `escalated_from?` and `retried?`. The retry flag refers to an internal
 backend retry.
 
+### config_preview
+
+Pass `patch` as a string containing a JSON merge patch for the base config.
+Omit it to open the settings form on a client that advertises form support
+or receive `questions` to ask in chat.
+
+A successful preview returns `preview_id`, `target`, `managed`, the
+redacted effective `config`, a redacted base `diff`, the `loosening` list
+and `next`. `overlay_overrides` lists any paths where the overlay overrides
+the merged base. An invalid patch returns `invalid_patch`. An unanswered,
+declined or cancelled settings form may return `declined`.
+
+### config_apply
+
+Pass only the `preview_id` from a successful preview. On form-capable clients,
+the owner confirms the write in the form. Without form support, the tool can
+apply a preview whose loosening list is empty. For a loosening change
+without form support, or when form confirmation fails, `owner_action` comes
+with the terminal `command` for the owner to run.
+
+Success returns `backup` if an existing file was replaced. `managed`
+returns redacted base settings as JSON text in `config`. `delegated`
+refuses a child run, `preview_expired` means the preview is missing or older
+than one hour, `target_changed` requires a fresh preview, and
+`invalid_patch` means the resulting configuration failed validation.
+See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
+
 ## Reasons and error codes
 
 **Refused before starting** (`reason` on `run_start`):
@@ -166,13 +195,16 @@ pattern, or `backend_error`. The backend's own words are only in the event log.
 
 - `handoff` (`task`): how to hand a task to another agent and check it.
 - `second-opinion` (`target`): how to get a read-only review and verify it.
+- `configure` guides the owner through previewing and applying configuration.
 
 ## Text fallback
 
 `run_result`, and `run_start` when it returns a result, put the state, reason,
 run id and then `final_text` in the text content. `agents_list` lists each
 backend's availability and delegation; `runs_list` gives a count; the others
-give state, reason, error and run id on one line.
+in the run lifecycle give state, reason, error and run id on one line.
+The configuration tools include the diff, loosening list, questions or
+follow-up command when applicable.
 
 ## Command line
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Guided configuration through MCP and `agent-mcp config`, with a configure
+  skill, redacted previews and owner confirmation for loosening changes (#5).
 - Fix: `agent-mcp run` no longer exits before printing the verdict when a
   long run finishes during a status wait (#7).
 - Fix: agy hid `run_start` because `output_schema` was an object with no

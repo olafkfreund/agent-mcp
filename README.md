@@ -19,15 +19,15 @@ flowchart LR
 
 ## What you get
 
-- Seven MCP tools: `agents_list`, `run_start`, `run_status`, `run_result`,
-  `run_send`, `run_cancel` and `runs_list` ([reference](docs/tools.md)).
+- Nine MCP tools for runs and configuration ([reference](docs/tools.md)).
 - Three kinds of run: `ask` and `review` are read-only, `implement` edits a
   linked git worktree.
 - A verdict on every run, based on the exit status and on what actually
   changed in the workspace.
 - A command line for the same runs: `agent-mcp run` and `agent-mcp runs`.
-- Two Agent Skills, [delegate](skills/agent-mcp-delegate/SKILL.md) and
+- Agent Skills for [delegation](skills/agent-mcp-delegate/SKILL.md) and
   [review](skills/agent-mcp-review/SKILL.md), and a Claude Code plugin.
+- Preview and confirm configuration changes through the configure skill or CLI. [Guided setup](docs/guided-setup.md)
 
 ## Requirements
 

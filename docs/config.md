@@ -6,12 +6,14 @@ second file, it is laid over the first: objects merge, arrays and single values
 replace. A named overlay that doesn't exist is an error, so a typo can't
 silently drop guards or protected paths.
 
-Unknown keys are rejected. When a file is invalid, commands say only which
-kind of file (config or overlay) is wrong. `schema/config.schema.json` gives
-editors completion and shows the mistake.
+Unknown keys in strict sections are rejected. When a file is invalid,
+commands identify the file kind (config or overlay).
+[`schema/config.schema.json`](../schema/config.schema.json) gives editors
+completion and shows the mistake.
 
-The server reads the config when it starts. The top-level keys are `roles`,
-`backends`, `policy` and `herdr`.
+The server loads run settings at startup. Restart it after applying settings
+to use them in new runs. See [guided setup](guided-setup.md) for configuration
+through the MCP client or CLI.
 
 ## Minimal example
 
@@ -30,91 +32,207 @@ The server reads the config when it starts. The top-level keys are `roles`,
 }
 ```
 
-There are no default models: a run needs a role entry for its backend. See
-`examples/config.example.json` for every role, and
-`examples/owner-overlay.example.json` for a fuller overlay with guards, coder
+Every run needs a model in its role's backend binding. See the
+[example config](../examples/config.example.json) for every role and the
+[example overlay](../examples/owner-overlay.example.json) for guards, coder
 markers and herdr.
 
-A protected path that doesn't exist blocks every run
-(`protected_path_unresolved`), so list only paths you have.
+## Safety classes
 
-## roles
+Guided setup checks changes to both the raw base and the effective
+configuration. A change is **safe** only when it meets a rule below in both
+views where it changes a value. For example, changing an omitted boolean to
+explicit `false` counts as loosening even when the effective value goes from
+`true` to `false`. All other changes, including changes at unknown paths and
+whole-section deletions, are **loosening**. The schema still validates the
+result.
 
-`roles.manager`, `roles.reviewer`, `roles.worker`, `roles.explorer`. No other
-role names are accepted.
+## `$schema`
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `child_mcp` | `[]` | MCP servers the child may use, by name, or `"inherit"` for all |
-| `allow_delegate` | `false` | allows `agent-mcp` itself in the list; required for `"inherit"` |
-| `allowed_models` | unset | when set, a per-run `model` must be one of these |
-| `claude`, `codex`, `agy` | unset | settings for that backend |
+Optional schema URI for editor tooling. Changes are **loosening**.
 
-Per backend:
+## `roles`
 
-| Key | Meaning |
-| --- | --- |
-| `model` | required |
-| `effort` | reasoning effort; agy model names usually carry it |
-| `mode` | agy `--mode` for `implement` (default `accept-edits`) |
-| `sandbox` | Codex: `read-only`, `workspace-write` (default for `implement`) or `danger-full-access`. agy: `true` or `false`. Not accepted for Claude |
-| `permission_mode` | Claude permission mode for `implement` (default `acceptEdits`, because headless `default` mode denies every edit). For agy, `bypassPermissions` skips permission prompts on `implement` |
-| `agent` | a named agent of the backend |
-| `profile` | Codex profile; selects exec mode |
+The optional roles are `manager`, `reviewer`, `worker` and `explorer`.
+Creating or removing a role is **loosening**.
 
-`review` and `ask` are read-only whatever these say.
+### `child_mcp`
 
-## backends
+MCP server names available to the child. Defaults to `[]`. Use `"inherit"`
+for all servers. Removing names from an explicit list is **safe**. Adding
+names, deleting the setting, or switching to or from `"inherit"` is
+**loosening**.
 
-`backends.claude`, `backends.codex`, `backends.agy`.
+### `allow_delegate`
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `true`; `false` for agy | agy must be turned on explicitly; see the README's vendor terms |
-| `binary` | the backend's name | an absolute path, or a name looked up on `PATH`; resolved once to a real file |
-| `extra_env` | `[]` | extra variable names passed to the child; API keys are removed anyway |
-| `allow_unverified` | `false` | lets `review` and `ask` run on an unverified version |
-| `profile_mode` | `"app-server"` | Codex only: `app-server` or `exec` |
+Allows `agent-mcp` itself in `child_mcp` and is required for `"inherit"`.
+Defaults to `false`. Switching from `true` to `false` is **safe**. Other
+changes are **loosening**.
 
-## policy
+### `allowed_models`
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `protected_paths` | `[]` | no run may use a directory under these; absolute or `~/` |
-| `protected_branches` | `["main", "master"]` | `implement` is refused on these |
-| `max_depth` | `2` | delegation depth at which `run_start` is refused |
-| `default_timeout_s` | `1200` | |
-| `max_timeout_s` | `3600` | |
-| `max_concurrent_runs` | `4` | further runs queue |
-| `required_guards` | `{}` | per backend: `[{ "path": "…", "kind": "executable" \| "file" }]`, checked before `implement` |
-| `guard_probe` | `{}` | per backend: a command (argv list) that proves the guard works |
-| `transient_errors` | `["connecting to sandbox server"]` | error texts that get one retry |
-| `coder_markers` | `{}` | per backend: variables set on `implement` children, so your hooks can recognise them |
+Optional allowlist for per-run model overrides. Removing names from an
+existing list is **safe**. Other changes, including adding or deleting the
+setting itself, are **loosening**.
 
-### Guards
+### Backend bindings
 
-Each guard has a `path` and a `kind`. An `implement` run is refused with
-`guard_missing` if a listed guard is absent (or, for the kind `executable`, not
-executable). When `guard_probe` is set for a backend,
-`implement` also needs a passed probe for the current backend version, or it is
-refused as `guard_unprobed`. The command runs with the child environment, and
-only under `agent-mcp doctor --probe`; exit 0 means passed.
+`claude`, `codex`, `agy` or another backend name can have per-role settings.
+Bindings are unset by default. Creating or removing a binding is
+**loosening**. `review` and `ask` stay read-only.
 
-Claude children additionally get each `executable` guard as a blocking
-`PreToolUse` hook on `Bash`.
+#### `model`
 
-## herdr
+Required model name. Changing it in an existing binding is **safe**.
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `false` | spawn children as `<wrapper> <backend> <command…>` |
-| `wrapper` | `"herdr-run"` | |
+#### `effort`
+
+Optional reasoning effort. agy model names usually carry it. Changing it in
+an existing binding, including removing it, is **safe**.
+
+#### `mode`
+
+agy's `--mode` for `implement`, defaulting to `accept-edits`. Changes are
+**loosening**.
+
+#### `sandbox`
+
+Codex accepts `read-only`, `workspace-write` (default for `implement`) or
+`danger-full-access`. For agy, the setting is a boolean. Claude has no
+`sandbox` setting. Changes are **loosening**.
+
+#### `permission_mode`
+
+Claude defaults to `acceptEdits` for `implement` because headless
+`default` mode denies edits. For agy, `bypassPermissions` skips permission
+prompts on `implement`. Changes are **loosening**.
+
+#### `agent`
+
+Optional named agent for the backend. Changes are **loosening**.
+
+#### `profile`
+
+Optional Codex profile. A profile selects exec mode. Changes are
+**loosening**.
+
+## `backends`
+
+Settings for `claude`, `codex`, `agy` and any other backend name the
+configuration references. Removing a backend entry is **loosening**.
+
+### `enabled`
+
+Defaults to `true`, or `false` for agy. See the
+[vendor terms](../README.md#vendor-terms) before enabling agy. Switching
+from `true` to `false` is **safe**. Other changes are **loosening**.
+
+### `binary`
+
+An absolute path or a name looked up on `PATH`, resolved once to a real
+file. Defaults to the backend's name. Changes are **loosening**.
+
+### `extra_env`
+
+Names of extra environment variables passed to the child. Defaults to
+`[]`. API-key variables covered by the policy are stripped. Changes are
+**loosening**.
+
+### `allow_unverified`
+
+Lets `review` and `ask` run on an unverified backend version. Defaults to
+`false`. Switching from `true` to `false` is **safe**. Other changes are
+**loosening**.
+
+### `profile_mode`
+
+Codex only. Defaults to `"app-server"` and can be set to `"exec"`.
+Changes are **loosening**.
+
+## `policy`
+
+### `protected_paths`
+
+Directories off-limits to runs, specified as absolute or `~/` paths.
+Defaults to `[]`. An unresolved path blocks every run with
+`protected_path_unresolved`. Adding entries while retaining existing
+protections is **safe**. Removing protections or deleting the setting is
+**loosening**.
+
+### `protected_branches`
+
+Branches where `implement` is refused. Defaults to `["main", "master"]`.
+Adding entries while retaining existing protections is **safe**. Removing
+protections or deleting the setting is **loosening**.
+
+### `max_depth`
+
+Delegation depth at which `run_start` is refused. Defaults to `2`.
+Lowering an existing numeric value is **safe**. Other changes are
+**loosening**.
+
+### `default_timeout_s`
+
+Default run timeout in seconds. Defaults to `1200` and must be at most
+`max_timeout_s`. Changes are **loosening**.
+
+### `max_timeout_s`
+
+Maximum run timeout in seconds. Defaults to `3600`. Lowering an existing
+numeric value is **safe**. Other changes are **loosening**.
+
+### `max_concurrent_runs`
+
+Number of active runs before further runs queue. Defaults to `4`.
+Changes are **loosening**.
+
+### `required_guards`
+
+Per-backend lists of guards checked before `implement`. Defaults to
+`{}`. Adding a guard while retaining existing guards is **safe**.
+Removing one, changing its `path` or `kind`, or deleting the setting is
+**loosening**. Reordering alone is **safe** for these and the other
+lists that the classifier compares as sets.
+
+Each guard's `path` is an absolute or `~/` path. Its `kind` is `file` or
+`executable`. An absent guard or a non-executable `executable` guard
+causes `guard_missing`. Claude children also get each executable guard as
+a blocking `PreToolUse` hook on `Bash`.
+
+### `guard_probe`
+
+Per-backend command arguments for testing a guard. Defaults to `{}`.
+When configured, `implement` requires a passed probe for the current
+backend version or returns `guard_unprobed`. The command runs with the
+child environment during `agent-mcp doctor --probe`. Exit 0 means passed.
+Changes are **loosening**.
+
+### `transient_errors`
+
+Error text patterns that get one retry. Defaults to
+`["connecting to sandbox server"]`. Changes are **loosening**.
+
+### `coder_markers`
+
+Per-backend environment variables set for `implement` children so hooks
+can recognise them. Defaults to `{}`. Changes are **loosening**.
+
+## `herdr`
 
 The wrapper is used only when the server runs inside herdr (`HERDR_ENV=1`)
 and `agent-mcp doctor` has recorded that it passes stdin and stdout through
 unchanged, with the child in the wrapper's process group (Linux). Otherwise
 children are spawned directly, with one warning on stderr. Only the `HERDR_*`
 variables the wrapper needs are passed on.
+
+### `herdr.enabled`
+
+Spawns children as `<wrapper> <backend> <command…>` when enabled.
+Defaults to `false`. Changes are **loosening**.
+
+### `wrapper`
+
+Wrapper command. Defaults to `"herdr-run"`. Changes are **loosening**.
 
 ## State
 
@@ -125,6 +243,8 @@ Under `$XDG_STATE_HOME/agent-mcp/` (`~/.local/state/agent-mcp/` by default):
   delete old directories yourself.
 - `probes.json`: per backend `{version, ok, at, guard?}`, plus the herdr probe
   result. `ok` counts for that exact version only.
+- `config-previews/<id>.json`: saved merge patches and their base hashes.
+  Preview files are private (mode 0600) and expire after one hour.
 
 ## Environment variables
 
