@@ -142,7 +142,8 @@ each vendor's terms. This is not legal advice; checked on 2026-12-02.
   proxy, and sharing, pooling or reselling access. agent-mcp does none of
   these. agy is on by default.
 
-Before any public release, written confirmation is sought from each vendor.
+Released without written vendor confirmation, by the owner's decision. Check each
+vendor's current terms before relying on a subscription login.
 
 ## Documentation
 

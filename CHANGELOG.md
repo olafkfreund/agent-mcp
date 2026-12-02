@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 — 2026-12-02
 
 - Guided configuration through MCP and `agent-mcp config`, with a configure
   skill, redacted previews and owner confirmation for loosening changes (#5).
