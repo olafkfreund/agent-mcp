@@ -290,8 +290,9 @@ test("modern confirmation must match an issued preview", { timeout: 10_000 }, as
 
 test("configuration apply refuses delegated or managed targets", { timeout: 10_000 }, async (t) => {
   const patch = { patch: '{"backends":{"agy":{"enabled":true}}}' };
-  const child = await setup(t, { env: { AGENT_MCP_DEPTH: "1" } });
+  const child = await setup(t, { env: { AGENT_MCP_DEPTH: "1" }, config: { backends: { agy: { enabled: false } } } });
   const childPreview = await child.call("config_preview", patch);
+  assert.deepEqual(childPreview.loosening, ["backends.agy.enabled"]);
   assert.equal((await child.call("config_apply", { preview_id: childPreview.preview_id })).reason, "delegated");
   const sentinel = "GUARD-MANAGED-SENTINEL";
   const server = await setup(t, { config: { backends: { agy: { enabled: false } }, policy: { guard_probe: { codex: ["probe", sentinel] } } } });

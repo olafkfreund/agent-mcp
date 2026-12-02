@@ -267,7 +267,7 @@ test("doctor --json prints one object without identifiers and exits nonzero on a
   assert.ok(JSON.parse(result.stdout).checks.length > 3);
 });
 
-test("doctor exits 0 when only the claude terms warning is present, and agy terms is ok", { timeout: 30_000 }, async (t) => {
+test("doctor exits 0 with the claude terms warning and no failure, and agy terms is ok", { timeout: 30_000 }, async (t) => {
   const { root, env, script } = await home(t);
   const claude = await script("claude", `case "$1" in
   --version) echo "2.1.332 (Claude Code)" ;;
