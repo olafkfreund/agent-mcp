@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 21
 spec: spec/2026-12-02-21-vendor-terms.md
 coders:
