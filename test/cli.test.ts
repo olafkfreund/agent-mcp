@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { RunSpec } from "../src/backends/types.ts";
-import { agyAdapter } from "../src/backends/agy.ts";
+import { agyAdapter, agyTestedVersion } from "../src/backends/agy.ts";
 import { pinnedBinary } from "../src/binary.ts";
 import { main } from "../src/cli.ts";
 import { configSchema } from "../src/config.ts";
@@ -150,6 +150,8 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   assert.equal(passing["version-gate"].message, "tested version");
   assert.equal(passing.login.message, "subscription login (ChatGPT)");
   assert.equal(passing.models.message, "1 listed");
+  assert.deepEqual([passing.terms.status, passing.terms.message],
+    ["ok", "ChatGPT login: personal use on your own machine; see README#vendor-terms"]);
 
   assert.equal((await run({})).guards.status, "warn");
   // A key that only the server sees is stripped from children, so it only warns.
@@ -203,6 +205,9 @@ esac`);
     const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "claude", env });
     const interrupt = checks.find(({ check }) => check === "interrupt")!;
     assert.equal(interrupt.status, status);
+    const terms = checks.find(({ check }) => check === "terms")!;
+    assert.deepEqual([terms.status, terms.message],
+      ["warn", "subscription use by other agents is unclear under Anthropic's terms; see README#vendor-terms"]);
     if (status === "warn") assert.equal(interrupt.message, "untested on this version");
     assert.ok(!JSON.stringify(checks).includes("SENTINEL"));
   }
@@ -260,6 +265,28 @@ test("doctor --json prints one object without identifiers and exits nonzero on a
   assert.equal(result.code, 1);
   assert.ok(!(result.stdout + result.stderr).includes("SENTINEL"));
   assert.ok(JSON.parse(result.stdout).checks.length > 3);
+});
+
+test("doctor exits 0 when only the claude terms warning is present, and agy terms is ok", { timeout: 30_000 }, async (t) => {
+  const { root, env, script } = await home(t);
+  const claude = await script("claude", `case "$1" in
+  --version) echo "2.1.332 (Claude Code)" ;;
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
+esac`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ backends: { claude: { binary: claude } } }));
+  const result = await exec([cli, "doctor", "--backend", "claude", "--json"], env, root);
+  const checks: { check: string; status: string }[] = JSON.parse(result.stdout).checks;
+  assert.equal(checks.find(({ check }) => check === "terms")?.status, "warn");
+  assert.ok(!checks.some(({ status }) => status === "fail"), result.stdout);
+  assert.equal(result.code, 0, result.stderr);
+
+  const agy = await script("agy", `[ "$1" = --version ] && echo ${agyTestedVersion}`);
+  const config = configSchema.parse({ backends: { agy: { binary: agy } } });
+  const found = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir: join(root, "state"), env });
+  const terms = found.find(({ check }) => check === "terms")!;
+  assert.deepEqual([terms.status, terms.message],
+    ["ok", "headless use as a subagent is permitted by Google's terms; see README#vendor-terms"]);
 });
 
 function exec(args: string[], env: Record<string, string>, cwd: string, input?: string) {
