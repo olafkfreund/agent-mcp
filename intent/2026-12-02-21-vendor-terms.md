@@ -53,8 +53,7 @@ that push users into the unclear case without telling them.
 - Users are warned where it matters, not only in the README: `doctor`
   and the guided setup point to the vendor terms for each enabled Claude
   or agy backend.
-- The owner's setup is unchanged and keeps using subscription logins for
-  all three backends. No nixos_config change is needed.
+- The owner keeps using subscription logins for all three backends.
 
 ## Affected users and systems
 
