@@ -22,7 +22,8 @@ description: Guide the owner through agent-mcp configuration, preview changes an
    is empty. Point out any `overlay_overrides`. Ask whether to proceed
    before calling `config_apply` with just `preview_id`. Let the owner
    answer any confirmation form themselves. Their chat reply is permission
-   to start the apply call.
+   to start the apply call. When a preview turns a backend on, first ask the
+   owner to read that backend's entry under Vendor terms in the README.
 4. If the result is `owner_action`, relay the returned `command` verbatim
    for the owner to run in their terminal. Never execute it for them. If
    the result is `managed`, relay the redacted settings for their

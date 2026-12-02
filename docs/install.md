@@ -41,12 +41,14 @@ agent-mcp doctor --backend codex --json
 
 `doctor` prints one line per check (`ok`, `warn` or `fail`) and exits nonzero
 if any check fails. It checks the binary and its version, a handshake, the
-model list, API-key variables, the login method, guards, herdr when enabled,
-the skill directory and the version gate.
+model list, API-key variables, the login method, the vendor terms (`terms`),
+guards, herdr when enabled, the skill directory and the version gate.
 
 - An API-key variable in your environment is a warning, because children never
   receive it. A CLI that is logged in with an API key is a failure.
 - agy has no status command, so its login is always a warning.
+- A backend whose CLI is not installed is a failure. Turn it off with
+  `backends.<name>.enabled: false`.
 - `agent-mcp doctor --probe` also runs your configured `guard_probe` commands
   and, for an untested version, one read-only model turn. It records the
   results in `probes.json`. The model turn only runs when no other check for

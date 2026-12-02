@@ -117,18 +117,30 @@ agent-mcp is not affiliated with or endorsed by Anthropic, OpenAI or Google.
 It runs each vendor's unmodified, official CLI on your machine, under the login
 you made in that CLI. It never reads, stores or forwards credentials, and it
 does not share, resell or proxy any account. You are responsible for following
-each vendor's terms. This is not legal advice; checked on 2026-11-30.
+each vendor's terms. This is not legal advice; checked on 2026-12-02.
 
-- **Claude Code.** Anthropic allows signing in to the unmodified Claude Code
-  binary with your own subscription, and says usage limits assume "ordinary,
-  individual usage". Products built for other people should use API keys
+- **Claude Code.** Anthropic allows "an end user … signing in to the unmodified
+  Claude Code binary with their own Claude subscription". Third-party
+  developers may not "route requests through Free, Pro, Max, or Ultra plan
+  credentials on behalf of their users", and products "should use API key
+  authentication". Anthropic may enforce "without prior notice"
   ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
-- **Codex.** Signing in with ChatGPT is supported; OpenAI recommends API keys
-  for automation ([authentication](https://learn.chatgpt.com/docs/auth)).
-- **agy.** Off by default. Google's [Antigravity terms](https://antigravity.google/terms)
-  say using third-party tools to access the service is a breach that can lead
-  to suspension of your Antigravity and Gemini CLI accounts. Turn it on with
-  `"backends": {"agy": {"enabled": true}}` only if you accept that risk.
+  Whether a subscription login driven by another agent is covered is unclear.
+  Use it with your own login, for your own work. Do not offer it to others or
+  run it as a service. `agent-mcp doctor` prints a warning for this.
+- **Codex.** agent-mcp always uses the ChatGPT login
+  (`forced_login_method=chatgpt`). OpenAI supports ChatGPT sign-in, recommends
+  API keys for automation, and limits ChatGPT-login automation to trusted
+  private use, not public or open-source repository CI
+  ([authentication](https://learn.chatgpt.com/docs/auth),
+  [CI/CD authentication](https://learn.chatgpt.com/docs/auth/ci-cd-auth)).
+  Use it on your own machine, not on shared runners or in public-repo CI.
+- **agy.** Google's [Antigravity terms](https://antigravity.google/terms)
+  permit "calling it as a tool or subagent from another harness, using the
+  Antigravity CLI in headless mode". They forbid using Antigravity credentials
+  such as OAuth tokens inside third-party software, acting as a raw model
+  proxy, and sharing, pooling or reselling access. agent-mcp does none of
+  these. agy is on by default.
 
 Before any public release, written confirmation is sought from each vendor.
 

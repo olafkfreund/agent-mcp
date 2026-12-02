@@ -33,5 +33,10 @@ Phase 1.
 - Run store with queueing, timeouts, cancellation and orphan reaping.
 - Command line: `serve`, `doctor`, `install`, `run` and `runs`.
 - Optional spawning through herdr.
-- agy is off by default (Google's Antigravity terms); README vendor terms notes.
+- agy is on by default. Existing users with agy installed get it after
+  upgrading. Without agy installed, an unfiltered `agent-mcp doctor` now
+  reports a `fail` for its binary and exits 1, so set
+  `backends.agy.enabled: false` if you do not use agy.
+- Vendor terms rewritten with verified quotes. `doctor` prints a `terms` line
+  per backend.
 - Two Agent Skills, a Claude Code plugin, registry metadata and a Nix flake.
