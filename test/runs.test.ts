@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { UnsupportedError, type Adapter } from "../src/backends/types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
 import { RunManager, type RunRequest, type RunState } from "../src/runs.ts";
@@ -384,6 +384,79 @@ test("two managers see shared records and leave live owners alone", async (t) =>
   assert.equal((await other.list({ ...deadline(), state: "running", limit: 1 }))[0]?.run_id, id);
   assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
   assert.equal((await other.status(id, deadline()))?.state, "cancelled");
+});
+
+test("terminal status waits for completion and returns only the allowed event fields from the cursor", async (t) => {
+  const adapter = fakeAdapter();
+  const entered = deferred<EventSink>();
+  const done = deferred<BackendOutcome>();
+  const outcome: BackendOutcome = { status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: [] };
+  adapter.start = async (_spec, sink) => {
+    entered.resolve(sink);
+    return {
+      pid: undefined, sessionId: () => undefined, send: async () => {},
+      done: done.promise, cancel: async () => done.resolve(outcome),
+    };
+  };
+  const { manager, request } = await setup(t, adapter);
+  const id = idOf(await manager.start(request, deadline()));
+  const emit = await entered.promise;
+  const keepAlive = setTimeout(() => {}, 3000);
+  t.after(() => clearTimeout(keepAlive));
+  const started = performance.now();
+  const first = manager.status(id, { ...deadline(), wait_s: 2 });
+  emit({ t: 1, type: "message_delta", text: "private" });
+  const page = await first;
+  assert.equal(page?.state, "running");
+  assert.ok(performance.now() - started < 1500);
+  assert.equal(page.after_event, 1);
+  assert.deepEqual(page.events, [{ t: 1, type: "message_delta" }]);
+
+  const poll = manager.status(id, { ...deadline(), after_event: page.after_event, wait_s: 2, until: "terminal" });
+  const longName = "a".repeat(64);
+  emit({ t: 2, type: "tool_call", name: "Read", id: "private", input: "private" });
+  emit({ t: 3, type: "tool_result", name: "Read", id: "private", output: "private", ok: true });
+  emit({ t: 4, type: "tool_call", name: longName });
+  emit({ t: 5, type: "tool_call", name: `${longName}a` });
+  emit({ t: 6, type: "tool_result", name: "has space", ok: false });
+  const namedStatus = { t: 7, type: "status" as const, status: "private", name: "Read" };
+  emit(namedStatus);
+  await sleep(50);
+  done.resolve(outcome);
+  const status = await poll;
+  assert.equal(status?.state, "succeeded");
+  assert.equal(status.after_event, 7);
+  assert.deepEqual(status.events, [
+    { t: 2, type: "tool_call", name: "Read" },
+    { t: 3, type: "tool_result", name: "Read" },
+    { t: 4, type: "tool_call", name: longName },
+    { t: 5, type: "tool_call" },
+    { t: 6, type: "tool_result" },
+    { t: 7, type: "status" },
+  ]);
+});
+
+test("terminal status waits a second through a queued run's start and first event", async (t) => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const start = adapter.start;
+  adapter.start = (spec, sink) => {
+    sink({ t: 1, type: "message_delta", text: "private" });
+    return start(spec, sink);
+  };
+  const { manager, request, adapters } = await setup(t, adapter);
+  manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 1 } }, adapters);
+  await manager.start(request, deadline());
+  const queued = await manager.start(request, deadline());
+  assert.equal(queued.state, "queued");
+
+  const started = performance.now();
+  const poll = manager.status(idOf(queued), { ...deadline(), wait_s: 1, until: "terminal" });
+  await sleep(50);
+  manager.useConfig(config, adapters);
+  const status = await poll;
+  assert.equal(status?.state, "running");
+  assert.ok(performance.now() - started >= 950);
+  assert.deepEqual(status.events, [{ t: 1, type: "message_delta" }]);
 });
 
 test("usage report aggregates the whole retained window by backend, model and tier", async (t) => {

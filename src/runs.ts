@@ -17,6 +17,7 @@ import {
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 
 const name = z.string().min(1);
+const toolName = /^[\w.:@\/-]{1,64}$/;
 const waitSeconds = z.number().min(0).max(50);
 const validId = /^[A-Za-z0-9_-]{1,128}$/;
 const validTier = /^[A-Za-z0-9._-]{1,64}$/;
@@ -76,7 +77,7 @@ type Status = {
   state: RunState;
   reason?: string;
   after_event: number;
-  events: Pick<RunEvent, "t" | "type">[];
+  events: { t: number; type: string; name?: string }[];
   elapsed_s: number;
 };
 type Meta = RunLabels & Refusal & {
@@ -706,33 +707,45 @@ export class RunManager {
     return lines;
   }
 
-  async status(id: string, options: Deadline & { after_event?: number; wait_s?: number }) {
+  async status(id: string, options: Deadline & { after_event?: number; wait_s?: number; until?: "event" | "terminal" }) {
     const at = this.deadline(options);
     const duration = Math.min(at - this.now(), Math.min(50, Math.max(0, options.wait_s ?? 0)) * 1000);
     const cursor = Math.max(0, Math.floor(options.after_event ?? 0));
     let latest: Status | undefined;
-    return this.within(this.poll(id, cursor, performance.now() + duration, (status) => { latest = status; }), at, () => latest);
+    const poll = this.poll(id, cursor, performance.now() + duration, options.until ?? "event", (status) => { latest = status; });
+    return this.within(poll, at, () => latest);
   }
 
-  private async poll(id: string, cursor: number, until: number, update: (status: Status) => void) {
+  private async poll(id: string, cursor: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
     let initial: RunState | undefined;
     do {
       const meta = await this.meta(id);
       if (!meta) return;
-      const lines = await this.log(id);
-      // At most 100 per call; the cursor carries on from there.
-      const events = lines.slice(cursor, cursor + 100).map((line) => {
-        const { t, type } = JSON.parse(line) as RunEvent;
-        return { t, type };
-      });
       const status: Status = {
-        run_id: id, state: meta.state, reason: meta.reason, after_event: cursor + events.length, events,
+        run_id: id, state: meta.state, reason: meta.reason, after_event: cursor, events: [],
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
       };
-      update(status);
-      if (events.length || terminal(meta.state) || (initial && initial !== meta.state) || performance.now() >= until) return status;
+      if (mode === "terminal") update(status);
+      if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
+        const lines = await this.log(id);
+        // At most 100 per call; the cursor carries on from there.
+        const events = lines.slice(cursor, cursor + 100).map((line) => {
+          const event = JSON.parse(line) as RunEvent;
+          const { t, type } = event;
+          return {
+            t, type,
+            ...((type === "tool_call" || type === "tool_result") &&
+              typeof event.name === "string" && toolName.test(event.name) && { name: event.name }),
+          };
+        });
+        status.events = events;
+        status.after_event += events.length;
+        update(status);
+        if (terminal(meta.state) || performance.now() >= stop ||
+          (mode === "event" && (events.length || (initial && initial !== meta.state)))) return status;
+      }
       initial = meta.state;
-      await sleep(Math.min(25, Math.max(0, until - performance.now())), undefined, { ref: false });
+      await sleep(Math.min(25, Math.max(0, stop - performance.now())), undefined, { ref: false });
     } while (true);
   }
 

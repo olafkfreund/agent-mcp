@@ -104,7 +104,8 @@ process group: a graceful stop, then SIGTERM, then SIGKILL after 10 s.
 Tool results carry fixed codes instead of backend error text, and never
 environment values, raw config, stderr or transcripts. Transcripts are only in
 the events resource. The prompt is not stored in run metadata. A refusal
-record holds metadata only: no prompt, environment or config.
+record holds metadata only: no prompt, environment or config. A validated tool
+name is the only child-supplied value in status events.
 
 ## Amendments from review
 

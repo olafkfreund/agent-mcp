@@ -61,7 +61,8 @@ Not checked: <what was not looked at, and why>
 
 ## 4. Collect the result
 
-Poll `run_status` until the state is final, then call `run_result`. If the
+Poll `run_status` with `until: "terminal"`. A terminal status carries `result`;
+call `run_result` only when `result` is missing. If the
 run failed, report the `reason` and `error` as they are. A review that did
 not run is not a passing review.
 

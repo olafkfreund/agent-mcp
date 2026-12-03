@@ -73,11 +73,10 @@ retry the same request.
 
 ## 4. Follow the run
 
-Poll with `run_status` and the `run_id`. It waits up to `wait_s` for
-something new. Pass the returned `after_event` back as the cursor so you only
-get newer events. Stop polling when `state` is `succeeded`, `failed`,
-`cancelled` or `timed_out`. `queued`, `running` and `cancelling` are not
-final.
+Poll with `run_status`, the `run_id` and `until: "terminal"`. It waits up to
+`wait_s` for the run to finish. Stop polling when `state` is `succeeded`,
+`failed`, `cancelled` or `timed_out`. `queued`, `running` and `cancelling` are
+not final.
 
 `runs_list` finds earlier runs if you lost a `run_id`.
 
@@ -94,7 +93,8 @@ Call `run_cancel` to stop a run. It may answer `cancelling`; poll
 
 ## 6. Read the result
 
-Call `run_result`.
+A terminal `run_status` carries `result`. Call `run_result` only when `result`
+is missing.
 
 - `verdict` and `reason` say whether the run held up against the checks. A
   `failed` run may still have changed files. Reasons include `empty_diff`,
