@@ -26,7 +26,7 @@ async function setup(
   { fakes = [fake("claude")], real = [] as string[], deadlineMs = 5_000, config = {} as Output, /** Backend binaries: flags for the fake backend, or a shell script body. */
     shims = {} as Record<string, string[] | string>,
     env = {} as Record<string, string>, mode = "legacy" as "legacy" | "auto", backendExtra = {} as Record<string, Output>,
-    shutdownMs = undefined as number | undefined,
+    shutdownMs = undefined as number | undefined, serve = {} as Output,
     elicit = undefined as ((message: string) => ElicitResult | Promise<ElicitResult>) | undefined,
     advertiseForm = Boolean(elicit) } = {},
 ) {
@@ -50,7 +50,7 @@ async function setup(
   const environment = {
     PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), ...env,
   };
-  const options = { fakes, real, deadlineMs, progressMs: 50, shutdownMs };
+  const options = { fakes, real, deadlineMs, progressMs: 50, shutdownMs, ...serve };
   const transport = new StdioClientTransport({
     command: process.execPath, args: [file("fake-server.ts"), JSON.stringify(options)], env: environment, stderr: "pipe",
   });
@@ -85,7 +85,7 @@ async function setup(
     assert.equal(content.type, "text");
     latest = content.text;
     assert.ok(latest);
-    if (!["run_start", "run_result", "config_preview", "config_apply"].includes(name)) {
+    if (!["run_start", "run_result", "config_preview", "config_apply"].includes(name) && !latest.includes("\nhint: agent-mcp was upgraded")) {
       assert.ok(!latest.includes("\n") && latest.length < 300);
     }
     return outputSchemas[name].parse(result.structuredContent) as Output;
@@ -694,4 +694,39 @@ test("a run that ignores the stop is killed and recorded before the server exits
     alive = Boolean(processIdentity(pid)) && processIdentity(pid)!.state !== "Z";
   }
   assert.ok(!alive, "the child outlived the server");
+});
+
+test("a server whose launcher was upgraded says so and keeps working", { timeout: 15_000 }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-launcher-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  for (const name of ["a", "b"]) await writeFile(join(bin, name), "#!/bin/sh\n", { mode: 0o700 });
+  const link = join(bin, "agent-test-launcher");
+  await symlink(join(bin, "a"), link);
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const { call, request, text } = await setup(t, { env, serve: { launcherName: "agent-test-launcher", staleTtlMs: 0 } });
+  assert.equal((await call("agents_list")).server.stale, false);
+  assert.equal((await call("run_start", request())).stale_server, undefined);
+  await rm(link);
+  await symlink(join(bin, "b"), link);
+  const listed = await call("agents_list");
+  assert.equal(listed.server.stale, true);
+  assert.match(text(), /reconnect this client/);
+  const started = await call("run_start", request());
+  assert.equal(started.stale_server, true);
+  assert.match(text(), /hint: agent-mcp was upgraded; reconnect this client/);
+});
+
+test("a launcher change is not seen before the check expires, or without a launcher", { timeout: 15_000 }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-launcher-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  for (const name of ["a", "b"]) await writeFile(join(bin, name), "#!/bin/sh\n", { mode: 0o700 });
+  const link = join(bin, "agent-test-launcher");
+  await symlink(join(bin, "a"), link);
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const slow = await setup(t, { env, serve: { launcherName: "agent-test-launcher", staleTtlMs: 60_000 } });
+  await rm(link);
+  await symlink(join(bin, "b"), link);
+  assert.equal((await slow.call("agents_list")).server.stale, false);
+  const none = await setup(t, { serve: { launcherName: "agent-test-absent", staleTtlMs: 0 } });
+  assert.equal((await none.call("agents_list")).server.stale, false);
 });

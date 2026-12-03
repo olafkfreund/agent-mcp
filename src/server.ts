@@ -17,6 +17,7 @@ import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { RunManager, runRequestSchema } from "./runs.ts";
+import { staleness } from "./staleness.ts";
 
 const EVENTS_PER_PAGE = 100;
 // A3 allows 50 s from receipt. The callback starts after the SDK has queued and validated the
@@ -61,8 +62,11 @@ export const outputSchemas = {
     depth: z.number(),
     max_depth: z.number(),
     reason: maybe,
+    server: z.strictObject({ version: text, stale: z.boolean() }),
   }),
-  run_start: z.strictObject({ run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional() }),
+  run_start: z.strictObject({
+    run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
+  }),
   run_status: z.strictObject({
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text })).optional(), elapsed_s: count,
@@ -176,6 +180,10 @@ export interface ServeOptions {
   progressMs?: number;
   /** Time runs get to stop gracefully when the client goes away. */
   shutdownMs?: number;
+  /** The launcher whose real path is watched for an upgrade; default `agent-mcp`. */
+  launcherName?: string;
+  /** How long a launcher check stays valid, in milliseconds. */
+  staleTtlMs?: number;
 }
 
 type Context = {
@@ -185,6 +193,8 @@ type Context = {
   version: string;
   deadlineMs: number;
   progressMs: number;
+  /** True once, and from then on, the launcher no longer resolves to the file it did at startup. */
+  stale: () => boolean;
 };
 
 function within<T>(task: Promise<T>, at: number, fallback: T): Promise<T> {
@@ -214,7 +224,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ config, adapters, manager, version, deadlineMs, progressMs }: Context): McpServer {
+function createServer({ config, adapters, manager, version, deadlineMs, progressMs, stale }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -320,13 +330,16 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
       return {
         backends, depth, max_depth: config.policy.max_depth,
         reason: chosen.length ? undefined : "backend_unavailable",
+        server: { version, stale: stale() },
       };
     },
-    (_input, reason) => ({ backends: [], depth: 0, max_depth: config.policy.max_depth, reason }));
+    (_input, reason) => ({
+      backends: [], depth: 0, max_depth: config.policy.max_depth, reason, server: { version, stale: stale() },
+    }));
 
   tool("run_start", "Start a subagent run. Returns the result if it finishes within wait_s.", startInput,
-    (input, at) => manager.start(input, { deadlineAt: at }),
-    (_input, reason) => ({ state: "failed" as const, reason }));
+    async (input, at) => ({ ...await manager.start(input, { deadlineAt: at }), ...stale() && { stale_server: true as const } }),
+    (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
 
   tool("run_status", "Poll a run. Waits up to wait_s for new events or a state change.",
     z.object({
@@ -516,19 +529,21 @@ function fallbackText(name: keyof typeof outputSchemas, output: Record<string, a
       output.backup && `Backup: ${output.backup}`].filter(Boolean).join("\n");
   }
   if (name === "runs_list") return [`${output.runs.length} runs`, output.reason].filter(Boolean).join(", ");
+  const reconnect = output.stale_server || output.server?.stale
+    ? "\nhint: agent-mcp was upgraded; reconnect this client to use it (Claude Code: /mcp → agent-mcp → Reconnect)" : "";
   if (name === "agents_list") {
     return [
       `depth ${output.depth} of ${output.max_depth}`, output.reason,
       ...output.backends.map((backend: Record<string, unknown>) =>
         `${backend.id} available=${backend.available} delegation_allowed=${backend.delegation_allowed}`),
-    ].filter(Boolean).join("; ");
+    ].filter(Boolean).join("; ") + reconnect;
   }
   const { state, reason, error, run_id } = output;
   const answer = name === "run_result" ? output.final_text : name === "run_start" ? output.result?.final_text : undefined;
   const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   const hint = reason === "backend_unverified" ? "\nhint: run `agent-mcp doctor` for this backend" : "";
-  return `${answer ? `${head}\n${answer}` : head}${hint}`;
+  return `${answer ? `${head}\n${answer}` : head}${hint}${reconnect}`;
 }
 
 export const backendAdapters = (config: Config) => new Map<string, Adapter>([
@@ -541,8 +556,18 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const manager = new RunManager({ config, adapters, stateDir: stateDir() });
   void manager.reconcile().catch(log);
+  const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
+  let noticed = false;
+  const stale = () => {
+    const now = watch.stale();
+    if (now && !noticed) {
+      noticed = true;
+      log(new Error("agent-mcp was upgraded; this server is stale until the client reconnects"));
+    }
+    return now;
+  };
   const context: Context = {
-    config, adapters, manager, version,
+    config, adapters, manager, version, stale,
     deadlineMs: options.deadlineMs ?? TOOL_BUDGET_MS, progressMs: options.progressMs ?? 8_000,
   };
   serveStdio(() => createServer(context), { onerror: log });

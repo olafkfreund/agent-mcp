@@ -13,6 +13,15 @@ function executable(path: string): string | undefined {
   }
 }
 
+/** A bare name looked up on `env.PATH`, as its real path. */
+export function resolveOnPath(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  let found: string | undefined;
+  for (const directory of (env.PATH ?? "").split(delimiter)) {
+    if (isAbsolute(directory)) found ??= executable(join(directory, name));
+  }
+  return found;
+}
+
 /**
  * Resolves a configured binary once: an absolute path, or a bare name looked up on the server's PATH.
  * A relative path is refused, because it would depend on the working directory.
@@ -24,9 +33,7 @@ export function pinnedBinary(configured: string, env: NodeJS.ProcessEnv = proces
     if (isAbsolute(configured)) {
       pinned = executable(configured);
     } else if (!configured.includes("/")) {
-      for (const directory of (env.PATH ?? "").split(delimiter)) {
-        if (isAbsolute(directory)) pinned ??= executable(join(directory, configured));
-      }
+      pinned = resolveOnPath(configured, env);
     }
     if (!pinned) throw new Error("backend binary not found");
     return pinned;
