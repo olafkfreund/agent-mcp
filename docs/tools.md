@@ -57,6 +57,11 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed` and `doctor` (`verified`, `unverified` or `failed`).
 
+`server` has `version`, `stale` and `config_error?`. `stale` is true once the
+`agent-mcp` on the server's `PATH` has been replaced by another file (an
+upgrade); reconnect the client to use the new version. `config_error` is
+`invalid_config` while the last change to the config files does not load.
+
 Listing entries that aren't plain names are dropped.
 
 ### run_start
@@ -79,8 +84,15 @@ Listing entries that aren't plain names are dropped.
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default 20 |
 
-Output: `run_id?`, `state`, `reason?`, `result?` (as `run_result`). A refused
-request has `state: failed`, a `reason` and no `run_id`.
+Output: `run_id?`, `state`, `reason?`, `result?` (as `run_result`),
+`stale_server?` (`true` when the server is stale, refusals included) and, for
+a refusal, `refused` and `gate?`. See [refusals](#refusals).
+
+A refused request has `state: failed`, a `reason`, a `run_id` and `refused:
+true`. A failure before a run exists has `state: failed` and no `run_id`.
+The text fallback then adds `hint: agent-mcp was upgraded; reconnect this
+client to use it (Claude Code: /mcp → agent-mcp → Reconnect)` when the server
+is stale.
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`. Leave it out when the reviewer must follow your
@@ -106,7 +118,9 @@ Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `verdict` (`status`, `reason?`, `workspace_unverified`), `error?`, `usage?`,
 `session_id?`, `tier?`, `escalated_from?`, `changed_files` (`status`, `path`,
 `from?`) and `log` (the events resource). A run that hasn't finished gives
-`reason: not_finished`.
+`reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
+a verdict, `reason` is the stored reason, so a run that failed before it
+started still says why.
 
 ### run_send
 
@@ -130,7 +144,7 @@ Input: `state?`, `limit?` (at most 200, default 50). Output: `runs`, newest
 first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 (`backend`, `kind`, `cwd`, `role`, `timeout_s`), the times, `tier?`,
 `escalated_from?` and `retried?`. The retry flag refers to an internal
-backend retry.
+backend retry. A refusal is listed with `refused: true`.
 
 ### config_preview
 
@@ -182,6 +196,33 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
 `owner_action`, `interrupted`, `agent_selection`, a configured transient
 pattern, or `backend_error`. The backend's own words are only in the event log.
+
+## Refusals
+
+A refused `run_start` has `refused: true`, a `reason` and a `run_id`. For
+`backend_unverified`, `gate` says why:
+
+- `installed_version?` and `tested_version?`, each kept only when it looks like
+  a version (letters, digits, `.`, `+`, `_` or `-`, at most 64 characters);
+- `state`: `unverified` (not tested, not probed) or `failed` (the probe failed).
+
+The hint names `agent-mcp doctor --probe --backend <id>`. Run
+`agent-mcp runs show <id>` to see the record.
+
+A refusal keeps a metadata-only run record: `state: failed`, `reason`,
+`refused`, `gate` and the request's backend, kind, role and timeout. `cwd`
+is the resolved path, or `""` when the request was refused before its
+`cwd` was resolved. No prompt, environment or config is written.
+
+## Tool errors
+
+`isError: true` is set on:
+
+- `run_start` when it refuses, or fails before a run exists;
+- `run_status`, `run_result`, `run_send` and `run_cancel` on `not_found`.
+
+It is never set for a started run that failed. Read its `reason` and `state`
+instead.
 
 ## Resources
 

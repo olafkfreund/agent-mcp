@@ -7,6 +7,18 @@
   They stay in plan mode. The workspace checks still fail a run that leaves
   net changes to tracked or non-ignored files in a Git worktree; other writes
   go unnoticed (see docs/security.md) (#23).
+- A server left running after an upgrade of `agent-mcp` reports
+  `server.stale` in `agents_list` and `stale_server` in `run_start`, with a
+  reconnect hint (#29).
+- Config changes apply without a restart, on the next `agents_list`,
+  `run_start` or config tool call. An invalid file keeps the old config and
+  is reported as `server.config_error` (#29).
+- A pinned backend binary that was deleted, for example by an upgrade, is
+  looked up again (#29).
+- Refusals are tool errors (`isError`) and keep a metadata-only run record
+  with `refused` and `gate` (#29).
+- `doctor --probe` reaches the model probe when only a guard check fails (#29).
+- `agent-mcp run` prints a refusal at once, with its `gate` (#29).
 
 ## 0.1.0 — 2026-12-02
 
