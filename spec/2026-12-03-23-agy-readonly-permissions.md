@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 23
 intent: intent/2026-12-03-23-agy-readonly-permissions.md
 ---
