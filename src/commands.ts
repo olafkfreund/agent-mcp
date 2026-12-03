@@ -194,7 +194,7 @@ async function runsCommand(args: string[]): Promise<number> {
   }
   // No answer text: it can quote the prompt.
   const result = await manager.result(id);
-  print({ ...run, error: result?.error, usage: result?.usage, changed_files: result?.changed_files, log: result?.log });
+  print({ ...run, error: result?.error, usage: result?.usage, gate: result?.gate, changed_files: result?.changed_files, log: result?.log });
   return 0;
 }
 
