@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 23
 spec: spec/2026-12-03-23-agy-readonly-permissions.md
 coders:
