@@ -16,7 +16,7 @@ import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
-import { RunManager, runRequestSchema } from "./runs.ts";
+import { RunManager, runRequestSchema, type RunState } from "./runs.ts";
 import { staleness } from "./staleness.ts";
 
 const EVENTS_PER_PAGE = 100;
@@ -72,7 +72,8 @@ export const outputSchemas = {
   }),
   run_status: z.strictObject({
     run_id: text, state, reason: maybe, after_event: count,
-    events: z.array(z.strictObject({ t: z.number(), type: text })).optional(), elapsed_s: count,
+    events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
+    result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
   run_result: z.strictObject({ run_id: text, state, reason: maybe, refused, gate, ...runResult }),
   run_send: z.strictObject({ run_id: text, state, reason: maybe, error: maybe }),
@@ -356,15 +357,31 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     async (input, at) => ({ ...await manager.start(input, { deadlineAt: at }), ...stale() && { stale_server: true as const } }),
     (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
 
-  tool("run_status", "Poll a run. Waits up to wait_s for new events or a state change.",
+  /** The run_result wire shape, shared by run_result and a terminal run_status. */
+  const wire = (run: { state: RunState; reason?: string }, run_id: string, result: Awaited<ReturnType<typeof manager.result>> & {}) => {
+    const { verdict, reason, ...fields } = result;
+    return {
+      run_id, state: verdict?.status ?? run.state, verdict,
+      reason: verdict ? verdict.reason : reason ?? run.reason, ...fields,
+    };
+  };
+
+  tool("run_status",
+    "Poll a run. Waits up to wait_s for new events or a state change; until \"terminal\" waits for the end and a finished run carries its result.",
     z.object({
       run_id: runId, after_event: z.int().nonnegative().optional(), wait_s: waitSeconds.default(20),
+      until: z.enum(["event", "terminal"]).optional(),
     }),
-    async ({ run_id, after_event, wait_s }, at) => {
+    async ({ run_id, after_event, wait_s, until }, at) => {
       const run = await manager.get(run_id, { deadlineAt: at });
       if (!run) return unknown(run_id);
-      return await manager.status(run_id, { after_event, wait_s, deadlineAt: at })
+      const status = await manager.status(run_id, { after_event, wait_s, until, deadlineAt: at })
         ?? { run_id, state: run.state, reason: "deadline_exceeded" };
+      if (["queued", "running", "cancelling"].includes(status.state)) return status;
+      const result = await manager.result(run_id, { deadlineAt: at });
+      if (!result) return status;
+      const { run_id: _id, state: _state, ...rest } = wire(status, run_id, result);
+      return { ...status, result: rest };
     },
     failedRun);
 
@@ -378,11 +395,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
         const unfinished = ["queued", "running", "cancelling"].includes(run.state);
         return { run_id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" };
       }
-      const { verdict, reason, ...fields } = result;
-      return {
-        run_id, state: verdict?.status ?? run.state, verdict,
-        reason: verdict ? verdict.reason : reason ?? run.reason, ...fields,
-      };
+      return wire(run, run_id, result);
     },
     failedRun);
 
@@ -554,7 +567,8 @@ function fallbackText(name: keyof typeof outputSchemas, output: Record<string, a
     ].filter(Boolean).join("; ") + reconnect;
   }
   const { state, reason, error, run_id } = output;
-  const answer = name === "run_result" ? output.final_text : name === "run_start" ? output.result?.final_text : undefined;
+  const answer = name === "run_result" ? output.final_text
+    : name === "run_start" || name === "run_status" ? output.result?.final_text : undefined;
   const knownId = !["not_found", "deadline_exceeded", "internal_error"].includes(reason);
   const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");

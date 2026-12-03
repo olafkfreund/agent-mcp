@@ -85,10 +85,12 @@ async function setup(
     assert.equal(content.type, "text");
     latest = content.text;
     assert.ok(latest);
-    if (!["run_start", "run_result", "config_preview", "config_apply"].includes(name) && !latest.includes("\nhint: agent-mcp was upgraded")) {
+    const parsed = outputSchemas[name].parse(result.structuredContent) as Output;
+    const answers = ["run_start", "run_result", "config_preview", "config_apply"].includes(name) || (name === "run_status" && parsed.result);
+    if (!answers && !latest.includes("\nhint: agent-mcp was upgraded")) {
       assert.ok(!latest.includes("\n") && latest.length < 300);
     }
-    return outputSchemas[name].parse(result.structuredContent) as Output;
+    return parsed;
   }
   const request = (backend = "claude", extra: Output = {}) =>
     ({ backend, kind: "ask", prompt: "PROMPT-TEXT", cwd, wait_s: 0, ...extra });
@@ -617,6 +619,39 @@ test("a version refusal is a tool error and its stored result explains the gate"
   const { runs } = await call("runs_list");
   assert.equal(runs.length, 1);
   assert.deepEqual([runs[0].run_id, runs[0].refused, "gate" in runs[0]], [run_id, true, false]);
+});
+
+test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 20_000 }, async (t) => {
+  const failing = await recording(t, "failing",
+    [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);
+  const server = await setup(t, {
+    fakes: [fake("claude"), fake("codex", { args: ["--replay", failing] })], real: ["agy"],
+    shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" }, backendExtra: { agy: { allow_unverified: false } },
+  });
+  const { call, request, finished, text } = server;
+  const ok = await call("run_start", request("claude", { wait_s: 4 }));
+  const failed = await call("run_start", request("codex", { wait_s: 4 }));
+  const refused = await call("run_start", request("agy"), undefined, true);
+  assert.deepEqual([ok.state, failed.state, refused.refused], ["succeeded", "failed", true]);
+  for (const { run_id } of [ok, failed, refused]) {
+    const { run_id: _a, state: _b, ...expected } = await finished(run_id);
+    const status = await call("run_status", { run_id, wait_s: 0, until: "terminal" });
+    assert.deepEqual(status.result, expected);
+  }
+  assert.ok((await finished(failed.run_id)).verdict.reason);
+  assert.ok((await finished(refused.run_id)).gate);
+  const status = await call("run_status", { run_id: ok.run_id, wait_s: 0, until: "terminal" });
+  assert.ok(status.result.final_text && text().includes(status.result.final_text));
+
+  // A blocked final.md read (a FIFO) holds the result past the deadline; the terminal status still answers.
+  const slow = await setup(t, { deadlineMs: 700 });
+  const { run_id } = await slow.call("run_start", slow.request("claude", { wait_s: 4 }));
+  const final = join(slow.root, "state", "agent-mcp", "runs", run_id, "final.md");
+  await rm(final, { force: true });
+  await new Promise((done, fail) => spawn("mkfifo", [final]).on("exit", (code) => code ? fail(new Error("mkfifo")) : done(0)));
+  const late = await slow.call("run_status", { run_id, wait_s: 0, until: "terminal" });
+  assert.equal(late.state, "succeeded");
+  assert.ok(!("result" in late));
 });
 
 test("agents_list reports delegation and drops listings that are not names", { timeout: 20_000 }, async (t) => {
