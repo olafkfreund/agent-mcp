@@ -87,8 +87,10 @@ async function setup(
     assert.ok(latest);
     const parsed = outputSchemas[name].parse(result.structuredContent) as Output;
     const answers = ["run_start", "run_result", "config_preview", "config_apply"].includes(name) || (name === "run_status" && parsed.result);
-    if (!answers && !latest.includes("\nhint: agent-mcp was upgraded")) {
-      assert.ok(!latest.includes("\n") && latest.length < 300);
+    const base = parsed.ignored_input ? latest.replace(/\nwarning: unknown input keys were ignored$/, "") : latest;
+    if (parsed.ignored_input) assert.notEqual(base, latest);
+    if (!answers && !base.includes("\nhint: agent-mcp was upgraded")) {
+      assert.ok(!base.includes("\n") && base.length < 300);
     }
     return parsed;
   }
@@ -178,6 +180,11 @@ test("the nine tools carry exact annotations, output schemas and small input sch
     assert.equal(tool.outputSchema?.type, "object", tool.name);
     assert.ok(JSON.stringify(tool.inputSchema).length < 3_000, `${tool.name} input schema is too large`);
   }
+  // Published input schemas must not drift, e.g. accepting unknown keys must not publish additionalProperties (#12, #32).
+  const published = Object.fromEntries(tools.map((tool) => [tool.name, tool.inputSchema]));
+  const fixture = fileURLToPath(new URL("fixtures/tool-input-schemas.json", import.meta.url));
+  if (process.env.UPDATE_TOOL_SCHEMAS === "1") await writeFile(fixture, `${JSON.stringify(published, null, 2)}\n`);
+  assert.deepEqual(published, JSON.parse(await readFile(fixture, "utf8")));
 });
 
 for (const mode of ["legacy", "auto"] as const) {
@@ -210,9 +217,11 @@ for (const mode of ["legacy", "auto"] as const) {
     const original = await readFile(server.configPath, "utf8");
     for (const refused of [{ action: "accept", content: { confirm: false } }, { action: "decline" }, { action: "cancel" }] as const) {
       answer = refused;
+      // An extra confirm argument is ignored and flagged; it cannot grant confirmation (#32).
       assert.deepEqual(await server.call("config_apply", { preview_id, confirm: true }), {
-        reason: "owner_action", command: `agent-mcp config apply ${preview_id}`,
+        reason: "owner_action", command: `agent-mcp config apply ${preview_id}`, ignored_input: true,
       });
+      assert.match(server.text(), /\nwarning: unknown input keys were ignored$/);
       assert.equal(await readFile(server.configPath, "utf8"), original);
     }
     assert.match(server.forms.at(-1)!, new RegExp(`^Loosening:[\\s\\S]*--- [\\s\\S]*Apply preview ${preview_id}`));
@@ -702,10 +711,22 @@ test("progress is sent while any tool is held open", { timeout: 20_000 }, async 
 
 test("invalid arguments never echo unknown keys or rejected values", { timeout: 20_000 }, async (t) => {
   const server = await setup(t);
-  // An unknown key is dropped, not rejected.
-  assert.equal((await server.call("runs_list", { "SENTINEL-KEY": "SENTINEL-VALUE" })).runs.length, 0);
+  // An unknown key is dropped, not rejected, and flagged without its name (#32).
+  const listed = await server.call("runs_list", { "SENTINEL-KEY": "SENTINEL-VALUE" });
+  assert.deepEqual([listed.runs.length, listed.ignored_input], [0, true]);
+  assert.match(server.text(), /\nwarning: unknown input keys were ignored$/);
+  assert.equal((await server.call("runs_list", {})).ignored_input, undefined);
   const ignored = await server.call("run_start", server.request("claude", { "SENTINEL-KEY": 1, wait_s: 4 }));
   assert.equal(ignored.state, "succeeded");
+  assert.equal(ignored.ignored_input, true);
+  const unavailable = await server.call("run_start", server.request("absent", { "SENTINEL-KEY": 1 }), undefined, true);
+  assert.deepEqual([unavailable.state, unavailable.reason, unavailable.ignored_input], ["failed", "backend_unavailable", true]);
+  assert.equal((await server.call("agents_list", { constructor: 1 })).ignored_input, true);
+  // An own __proto__ key is removed by the SDK's request parsing: never flagged, never reaches a handler.
+  const proto = await server.call("run_status", JSON.parse('{"run_id":"absent","__proto__":{"polluted":1}}'), undefined, true);
+  assert.deepEqual([proto.reason, proto.ignored_input], ["not_found", undefined]);
+  assert.equal(({} as { polluted?: number }).polluted, undefined);
+  assert.ok(!server.seen.join().includes("SENTINEL"));
   assert.ok(!Object.hasOwn(ignored.result, "tier") && !Object.hasOwn(ignored.result, "escalated_from"));
   for (const input of [
     { kind: "SENTINEL-VALUE" }, { review_target: "SENTINEL-VALUE" }, { role: "SENTINEL-VALUE" },
