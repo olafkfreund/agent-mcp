@@ -18,6 +18,9 @@ files:
   - src/server.ts
   - src/commands.ts
   - src/cli.ts
+  - schema/config.schema.json   # regenerated with npm run schema
+  - test/configure.test.ts      # loosening table rows for the new keys
+  - test/config.test.ts
   - test/runs.test.ts
   - test/server.test.ts
   - test/cli.test.ts
@@ -31,177 +34,247 @@ dependencies: []
 
 # Plan: Run housekeeping
 
-Approved decisions (intent and spec):
+Approved decisions (intent and spec), with the details settled in plan
+review:
 
-- **Config.** Two new `policy` keys: `retain_days` (default `30`; `0` keeps
-  runs forever) and `max_result_chars` (default `20000`). Both hot-reload;
-  `RunManager` reads them from its current setup when it uses them. Changing
-  them counts as **loosening**: the existing `loosening()` classifies any
-  key that `safeChange` doesn't cover that way.
-- **Pruning.** A run directory is deleted only if all of these hold:
-  - its name passes `validId` and it is a real directory, not a symlink;
-  - its `meta.json` parses and its `run_id` equals the name;
-  - its state is terminal;
-  - `finished_at` (or `created_at` if that is missing) is older than
-    `retain_days`.
+- **Config.**
+  - Two new `policy` keys: `retain_days` (default `30`; `0` keeps runs
+    forever) and `max_result_chars` (default `20000`).
+  - Both hot-reload; `RunManager` reads them from its current setup when it
+    uses them.
+  - Changing either counts as **loosening**: no safe rule covers them, and
+    the loosening table test proves it.
+  - `schema/config.schema.json` is regenerated, and `docs/config.md`
+    documents both keys in the same step.
+- **Pruning.** A run directory is removed only if all of these hold:
+  1. its name passes `validId`, and the entry is a real directory
+     (`withFileTypes` `isDirectory()`, which is false for a symlink);
+  2. `meta.json` inside it is a regular file (`lstat`, not a symlink) that
+     parses, with `run_id` equal to the name;
+  3. `state` is one of the four persisted terminal states: `succeeded`,
+     `failed`, `cancelled` or `timed_out`. A missing or unknown state is
+     kept;
+  4. `finished_at`, or `created_at` if that is missing, is a finite number
+     older than `now - retain_days * 86_400_000`. Any other value is kept;
+  5. this pruner wins an **exclusive claim**: `rename` the directory to
+     `.pruning-<id>-<uuid>` in the same runs directory. That name fails
+     `validId`, so nothing else reads it. Then
+     `rm(claimed, { recursive: true, force: true })`. Only a successful
+     rename counts. When two servers race on one run, exactly one
+     `rename` succeeds, so their counts sum to one.
 
-  Deletion is `rm(join(this.directory, id), { recursive: true })`. A failure
-  for one run is logged, and the pass continues. Nothing happens at
-  `retain_days: 0`. Pruning runs at server start after `reconcile()`, then
-  every 24 h on an unref'd timer, and on demand with `agent-mcp runs prune`
-  (`--dry-run` counts only). It prints `pruned <n> runs`, or
-  `would prune <n> runs` with `--dry-run`.
+  A failure for one run is logged without paths, and the pass continues.
+  Nothing happens at `retain_days: 0`.
+- **When pruning runs.**
+  - At server start: `void manager.reconcile().then(() => manager.prune()).catch(log)`.
+  - Every 24 h on an unref'd timer. The server calls `source.refresh()`
+    first, so a `retain_days: 0` written on disk applies even if no tool
+    call happened since.
+  - `agent-mcp runs prune [--dry-run]`. It builds the manager with
+    `reconcileOnStart: false` (as `runs report` does), so a dry run never
+    changes the store. It prints `pruned <n> runs` or
+    `would prune <n> runs`.
 - **Size cap.**
   - In `toResult`, a `final_text` longer than `max_result_chars` is cut to
     that length. The result gains `truncated: true` and
     `final: "agent-mcp://runs/{id}/final"`.
-  - `final.md` keeps the full text. `structured_output` isn't cut.
-  - The new resource `agent-mcp://runs/{id}/final` (`text/markdown`)
-    returns the full `final.md`. An unknown or unfinished run, or a missing
-    file, returns `ResourceNotFoundError`.
+  - `final.md` keeps the full text, and `structured_output` isn't cut.
+  - The CLI is unaffected. `run` and `runs show` don't print `final_text`
+    (`test/cli.test.ts:760`), so this was never a CLI issue.
+- **`final` resource.** `agent-mcp://runs/{id}/final` is `text/markdown`
+  and returns the full `final.md` of a terminal run, including an empty
+  file. An invalid id, an unknown or unfinished run, or a missing file
+  gives `ResourceNotFoundError(uri.href)`.
 - **Diff.**
   - When a run ends with a non-empty `changed_files` and both snapshots
-    verified, agent-mcp writes the output of
-    `git -C <cwd> diff --no-ext-diff --no-color -M <before.tree> <after.tree> --`
-    to `diff.patch` (mode 0600).
-  - Output over 1 MiB is cut, and the file then ends with
-    `# agent-mcp: diff truncated at 1 MiB`.
-  - The result gains `diff: "agent-mcp://runs/{id}/diff"` only when the file
-    was written. A failure here never fails the run.
-  - The new resource `agent-mcp://runs/{id}/diff` (`text/x-diff`) returns
-    `ResourceNotFoundError` when there is no file. The diff never appears in
-    a tool reply.
+    verified, agent-mcp runs
+    `git -C <cwd> diff --no-ext-diff --no-textconv --no-color -M <before.tree> <after.tree> --`
+    with the same `GIT_*`-stripped env as `changedFiles`.
+  - `--no-textconv` is added to the spec's argv: it stops configured
+    converters from running, and only tightens what runs.
+  - Capture:
+    - keep at most 1,048,576 bytes of stdout. Overflow is detected on the
+      first extra byte, and the child is then killed;
+    - ignore stderr;
+    - await the child's `close`;
+    - exactly 1 MiB of output is not truncated;
+    - a kill caused by truncation is success; any other non-zero exit or
+      signal is failure.
+  - Publishing:
+    - write `diff.patch.tmp-<uuid>` with mode 0600, followed by
+      `# agent-mcp: diff truncated at 1 MiB\n` if output was cut;
+    - `rename` it to `diff.patch`, and only then record `has_diff: true`;
+    - on any failure, delete the temp file, set no `has_diff` and don't fail
+      the run.
+  - The result gains `diff: "agent-mcp://runs/{id}/diff"` only when
+    `has_diff`.
+- **`diff` resource.** `agent-mcp://runs/{id}/diff` is `text/x-diff`, with
+  the same not-found rules as `final`. A diff never appears in a tool reply
+  or a log line.
 
 ## Steps
 
-1. **Config keys and pruning** (`src/config.ts`, `src/runs.ts`,
-   `src/server.ts`, `src/commands.ts`, `src/cli.ts`).
+1. **Config keys and pruning** (`src/config.ts`, `schema/config.schema.json`,
+   `docs/config.md`, `src/runs.ts`, `src/server.ts`, `src/commands.ts`,
+   `src/cli.ts`, tests).
    - `src/config.ts:50-63` `policy`: add
      `retain_days: z.int().nonnegative().default(30)` and
      `max_result_chars: z.int().positive().default(20000)`.
-   - `src/runs.ts`: add `async prune(options: Partial<Deadline> & { dryRun?: boolean } = {}): Promise<number>`
-     next to `reconcile` (`:858`).
-     - Read `retain_days` from `this.setup.config.policy` at call time;
-       return 0 if it is 0.
-     - Cutoff: `this.now() - retain_days * 86_400_000`.
-     - Iterate `readdir(this.directory, { withFileTypes: true })` and keep
-       only `entry.isDirectory() && validId.test(entry.name)`.
-     - Read `this.meta(name)`. Require `meta?.run_id === name`, a terminal
-       state, and `(meta.finished_at ?? meta.created_at) < cutoff`.
-     - Unless `dryRun`, call `rm(join(this.directory, name), { recursive: true, force: true })`.
-     - Catch per entry: log and continue. Return the count.
-     - Bound the pass by the deadline the same way `records()` is.
-   - `src/server.ts:636`: after
-     `void manager.reconcile().catch(log);`, chain
-     `.then(() => manager.prune())`. Also start
-     `setInterval(() => void manager.prune().catch(log), 86_400_000).unref()`,
-     cleared on server close if there is a close hook; otherwise unref is
-     enough.
-   - `src/commands.ts:163-200` `runsCommand`: add an action `prune` with an
-     optional `--dry-run`. It builds the manager the same way `list` does
-     and prints `pruned <n> runs` or `would prune <n> runs`. Update the
-     usage error at `:186` to
-     `runs takes list, show, report or prune`, and the CLI usage text in
-     `src/cli.ts` if it lists `runs` actions.
-   - Tests:
-     - `test/runs.test.ts`:
-       - an old terminal run is removed;
-       - a recent terminal run, an old **running** run (write `meta.json`
-         with state `running`), a symlink to a run dir, an invalid-name
-         directory, a directory without `meta.json`, and a directory whose
-         `meta.run_id` differs are all kept;
-       - `retain_days: 0` keeps everything;
-       - after `useConfig` with a smaller `retain_days`, the next pass
-         uses it;
-       - `dryRun` counts and deletes nothing.
-
-       Use a fake clock (the manager's `now` option, as other tests do) to
-       age runs instead of sleeping.
-     - `test/cli.test.ts`: `runs prune --dry-run` prints
-       `would prune 0 runs`, and `runs prune` prints `pruned 0 runs`, in an
-       empty state directory.
-   → verify: `npm run check`. Red first: write the "old running run is
-     kept" and "symlink is kept" tests before the implementation, and run
-     them against a naive version that deletes by age only, so they are
-     seen to fail.
+   - Run `npm run schema` to regenerate `schema/config.schema.json`.
+   - `test/configure.test.ts` (near `:74-77`):
+     `add("policy.retain_days", 30, 7);` and
+     `add("policy.max_result_chars", 20000, 10000);`. No `safe` argument,
+     so both are expected to be loosening.
+   - `docs/config.md` `## policy` (`:156+`): `### retain_days` and
+     `### max_result_chars`, each ending "Changes are **loosening**."
+     (`test/package.test.ts:107` requires every schema key there.)
+   - `src/runs.ts`, next to `reconcile` (`:858`):
+     `async prune(options: Partial<Deadline> & { dryRun?: boolean } = {}): Promise<number>`,
+     implementing the decision's checks 1–5 in order.
+     - Await `this.ready` first.
+     - Use `lstat(join(dir, "meta.json")).isFile()` before reading it.
+     - Accept states from the set
+       `["succeeded", "failed", "cancelled", "timed_out"]` only, not
+       `terminal()`.
+     - Use a `Number.isFinite` timestamp.
+     - In a dry run, count the candidates that pass checks 1–4 and skip
+       check 5.
+     - Bound the pass by the deadline the same way `records()` is
+       (`:845-856`). Don't call `records()`.
+   - `src/server.ts:636`: replace `void manager.reconcile().catch(log);`
+     with `void manager.reconcile().then(() => manager.prune()).catch(log);`.
+     Add
+     `setInterval(() => { source.refresh(); void manager.prune().catch(log); }, 86_400_000).unref();`,
+     using the server's existing `source`. The interval value comes from
+     `ServeOptions.pruneIntervalMs`, default 86_400_000, so tests can
+     shorten it.
+   - `src/commands.ts:163-200` `runsCommand`: add a `prune` action with an
+     optional `--dry-run`. Use
+     `manage({ reconcileOnStart: false })` (as `report` does at `:177`).
+     Update the usage error at `:186` to
+     `runs takes list, show, report or prune`, and the help text in
+     `src/cli.ts:13` and `:23`.
+   - Tests in `test/runs.test.ts` (fake clock via the manager's `now`
+     option):
+     - **removed:** an old run in each terminal state.
+     - **kept:**
+       - a recent terminal run;
+       - an old `running` run;
+       - an old record with a missing state, and one with an unknown
+         state;
+       - a record whose timestamp is a string, and one with no timestamp;
+       - a symlink to a run directory;
+       - a run directory whose `meta.json` is a symlink;
+       - a directory with an invalid name;
+       - a directory without `meta.json`;
+       - a record whose `run_id` differs from its directory name.
+     - `retain_days: 0` keeps everything.
+     - `useConfig` with a smaller `retain_days` takes effect on the next
+       pass.
+     - `dryRun` returns the count and changes nothing, including an orphan
+       running record from a dead owner: its `meta.json` is byte-identical
+       afterwards.
+     - Two managers on one store and one expired run: run both passes
+       concurrently, and the counts sum to 1.
+   - Test in `test/server.test.ts`: with a short `pruneIntervalMs`, write
+     `retain_days: 0` to the config file with no tool call in between. An
+     old run planted in the store survives the next timer pass.
+   - Tests in `test/cli.test.ts`:
+     - an empty store prints `would prune 0 runs` and `pruned 0 runs`;
+     - `--dry-run` against an orphan running record leaves its
+       `meta.json` unchanged.
+   → verify: `npm run check`.
+     Red first: write the "old running run is kept", "symlinked meta.json is
+     kept" and "two managers sum to 1" tests before implementing, and see
+     them fail against a naive age-only version.
    Traps:
-   - Never follow symlinks: `isDirectory()` from `withFileTypes` is false
-     for one.
-   - Don't use `records()`, which throws on mismatches when reporting.
-   - Error text must never echo paths or caller input.
+   - Never follow symlinks.
+   - Don't use `terminal()`, because it accepts unknown states.
+   - Error text and logs never carry paths or caller input.
 
 2. **Result size cap and the `final` resource** (`src/runs.ts`,
-   `src/server.ts`).
-   - `RunResult` (`src/runs.ts:71-75`): add `truncated?: true; final?: string`.
-   - `toResult` (`:752-758`): read `max_result_chars` from
-     `this.setup.config.policy`. If `final_text.length` is larger, return
-     `final_text.slice(0, max)`, `truncated: true` and
-     `final: \`agent-mcp://runs/${run_id}/final\``.
-   - Add `async finalText(id: string): Promise<string | undefined>`: return
-     the full `final.md` only when `meta(id)` is terminal; ENOENT gives
-     `undefined`.
+   `src/server.ts`, tests).
+   - `RunResult` (`src/runs.ts:72-76`): add `truncated?: true; final?: string`.
+   - `toResult` (`:757-763`): read `max_result_chars` from
+     `this.setup.config.policy` at call time. When
+     `final_text.length > max`, use `final_text.slice(0, max)` and add
+     `truncated: true, final: \`agent-mcp://runs/${run_id}/final\``.
+   - `async finalText(id)` returns the `final.md` text for a terminal run.
+     It returns `undefined` when:
+     - the id fails `validId` (check it before `dir()`, which throws,
+       `:283`);
+     - there is no metadata, or the run isn't terminal;
+     - the file is missing (ENOENT).
    - `src/server.ts` `runResult` (`:37-48`): add
-     `truncated: z.literal(true).optional()` and `final: maybe`.
-   - `src/server.ts` resources (`:498-516`): register `run-final` at
-     `agent-mcp://runs/{id}/final` with `mimeType: "text/markdown"`. It
-     returns `{ contents: [{ uri, mimeType, text }] }`, or throws
+     `truncated: z.literal(true).optional(), final: maybe`.
+   - Register a `run-final` resource at `agent-mcp://runs/{id}/final`
+     (`text/markdown`). It returns
+     `{ contents: [{ uri: uri.href, mimeType, text }] }`, or throws
      `ResourceNotFoundError(uri.href)`.
    - Tests in `test/server.test.ts`:
-     - with `policy.max_result_chars: 5` in the test config, a run's result
-       has `final_text.length === 5`, `truncated: true` and `final`, and
-       reading `final` returns the full text;
-     - with the default, a short answer has no `truncated`/`final`;
-     - `final` for an unknown run is not found.
+     - **Parity** (extend the test near `:633`): with
+       `policy.max_result_chars: 5`, a run whose answer is longer comes back
+       cut to 5 characters, with `truncated: true` and the same `final` URI,
+       on `run_start.result`, `run_result` and terminal `run_status.result`.
+       `structured_output` is intact. Read the `final` resource with the
+       raw `client.readResource()`, not the JSON helper at `:107`; it
+       returns the full text with MIME type `text/markdown`.
+     - The default cap leaves a short answer without `truncated`/`final`.
+     - After `useConfig` with a different cap, the next `run_result` uses it.
+     - The `final` resource for an invalid id, an unknown run, an unfinished
+       run or a missing `final.md` is not found; an empty `final.md`
+       returns `""`.
    → verify: `npm run check`.
-   Traps: the text fallback prints `final_text`, so it is cut too. That's
-   intended. Don't cut `structured_output`.
 
 3. **Diff at run end and the `diff` resource** (`src/runs.ts`,
-   `src/server.ts`).
-   - `src/runs.ts:571-580` (finish): after `files` is known, if
-     `files.length && !run.before.workspace_unverified && !after.workspace_unverified`,
-     call a new helper `writeDiff(cwd, before.tree, after.tree, file)`.
-     - It spawns `git` with the argv from the decisions above, using the
-       same env handling as `changedFiles` (`:199-215`).
-     - It reads stdout up to 1 MiB, then kills the process if it is still
-       writing.
-     - It writes the bytes, plus the marker line if they were cut, with
-       `writeFile(..., { mode: 0o600 })`.
-     - It returns true on success; any error gives false and is not
-       rethrown.
-   - Record `has_diff: true` in `Meta` when it succeeds. `toResult` adds
-     `diff: \`agent-mcp://runs/${run_id}/diff\`` when `has_diff`.
-   - Add `async diffText(id)`, like `finalText`, reading `diff.patch`.
-   - `src/server.ts`: `runResult` gains `diff: maybe`. Register `run-diff`
-     at `agent-mcp://runs/{id}/diff` with `mimeType: "text/x-diff"`.
+   `src/server.ts`, tests).
+   - `src/runs.ts`: add a helper `captureDiff(cwd, before, after, runDir)`
+     that implements the capture and publishing decisions above, using
+     `spawn` with the same env as `changedFiles` (`:199-215`). It returns
+     a boolean.
+   - In finish (`:571-581`), after `files` and before `run.release`, call
+     it when `files.length > 0` and both snapshots are verified. Set
+     `has_diff: true` on the stored meta only if it returns true.
+   - `Meta` gains `has_diff?: true`. `toResult` adds
+     `diff: \`agent-mcp://runs/${run_id}/diff\`` when it is set.
+   - Add `async diffText(id)` with the same rules as `finalText`.
+   - `src/server.ts`: `runResult` gains `diff: maybe`. Register a `run-diff`
+     resource at `agent-mcp://runs/{id}/diff` (`text/x-diff`).
    - Tests:
-     - `test/runs.test.ts`: an `implement` run in a scratch repo and linked
-       worktree (use the existing helpers for implement runs), where the
-       fake adapter changes a file, has `diff`, and `diffText` contains a
-       `diff --git` header and the change;
-     - a run with no change has no `diff`;
-     - with a change over 1 MiB (one large file), the stored diff ends with
-       the marker and is at most about 1 MiB plus the marker.
-     - `test/server.test.ts`: the `diff` resource for a run without a diff
-       is not found.
+     - `test/runs.test.ts`, with a scratch repo and linked worktree via the
+       existing implement-run helpers:
+       - a fake adapter that edits a file produces `diff`, and `diffText`
+         has a `diff --git` header and the changed line;
+       - no change produces no `diff`;
+       - output of exactly 1,048,576 bytes is stored whole with no marker
+         (build it by injecting a fake git, or by sizing a file so the
+         diff is exactly that long; prefer a small injectable runner);
+       - over-cap output is cut to 1,048,576 bytes plus the marker;
+       - a git failure after partial stdout gives no `diff`, no
+         `diff.patch` and no temp file;
+       - the stored file has mode 0600.
+     - `test/server.test.ts`:
+       - reading the advertised `diff` URI through the raw
+         `client.readResource()` returns that URI, `text/x-diff` and the
+         changed line;
+       - a run without a diff, and an invalid id, are not found.
    → verify: `npm run check`.
    Traps:
-   - `git diff` must use `--no-ext-diff` and `--no-color`, and run with the
-     same `GIT_*` env cleanup as `changedFiles`.
-   - Never put diff content in a tool reply or a log line.
+   - The env and argv must match the decision exactly, including
+     `--no-textconv`.
+   - Diff content never goes into a reply or a log line.
 
-4. **Docs and skills.**
-   - `docs/config.md` `## policy` (`:156+`): `retain_days` and
-     `max_result_chars`, each saying "Changes are **loosening**."
+4. **Docs and skills** (light).
    - `docs/tools.md`:
-     - the `final` and `diff` resources next to the existing run resources;
-     - `truncated?`, `final?` and `diff?` in the `run_result` output;
-     - `agent-mcp runs prune` wherever the CLI `runs` actions are listed.
-   - `docs/security.md` §10: the `final` and `diff` resources hold child
-     and worktree content, like the events resource. The diff is stored
-     0600 and never put in a tool reply.
-   - `skills/agent-mcp-delegate/SKILL.md` §6: if `truncated`, read `final`;
-     use `diff` to review an implement run's change.
+     - add the `final` and `diff` resources next to the run resources
+       (`:240`);
+     - add `truncated?`, `final?` and `diff?` to `run_result` (`:125`);
+     - list `agent-mcp runs prune [--dry-run]` with the CLI (`:263`).
+   - `docs/security.md` §10 (`:102`): the `final` and `diff` resources hold
+     child and worktree content, like the events resource. The diff is
+     stored 0600 and never put in a tool reply.
+   - `skills/agent-mcp-delegate/SKILL.md` §6: if `truncated`, read
+     `final`; use `diff` to review an implement run.
    - `CHANGELOG.md` Unreleased: one entry (#33).
    → verify: `npm run check`.
 
@@ -210,14 +283,15 @@ Approved decisions (intent and spec):
 - `npm run check` passes.
 - `nix build .#default` succeeds.
 - Live, with the built binary on p620:
-  `agent-mcp runs prune --dry-run` prints `would prune 0 runs` and leaves
-  the store untouched (directory count before = after).
+  - record the directory count and a checksum of every `meta.json`;
+  - run `agent-mcp runs prune --dry-run`. It prints
+    `would prune <n> runs`, with `n >= 0`;
+  - the count and checksums are unchanged afterwards.
 
 ## Rollback
 
-Revert the merge commit. Runs that have already been pruned are gone.
-Keep the 30-day default, or set `retain_days: 0` before deploying, if that
-matters.
+Revert the merge commit. Runs that were already pruned are gone. To keep
+everything before deploying, set `retain_days: 0`.
 
 ## Deviations
 
