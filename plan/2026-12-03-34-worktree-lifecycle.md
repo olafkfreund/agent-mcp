@@ -15,6 +15,7 @@ files:
   - plan/2026-12-03-34-worktree-lifecycle.md
   - src/config.ts
   - src/worktrees.ts            # new: create, copy/symlink, record, clean
+  - src/policy.ts              # export the git helper and the lock acquisition
   - src/runs.ts
   - src/server.ts
   - src/commands.ts
@@ -37,217 +38,293 @@ dependencies: []
 
 # Plan: Worktree lifecycle
 
-Approved decisions (intent and spec):
+Approved decisions (intent and spec), with the details settled in plan
+review (Codex, 11 findings, all addressed below).
 
-- **Input.** `run_start` gains `worktree: "new"` (a literal) and `base`
-  (only with `worktree`), for `implement` only. `cwd` may be the main
-  checkout. `base` must match `^[^\s\0-][^\s\0]*$` and is passed after
-  `--end-of-options`; the default is `cwd`'s `HEAD`.
+## Changes from the spec
+
+Plan review found holes in the approved spec. These settle them; approving
+this plan approves them:
+
+1. **One input, not two.** `run_start` gains `worktree: string`, the base to
+   branch from (`"HEAD"` for `cwd`'s `HEAD`). Present means "create a new
+   worktree". This replaces `worktree: "new"` plus `base`: `run_start`'s
+   published declaration is 959 of its 1,000-byte budget today
+   (`test/server.test.ts:199-202`, agy drops larger tools, #17), and the two
+   fields need about 1,030. One string field fits at about 990.
+2. **The record is written after `git worktree add` succeeds**, not before,
+   so `clean` can never drop the record of a worktree still being created.
+   A crash between the two leaves an unrecorded worktree: a leak the owner
+   sees under `worktrees.root`, never a deletion.
+3. **A copied file must be git-ignored** in the new worktree
+   (`git check-ignore -q`), else `worktree_create_failed`. Otherwise the
+   pre-run snapshot (`git add -A` into a temporary index,
+   `src/policy.ts:233`) writes the secret into the repository's shared
+   object store, and `clean` would keep the worktree forever.
+4. **"Merged" needs at least one commit past `base_commit`.** A fresh branch
+   at the base tip is trivially an ancestor of its base; it falls under the
+   age rule only.
+5. **Ignored files are disposable.** `clean` removes a worktree whose only
+   untracked content is git-ignored (copies, build output), as
+   `git worktree remove` does. Untracked, unignored files keep it.
+6. **`clean` takes the worktree's implement lock** (the same `agent-mcp.lock`
+   and `link()` acquisition as `checkWorkspace`) before checking and holds it
+   through removal, so no run can start in a worktree being removed.
+7. **Placement is checked before anything is written.** The planned path is
+   checked against `protected_paths` before any directory, branch or file is
+   created; directories under the root are created one component at a time
+   and each must be a real directory, not a symlink.
+
+## Decisions
+
+- **Input.** `worktree?: string` on `run_start`, `implement` only. It must
+  match `^[^\s\0-][^\s\0]*$`, checked in `prepare` (not the schema), and
+  is passed after `--end-of-options`. `cwd` may be the main checkout or any
+  linked worktree of the repository, and must be inside a git work tree.
 - **Refusals**, fixed text, never echoing input:
-  - `worktree_unsupported`: `worktree` on `ask`/`review`, or `base` without
-    `worktree`;
-  - `invalid_base`: `base` doesn't resolve to a commit;
-  - `worktree_create_failed`: `git worktree add`, a copy or a symlink failed.
-  - `protected_path` applies to the source `cwd` and to the created path.
+  - `worktree_unsupported`: `worktree` on `ask` or `review`;
+  - `invalid_base`: the value fails the regex or doesn't resolve to a
+    commit;
+  - `worktree_create_failed`: placement exists already, `git worktree add`,
+    a copy or a symlink failed;
+  - `protected_path`: the source `cwd` or the planned path is protected.
+- **Base.** `rev-parse --verify --end-of-options <value>^{commit}` gives
+  `base_commit`. `base_ref`: for `HEAD`, `cwd`'s current branch
+  (`refs/heads/<b>`), none when detached; otherwise
+  `rev-parse --symbolic-full-name --end-of-options <value>` when it gives
+  `refs/heads/…` or `refs/remotes/…`, else none.
 - **Placement.** `<root>/<repo>/agent/<kind>-<short>`, branch
-  `agent/<kind>-<short>`, `<short>` = run id's first 8 characters, `<repo>` =
-  the git common dir's parent name reduced to `[A-Za-z0-9._-]`.
-- **Config** `worktrees` (strict, `prefault({})`): `root` (absolute or `~/`,
-  default `$XDG_DATA_HOME/agent-mcp/worktrees`, else
-  `~/.local/share/agent-mcp/worktrees`), `copy: string[]`,
-  `symlink: string[]`, `retain_days` (default 7, `0` = never by age). Every
-  key is **loosening**. A `copy`/`symlink` entry must be relative,
-  normalized, with no `..` component, no leading `-`, and not `.git` or under
-  it.
-- **Creation.** Write the record first, then
-  `git -c core.hooksPath=/dev/null -c core.fsmonitor=false worktree add -b <branch> -- <path> <commit>`
-  with the `GIT_*`-stripped env, then copy and symlink. Then `cwd` becomes the
-  new path and `checkWorkspace` runs unchanged. If anything later refuses,
-  remove it again: `git worktree remove --force`, `git branch -D` (the branch
-  still points at the base commit), the record.
-- **Copy and symlink.** Source `top/<entry>` must realpath inside `top` (the
-  source checkout's top level); a missing source is skipped. `copy`: regular
-  files only, `COPYFILE_EXCL`, mode kept. `symlink`: an absolute link to the
-  source's realpath. The destination must not exist; its parent is created
-  inside the worktree and must realpath inside it.
+  `agent/<kind>-<short>`, `<short>` = the run id's first 8 characters,
+  `<repo>` = the common dir's parent name reduced to `[A-Za-z0-9._-]`, or
+  `repo` when that is empty, `.` or `..`. If the path or the branch already
+  exists: `worktree_create_failed`, and nothing is rolled back because
+  nothing was created.
+- **Git commands** all use one exported helper from `src/policy.ts`: no
+  `GIT_*`, `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`, and secrets stripped
+  (`stripSecrets`). `worktree add` adds
+  `-c core.hooksPath=/dev/null -c core.fsmonitor=false`. Trust boundary:
+  the owner's git config (global and the checkout's `.git/config`) is
+  trusted, as for every existing implement run; committed content alone
+  (hooks under `core.hooksPath`) is not. `worktree remove`, `branch -d`,
+  `status` and `check-ignore` run no hooks.
+- **Creation order.** Check placement → create root components → `worktree
+  add -b <branch> -- <path> <base_commit>` → write the record → copy and
+  symlink → `cwd` becomes the path → `checkWorkspace` unchanged (lock,
+  branch, empty index).
+- **Rollback**, when anything after `worktree add` refuses, before the lock
+  is released: only if the branch tip is still `base_commit`, run
+  `git worktree remove --force -- <path>` (the tree holds only our copies),
+  `git branch -D -- <branch>`, and delete the record; otherwise keep all
+  three and log a fixed line. Then release the lock (ENOENT tolerated:
+  the lock lived in the removed worktree's git dir).
+- **Copy.** For entry `e`: source `top/e` (`top` = the source checkout's top
+  level, realpath). Missing source → skipped. Its realpath must stay inside
+  `top` and not inside the common dir. Open it with
+  `O_RDONLY|O_NOFOLLOW` at its realpath, `fstat` must be a regular file,
+  read from that fd. Destination parents are created one component at a
+  time under the worktree, each `lstat` a real directory; then
+  `open(dest, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, mode)`. A tracked
+  destination already exists → left alone. Then `check-ignore` (change 3).
+- **Symlink.** Source as above, any type, realpath inside `top`, not inside
+  the common dir and not under `protected_paths`. An absolute link to that
+  realpath; the parent rule as for copy. The child sees the live source
+  (intended for `node_modules`); documented.
 - **Record.** `<stateDir>/worktrees/<run_id>.json` (dir 0700, file 0600,
-  atomic): `run_id, path, branch, common_dir, base_commit, base_ref?,
-  created_at`. `meta.json` and the result gain `worktree: { path, branch }`.
-- **Clean.** `agent-mcp worktree clean [--dry-run]`, manual only. Per record,
+  temp file then `rename`): `run_id, path, branch, common_dir, base_commit,
+  base_ref?, created_at`. Trusted like the run store: a same-user process
+  can edit either. `meta.json` gains `worktree: { path, branch }`.
+- **Result.** `worktree: { path, branch }` on `run_start`'s top-level reply
+  (also while the run is still running) and in every result
+  (`run_start.result`, `run_result`, terminal `run_status.result`).
+- **Config** `worktrees` (strict, `prefault({})`): `root`
+  (`absolutePath.optional()`; default `join(xdg(env, "XDG_DATA_HOME",
+  ".local/share"), "worktrees")`, `xdg()` already appends `agent-mcp`),
+  `copy` and `symlink` (`z.array(entry).default([])`), `retain_days`
+  (`z.int().nonnegative().default(7)`, `0` = never by age). An entry is
+  relative, normalized, no `..` component, no leading `-`, not `.git` or
+  under it. Every key is **loosening**.
+- **Clean.** `agent-mcp worktree clean [--dry-run]`, manual only. Per valid
+  record (regular file via `lstat`, shape checked, `run_id` = file name),
   oldest first:
-  1. path gone and not in `git worktree list --porcelain` → drop the record;
-  2. keep when the common dir or branch differs, the `agent-mcp.lock` is
-     live, `git status --porcelain --untracked-files=all` isn't empty, or it
-     is neither merged nor abandoned;
-  3. merged: `base_ref` resolves and the branch is its ancestor;
-  4. abandoned: no commits past `base_commit` and older than `retain_days`;
-  5. remove with `git worktree remove -- <path>` (no `--force`), then
-     `git branch -d -- <branch>` (kept and reported if git refuses), then
-     the record.
-  Prints `removed <path>`, `kept <path> (<why>)`, then `removed <n> worktrees`;
-  `--dry-run` prints `would remove` and changes nothing.
+  1. **Gone:** path missing and not in `git worktree list --porcelain` of
+     `common_dir` → drop the record; keep the branch.
+  2. **Lock:** take the worktree's `agent-mcp.lock`; held → kept (`in use`).
+     Everything below runs under it; the lock goes away with the worktree.
+  3. **Kept** when its `--git-common-dir` differs from `common_dir`, its
+     branch differs, `git status --porcelain --untracked-files=all` isn't
+     empty, or any git command fails.
+  4. **Merged:** at least one commit past `base_commit`, `base_ref` resolves,
+     and the branch is its ancestor. **Abandoned:** no commits past
+     `base_commit` and the record older than `retain_days` (`> 0`).
+     Neither → kept.
+  5. **Remove:** `git worktree remove -- <path>` (no `--force`), then
+     `git branch -d -- <branch>` (on refusal kept and reported), then the
+     record. `--dry-run` takes no lock-and-remove: it reports
+     `would remove` and changes nothing.
+  Output `removed <path>`, `would remove <path>`, `kept <path> (<why>)`,
+  `dropped <path>`, then `removed <n> worktrees` / `would remove <n>
+  worktrees`.
 
 ## Steps
 
 1. **Config section** (`src/config.ts`, `schema/config.schema.json`,
    `docs/config.md`, `test/configure.test.ts`, `test/config.test.ts`).
-   - `src/config.ts`: a `worktrees` strict object next to `policy`
-     (`:50-63`), added to `configSchema` with `.prefault({})`. `root` is
-     `absolutePath.optional()`; the entry schema is a `name` refined by a
-     `safeRelative(path)` helper (rules above).
-   - `loadConfig` (`:203-206`): `worktrees.root = expand(root)` when set,
-     else `join(xdg(env, "XDG_DATA_HOME", ".local/share"), "agent-mcp",
-     "worktrees")`.
+   - `src/config.ts`: `worktrees` next to `policy` (`:52-66`), added to
+     `configSchema` with `.prefault({})`; the entry schema is `name` refined
+     by a `safeRelative()` helper.
+   - `loadConfig` (`:203-206`): `worktrees.root = root ? expand(root) :
+     join(xdg(env, "XDG_DATA_HOME", ".local/share"), "worktrees")`.
    - `npm run schema`.
-   - `test/configure.test.ts` (`:60-95`): `add("worktrees", {}, undefined)`,
-     `add("worktrees.root", "/a", "/b")`, `add("worktrees.copy", [], [".env"])`,
-     `add("worktrees.symlink", [], ["node_modules"])`,
-     `add("worktrees.retain_days", 7, 1)`. All loosening.
-   - `docs/config.md`: `## worktrees` with one `###` per key, each ending
-     "Changes are **loosening**." (`test/package.test.ts:107`).
-   - `test/config.test.ts`: the default root with and without
-     `XDG_DATA_HOME`; `~/` expansion; rejected entries `../x`, `/abs`,
-     `a/../b`, `./a`, `-x`, `.git`, `.git/config`, `a//b`, `""`; accepted
-     `.env`, `config/local.json`.
+   - `test/configure.test.ts` (`:60-95`): rows `worktrees`, `.root`,
+     `.copy`, `.symlink`, `.retain_days`, all loosening.
+   - `docs/config.md`: `## worktrees`, one `###` per key, each "Changes are
+     **loosening**."
+   - `test/config.test.ts`: default root with and without `XDG_DATA_HOME`
+     (`…/agent-mcp/worktrees`, once); `~/` expansion; `retain_days` `-1` and
+     `1.5` rejected; entries `../x`, `/abs`, `a/../b`, `./a`, `-x`, `.git`,
+     `.git/config`, `a//b`, `""` rejected; `.env`, `config/local.json`
+     accepted; `copy`/`symlink` default `[]`.
    → verify: `npm run check`.
-   Traps: `test/package.test.ts` requires every schema key in
-   `docs/config.md`; the loosening table test fails on any key without a row.
+   Traps: `test/package.test.ts:107` needs every schema key in
+   `docs/config.md`; the loosening table fails on a key without a row.
 
-2. **Create the worktree in `run_start`** (`src/worktrees.ts`,
-   `src/runs.ts`, `src/server.ts`, tests).
-   - New `src/worktrees.ts`:
-     - `createWorktree({ source, runId, kind, base, config, stateDir })`
-       returning `{ path, branch, remove(): Promise<void> }`, implementing
-       creation, copy/symlink and the record as decided. Its `git` helper
-       copies the env rules of `src/policy.ts:121-129` (export that helper
-       instead of duplicating it).
-     - Errors are `PolicyError` with the three new reasons; any unexpected
-       error during creation becomes `worktree_create_failed` after
-       `remove()`.
-     - Create `root` with `mkdir(..., { recursive: true, mode: 0o700 })`, then
-       run `resolveCwd(path, config)` on the created worktree **before**
-       copying anything, so a root under `protected_paths` is refused with
-       nothing copied (and removed again).
+2. **Create the worktree in `run_start`** (`src/policy.ts`,
+   `src/worktrees.ts`, `src/runs.ts`, `src/server.ts`, tests).
+   - `src/policy.ts`: export the git helper (`:123-130`) with
+     `stripSecrets` applied; extract lock acquisition from `checkWorkspace`
+     (`:169-188`) into exported `acquireLock(gitDir, owner)` returning the
+     lock path, used by `checkWorkspace` unchanged in behaviour.
+   - New `src/worktrees.ts`: `createWorktree({ source, runId, kind, base,
+     config, stateDir })` → `{ path, branch, rollback(): Promise<void> }`,
+     per the decisions (placement, creation order, copy, symlink, record).
    - `src/runs.ts`:
-     - `runRequestSchema` (`:27`): `worktree: z.literal("new").optional()`,
-       `base: z.string().refine((v) => /^[^\s\0-][^\s\0]*$/.test(v)).optional()`.
-       A `base` failing the regex is `invalid_base`, not a schema error: do
-       the regex check in `prepare`, and keep the schema `z.string()`.
-     - `prepare` (`:424`): after `resolveCwd(request.cwd)`, if
-       `request.worktree`: refuse `worktree_unsupported` unless
-       `kind === "implement"`; then `created = await createWorktree(...)`
-       and `cwd = created.path`. If `request.base` without `worktree`:
-       `worktree_unsupported`.
-     - The `finally` (`:470-475`): when not accepted, `await created?.remove()`
-       after `release?.()`.
-     - `Meta` and `RunResult` gain `worktree?: { path: string; branch: string }`;
-       set it in `meta` (`:442`); `toResult` (`:814`) passes it through.
-   - `src/server.ts`: `runResult` (`:37`) gains
-     `worktree: z.strictObject({ path: text, branch: text }).optional()`.
-     `UPDATE_TOOL_SCHEMAS=1 npm test` regenerates the input fixture.
-   - `test/worktrees.test.ts` (real temporary repos, `{ skip: !linux }`
-     like `test/runs.test.ts`):
-     - creation from a main checkout on `main`: branch at the base commit,
-       path under root, record fields, dir 0700 and file 0600;
-     - `base`: a branch (`base_ref` `refs/heads/x`), a commit (no
-       `base_ref`), unknown → `invalid_base`, `-x` → `invalid_base`;
-     - copy: a regular file (mode kept); missing source skipped; a symlink
-       source pointing outside the checkout → refused; a directory → refused;
-       a tracked destination left untouched; a tracked symlinked parent
-       directory pointing outside the worktree → refused, nothing written
-       outside;
-     - symlink: a directory gets an absolute link to its realpath;
-     - hooks: a repo with `core.hooksPath` set to a committed directory with
-       an executable `post-checkout` that writes a marker file → no marker;
-     - `remove()` leaves no worktree, branch or record.
+     - `runRequestSchema` (`:27`): `worktree: z.string().optional()`.
+     - `prepare` (`:424`): after `resolveCwd(request.cwd)`, when
+       `request.worktree !== undefined` (presence, so `""` is
+       `invalid_base`): `worktree_unsupported` unless `implement`; else
+       `made = await createWorktree(...)`, `cwd = made.path`.
+     - `finally` (`:474-479`): when not accepted, `await made?.rollback()`
+       **before** `release?.()`. `made` is a new variable; `created` already
+       means the run directory (`:396`, `:451`, `:477`).
+     - `Meta`, `RunResult` and `start`'s reply (`:378-380`) gain
+       `worktree?: { path, branch }`; `toResult` (`:814`) passes it.
+   - `src/server.ts`: `runResult` (`:37`) and the `run_start` output
+     (`:76-79`) gain `worktree: z.strictObject({ path: text, branch: text
+     }).optional()`. If `run_start` passes 1,000 bytes, shorten its
+     description (`:373`) until the existing budget test passes.
+     `UPDATE_TOOL_SCHEMAS=1 npm test` regenerates the fixture.
+   - `test/worktrees.test.ts` (real temporary repos, `{ skip: !linux }`):
+     - from a main checkout on `main`, `HEAD`: branch at the base commit,
+       path under root, record fields, modes 0700 and 0600, `base_ref`
+       `refs/heads/main`; from a detached `HEAD`: no `base_ref`;
+     - `base` a branch, a remote-tracking branch (`refs/remotes/…`), a
+       commit (no `base_ref`); unknown, `-x` and `""` → `invalid_base`;
+     - an existing branch or path with the same name →
+       `worktree_create_failed`, the existing branch and directory
+       untouched;
+     - root, or an intermediate directory, a symlink into a protected path
+       → `protected_path`, nothing written there;
+     - copy: an ignored regular file (mode kept); missing source skipped; a
+       source symlink pointing outside the checkout, a directory, a file not
+       ignored → refused; a tracked destination untouched; a tracked
+       symlinked parent → refused, nothing written outside;
+     - symlink: a directory gets an absolute link; a source inside `.git` →
+       refused;
+     - hooks: `core.hooksPath` set to a committed directory whose
+       `post-checkout` writes a marker → no marker;
+     - `rollback()` leaves no worktree, branch or record; with the branch
+       moved, it keeps all three.
    - `test/runs.test.ts`:
-     - `implement` with `worktree: "new"` against the fake backend that
-       edits a file: `succeeded`, `changed_files` non-empty, the new
-       worktree's index empty, `result.worktree` set, the source checkout
-       unchanged;
-     - `ask` with `worktree` → `worktree_unsupported`; `base` alone →
-       `worktree_unsupported`;
+     - `implement` with `worktree: "HEAD"` and the fake backend editing a
+       file: `succeeded`, `changed_files` non-empty, the new worktree's
+       index empty, `worktree` in the result, the source checkout unchanged;
+     - with `wait_s: 0` and a backend held running: the immediate reply has
+       `worktree`;
+     - `ask` and `review` with `worktree` → `worktree_unsupported`;
      - source under `protected_paths` → `protected_path`, nothing created;
-       `worktrees.root` under `protected_paths` → `protected_path`, no
-       worktree, branch or record left;
-     - a guard refusal after creation leaves no worktree, branch or record.
-   - `test/server.test.ts`: `run_start` returns `worktree` on
-     `run_start.result`, `run_result` and terminal `run_status.result`.
+     - a guard refusal after creation leaves no worktree, branch or record,
+       and the lock is gone.
+   - `test/server.test.ts`: `worktree` on the `run_start` reply,
+     `run_start.result`, `run_result` and terminal `run_status.result`; the
+     existing budget and keyword tests pass.
    → verify: `npm run check`.
-     Red first: the hooks test and the escaping-symlink copy test, run
-     against a version without `core.hooksPath=/dev/null` and without the
-     realpath check, must fail.
+     Red first: the hooks test, the escaping-symlink copy test and the
+     existing-branch test fail against a version without
+     `core.hooksPath=/dev/null`, without the realpath check, and with
+     rollback by name.
    Traps:
-   - Never follow a symlink from the repository when copying.
+   - Never follow a repository symlink when copying; bind checks to the
+     opened fd.
    - Error text never carries a path, the base or the branch.
-   - `git worktree add` must get `--` before the path.
-   - `cwd` stays `""` in a refusal record until resolved (`:391`); the
-     created path is agent-mcp's own and may be recorded.
+   - `--` before every path, `--end-of-options` before every ref.
+   - `cwd` stays `""` in a refusal record until resolved (`:391`).
 
 3. **`agent-mcp worktree clean`** (`src/worktrees.ts`, `src/commands.ts`,
    `src/cli.ts`, tests).
-   - `src/worktrees.ts`: `cleanWorktrees({ stateDir, config, dryRun, now })`
-     returning `{ path, outcome: "removed" | "would remove" | "kept" |
-     "dropped", why? }[]`, rules 1–5 as decided. Read records with `lstat`
-     (regular file), validate the JSON shape and that `run_id` equals the
-     file name; skip anything else. The lock check uses
-     `removeStaleLock`'s liveness logic from `src/policy.ts` without
-     removing anything (export a read-only `lockLive(path)`).
-   - `src/commands.ts`: a `worktree` command with action `clean` and
-     `--dry-run`; usage error `worktree takes clean`. Prints the lines and
-     total as decided. A store error prints
-     `agent-mcp worktree clean: could not read the worktree records` and
-     exits 1.
-   - `src/cli.ts`: dispatch `worktree` (`:50-56`) and the help text.
+   - `cleanWorktrees({ stateDir, config, dryRun, now })` → entries
+     `{ path, outcome, why? }`, rules 1–5 as decided, using `acquireLock`.
+   - `src/commands.ts`: `worktree` in `commands` (`:266`), action `clean`,
+     `--dry-run`; usage `worktree takes clean`; a store error prints
+     `agent-mcp worktree clean: could not read the worktree records`, exit 1.
+   - `src/cli.ts`: dispatch `worktree` (`:52-59`) and the help text.
    - `test/worktrees.test.ts`:
-     - merged branch (merge commit into `main`) → removed with its branch;
-     - no commits, older than `retain_days` → removed; younger → kept;
-     - a commit not merged → kept;
-     - a modified tracked file → kept; an untracked file → kept; an ignored
-       file only → removed;
-     - a live `agent-mcp.lock` → kept;
-     - branch switched in the worktree → kept;
+     - one commit, merged with a merge commit into `main` → removed with its
+       branch;
+     - no commits, merged trivially: younger than `retain_days` → kept;
+       older → removed; `retain_days: 0` → kept;
+     - a commit, unmerged → kept;
+     - a modified tracked file → kept; an untracked file → kept; only
+       ignored files → removed;
+     - a held `agent-mcp.lock` → kept; a stale one → taken, then the normal
+       rules;
+     - branch switched in the worktree, or a record whose `common_dir`
+       differs → kept;
      - path deleted and pruned from git → record dropped, branch kept;
-     - a worktree not in any record → untouched;
-     - `git branch -d` refusing (branch merged into base but not into the
-       main checkout's `HEAD`) → worktree removed, branch kept and reported;
-     - `--dry-run` changes nothing (records, worktrees, branches identical);
-     - `retain_days: 0` never removes by age.
+     - a worktree with no record → untouched; a malformed record, a
+       symlinked record, a record whose `run_id` differs from its name →
+       skipped;
+     - `git branch -d` refusing → worktree removed, branch kept and
+       reported;
+     - `--dry-run`: records, worktrees and branches identical afterwards.
    - `test/cli.test.ts`: an empty store prints `removed 0 worktrees` and
      `would remove 0 worktrees`; an unknown action exits 2.
    → verify: `npm run check`.
-     Red first: the "commit not merged" and "untracked file" tests against a
-     version that removes by age alone must fail.
-   Traps:
-   - Never `--force` or `-D` in clean.
-   - A record is data written earlier: validate it, never trust its path
-     without checking the common dir and branch.
+     Red first: "commit unmerged", "untracked file" and "fresh branch
+     younger than retain_days" fail against an age-or-ancestor-only version.
+   Traps: never `--force` or `-D` in clean; never trust a record's path
+   without the common-dir and branch checks.
 
 4. **Docs and skills** (`docs/tools.md`, `docs/security.md`,
    `skills/agent-mcp-delegate/SKILL.md`, `CHANGELOG.md`).
-   - `docs/tools.md`: `worktree`, `base`, the three refusals, the
-     `worktree` result field, and `agent-mcp worktree clean` under the CLI
-     section.
-   - `docs/security.md`: copy/symlink rules, hooks off, the record, what
-     clean never removes.
-   - Delegate skill: prefer `worktree: "new"`; run `agent-mcp worktree
+   - `docs/tools.md`: `worktree`, the refusals, the `worktree` result
+     field, `agent-mcp worktree clean`.
+   - `docs/security.md`: the git trust boundary, hooks off, copy and
+     symlink rules (copies must be ignored; symlinks expose the live
+     source), the record's trust level, what clean never removes.
+   - Delegate skill: prefer `worktree: "HEAD"`; run `agent-mcp worktree
      clean` after merging.
    - `CHANGELOG.md` under Unreleased.
-   → verify: `npm run check` (`test/package.test.ts` checks the skill and
-   docs).
+   → verify: `npm run check`.
 
 ## Tests
 
-- `npm run check`: all green.
-- `nix build`.
-- Live on p620 after deploy: `implement` with `worktree: "new"` from a clean
-  `main` checkout of a scratch repo → non-empty diff, empty index, `worktree`
-  in the result; then `agent-mcp worktree clean --dry-run` keeps it (one
-  commit, unmerged), and after merging, `clean` removes it and its branch.
+- `npm run check`: all green. `nix build`.
+- Live on p620 after deploy, in a scratch repo on `main`:
+  1. `implement` with `worktree: "HEAD"` → `succeeded`, non-empty diff,
+     empty index, `worktree` in the result;
+  2. `agent-mcp worktree clean --dry-run` → kept (uncommitted changes);
+  3. the owner commits in the worktree; `clean --dry-run` → kept (unmerged);
+  4. merge into `main`; `clean` → removed with its branch.
+
+## After merge
+
+- nixos_config deploy PR: bump agent-mcp, rebase the herdr patch, and update
+  the `handoff` skill to use `worktree: "HEAD"` instead of creating
+  worktrees by hand.
 
 ## Rollback
 
-Revert the merge commit. Created worktrees stay on disk as ordinary linked
+Revert the merge commit. Created worktrees stay as ordinary linked
 worktrees; remove them with `git worktree remove` and delete
 `~/.local/state/agent-mcp/worktrees/`.
 
