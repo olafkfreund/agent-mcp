@@ -1,5 +1,5 @@
 // A backend binary is pinned to one real file, so the version that is checked is the program that runs.
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 
 function executable(path: string): string | undefined {
@@ -29,6 +29,8 @@ export function resolveOnPath(name: string, env: NodeJS.ProcessEnv = process.env
 export function pinnedBinary(configured: string, env: NodeJS.ProcessEnv = process.env): () => string {
   let pinned: string | undefined;
   return () => {
+    // A pinned file that was deleted (e.g. an upgrade) is looked up again.
+    if (pinned && !existsSync(pinned)) pinned = undefined;
     if (pinned) return pinned;
     if (isAbsolute(configured)) {
       pinned = executable(configured);
