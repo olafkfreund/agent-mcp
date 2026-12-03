@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 33
 spec: spec/2026-12-03-33-run-housekeeping.md
 # coders: none. Steps 2 and 3 both edit toResult, runResult and the resources, and every step builds on step 1's config, so the manager implements them in order.
