@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 33
 intent: intent/2026-12-03-33-run-housekeeping.md
 ---
