@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 32
 spec: spec/2026-12-03-32-clearer-inputs.md
 # coders: none. The steps are sequential (steps 1 and 2 both edit src/server.ts), so the manager implements them.
