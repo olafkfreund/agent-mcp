@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 34
 intent: intent/2026-12-03-34-worktree-lifecycle.md
 ---
