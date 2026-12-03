@@ -4,8 +4,9 @@
 
 - agy `review` and `ask` runs skip permission prompts, so a reviewer can run
   shell commands such as `find` instead of failing with `denied_actions`.
-  They stay in plan mode, and the workspace checks still fail a run that
-  edits the repository (#23).
+  They stay in plan mode. The workspace checks still fail a run that leaves
+  net changes to tracked or non-ignored files in a Git worktree; other writes
+  go unnoticed (see docs/security.md) (#23).
 
 ## 0.1.0 — 2026-12-02
 
