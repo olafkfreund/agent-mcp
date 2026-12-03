@@ -32,6 +32,8 @@ const text = z.string();
 const maybe = text.optional();
 const count = z.number().optional();
 const verdict = z.strictObject({ status: state, reason: maybe, workspace_unverified: z.boolean() });
+const refused = z.literal(true).optional();
+const gate = z.strictObject({ installed_version: maybe, tested_version: maybe, state: z.enum(["unverified", "failed"]) }).optional();
 const runResult = {
   final_text: maybe,
   structured_output: z.unknown().optional(),
@@ -66,17 +68,18 @@ export const outputSchemas = {
   }),
   run_start: z.strictObject({
     run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
+    refused, gate,
   }),
   run_status: z.strictObject({
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text })).optional(), elapsed_s: count,
   }),
-  run_result: z.strictObject({ run_id: text, state, reason: maybe, ...runResult }),
+  run_result: z.strictObject({ run_id: text, state, reason: maybe, refused, gate, ...runResult }),
   run_send: z.strictObject({ run_id: text, state, reason: maybe, error: maybe }),
   run_cancel: z.strictObject({ run_id: text, state, reason: maybe }),
   runs_list: z.strictObject({
     runs: z.array(z.strictObject({
-      run_id: text, state, reason: maybe, model: text, effort: maybe,
+      run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
       tier: maybe, escalated_from: maybe,
       request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number() }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
@@ -290,7 +293,13 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       if (isInputRequiredResult(output)) return output;
       // Drops undefined fields, so the wire form is what the schema describes.
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
-      return { content: [{ type: "text", text: fallbackText(name, structuredContent) }], structuredContent };
+      const isError = name === "run_start"
+        ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
+        : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
+          && structuredContent.reason === "not_found";
+      const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
+      return { content: [{ type: "text", text: fallbackText(name, structuredContent, backend) }], structuredContent,
+        ...(isError && { isError: true }) };
     });
   }
 
@@ -369,10 +378,10 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
         const unfinished = ["queued", "running", "cancelling"].includes(run.state);
         return { run_id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" };
       }
-      const { verdict } = result;
+      const { verdict, reason, ...fields } = result;
       return {
-        run_id, state: verdict?.status ?? run.state,
-        reason: verdict && "reason" in verdict ? verdict.reason : undefined, ...result,
+        run_id, state: verdict?.status ?? run.state, verdict,
+        reason: verdict ? verdict.reason : reason ?? run.reason, ...fields,
       };
     },
     failedRun);
@@ -521,7 +530,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
 }
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
-function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>): string {
+function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
   if (name === "config_preview") {
     return [
       output.reason, output.target && `Target: ${output.target}`, output.managed && "Managed configuration",
@@ -546,9 +555,12 @@ function fallbackText(name: keyof typeof outputSchemas, output: Record<string, a
   }
   const { state, reason, error, run_id } = output;
   const answer = name === "run_result" ? output.final_text : name === "run_start" ? output.result?.final_text : undefined;
-  const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, run_id && `run_id: ${run_id}`]
+  const knownId = !["not_found", "deadline_exceeded", "internal_error"].includes(reason);
+  const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
-  const hint = reason === "backend_unverified" ? "\nhint: run `agent-mcp doctor` for this backend" : "";
+  const hint = reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
+    ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
+    : "\nhint: run `agent-mcp doctor --probe` for this backend";
   return `${answer ? `${head}\n${answer}` : head}${hint}${reconnect}`;
 }
 

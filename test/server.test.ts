@@ -75,12 +75,12 @@ async function setup(
   /** The text content of the latest call: all a text-only client reads. */
   let latest = "";
 
-  async function call(name: Name, input: Output = {}, progress?: Output[]): Promise<Output> {
+  async function call(name: Name, input: Output = {}, progress?: Output[], isError = false): Promise<Output> {
     const result = await client.callTool({ name, arguments: input }, progress && {
       onprogress: (value) => { progress.push(value); seen.push(JSON.stringify(value)); },
     });
     seen.push(JSON.stringify(result));
-    assert.notEqual(result.isError, true, JSON.stringify(result.content));
+    assert.equal(result.isError === true, isError, JSON.stringify(result.content));
     const [content] = result.content as { type: string; text: string }[];
     assert.equal(content.type, "text");
     latest = content.text;
@@ -118,11 +118,11 @@ test("run_start reloads policy and agents_list reports invalid config until reco
     mtime++;
   };
   await rewrite(JSON.stringify({ backends: { claude: { enabled: false } } }));
-  assert.equal((await call("run_start", request())).reason, "backend_unavailable");
+  assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
   await rewrite("{invalid");
   const invalid = await call("agents_list");
   assert.equal(invalid.server.config_error, "invalid_config");
-  assert.equal((await call("run_start", request())).reason, "backend_unavailable");
+  assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
   await rewrite(original);
   const valid = await call("agents_list");
   assert.equal(valid.server.config_error, undefined);
@@ -396,11 +396,12 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
     ["run_status", {}], ["run_result", {}], ["run_cancel", {}], ["run_send", { message: "m", how: "steer" }],
   ] as const) {
     for (const id of ["missing", "../escape"]) {
-      assert.equal((await server.call(name, { run_id: id, ...input })).reason, "not_found");
+      assert.equal((await server.call(name, { run_id: id, ...input }, undefined, true)).reason, "not_found");
+      assert.ok(!server.text().includes(id));
     }
   }
-  assert.equal((await server.call("run_start", server.request("nope"))).reason, "backend_unavailable");
-  assert.equal((await server.call("run_start", server.request("claude", { kind: "implement" }))).state, "failed");
+  assert.equal((await server.call("run_start", server.request("nope"), undefined, true)).reason, "backend_unavailable");
+  assert.equal((await server.call("run_start", server.request("claude", { kind: "implement" }), undefined, true)).state, "failed");
 
   const meta = await server.read(`agent-mcp://runs/${run_id}`);
   assert.equal(meta.verdict.status, "succeeded");
@@ -529,7 +530,8 @@ test("no tool result or progress message carries secrets, account ids or transcr
   const progress: Output[] = [];
   const started = await server.call("run_start", server.request("agy", { wait_s: 4 }), progress);
   assert.equal(started.state, "succeeded");
-  await server.call("run_start", server.request("codex", { wait_s: 4 }), progress);
+  const refused = await server.call("run_start", server.request("codex", { wait_s: 4 }), progress, true);
+  assert.equal(refused.reason, "backend_unverified");
   const { run_id } = started;
   await server.call("run_status", { run_id, wait_s: 0 }, progress);
   await server.call("run_result", { run_id });
@@ -590,12 +592,31 @@ test("backend errors reach a caller as fixed codes; the raw text stays in the ev
   });
   for (const backend of ["agy", "codex"]) {
     const started = await server.call("run_start", server.request(backend, { wait_s: 4 }));
+    assert.equal(started.state, "failed");
     assert.equal(started.result.error, "backend_error");
     assert.equal((await server.call("run_result", { run_id: started.run_id })).error, "backend_error");
     assert.match(server.text(), /^failed, reason: \w+, error: backend_error, run_id: [\w-]+$/);
     assert.match(JSON.stringify(await server.read(`agent-mcp://runs/${started.run_id}/events`)), /ACCOUNT-ID-42/);
   }
   assert.ok(!server.seen.join().includes("ACCOUNT-ID-42"));
+});
+
+test("a version refusal is a tool error and its stored result explains the gate", async (t) => {
+  const { call, request, text } = await setup(t, {
+    real: ["agy"], shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" },
+    backendExtra: { agy: { allow_unverified: false } },
+  });
+  const started = await call("run_start", request("agy"), undefined, true);
+  const { run_id, gate } = started;
+  assert.ok(run_id);
+  assert.deepEqual([started.state, started.reason, started.refused], ["failed", "backend_unverified", true]);
+  assert.deepEqual([gate.state, gate.installed_version], ["unverified", "9.9.9"]);
+  assert.match(text(), /agent-mcp doctor --probe --backend agy/);
+  const result = await call("run_result", { run_id });
+  assert.deepEqual([result.state, result.reason, result.refused, result.gate], ["failed", "backend_unverified", true, gate]);
+  const { runs } = await call("runs_list");
+  assert.equal(runs.length, 1);
+  assert.deepEqual([runs[0].run_id, runs[0].refused, "gate" in runs[0]], [run_id, true, false]);
 });
 
 test("agents_list reports delegation and drops listings that are not names", { timeout: 20_000 }, async (t) => {
@@ -660,6 +681,9 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
     assert.equal(result.isError, true, JSON.stringify(input));
     assert.ok(!JSON.stringify(result).includes("SENTINEL"), JSON.stringify(result));
   }
+  const refused = await server.call("run_start", server.request("claude", { cwd: "SENTINEL-VALUE" }), undefined, true);
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.ok(!server.text().includes("SENTINEL"));
   const how = await server.client.callTool({
     name: "run_send", arguments: { run_id: "x", message: "SENTINEL-VALUE", how: "SENTINEL-VALUE" },
   });

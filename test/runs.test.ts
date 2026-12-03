@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -187,9 +187,21 @@ test("an unprobed version is refused; allow_unverified lets only review and ask 
   let asked = 0;
   adapter.version = async () => { asked++; return "9.9.9"; };
   const { root, cwd, stateDir, manager, adapters, request } = await setup(t, adapter);
-  const refused = { state: "failed", reason: "backend_unverified" };
+  async function refused(run: RunManager, input: RunRequest, state = "unverified") {
+    const started = await run.start(input, deadline());
+    const run_id = idOf(started);
+    assert.deepEqual(started, {
+      run_id, state: "failed", reason: "backend_unverified", refused: true,
+      gate: { state, installed_version: "9.9.9", tested_version: "0.0.0" },
+    });
+  }
+  async function executed(run: RunManager, input: RunRequest) {
+    const started = await run.start({ ...input, wait_s: 3 }, deadline());
+    assert.equal(started.state, "succeeded", JSON.stringify(started));
+    assert.equal((await run.result(idOf(started), deadline()))?.final_text, "ok\n");
+  }
   for (const kind of ["ask", "review", "implement"] as const) {
-    assert.deepEqual(await manager.start({ ...request, kind }, deadline()), refused);
+    await refused(manager, { ...request, kind });
   }
   // ask and review share the cached answer; implement asks the binary again.
   assert.equal(asked, 2);
@@ -202,17 +214,64 @@ test("an unprobed version is refused; allow_unverified lets only review and ask 
     config: configSchema.parse({ roles, backends: { agy: { enabled: true, allow_unverified: true } } }), adapters, stateDir,
   });
   for (const kind of ["ask", "review"] as const) {
-    assert.ok("run_id" in await lenient.start({ ...request, kind, wait_s: 3 }, deadline()), kind);
+    await executed(lenient, { ...request, kind });
   }
-  assert.deepEqual(await lenient.start({ ...request, kind: "implement", cwd: linked }, deadline()), refused);
+  await refused(lenient, { ...request, kind: "implement", cwd: linked });
 
   // A passed probe counts for that exact version only.
   await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { version: "9.9.8", ok: true, at: 0 } }));
-  assert.deepEqual(await manager.start(request, deadline()), refused);
+  await refused(manager, request);
   await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { version: "9.9.9", ok: false, at: 0 } }));
-  assert.deepEqual(await manager.start(request, deadline()), refused);
+  await refused(manager, request, "failed");
   await writeFile(join(stateDir, "probes.json"), JSON.stringify({ agy: { version: "9.9.9", ok: true, at: 0 } }));
-  assert.ok("run_id" in await manager.start({ ...request, wait_s: 3 }, deadline()));
+  await executed(manager, request);
+});
+
+test("a refused run retains only metadata and is excluded from usage reports", async (t) => {
+  const adapter = fakeAdapter();
+  adapter.version = async () => "1.0 evil";
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const since = Date.now();
+  const started = await manager.start(request, deadline());
+  const run_id = idOf(started);
+  const gate = { state: "unverified", tested_version: "0.0.0" };
+  assert.deepEqual(started, { run_id, state: "failed", reason: "backend_unverified", refused: true, gate });
+  const dir = join(stateDir, "runs", run_id);
+  assert.deepEqual(await readdir(dir), ["meta.json"]);
+  const contents = await readFile(join(dir, "meta.json"), "utf8");
+  assert.ok(!contents.includes(request.prompt));
+  const meta = JSON.parse(contents);
+  // The gate refuses before cwd is resolved, so the caller's raw path is not recorded.
+  assert.deepEqual(meta, {
+    run_id, request: { backend: "agy", kind: "ask", cwd: "", role: "explorer", timeout_s: config.policy.default_timeout_s },
+    model: "", state: "failed", reason: "backend_unverified", refused: true, gate,
+    created_at: meta.created_at, finished_at: meta.created_at,
+    owner: { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null }, server_id: "first",
+  });
+  const listed = await manager.list(deadline());
+  assert.equal(listed.length, 1);
+  assert.deepEqual([listed[0].run_id, listed[0].refused, "gate" in listed[0]], [run_id, true, false]);
+  assert.deepEqual((await manager.report({ since, until: Date.now() + 1 })).groups, []);
+});
+
+test("a version lookup that fails the gate after the deadline or shutdown leaves no refusal", async (t) => {
+  for (const reason of ["deadline_exceeded", "server_exiting"]) {
+    const adapter = fakeAdapter();
+    const entered = deferred<void>();
+    const release = deferred<string>();
+    adapter.version = () => { entered.resolve(); return release.promise; };
+    const { adapters, stateDir, request } = await setup(t, adapter);
+    let now = Date.now();
+    const manager = new RunManager({ config, adapters, stateDir, now: () => now });
+    const at = now + 4000;
+    const pending = manager.start(request, { deadlineAt: at });
+    await entered.promise;
+    if (reason === "deadline_exceeded") now = at;
+    else await manager.shutdown({ deadlineAt: at });
+    release.resolve("9.9.9");
+    assert.deepEqual(await pending, { state: "failed", reason });
+    assert.deepEqual(await readdir(join(stateDir, "runs")), []);
+  }
 });
 
 test("a read past its deadline is not reported as an unknown run", async (t) => {
@@ -491,11 +550,32 @@ test("implement takes a worktree lock, rejects concurrent access and replaces a 
   const id = idOf(await manager.start(input, deadline()));
   const lockOwner = JSON.parse(await readFile(lock, "utf8"));
   assert.deepEqual(lockOwner, { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: id });
-  assert.deepEqual(await manager.start(input, deadline()), { state: "failed", reason: "worktree_locked" });
+  const refused = await manager.start(input, deadline());
+  assert.deepEqual(refused, { run_id: idOf(refused), state: "failed", reason: "worktree_locked", refused: true });
   await statusIs(manager, id, "succeeded");
   assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [{ status: "A", path: "changed" }]);
   assert.equal(existsSync(lock), false);
-  assert.equal((await manager.list(deadline())).length, 1);
+  assert.equal((await manager.list(deadline())).length, 2);
+});
+
+test("a guard refusal releases the worktree lock and keeps the record", { skip: !linux }, async (t) => {
+  const { root, cwd, manager, request, adapters } = await setup(t, fakeAdapter());
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  manager.useConfig(configSchema.parse({
+    ...config, policy: { ...config.policy, required_guards: { agy: [{ path: join(root, "absent"), kind: "file" }] } },
+  }), adapters);
+  for (let i = 0; i < 2; i++) {
+    const refused = await manager.start({ ...request, kind: "implement", cwd: linked }, deadline());
+    const run_id = idOf(refused);
+    assert.deepEqual(refused, { run_id, state: "failed", reason: "guard_missing", refused: true });
+    assert.equal(existsSync(lock), false);
+    const record = await manager.get(run_id, deadline());
+    assert.deepEqual([record?.refused, record?.reason, record?.model], [true, "guard_missing", "fake-model"]);
+  }
 });
 
 test("an inline result persists privately without leaking the prompt to metadata or status", async (t) => {

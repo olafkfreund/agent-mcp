@@ -378,4 +378,13 @@ Then delete those run directories.
 
 ## Deviations
 
-None yet.
+- **Step 4, `src/commands.ts`** (not in `files:`). Because refusals now
+  carry a `run_id`, `agent-mcp run` would have waited on them and printed
+  them without `gate`. It now prints a refusal at once, with `refused` and
+  `gate`, and its hint names `doctor --probe --backend <id>`. Found by
+  Codex's step 4 report; fixed by the manager.
+- **Step 4, `cwd` in refusal records.** A refusal before `cwd` is resolved
+  (the version gate, depth, timeout) records `cwd: ""`, not the caller's raw
+  string, because `runs_list` is shared across sessions (the no-echo
+  design). A refusal after resolution records the resolved path. Manager
+  fix.

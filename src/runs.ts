@@ -20,6 +20,7 @@ const name = z.string().min(1);
 const waitSeconds = z.number().min(0).max(50);
 const validId = /^[A-Za-z0-9_-]{1,128}$/;
 const validTier = /^[A-Za-z0-9._-]{1,64}$/;
+const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
 const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
 export const runRequestSchema = z.strictObject({
   backend: name,
@@ -63,7 +64,13 @@ type UsageGroup = {
   escalations: number;
   tokens: Record<(typeof tokenFields)[number], TokenTotal>;
 };
-type RunResult = ResultFields & RunLabels & { final_text: string; verdict?: Verdict; session_id?: string; log: string };
+type Refusal = {
+  refused?: true;
+  gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
+};
+type RunResult = ResultFields & RunLabels & Refusal & {
+  final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
+};
 type Status = {
   run_id: string;
   state: RunState;
@@ -72,12 +79,12 @@ type Status = {
   events: Pick<RunEvent, "t" | "type">[];
   elapsed_s: number;
 };
-type Meta = RunLabels & {
+type Meta = RunLabels & Refusal & {
   run_id: string;
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string };
   model: string;
   effort?: string;
-  caps: ReturnType<typeof capFor>;
+  caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
   state: RunState;
   reason?: string;
   verdict?: Verdict;
@@ -212,8 +219,9 @@ function errorCode(error: string, transient: string[]): string {
 }
 
 /** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
-function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried }: Meta) {
-  return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried };
+function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused }: Meta) {
+  return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried,
+    ...(refused && { refused }) };
 }
 
 function redactPrompt(value: unknown, prompt: string): unknown {
@@ -308,7 +316,7 @@ export class RunManager {
       return undefined;
     });
     if (!prepared) return { state: "failed" as const, reason: "deadline_exceeded" };
-    if ("reason" in prepared) return { state: "failed" as const, reason: prepared.reason };
+    if ("reason" in prepared) return { state: "failed" as const, ...prepared };
     const run = prepared;
     await this.within(run.done, Math.min(at, this.now() + request.data.wait_s * 1000), () => undefined);
     const { run_id, state, reason } = run.meta;
@@ -320,33 +328,46 @@ export class RunManager {
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
     const { backend, kind, prompt } = request;
+    const timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
+    const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
+    // Recorded only once resolved: a refused raw path is caller input, and runs_list is shared.
+    let cwd = "";
+    let model: ReturnType<typeof resolveModel> = { model: "" };
+    let gate: Refusal["gate"];
+    let reason: string;
     let release: Run["release"];
     let created = false;
     let accepted = false;
     try {
-      const timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
-      if (timeout_s > config.policy.max_timeout_s) return { reason: "invalid_timeout" };
+      if (this.closed) return { reason: "server_exiting" };
+      if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
       const depth = checkDepth(process.env, config);
       await this.ready;
       if (kind === "implement") await this.reconcile({ deadlineAt: at });
       if (expired()) return;
       const adapter = adapters.get(backend);
-      if (!adapter || config.backends[backend]?.enabled === false) return { reason: "backend_unavailable" };
+      if (!adapter || config.backends[backend]?.enabled === false) {
+        throw new PolicyError("backend_unavailable", "backend is unavailable");
+      }
       // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
       // A run that writes always asks the binary again; the read-only kinds may use the cache.
       const lookup = kind === "implement" ? adapter.version().catch(() => undefined) : this.version(adapter);
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
       const probes = readProbes(this.stateDir)[backend] as BackendProbe | undefined;
-      if (gateState(installed, adapter.testedVersion, probes) !== "verified"
-        && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
-        return { reason: "backend_unverified" };
+      const state = gateState(installed, adapter.testedVersion, probes);
+      if (state !== "verified" && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
+        gate = {
+          ...(installed && validVersion.test(installed) && { installed_version: installed }),
+          ...(validVersion.test(adapter.testedVersion) && { tested_version: adapter.testedVersion }),
+          state,
+        };
+        throw new PolicyError("backend_unverified", "backend version did not pass the gate");
       }
-      const cwd = await resolveCwd(request.cwd, config);
+      cwd = await resolveCwd(request.cwd, config);
       const workspace = await checkWorkspace(kind, cwd, config, { ...this.owner, run_id });
       release = workspace.workspace_unverified ? undefined : workspace.release;
-      const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
-      const model = resolveModel(config, role, backend, request);
+      model = resolveModel(config, role, backend, request);
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
       const caps = capFor(kind, backend, settings, request);
@@ -387,12 +408,44 @@ export class RunManager {
       this.drain();
       return run;
     } catch (error) {
-      return { reason: error instanceof PolicyError ? error.reason : "preflight_failed" };
+      if (expired()) return;
+      if (this.closed) return { reason: "server_exiting" };
+      if (!(error instanceof PolicyError)) return { reason: "preflight_failed" };
+      reason = error.reason;
     } finally {
       if (!accepted) {
         await release?.();
         if (created) await rm(runDir, { recursive: true, force: true });
       }
+    }
+    if (expired()) return;
+    if (this.closed) return { reason: "server_exiting" };
+    if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason };
+    const now = this.now();
+    try {
+      await this.refuse(runDir, {
+        run_id, request: { backend, kind, cwd, role, timeout_s }, model: model.model,
+        state: "failed", reason, refused: true, gate, created_at: now, finished_at: now,
+        owner: this.owner, server_id: this.serverId,
+      });
+    } catch {
+      return { reason: "preflight_failed" };
+    }
+    if (expired() || this.closed) {
+      await rm(runDir, { recursive: true, force: true });
+      return expired() ? undefined : { reason: "server_exiting" };
+    }
+    return { run_id, reason, refused: true as const, ...(gate && { gate }) };
+  }
+
+  private async refuse(runDir: string, meta: Meta): Promise<void> {
+    await this.ready;
+    await mkdir(runDir, { mode: 0o700 });
+    try {
+      await atomicMeta(runDir, meta);
+    } catch (error) {
+      await rm(runDir, { recursive: true, force: true });
+      throw error;
     }
   }
 
@@ -683,10 +736,11 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, session_id, tier, escalated_from, result }: Meta, final_text: string): RunResult {
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, result }: Meta, final_text: string): RunResult {
     return {
       final_text, verdict, session_id, changed_files: [],
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
+      ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }),
     };
   }
 
@@ -776,6 +830,7 @@ export class RunManager {
       if (report && this.now() >= report.deadlineAt) throw new PolicyError("deadline_exceeded", "the deadline passed");
       if (!entry.isDirectory() || !validId.test(entry.name)) continue;
       const meta = await this.meta(entry.name);
+      if (report && meta?.refused === true) continue;
       if (meta?.run_id === entry.name) result.push(meta);
       else if (report && meta !== undefined) throw new Error("invalid run id in metadata");
     }

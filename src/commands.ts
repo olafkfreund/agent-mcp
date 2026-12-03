@@ -133,9 +133,13 @@ async function runOnce(args: string[]): Promise<number> {
   const keepAlive = setInterval(() => {}, 60_000);
   try {
     const started = await manager.start(request, deadline());
-    if (!("run_id" in started)) {
+    // A refusal is final: print it with its gate detail instead of waiting on it.
+    if (!("run_id" in started) || ("refused" in started && started.refused)) {
       print(started);
-      if (started.reason === "backend_unverified") process.stderr.write("hint: run `agent-mcp doctor`\n");
+      if (started.reason === "backend_unverified") {
+        const id = /^[A-Za-z0-9_-]{1,64}$/.test(request.backend) ? ` --backend ${request.backend}` : "";
+        process.stderr.write(`hint: run \`agent-mcp doctor --probe${id}\`\n`);
+      }
       return 1;
     }
     const { run_id } = started;

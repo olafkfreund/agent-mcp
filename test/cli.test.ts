@@ -704,14 +704,18 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     assert.equal(failed.code, 1);
     assert.equal(line(failed.stdout).state, "failed");
     const refused = await exec([cli, ...ask.slice(0, -1), "relative-is-resolved", "--timeout-s", "999999"], env, root);
-    assert.deepEqual([refused.code, line(refused.stdout)], [1, { state: "failed", reason: "invalid_timeout" }]);
+    const refusal = line(refused.stdout);
+    assert.ok(refusal.run_id);
+    assert.deepEqual([refused.code, refusal.state, refusal.reason], [1, "failed", "invalid_timeout"]);
     for (const invalid of [["--tier", "bad/label"], ["--escalated-from", "../previous"]]) {
       const rejected = await exec([cli, ...ask, ...invalid], env, root);
       assert.deepEqual([rejected.code, line(rejected.stdout)], [1, { state: "failed", reason: "invalid_request" }]);
     }
 
     const listed = await exec([cli, "runs"], env, root);
-    assert.equal(listed.stdout.trimEnd().split("\n").length, 2);
+    const runs = listed.stdout.trimEnd().split("\n").map(line);
+    assert.equal(runs.length, 3);
+    assert.equal(runs.find((run) => run.run_id === refusal.run_id)?.refused, true);
     const summary = line((await exec([cli, "runs", "list", "--state", "succeeded", "--limit", "5"], env, root)).stdout);
     assert.equal(summary.run_id, output.run_id);
     const shown = await exec([cli, "runs", "show", output.run_id], env, root);
