@@ -104,166 +104,277 @@ Each step ends with `npm run check` passing. Implementers never stage,
 commit, push or deploy; the manager commits each step.
 
 1. **Staleness (`src/staleness.ts` new, `src/server.ts`).**
-   - Export
-     `staleness(resolve = () => resolveOnPath("agent-mcp", process.env), now = Date.now)`,
-     returning `{ stale(): boolean }`. It caches for 30 s, resolves at
-     construction, and is permanently false if the first resolution fails.
-   - Reuse the PATH walk and `realpathSync` from `src/binary.ts:5-14`:
-     export a small `resolveOnPath(name, env)` from `binary.ts`, and have
-     `pinnedBinary` use it.
-   - Wire it through `Context` (`src/server.ts:181-188`), created in
-     `serve` (`:538`). Add an optional `ServeOptions.launcher` resolver for
-     tests.
-   - `agents_list` (`:297-325`): add `server: { version, stale }`, and
-     extend `outputSchemas.agents_list` (`:50-64`), including on the
-     failure branch.
-   - `run_start` (`:327-329`): spread `stale_server: true` when stale.
-     Extend `outputSchemas.run_start` (`:65`).
+   - `binary.ts`: export `resolveOnPath(name, env)`, the PATH walk plus
+     `realpathSync` from `:5-14`. `pinnedBinary` uses it.
+   - `staleness.ts`: export
+     `staleness({ name, env, ttlMs = 30_000, now = Date.now })`, returning
+     `{ stale(): boolean }`.
+     - It resolves at construction. If that fails, `stale()` is permanently
+       false.
+     - Later calls re-resolve at most once per `ttlMs`.
+   - `ServeOptions` (`:171-179`) gains `launcherName?: string` (default
+     `agent-mcp`) and `staleTtlMs?: number`. Both are plain values, because
+     the test fixture passes options as JSON to a child process
+     (`test/server.test.ts:52-56`).
+   - Wire it through `Context` (`:181-188`), created in `serve` (`:538`).
+   - `agents_list` (`:297-325`): add `server: { version, stale }`,
+     including on the failure branch, and extend
+     `outputSchemas.agents_list` (`:50-64`).
+   - `run_start` (`:327-329`): spread `stale_server: true` when stale, and
+     extend `outputSchemas.run_start` (`:65`).
    - `fallbackText` (`:505-532`): append the reconnect hint when
      `output.stale_server` or `output.server?.stale` is set.
    - Log once to stderr (`log`, `:168`).
-   - Test (`test/server.test.ts`): a server whose injected launcher
-     resolver changes its answer between two calls reports `stale: true`,
-     `stale_server: true` and the hint. With no launcher, `stale` is false.
+   - Test (`test/server.test.ts`):
+     - Start the server with `PATH` set to a temporary directory holding a
+       symlink `agent-test-launcher` → executable A,
+       `launcherName: "agent-test-launcher"` and `staleTtlMs: 0`. The first
+       `agents_list` shows `stale: false`.
+     - Re-point the symlink to executable B. `agents_list` then shows
+       `stale: true`, and a `run_start` carries `stale_server: true` and
+       the hint.
+     - With `staleTtlMs: 60_000`, the re-point is not seen before expiry.
+     - With no such launcher on `PATH`, `stale` stays false.
+     - Allow the multiline hint in the text helper at `:88-90`.
 
    → Verify: `node --test test/server.test.ts`.
 
-   Trap: keep the input schemas untouched (agy's size budget, #17).
-2. **`pinnedBinary` re-resolve (`src/binary.ts:20-34`).**
+   Trap: leave the input schemas untouched (agy's size budget, #17).
+2. **Re-resolve `pinnedBinary` (`src/binary.ts:20-34`).**
    - If `pinned` is set but `existsSync(pinned)` is false, clear it and
      resolve again.
-   - Test (`test/binary.test.ts`, new): pin a temporary executable, delete
-     it, put another on `PATH` under the same name, and get the new path.
-     If both are missing, it throws `backend binary not found`.
+   - Test (`test/binary.test.ts`, new):
+     - Pin a temporary executable, delete it, and put another under the
+       same name on `PATH`. The new path is returned.
+     - If both are missing, it throws `backend binary not found`.
 
    → Verify: `node --test test/binary.test.ts`.
 3. **Config hot-reload (`src/config.ts`, `src/server.ts`, `src/runs.ts`).**
-   - `config.ts:176-177`: export `configFiles(env)`, returning the list
-     `loadConfig` reads. `loadConfig` uses it, and its behaviour is
-     otherwise unchanged.
-   - `server.ts`: a `ConfigSource` in `serve` holding `{ config, mtimes,
-     checkedAt, error? }` with `current()`, which checks mtimes at most
-     every 2 s and reloads as decided.
-   - `Context.config` becomes a getter backed by the source. Every
-     `config.` read inside `createServer` (`:153`, `:156`, `:301-325` and
-     the config tools) must read it at call time, not capture it.
-   - `runs.ts:229, 254`: `config` becomes non-readonly, with
-     `useConfig(config: Config)` setting it. `prepare` already copies it
-     once into a local (`:315`), so keep that.
-   - The adapters map is shared by reference with the manager; reload
-     replaces its entries in place. Skip this when `ServeOptions.adapters`
-     was passed.
-   - `agents_list` adds `server.config_error` while invalid.
+   - **Agreed design detail.** The spec says `loadConfig` "returns the list
+     of files it read". It is implemented as an exported
+     `configFiles(env)`, which `loadConfig` itself uses to build its list
+     (`config.ts:176-178`). The path logic lives in one place, so the
+     reloader and the loader can't disagree, and `loadConfig`'s callers
+     don't change.
+   - **One immutable setup pair.**
+     - `RunManager` replaces its separate `config` and `adapters` fields
+       (`runs.ts:229-230, 254-255`) with `private setup: { config,
+       adapters }`.
+     - `useConfig(config, adapters)` replaces the pair in one assignment.
+       It never mutates a map in place.
+     - `prepare` reads `this.setup` once, **before its first await**
+       (`:315`, ahead of `:326`), and uses that config and adapter map
+       throughout. This fixes the pairing of old policy with a new adapter.
+   - **Retry policy is fixed at dequeue.**
+     - In `drain` (`:408`), each run copies
+       `this.setup.config.policy.transient_errors` into
+       `Run.transientErrors`.
+     - `execute` (`:467`) and `finish` (`:518`) use that copy, not
+       `this.config`.
+     - `max_concurrent_runs` is read from the current setup in `drain`.
+   - **`ConfigSource` in `serve`.** It holds `{ config, adapters, mtimes,
+     checkedAt, error? }`. `refresh()`:
+     - returns at once if the last check was less than `configTtlMs` ago
+       (default 2000; `ServeOptions.configTtlMs` is a plain number for
+       tests);
+     - otherwise stats `configFiles()`;
+     - on a change, calls `loadConfig()` and fully builds
+       `backendAdapters(new)`, or keeps the injected
+       `ServeOptions.adapters`. Only then does it swap its own pair, call
+       `manager.useConfig(...)` and log `config reloaded`;
+     - on `ConfigError`, keeps the old pair, sets
+       `error = "invalid_config"`, logs once, and clears the error on the
+       next valid load.
+   - **Refresh at tool entry.**
+     - `agents_list`, `run_start`, `config_preview` and `config_apply`
+       call `source.refresh()` first.
+     - Each then takes one snapshot,
+       `const { config, adapters } = source.current()`, and uses it for
+       the whole call, across awaits.
+     - Every `config` and `adapters` captured in `createServer`
+       (`:153-156`, `:300-325`, `:327-329`, `:377-408`) is replaced by that
+       per-call snapshot.
+     - `run_status`, `run_result`, `run_send`, `run_cancel` and `runs_list`
+       don't depend on policy and need no refresh.
+   - `agents_list` adds `server.config_error` while the file is invalid.
    - Tests:
-     - `test/server.test.ts`: with an `XDG_CONFIG_HOME` temp dir, start a
-       server, rewrite `config.json` with `backends.claude.enabled: false`
-       (and bump its mtime), and the next `run_start` for claude returns
-       `backend_unavailable`. Write invalid JSON, and `agents_list` shows
-       `config_error: "invalid_config"` while the previous config still
-       applies.
+     - `test/server.test.ts`, with a temporary `XDG_CONFIG_HOME` and
+       `configTtlMs: 0`:
+       - Rewrite `config.json` with `backends.claude.enabled: false`. The
+         **next call, `run_start`**, returns `backend_unavailable`.
+       - Write invalid JSON. `agents_list` shows
+         `config_error: "invalid_config"`, and the previous config still
+         applies.
+       - A valid file clears the error.
+     - `test/runs.test.ts`:
+       - **Reload during prepare.** Use an adapter whose `version()` blocks
+         on a promise. While it blocks, call
+         `useConfig(newConfig, newAdapters)`, then release it. The run uses
+         the old adapter instance (asserted through a call marker) and the
+         old policy.
+       - **Retry policy at dequeue.** Reload with changed
+         `transient_errors` while one run is running and one is queued.
+         The running run keeps the old patterns; the queued run gets the
+         new ones.
      - `test/config.test.ts`: `configFiles` with and without
        `AGENT_MCP_CONFIG`.
 
-   → Verify: `node --test test/server.test.ts test/config.test.ts`.
+   → Verify: `node --test test/server.test.ts test/runs.test.ts test/config.test.ts`.
 
    Traps:
-   - A reload must never apply part of a config. Build the new config and
-     adapters fully, then swap them.
+   - Never apply part of a config: build first, then swap.
    - Tests must not touch the real `~/.config`.
 4. **Refusals (`src/runs.ts`, `src/server.ts`).**
-   - `runs.ts:314-392` `prepare`:
-     - On a refusal reason other than `deadline_exceeded` and
-       `server_exiting`, after the request parsed, write `runDir` with
-       `meta.json`. Use `atomicMeta`, mode 0700/0600 as for started runs.
-     - The meta: `state: "failed"`, `reason`, `refused: true`, `request:
-       { backend, kind, cwd, role, timeout_s }` (cwd as given, role as
-       requested or defaulted), `model: ""`, and `created_at` and
-       `finished_at` set to now.
-     - Make `caps` and `owner` optional in `Meta` (`:75-95`) only if the
-       types require it. Check `reconcile` (`:779-801`) and `summary`
-       ignore terminal refused records.
-     - Return `{ reason, run_id, gate? }`.
-   - `start` (`:296-312`): pass `run_id` and `gate` through.
-   - The gate (`:336-340`): build `gate` from `installed`,
-     `adapter.testedVersion` and `gateState(...)`, filtering versions by
-     the regex.
-   - `Meta` gains `refused?: true` and `gate?`. `summary` and `toResult`
-     (`:680-685`) pass `refused` and `gate` on. Extend `outputSchemas`
-     for `run_start`, `run_result` and `runs_list` items.
-   - `server.ts` `tool()` (`:249-279`): set `isError: true` when the
-     output has `state === "failed"` and either no `result` (for
-     `run_start`) or `reason === "not_found"`. Keep `structuredContent`.
-     Do not set it for a started run that finished as failed: that is
-     `run_result` with a verdict.
-   - `fallbackText` (`:530`): for `backend_unverified`, the hint becomes
-     `run \`agent-mcp doctor --probe --backend <id>\`` using
-     `gate`-independent text. The backend id comes from the validated
-     request, not echoed raw. Use the id only if it matches the existing
-     `safeName`.
-   - Tests:
+   - **Lock release and record retention are separate.**
+     - `prepare`'s `finally` (`:386-391`) keeps releasing the workspace
+       lock for every request it did not accept (`release?.()`), exactly
+       as today.
+     - The record is decided apart from that. A new private
+       `refuse(runDir, meta)` writes the directory (`mkdir` 0700,
+       `atomicMeta`). It is called only for a policy reason.
+     - After that write, if `expired() || this.closed`, it removes the
+       directory and answers `deadline_exceeded` or `server_exiting`. A
+       refusal is never published after the caller timed out or shutdown
+       began.
+     - `deadline_exceeded`, `server_exiting` and `invalid_request` never
+       write a record.
+   - **Record shape.** It fills the fields `Meta` (`:75-95`) already
+     requires:
+     - `run_id`;
+     - `request: { backend, kind, cwd, role, timeout_s }`, using the role
+       and timeout resolved so far, or the defaults;
+     - `model`: the resolved model if known, else `""`;
+     - `state: "failed"`, `reason`, `refused: true`, and `gate` if any;
+     - `created_at` and `finished_at`, both set to now;
+     - `owner: this.owner` and `server_id: this.serverId`.
+
+     `caps` becomes optional in `Meta` only, with a comment that refused
+     records have none. Started runs always set it at `:360-365`. No
+     prompt, environment or config is written, and `events.ndjson` is not
+     created.
+   - **Reporting.** `report()` (`:718-730`) skips records with
+     `refused: true` **before** validation. The malformed-record check
+     (`test/runs.test.ts:383`) still throws for other bad records.
+   - **Gate** (`:336-340`). Build `gate` from `installed`,
+     `adapter.testedVersion` and `gateState(...)`. Keep each version only
+     if it matches `^[0-9A-Za-z.+_-]{1,64}$`.
+   - **`start`** (`:296-312`). A refusal returns `{ run_id, state:
+     "failed", reason, refused: true, gate? }`.
+   - **`run_result`.**
+     - `toResult` (`:680-685`) carries `refused` and `gate`.
+     - The `run_result` handler (`server.ts:353-356`) falls back to the
+       stored `meta.reason` when there is no verdict, so every refusal
+       explains itself. `result()` and `get()` expose `reason` for that.
+   - **`runs_list`.** `summary` passes on `refused` only, not `gate`; `gate`
+     is on `run_result`. Extend `outputSchemas` for `run_start`,
+     `run_result` and the `runs_list` items.
+   - **`isError`, scoped per tool**, in `tool()` (`server.ts:249-279`):
+     - `run_start`: set when the answer has `refused: true`, or has
+       `state: "failed"` and no `run_id`.
+     - `run_status`, `run_result`, `run_send` and `run_cancel`: set only
+       when `reason === "not_found"`.
+     - Never set for a started run that ended as failed.
+   - **Hint.** In `fallbackText` (`:530`), for `backend_unverified` the hint
+     names `agent-mcp doctor --probe --backend <id>`. The id comes from
+     the validated request, and only if it matches `safeName`; otherwise
+     the hint is generic.
+   - **Existing tests to update, not weaken:**
+     - `test/runs.test.ts:177, 187`: assert that the run **executed**,
+       meaning it reached a terminal state with the fake backend's answer,
+       not just that a `run_id` is present.
+     - `test/runs.test.ts:179, 183, 185` compare with `refused`. Update
+       `refused` to the new shape, and assert `refused: true` and `gate`.
+     - `test/cli.test.ts:706-714`: `invalid_timeout` now has a `run_id` and
+       a record. Assert the id, the extra list entry and the unchanged exit
+       code.
+     - `test/server.test.ts:83`: the helper takes an expected `isError` for
+       each call, instead of always asserting false.
+   - **New tests:**
      - `test/runs.test.ts`:
-       - an unverified fake adapter (`testedVersion` ≠ installed) refuses
-         with `run_id`, a `meta.json` with `refused: true` and `gate`, and
-         no file containing the prompt text under `runDir`;
-       - a version `"1.0 evil"` is dropped from `gate`;
-       - `deadline_exceeded` leaves no directory;
-       - `list()` shows the refused record.
-     - `test/server.test.ts`: `run_start` refusal → `isError: true` with
-       `structuredContent.reason`; `run_status` on an unknown id →
-       `isError: true`.
+       - An unverified fake adapter refuses with a `run_id`, and its
+         `meta.json` has `refused: true` and `gate`. No file under the run
+         directory contains the prompt text.
+       - A version `"1.0 evil"` is dropped from `gate`.
+       - **Late refusal:** a version lookup that resolves after the
+         deadline and then fails the gate leaves no directory, and the
+         answer is `deadline_exceeded`.
+       - **Failure after the lock:** an `implement` refused by
+         `checkGuards` (`:356`) after `checkWorkspace` took the lock
+         releases the lock and keeps the record. A second `implement` on
+         the same worktree is not refused as locked.
+       - `list()` shows the refused record with `refused: true`.
+       - `report()` over a range that includes a refusal does not throw
+         and does not count it.
+     - `test/server.test.ts`:
+       - a `run_start` refusal gives `isError: true`, with
+         `structuredContent.reason` and `run_id`;
+       - `run_result` on it gives `reason` and no `isError`;
+       - `run_status` on an unknown id gives `isError: true`;
+       - a finished failed run gives no `isError`.
 
-   → Verify: `node --test test/runs.test.ts test/server.test.ts`.
-
-   Trap: existing tests asserting `run_start` refusals without `run_id`
-   may need updating. Update them, do not weaken them.
+   → Verify: `npm run check` (this step touches tests in three files).
 5. **Doctor (`src/doctor.ts:190`).**
    - The precondition becomes `checks.some((c) => c.backend === backend &&
      c.status === "fail" && c.check !== "guard" && c.check !==
      "guard-probe")`.
-   - Test (`test/cli.test.ts`, next to `:224`): with a failing guard probe
-     and an untested version, `doctor({ probe: true })` runs the model
-     probe (the fake adapter records it) and still reports `guard-probe`
-     `fail`.
+   - **Update `test/cli.test.ts:248-251`.** A missing `guard` now lets the
+     model turn run and write a probe record. Assert that.
+   - **Keep the blocking coverage.** Add a case where a check other than a
+     guard fails, for example a missing backend binary. Assert `not probed:
+     fix the failed checks first` and that no turn ran.
+   - **New case.** A failing `guard-probe` with an untested version still
+     runs the model probe, and still reports `guard-probe` as `fail`.
 
    → Verify: `node --test test/cli.test.ts`.
 6. **Docs.**
-   - `docs/tools.md`: `server`, `stale_server`, `gate`, `refused`,
-     `isError`, and refusal records.
+   - `docs/tools.md`: `server`, `stale_server`, `gate`, `refused`, `isError`
+     for each tool, and refusal records.
    - `docs/config.md:14-16`: config reloads on the next call; an invalid
      file is ignored and reported.
-   - `docs/security.md`: refusal records hold metadata only; staleness
-     reads `PATH` only; reload never makes policy looser than a restart
-     would.
+   - `docs/security.md`:
+     - refusal records hold metadata only;
+     - the staleness check reads `PATH` only;
+     - a reload never makes policy looser than a restart would.
    - `CHANGELOG.md` `## Unreleased`: one entry per behaviour.
 
-   → Verify: every command in the changed sections runs as written; links
-   resolve.
+   → Verify: every command in the changed sections runs as written, and
+   the links resolve.
 
 ## Tests
 
 - `npm run check` passes: typecheck plus every `node --test` suite.
-- `nix build` succeeds. `npmDepsHash` is unchanged, since there are no
-  dependency changes.
-- Live on p620, built from this branch (`nix build`, then `result/bin/agent-mcp`):
-  - **Stale:** start `result/bin/agent-mcp serve` through a small MCP
-    client script with `PATH` holding a temporary directory with a symlink
-    `agent-mcp` → build A. Re-point the symlink to the installed 0.1.0, and
-    `agents_list` reports `server.stale: true`.
-  - **Doctor:** `result/bin/agent-mcp doctor --probe --backend agy` reaches
-    the model probe on agy 1.5.22 despite the failing guard probe.
-  - **Refusal:** an agy `ask` through `result/bin/agent-mcp run` with an
-    `AGENT_MCP_CONFIG` overlay setting `allow_unverified: false` returns
-    `backend_unverified` with `gate` and a `run_id`, and
-    `agent-mcp runs show <id>` displays it. Skip this if the probe in the
-    previous check verified 1.5.22; then use a fake version through the
-    unit test only.
+- `nix build` succeeds. `npmDepsHash` is unchanged, since no dependencies
+  change.
+- Live on p620, built from this branch (`nix build`, then
+  `result/bin/agent-mcp`). Run the checks in this order, all with one
+  isolated `XDG_STATE_HOME=$(mktemp -d)` that starts empty:
+  1. **Refusal first, before any probe is recorded.** Run
+     `result/bin/agent-mcp run --backend agy --kind ask …` with an
+     `AGENT_MCP_CONFIG` overlay that sets
+     `backends.agy.allow_unverified: false`. It returns
+     `backend_unverified` with `gate` (installed 1.5.22) and a `run_id`.
+     `result/bin/agent-mcp runs show <id>` shows it.
+  2. **Doctor, same state.** `result/bin/agent-mcp doctor --probe --backend
+     agy` reaches the model probe despite the failing guard probe, and
+     records the result.
+  3. **Stale.** A small MCP client script starts `result/bin/agent-mcp
+     serve` with `PATH` holding a temporary directory with a symlink
+     `agent-mcp` → `result/bin/agent-mcp`. Re-point the symlink to the
+     installed 0.1.0, wait 31 s for the 30 s cache, and call
+     `agents_list`. It reports `server.stale: true`.
 
 ## Rollback
 
-Revert the PR. Nothing migrates. Refusal records are ordinary run
-directories, and an older server reads them as failed runs (its `Meta` reads
-ignore unknown fields). Bump the nixos_config pin back if it was already
-deployed.
+Revert the PR, and bump the nixos_config pin back if it was already
+deployed. Nothing migrates, with one exception: an older build's
+`runs report` throws on refusal records, because their `model` may be
+empty. After rolling back, list them with this command:
+
+```sh
+grep -l '"refused":true' "${XDG_STATE_HOME:-$HOME/.local/state}"/agent-mcp/runs/*/meta.json
+```
+
+Then delete those run directories.
 
 ## Deviations
 
