@@ -103,7 +103,8 @@ process group: a graceful stop, then SIGTERM, then SIGKILL after 10 s.
 
 Tool results carry fixed codes instead of backend error text, and never
 environment values, raw config, stderr or transcripts. Transcripts are only in
-the events resource. The prompt is not stored in run metadata.
+the events resource. The prompt is not stored in run metadata. A refusal
+record holds metadata only: no prompt, environment or config.
 
 ## Amendments from review
 
@@ -133,6 +134,16 @@ A backend binary is resolved once to a real file. Runs are refused on a version
 that is neither the tested one nor probed. `implement` checks the version again
 right before each start and retry. `allow_unverified` opens `review` and `ask`
 only.
+
+## Reloads and upgrades
+
+- A config reload never makes policy looser than a restart with the same
+  files would. An invalid file keeps the previous config.
+- The staleness check resolves `agent-mcp` on the server's `PATH` only. It
+  reports a stale server and never refuses, restarts or exits.
+- A stale server keeps running. It never exits by itself, because Claude Code
+  does not respawn an exited stdio server. Reconnect the client to use the
+  new version.
 
 ## What is not protected
 

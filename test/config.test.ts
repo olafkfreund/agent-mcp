@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { configSchema, loadConfig, renderSchema, stateDir } from "../src/config.ts";
+import { configFiles, configSchema, loadConfig, renderSchema, stateDir } from "../src/config.ts";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const example = JSON.parse(read("examples/config.example.json"));
@@ -31,6 +31,13 @@ test("both examples validate", () => {
   const owner = configSchema.parse(overlay);
   assert.equal(owner.roles.worker?.codex?.model, "gpt-6.2-sol");
   assert.equal(owner.roles.explorer?.agy?.model, "gemini-4-hydrogen-low");
+});
+
+test("configFiles returns the base followed by the optional overlay", (t) => {
+  const { home, env } = setup(t);
+  const base = join(home, ".config/agent-mcp/config.json");
+  assert.deepEqual(configFiles(env), [base]);
+  assert.deepEqual(configFiles({ ...env, AGENT_MCP_CONFIG: "~/overlay.json" }), [base, join(home, "overlay.json")]);
 });
 
 test("missing files give the defaults", (t) => {

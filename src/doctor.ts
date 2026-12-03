@@ -187,7 +187,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (version === adapter.testedVersion) add("version-gate", "ok", "tested version");
     else if (state === "verified") add("version-gate", "ok", "probe passed for this version");
     else if (options.probe) {
-      if (checks.some((check) => check.backend === backend && check.status === "fail")) {
+      if (checks.some((check) => check.backend === backend && check.status === "fail" && check.check !== "guard" && check.check !== "guard-probe")) {
         add("version-gate", "warn", "not probed: fix the failed checks first");
       } else {
         const result = await modelProbe(config, backend, adapter, stateDir);

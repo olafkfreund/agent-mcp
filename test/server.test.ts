@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -26,7 +26,7 @@ async function setup(
   { fakes = [fake("claude")], real = [] as string[], deadlineMs = 5_000, config = {} as Output, /** Backend binaries: flags for the fake backend, or a shell script body. */
     shims = {} as Record<string, string[] | string>,
     env = {} as Record<string, string>, mode = "legacy" as "legacy" | "auto", backendExtra = {} as Record<string, Output>,
-    shutdownMs = undefined as number | undefined,
+    shutdownMs = undefined as number | undefined, serve = {} as Output,
     elicit = undefined as ((message: string) => ElicitResult | Promise<ElicitResult>) | undefined,
     advertiseForm = Boolean(elicit) } = {},
 ) {
@@ -50,7 +50,7 @@ async function setup(
   const environment = {
     PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), ...env,
   };
-  const options = { fakes, real, deadlineMs, progressMs: 50, shutdownMs };
+  const options = { fakes, real, deadlineMs, progressMs: 50, shutdownMs, ...serve };
   const transport = new StdioClientTransport({
     command: process.execPath, args: [file("fake-server.ts"), JSON.stringify(options)], env: environment, stderr: "pipe",
   });
@@ -75,17 +75,17 @@ async function setup(
   /** The text content of the latest call: all a text-only client reads. */
   let latest = "";
 
-  async function call(name: Name, input: Output = {}, progress?: Output[]): Promise<Output> {
+  async function call(name: Name, input: Output = {}, progress?: Output[], isError = false): Promise<Output> {
     const result = await client.callTool({ name, arguments: input }, progress && {
       onprogress: (value) => { progress.push(value); seen.push(JSON.stringify(value)); },
     });
     seen.push(JSON.stringify(result));
-    assert.notEqual(result.isError, true, JSON.stringify(result.content));
+    assert.equal(result.isError === true, isError, JSON.stringify(result.content));
     const [content] = result.content as { type: string; text: string }[];
     assert.equal(content.type, "text");
     latest = content.text;
     assert.ok(latest);
-    if (!["run_start", "run_result", "config_preview", "config_apply"].includes(name)) {
+    if (!["run_start", "run_result", "config_preview", "config_apply"].includes(name) && !latest.includes("\nhint: agent-mcp was upgraded")) {
       assert.ok(!latest.includes("\n") && latest.length < 300);
     }
     return outputSchemas[name].parse(result.structuredContent) as Output;
@@ -107,6 +107,28 @@ async function setup(
   return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
     text: () => latest };
 }
+
+test("run_start reloads policy and agents_list reports invalid config until recovery", async (t) => {
+  const { call, request, configPath } = await setup(t, { serve: { configTtlMs: 0 } });
+  const original = await readFile(configPath, "utf8");
+  let mtime = 100;
+  const rewrite = async (contents: string) => {
+    await writeFile(configPath, contents);
+    await utimes(configPath, mtime, mtime);
+    mtime++;
+  };
+  await rewrite(JSON.stringify({ backends: { claude: { enabled: false } } }));
+  assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
+  await rewrite("{invalid");
+  const invalid = await call("agents_list");
+  assert.equal(invalid.server.config_error, "invalid_config");
+  assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
+  await rewrite(original);
+  const valid = await call("agents_list");
+  assert.equal(valid.server.config_error, undefined);
+  assert.deepEqual(valid.backends.map((b: Output) => b.id), ["claude"]);
+  assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
+});
 
 test("the nine tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
   const { tools } = await setup(t);
@@ -374,11 +396,12 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
     ["run_status", {}], ["run_result", {}], ["run_cancel", {}], ["run_send", { message: "m", how: "steer" }],
   ] as const) {
     for (const id of ["missing", "../escape"]) {
-      assert.equal((await server.call(name, { run_id: id, ...input })).reason, "not_found");
+      assert.equal((await server.call(name, { run_id: id, ...input }, undefined, true)).reason, "not_found");
+      assert.ok(!server.text().includes(id));
     }
   }
-  assert.equal((await server.call("run_start", server.request("nope"))).reason, "backend_unavailable");
-  assert.equal((await server.call("run_start", server.request("claude", { kind: "implement" }))).state, "failed");
+  assert.equal((await server.call("run_start", server.request("nope"), undefined, true)).reason, "backend_unavailable");
+  assert.equal((await server.call("run_start", server.request("claude", { kind: "implement" }), undefined, true)).state, "failed");
 
   const meta = await server.read(`agent-mcp://runs/${run_id}`);
   assert.equal(meta.verdict.status, "succeeded");
@@ -507,7 +530,8 @@ test("no tool result or progress message carries secrets, account ids or transcr
   const progress: Output[] = [];
   const started = await server.call("run_start", server.request("agy", { wait_s: 4 }), progress);
   assert.equal(started.state, "succeeded");
-  await server.call("run_start", server.request("codex", { wait_s: 4 }), progress);
+  const refused = await server.call("run_start", server.request("codex", { wait_s: 4 }), progress, true);
+  assert.equal(refused.reason, "backend_unverified");
   const { run_id } = started;
   await server.call("run_status", { run_id, wait_s: 0 }, progress);
   await server.call("run_result", { run_id });
@@ -568,12 +592,31 @@ test("backend errors reach a caller as fixed codes; the raw text stays in the ev
   });
   for (const backend of ["agy", "codex"]) {
     const started = await server.call("run_start", server.request(backend, { wait_s: 4 }));
+    assert.equal(started.state, "failed");
     assert.equal(started.result.error, "backend_error");
     assert.equal((await server.call("run_result", { run_id: started.run_id })).error, "backend_error");
     assert.match(server.text(), /^failed, reason: \w+, error: backend_error, run_id: [\w-]+$/);
     assert.match(JSON.stringify(await server.read(`agent-mcp://runs/${started.run_id}/events`)), /ACCOUNT-ID-42/);
   }
   assert.ok(!server.seen.join().includes("ACCOUNT-ID-42"));
+});
+
+test("a version refusal is a tool error and its stored result explains the gate", async (t) => {
+  const { call, request, text } = await setup(t, {
+    real: ["agy"], shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" },
+    backendExtra: { agy: { allow_unverified: false } },
+  });
+  const started = await call("run_start", request("agy"), undefined, true);
+  const { run_id, gate } = started;
+  assert.ok(run_id);
+  assert.deepEqual([started.state, started.reason, started.refused], ["failed", "backend_unverified", true]);
+  assert.deepEqual([gate.state, gate.installed_version], ["unverified", "9.9.9"]);
+  assert.match(text(), /agent-mcp doctor --probe --backend agy/);
+  const result = await call("run_result", { run_id });
+  assert.deepEqual([result.state, result.reason, result.refused, result.gate], ["failed", "backend_unverified", true, gate]);
+  const { runs } = await call("runs_list");
+  assert.equal(runs.length, 1);
+  assert.deepEqual([runs[0].run_id, runs[0].refused, "gate" in runs[0]], [run_id, true, false]);
 });
 
 test("agents_list reports delegation and drops listings that are not names", { timeout: 20_000 }, async (t) => {
@@ -638,6 +681,9 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
     assert.equal(result.isError, true, JSON.stringify(input));
     assert.ok(!JSON.stringify(result).includes("SENTINEL"), JSON.stringify(result));
   }
+  const refused = await server.call("run_start", server.request("claude", { cwd: "SENTINEL-VALUE" }), undefined, true);
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.ok(!server.text().includes("SENTINEL"));
   const how = await server.client.callTool({
     name: "run_send", arguments: { run_id: "x", message: "SENTINEL-VALUE", how: "SENTINEL-VALUE" },
   });
@@ -694,4 +740,39 @@ test("a run that ignores the stop is killed and recorded before the server exits
     alive = Boolean(processIdentity(pid)) && processIdentity(pid)!.state !== "Z";
   }
   assert.ok(!alive, "the child outlived the server");
+});
+
+test("a server whose launcher was upgraded says so and keeps working", { timeout: 15_000 }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-launcher-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  for (const name of ["a", "b"]) await writeFile(join(bin, name), "#!/bin/sh\n", { mode: 0o700 });
+  const link = join(bin, "agent-test-launcher");
+  await symlink(join(bin, "a"), link);
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const { call, request, text } = await setup(t, { env, serve: { launcherName: "agent-test-launcher", staleTtlMs: 0 } });
+  assert.equal((await call("agents_list")).server.stale, false);
+  assert.equal((await call("run_start", request())).stale_server, undefined);
+  await rm(link);
+  await symlink(join(bin, "b"), link);
+  const listed = await call("agents_list");
+  assert.equal(listed.server.stale, true);
+  assert.match(text(), /reconnect this client/);
+  const started = await call("run_start", request());
+  assert.equal(started.stale_server, true);
+  assert.match(text(), /hint: agent-mcp was upgraded; reconnect this client/);
+});
+
+test("a launcher change is not seen before the check expires, or without a launcher", { timeout: 15_000 }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-launcher-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  for (const name of ["a", "b"]) await writeFile(join(bin, name), "#!/bin/sh\n", { mode: 0o700 });
+  const link = join(bin, "agent-test-launcher");
+  await symlink(join(bin, "a"), link);
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const slow = await setup(t, { env, serve: { launcherName: "agent-test-launcher", staleTtlMs: 60_000 } });
+  await rm(link);
+  await symlink(join(bin, "b"), link);
+  assert.equal((await slow.call("agents_list")).server.stale, false);
+  const none = await setup(t, { serve: { launcherName: "agent-test-absent", staleTtlMs: 0 } });
+  assert.equal((await none.call("agents_list")).server.stale, false);
 });

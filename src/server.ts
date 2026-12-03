@@ -1,6 +1,6 @@
 // The MCP surface over the run manager. stdout carries protocol traffic only.
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   acceptedContent, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
@@ -12,11 +12,12 @@ import { agyAdapter } from "./backends/agy.ts";
 import { claudeAdapter } from "./backends/claude.ts";
 import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
-import { configDir, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
+import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { RunManager, runRequestSchema } from "./runs.ts";
+import { staleness } from "./staleness.ts";
 
 const EVENTS_PER_PAGE = 100;
 // A3 allows 50 s from receipt. The callback starts after the SDK has queued and validated the
@@ -31,6 +32,8 @@ const text = z.string();
 const maybe = text.optional();
 const count = z.number().optional();
 const verdict = z.strictObject({ status: state, reason: maybe, workspace_unverified: z.boolean() });
+const refused = z.literal(true).optional();
+const gate = z.strictObject({ installed_version: maybe, tested_version: maybe, state: z.enum(["unverified", "failed"]) }).optional();
 const runResult = {
   final_text: maybe,
   structured_output: z.unknown().optional(),
@@ -61,18 +64,22 @@ export const outputSchemas = {
     depth: z.number(),
     max_depth: z.number(),
     reason: maybe,
+    server: z.strictObject({ version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional() }),
   }),
-  run_start: z.strictObject({ run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional() }),
+  run_start: z.strictObject({
+    run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
+    refused, gate,
+  }),
   run_status: z.strictObject({
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text })).optional(), elapsed_s: count,
   }),
-  run_result: z.strictObject({ run_id: text, state, reason: maybe, ...runResult }),
+  run_result: z.strictObject({ run_id: text, state, reason: maybe, refused, gate, ...runResult }),
   run_send: z.strictObject({ run_id: text, state, reason: maybe, error: maybe }),
   run_cancel: z.strictObject({ run_id: text, state, reason: maybe }),
   runs_list: z.strictObject({
     runs: z.array(z.strictObject({
-      run_id: text, state, reason: maybe, model: text, effort: maybe,
+      run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
       tier: maybe, escalated_from: maybe,
       request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number() }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
@@ -176,15 +183,23 @@ export interface ServeOptions {
   progressMs?: number;
   /** Time runs get to stop gracefully when the client goes away. */
   shutdownMs?: number;
+  /** The launcher whose real path is watched for an upgrade; default `agent-mcp`. */
+  launcherName?: string;
+  /** How long a launcher check stays valid, in milliseconds. */
+  staleTtlMs?: number;
+  configTtlMs?: number;
 }
 
+type ConfigSnapshot = { config: Config; adapters: ReadonlyMap<string, Adapter>; error?: "invalid_config" };
+type ConfigSource = { current(): ConfigSnapshot; refresh(): void };
 type Context = {
-  config: Config;
-  adapters: Map<string, Adapter>;
+  source: ConfigSource;
   manager: RunManager;
   version: string;
   deadlineMs: number;
   progressMs: number;
+  /** True once, and from then on, the launcher no longer resolves to the file it did at startup. */
+  stale: () => boolean;
 };
 
 function within<T>(task: Promise<T>, at: number, fallback: T): Promise<T> {
@@ -214,7 +229,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ config, adapters, manager, version, deadlineMs, progressMs }: Context): McpServer {
+function createServer({ source, manager, version, deadlineMs, progressMs, stale }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -250,9 +265,9 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     name: Name,
     description: string,
     inputSchema: Input,
-    handle: (input: z.output<Input>, at: number, ctx: ServerContext) =>
+    handle: (input: z.output<Input>, at: number, ctx: ServerContext, snapshot: ConfigSnapshot) =>
       Promise<z.input<(typeof outputSchemas)[Name]> | InputRequiredResult>,
-    failure: (input: z.output<Input>, reason: string) => z.input<(typeof outputSchemas)[Name]>,
+    failure: (input: z.output<Input>, reason: string, snapshot: ConfigSnapshot) => z.input<(typeof outputSchemas)[Name]>,
   ) {
     const outputSchema: z.ZodObject = outputSchemas[name];
     const config = { description, inputSchema: inputSchema as z.ZodObject, outputSchema, annotations: annotations[name] };
@@ -260,21 +275,31 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
       const at = Date.now() + deadlineMs;
       const done = progress(ctx, name);
       let output: z.input<(typeof outputSchemas)[Name]> | InputRequiredResult;
+      if (name === "agents_list" || name === "run_start" || name === "config_preview" || name === "config_apply") {
+        source.refresh();
+      }
+      const snapshot = source.current();
       try {
-        output = await handle(input as z.output<Input>, at, ctx);
+        output = await handle(input as z.output<Input>, at, ctx, snapshot);
       } catch (error) {
         const reason = error instanceof PolicyError ? error.reason : "internal_error";
         if (reason === "internal_error") {
           log(name === "config_preview" || name === "config_apply" ? `${name} failed` : error);
         }
-        output = failure(input as z.output<Input>, reason);
+        output = failure(input as z.output<Input>, reason, snapshot);
       } finally {
         done();
       }
       if (isInputRequiredResult(output)) return output;
       // Drops undefined fields, so the wire form is what the schema describes.
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
-      return { content: [{ type: "text", text: fallbackText(name, structuredContent) }], structuredContent };
+      const isError = name === "run_start"
+        ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
+        : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
+          && structuredContent.reason === "not_found";
+      const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
+      return { content: [{ type: "text", text: fallbackText(name, structuredContent, backend) }], structuredContent,
+        ...(isError && { isError: true }) };
     });
   }
 
@@ -296,7 +321,7 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
 
   tool("agents_list", "List backends, their models, modes and capabilities.",
     z.object({ backend: z.string().min(1).optional() }),
-    async ({ backend }, at) => {
+    async ({ backend }, at, _ctx, { config, adapters, error }) => {
       const raw = process.env.AGENT_MCP_DEPTH ?? "0";
       const depth = /^\d+$/.test(raw) ? Number(raw) : config.policy.max_depth;
       const chosen = [...adapters].filter(([id]) => !backend || id === backend);
@@ -320,13 +345,16 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
       return {
         backends, depth, max_depth: config.policy.max_depth,
         reason: chosen.length ? undefined : "backend_unavailable",
+        server: { version, stale: stale(), config_error: error },
       };
     },
-    (_input, reason) => ({ backends: [], depth: 0, max_depth: config.policy.max_depth, reason }));
+    (_input, reason, { config, error }) => ({
+      backends: [], depth: 0, max_depth: config.policy.max_depth, reason, server: { version, stale: stale(), config_error: error },
+    }));
 
   tool("run_start", "Start a subagent run. Returns the result if it finishes within wait_s.", startInput,
-    (input, at) => manager.start(input, { deadlineAt: at }),
-    (_input, reason) => ({ state: "failed" as const, reason }));
+    async (input, at) => ({ ...await manager.start(input, { deadlineAt: at }), ...stale() && { stale_server: true as const } }),
+    (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
 
   tool("run_status", "Poll a run. Waits up to wait_s for new events or a state change.",
     z.object({
@@ -350,10 +378,10 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
         const unfinished = ["queued", "running", "cancelling"].includes(run.state);
         return { run_id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" };
       }
-      const { verdict } = result;
+      const { verdict, reason, ...fields } = result;
       return {
-        run_id, state: verdict?.status ?? run.state,
-        reason: verdict && "reason" in verdict ? verdict.reason : undefined, ...result,
+        run_id, state: verdict?.status ?? run.state, verdict,
+        reason: verdict ? verdict.reason : reason ?? run.reason, ...fields,
       };
     },
     failedRun);
@@ -502,7 +530,7 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
 }
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
-function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>): string {
+function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
   if (name === "config_preview") {
     return [
       output.reason, output.target && `Target: ${output.target}`, output.managed && "Managed configuration",
@@ -516,19 +544,24 @@ function fallbackText(name: keyof typeof outputSchemas, output: Record<string, a
       output.backup && `Backup: ${output.backup}`].filter(Boolean).join("\n");
   }
   if (name === "runs_list") return [`${output.runs.length} runs`, output.reason].filter(Boolean).join(", ");
+  const reconnect = output.stale_server || output.server?.stale
+    ? "\nhint: agent-mcp was upgraded; reconnect this client to use it (Claude Code: /mcp → agent-mcp → Reconnect)" : "";
   if (name === "agents_list") {
     return [
       `depth ${output.depth} of ${output.max_depth}`, output.reason,
       ...output.backends.map((backend: Record<string, unknown>) =>
         `${backend.id} available=${backend.available} delegation_allowed=${backend.delegation_allowed}`),
-    ].filter(Boolean).join("; ");
+    ].filter(Boolean).join("; ") + reconnect;
   }
   const { state, reason, error, run_id } = output;
   const answer = name === "run_result" ? output.final_text : name === "run_start" ? output.result?.final_text : undefined;
-  const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, run_id && `run_id: ${run_id}`]
+  const knownId = !["not_found", "deadline_exceeded", "internal_error"].includes(reason);
+  const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
-  const hint = reason === "backend_unverified" ? "\nhint: run `agent-mcp doctor` for this backend" : "";
-  return `${answer ? `${head}\n${answer}` : head}${hint}`;
+  const hint = reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
+    ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
+    : "\nhint: run `agent-mcp doctor --probe` for this backend";
+  return `${answer ? `${head}\n${answer}` : head}${hint}${reconnect}`;
 }
 
 export const backendAdapters = (config: Config) => new Map<string, Adapter>([
@@ -536,13 +569,57 @@ export const backendAdapters = (config: Config) => new Map<string, Adapter>([
 ]);
 
 export async function serve(options: ServeOptions = {}): Promise<void> {
+  const readMtimes = () => configFiles().map((path) => {
+    try {
+      return statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    } catch {
+      return null;
+    }
+  });
+  let mtimes = readMtimes();
+  let checkedAt = Date.now();
   const config = loadConfig();
   const adapters = options.adapters ?? backendAdapters(config);
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const manager = new RunManager({ config, adapters, stateDir: stateDir() });
+  let snapshot: ConfigSnapshot = { config, adapters };
+  const source: ConfigSource = {
+    current: () => snapshot,
+    refresh() {
+      const now = Date.now();
+      if (now - checkedAt < (options.configTtlMs ?? 2000)) return;
+      checkedAt = now;
+      const next = readMtimes();
+      if (next.length === mtimes.length && next.every((mtime, i) => mtime === mtimes[i])) return;
+      mtimes = next;
+      let replacement: ConfigSnapshot;
+      try {
+        if (next.includes(null)) throw new Error("config stat failed");
+        const config = loadConfig();
+        replacement = { config, adapters: options.adapters ?? backendAdapters(config) };
+      } catch {
+        if (!snapshot.error) log("invalid_config");
+        snapshot = { ...snapshot, error: "invalid_config" };
+        return;
+      }
+      manager.useConfig(replacement.config, replacement.adapters);
+      snapshot = replacement;
+      log("config reloaded");
+    },
+  };
   void manager.reconcile().catch(log);
+  const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
+  let noticed = false;
+  const stale = () => {
+    const now = watch.stale();
+    if (now && !noticed) {
+      noticed = true;
+      log(new Error("agent-mcp was upgraded; this server is stale until the client reconnects"));
+    }
+    return now;
+  };
   const context: Context = {
-    config, adapters, manager, version,
+    source, manager, version, stale,
     deadlineMs: options.deadlineMs ?? TOOL_BUDGET_MS, progressMs: options.progressMs ?? 8_000,
   };
   serveStdio(() => createServer(context), { onerror: log });

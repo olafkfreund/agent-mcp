@@ -245,15 +245,50 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true, env });
     return checks.find(({ check }) => check === "version-gate")!;
   };
+  // A missing guard does not block the probe: the turn runs and its failure is recorded.
   const blocked = await gate({ required_guards: { agy: [{ path: join(root, "absent"), kind: "file" }] } });
-  assert.deepEqual([blocked.status, blocked.message], ["warn", "not probed: fix the failed checks first"]);
-  assert.equal(existsSync(turns), false);
-  assert.equal(existsSync(join(stateDir, "probes.json")), false);
+  assert.equal(blocked.status, "fail");
+  assert.match(blocked.message, /^probe failed/);
+  assert.equal((await readFile(turns, "utf8")).trim().split("\n").length, 1);
+  assert.equal(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy.ok, false);
 
+  await rm(turns);
   assert.equal((await gate({})).status, "fail");
   // The only launches are `mcp list` and one turn: the transient error is not retried.
   assert.equal((await readFile(turns, "utf8")).trim().split("\n").length, 1);
   assert.equal(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy.ok, false);
+});
+
+test("doctor skips the model probe while a non-guard check fails", { timeout: 30_000 }, async (t) => {
+  const { env, stateDir, script } = await home(t);
+  // The API-key login is a failure that is not a guard, so the untested version is not probed.
+  const binary = await script("codex", fakeCodexCli("0.999.0", "Logged in using an API key"));
+  const config = configSchema.parse({ backends: { codex: { binary } } });
+  const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env, probe: true });
+  const gate = checks.find(({ check }) => check === "version-gate")!;
+  assert.deepEqual([gate.status, gate.message], ["warn", "not probed: fix the failed checks first"]);
+  assert.equal(checks.find(({ check }) => check === "login")?.status, "fail");
+  // A probe record is written only after a turn runs.
+  assert.equal(existsSync(join(stateDir, "probes.json")), false);
+});
+
+test("doctor runs the model probe when only the guard probe fails", { timeout: 30_000 }, async (t) => {
+  const { env, stateDir, script } = await home(t);
+  const args = ["--agy", replay];
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  const config = configSchema.parse({
+    backends: { agy: { binary, enabled: true } },
+    roles: { explorer: { agy: { model: "m" } } },
+    policy: { guard_probe: { agy: ["false"] } },
+  });
+  const checks = await doctor({
+    config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true, env,
+  });
+  assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
+  assert.equal(checks.find(({ check }) => check === "guard-probe")?.status, "fail", JSON.stringify(checks));
+  assert.equal(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy.ok, true);
 });
 
 test("doctor --json prints one object without identifiers and exits nonzero on a failure", { timeout: 30_000 }, async (t) => {
@@ -704,14 +739,18 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     assert.equal(failed.code, 1);
     assert.equal(line(failed.stdout).state, "failed");
     const refused = await exec([cli, ...ask.slice(0, -1), "relative-is-resolved", "--timeout-s", "999999"], env, root);
-    assert.deepEqual([refused.code, line(refused.stdout)], [1, { state: "failed", reason: "invalid_timeout" }]);
+    const refusal = line(refused.stdout);
+    assert.ok(refusal.run_id);
+    assert.deepEqual([refused.code, refusal.state, refusal.reason], [1, "failed", "invalid_timeout"]);
     for (const invalid of [["--tier", "bad/label"], ["--escalated-from", "../previous"]]) {
       const rejected = await exec([cli, ...ask, ...invalid], env, root);
       assert.deepEqual([rejected.code, line(rejected.stdout)], [1, { state: "failed", reason: "invalid_request" }]);
     }
 
     const listed = await exec([cli, "runs"], env, root);
-    assert.equal(listed.stdout.trimEnd().split("\n").length, 2);
+    const runs = listed.stdout.trimEnd().split("\n").map(line);
+    assert.equal(runs.length, 3);
+    assert.equal(runs.find((run) => run.run_id === refusal.run_id)?.refused, true);
     const summary = line((await exec([cli, "runs", "list", "--state", "succeeded", "--limit", "5"], env, root)).stdout);
     assert.equal(summary.run_id, output.run_id);
     const shown = await exec([cli, "runs", "show", output.run_id], env, root);
