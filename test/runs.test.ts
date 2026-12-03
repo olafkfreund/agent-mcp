@@ -48,6 +48,12 @@ async function setup(t: TestContext, adapter: Adapter) {
   return { root, stateDir, cwd, manager, adapters, request };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean): Promise<T> {
   const stop = Date.now() + 6000;
   do {
@@ -134,6 +140,28 @@ test("cancel lets the graceful cancel run before signalling the group", { skip: 
   await manager.cancel(id, deadline());
   await statusIs(manager, id, "cancelled");
   assert.equal(aliveAfterGrace, true);
+});
+
+test("reload during prepare keeps the adapter and policy from entry", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const entered = deferred<void>();
+  const release = deferred<string>();
+  adapter.version = () => { entered.resolve(); return release.promise; };
+  const models: string[] = [];
+  const start = adapter.start;
+  adapter.start = (spec, sink) => { models.push(spec.model); return start(spec, sink); };
+  const { manager, request } = await setup(t, adapter);
+  const pending = manager.start({ ...request, wait_s: 3 }, deadline());
+  await entered.promise;
+  try {
+    manager.useConfig(configSchema.parse({ roles: { explorer: { agy: { model: "replacement" } } } }),
+      new Map([["agy", fakeAdapter()]]));
+  } finally {
+    release.resolve("0.0.0");
+    await pending;
+  }
+  assert.equal((await pending).state, "succeeded");
+  assert.deepEqual(models, ["fake-model"]);
 });
 
 test("a hung version lookup ends with the deadline and leaves no worktree lock", { skip: !linux }, async (t) => {
@@ -535,6 +563,29 @@ test("an inline result persists privately without leaking the prompt to metadata
     const wire = JSON.parse(JSON.stringify(response));
     assert.ok(!Object.hasOwn(wire, "tier") && !Object.hasOwn(wire, "escalated_from"));
   }
+});
+
+test("retry policy is copied at dequeue for running and queued runs", async (t) => {
+  const adapter = fakeAdapter();
+  const release = deferred<void>();
+  const attempts: string[] = [];
+  adapter.start = async (spec) => {
+    attempts.push(spec.prompt);
+    await release.promise;
+    throw new Error("old pattern");
+  };
+  const { manager, adapters, request } = await setup(t, adapter);
+  const policy = { ...config.policy, max_concurrent_runs: 1, transient_errors: ["old pattern"] };
+  manager.useConfig({ ...config, policy }, adapters);
+  const running = idOf(await manager.start({ ...request, prompt: "first" }, deadline()));
+  const queued = await manager.start({ ...request, prompt: "second" }, deadline());
+  assert.equal(queued.state, "queued");
+  manager.useConfig({ ...config, policy: { ...policy, transient_errors: [] } }, adapters);
+  release.resolve();
+  await statusIs(manager, idOf(queued), "failed");
+  assert.deepEqual(attempts, ["first", "first", "second"]);
+  assert.equal((await manager.result(running, deadline()))?.error, "old pattern");
+  assert.equal((await manager.result(idOf(queued), deadline()))?.error, "backend_error");
 });
 
 test("only transient failures retry, at most once", async (t) => {

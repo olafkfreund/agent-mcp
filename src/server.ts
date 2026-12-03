@@ -1,6 +1,6 @@
 // The MCP surface over the run manager. stdout carries protocol traffic only.
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   acceptedContent, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
@@ -12,7 +12,7 @@ import { agyAdapter } from "./backends/agy.ts";
 import { claudeAdapter } from "./backends/claude.ts";
 import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
-import { configDir, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
+import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
@@ -62,7 +62,7 @@ export const outputSchemas = {
     depth: z.number(),
     max_depth: z.number(),
     reason: maybe,
-    server: z.strictObject({ version: text, stale: z.boolean() }),
+    server: z.strictObject({ version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional() }),
   }),
   run_start: z.strictObject({
     run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
@@ -184,11 +184,13 @@ export interface ServeOptions {
   launcherName?: string;
   /** How long a launcher check stays valid, in milliseconds. */
   staleTtlMs?: number;
+  configTtlMs?: number;
 }
 
+type ConfigSnapshot = { config: Config; adapters: ReadonlyMap<string, Adapter>; error?: "invalid_config" };
+type ConfigSource = { current(): ConfigSnapshot; refresh(): void };
 type Context = {
-  config: Config;
-  adapters: Map<string, Adapter>;
+  source: ConfigSource;
   manager: RunManager;
   version: string;
   deadlineMs: number;
@@ -224,7 +226,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ config, adapters, manager, version, deadlineMs, progressMs, stale }: Context): McpServer {
+function createServer({ source, manager, version, deadlineMs, progressMs, stale }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -260,9 +262,9 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
     name: Name,
     description: string,
     inputSchema: Input,
-    handle: (input: z.output<Input>, at: number, ctx: ServerContext) =>
+    handle: (input: z.output<Input>, at: number, ctx: ServerContext, snapshot: ConfigSnapshot) =>
       Promise<z.input<(typeof outputSchemas)[Name]> | InputRequiredResult>,
-    failure: (input: z.output<Input>, reason: string) => z.input<(typeof outputSchemas)[Name]>,
+    failure: (input: z.output<Input>, reason: string, snapshot: ConfigSnapshot) => z.input<(typeof outputSchemas)[Name]>,
   ) {
     const outputSchema: z.ZodObject = outputSchemas[name];
     const config = { description, inputSchema: inputSchema as z.ZodObject, outputSchema, annotations: annotations[name] };
@@ -270,14 +272,18 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
       const at = Date.now() + deadlineMs;
       const done = progress(ctx, name);
       let output: z.input<(typeof outputSchemas)[Name]> | InputRequiredResult;
+      if (name === "agents_list" || name === "run_start" || name === "config_preview" || name === "config_apply") {
+        source.refresh();
+      }
+      const snapshot = source.current();
       try {
-        output = await handle(input as z.output<Input>, at, ctx);
+        output = await handle(input as z.output<Input>, at, ctx, snapshot);
       } catch (error) {
         const reason = error instanceof PolicyError ? error.reason : "internal_error";
         if (reason === "internal_error") {
           log(name === "config_preview" || name === "config_apply" ? `${name} failed` : error);
         }
-        output = failure(input as z.output<Input>, reason);
+        output = failure(input as z.output<Input>, reason, snapshot);
       } finally {
         done();
       }
@@ -306,7 +312,7 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
 
   tool("agents_list", "List backends, their models, modes and capabilities.",
     z.object({ backend: z.string().min(1).optional() }),
-    async ({ backend }, at) => {
+    async ({ backend }, at, _ctx, { config, adapters, error }) => {
       const raw = process.env.AGENT_MCP_DEPTH ?? "0";
       const depth = /^\d+$/.test(raw) ? Number(raw) : config.policy.max_depth;
       const chosen = [...adapters].filter(([id]) => !backend || id === backend);
@@ -330,11 +336,11 @@ function createServer({ config, adapters, manager, version, deadlineMs, progress
       return {
         backends, depth, max_depth: config.policy.max_depth,
         reason: chosen.length ? undefined : "backend_unavailable",
-        server: { version, stale: stale() },
+        server: { version, stale: stale(), config_error: error },
       };
     },
-    (_input, reason) => ({
-      backends: [], depth: 0, max_depth: config.policy.max_depth, reason, server: { version, stale: stale() },
+    (_input, reason, { config, error }) => ({
+      backends: [], depth: 0, max_depth: config.policy.max_depth, reason, server: { version, stale: stale(), config_error: error },
     }));
 
   tool("run_start", "Start a subagent run. Returns the result if it finishes within wait_s.", startInput,
@@ -551,10 +557,44 @@ export const backendAdapters = (config: Config) => new Map<string, Adapter>([
 ]);
 
 export async function serve(options: ServeOptions = {}): Promise<void> {
+  const readMtimes = () => configFiles().map((path) => {
+    try {
+      return statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    } catch {
+      return null;
+    }
+  });
+  let mtimes = readMtimes();
+  let checkedAt = Date.now();
   const config = loadConfig();
   const adapters = options.adapters ?? backendAdapters(config);
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const manager = new RunManager({ config, adapters, stateDir: stateDir() });
+  let snapshot: ConfigSnapshot = { config, adapters };
+  const source: ConfigSource = {
+    current: () => snapshot,
+    refresh() {
+      const now = Date.now();
+      if (now - checkedAt < (options.configTtlMs ?? 2000)) return;
+      checkedAt = now;
+      const next = readMtimes();
+      if (next.length === mtimes.length && next.every((mtime, i) => mtime === mtimes[i])) return;
+      mtimes = next;
+      let replacement: ConfigSnapshot;
+      try {
+        if (next.includes(null)) throw new Error("config stat failed");
+        const config = loadConfig();
+        replacement = { config, adapters: options.adapters ?? backendAdapters(config) };
+      } catch {
+        if (!snapshot.error) log("invalid_config");
+        snapshot = { ...snapshot, error: "invalid_config" };
+        return;
+      }
+      manager.useConfig(replacement.config, replacement.adapters);
+      snapshot = replacement;
+      log("config reloaded");
+    },
+  };
   void manager.reconcile().catch(log);
   const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
   let noticed = false;
@@ -567,7 +607,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     return now;
   };
   const context: Context = {
-    config, adapters, manager, version, stale,
+    source, manager, version, stale,
     deadlineMs: options.deadlineMs ?? TOOL_BUDGET_MS, progressMs: options.progressMs ?? 8_000,
   };
   serveStdio(() => createServer(context), { onerror: log });

@@ -173,14 +173,18 @@ export function loadRawBase(env: Env = process.env): { raw: Record<string, unkno
   return readJsonBytes(join(configDir(env), "config.json"), "config") ?? { raw: {}, bytes: Buffer.alloc(0) };
 }
 
-export function loadConfig(env: Env = process.env): Config {
+export function configFiles(env: Env = process.env): string[] {
   const files = [join(configDir(env), "config.json")];
   if (env.AGENT_MCP_CONFIG) files.push(resolve(expandHome(env.AGENT_MCP_CONFIG, env)));
 
+  return files;
+}
+
+export function loadConfig(env: Env = process.env): Config {
   let raw: unknown = {};
   let config = configSchema.parse(raw);
   // Validating after each file attributes an error to the file that introduced it.
-  for (const [i, file] of files.entries()) {
+  for (const [i, file] of configFiles(env).entries()) {
     const kind = i > 0 ? "overlay" : "config";
     const value = readJson(file, kind);
     // The overlay was named explicitly; a typo must not silently drop guards and protected paths.

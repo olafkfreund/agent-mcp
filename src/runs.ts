@@ -96,6 +96,7 @@ type Meta = RunLabels & {
 type Run = {
   meta: Meta;
   adapter: Adapter;
+  transientErrors: string[];
   spec: RunSpec;
   before: Snapshot;
   /** The backend version that passed the gate. */
@@ -226,8 +227,7 @@ function redactPrompt(value: unknown, prompt: string): unknown {
 }
 
 export class RunManager {
-  private readonly config: Config;
-  private readonly adapters: Map<string, Adapter>;
+  private setup: { readonly config: Config; readonly adapters: ReadonlyMap<string, Adapter> };
   private readonly directory: string;
   private readonly now: () => number;
   private readonly serverId: string;
@@ -240,7 +240,7 @@ export class RunManager {
   private reaping?: Promise<void>;
   private closed = false;
   private readonly stateDir: string;
-  private readonly versions = new Map<Adapter, { until: number; value: Promise<string | undefined> }>();
+  private readonly versions = new WeakMap<Adapter, { until: number; value: Promise<string | undefined> }>();
 
   constructor(options: {
     config: Config;
@@ -251,8 +251,7 @@ export class RunManager {
     killAfterMs?: number;
     reconcileOnStart?: boolean;
   }) {
-    this.config = options.config;
-    this.adapters = options.adapters;
+    this.setup = { config: options.config, adapters: options.adapters };
     this.stateDir = options.stateDir;
     this.directory = join(options.stateDir, "runs");
     this.now = options.now ?? Date.now;
@@ -262,6 +261,11 @@ export class RunManager {
     this.ready = mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
     // Inspection reconciles by default. A report counts only already-published terminal records.
     if (options.reconcileOnStart !== false) void this.reconcile().catch(() => {});
+  }
+
+  useConfig(config: Config, adapters: ReadonlyMap<string, Adapter>): void {
+    this.setup = { config, adapters };
+    this.drain();
   }
 
   private dir(id: string): string {
@@ -312,7 +316,7 @@ export class RunManager {
   }
 
   private async prepare(request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean) {
-    const { config } = this;
+    const { config, adapters } = this.setup;
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
     const { backend, kind, prompt } = request;
@@ -326,7 +330,7 @@ export class RunManager {
       await this.ready;
       if (kind === "implement") await this.reconcile({ deadlineAt: at });
       if (expired()) return;
-      const adapter = this.adapters.get(backend);
+      const adapter = adapters.get(backend);
       if (!adapter || config.backends[backend]?.enabled === false) return { reason: "backend_unavailable" };
       // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
       // A run that writes always asks the binary again; the read-only kinds may use the cache.
@@ -374,7 +378,8 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, release, version: installed,writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
+        meta, adapter, spec, before, release, version: installed, transientErrors: [],
+        writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
       this.queue.push(run);
@@ -405,9 +410,10 @@ export class RunManager {
   }
 
   private drain(): void {
-    while (this.running < this.config.policy.max_concurrent_runs && this.queue.length) {
+    while (this.running < this.setup.config.policy.max_concurrent_runs && this.queue.length) {
       const run = this.queue.shift()!;
       if (run.stop) continue;
+      run.transientErrors = [...this.setup.config.policy.transient_errors];
       this.running++;
       void this.execute(run).finally(() => {
         this.running--;
@@ -464,7 +470,7 @@ export class RunManager {
         const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
         const error = outcome.error;
         if (run.stop || run.meta.retried || !failure || !error ||
-          !this.config.policy.transient_errors.some((pattern) => error.includes(pattern))) break;
+          !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;
         await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });
@@ -515,7 +521,7 @@ export class RunManager {
     await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
     await run.release?.();
     const result: ResultFields = {
-      ...(outcome.error && { error: errorCode(outcome.error, this.config.policy.transient_errors) }),
+      ...(outcome.error && { error: errorCode(outcome.error, run.transientErrors) }),
       structured_output: redactPrompt(outcome.structured_output, prompt),
       usage: outcome.usage && Object.fromEntries(
         tokenFields

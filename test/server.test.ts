@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -107,6 +107,28 @@ async function setup(
   return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
     text: () => latest };
 }
+
+test("run_start reloads policy and agents_list reports invalid config until recovery", async (t) => {
+  const { call, request, configPath } = await setup(t, { serve: { configTtlMs: 0 } });
+  const original = await readFile(configPath, "utf8");
+  let mtime = 100;
+  const rewrite = async (contents: string) => {
+    await writeFile(configPath, contents);
+    await utimes(configPath, mtime, mtime);
+    mtime++;
+  };
+  await rewrite(JSON.stringify({ backends: { claude: { enabled: false } } }));
+  assert.equal((await call("run_start", request())).reason, "backend_unavailable");
+  await rewrite("{invalid");
+  const invalid = await call("agents_list");
+  assert.equal(invalid.server.config_error, "invalid_config");
+  assert.equal((await call("run_start", request())).reason, "backend_unavailable");
+  await rewrite(original);
+  const valid = await call("agents_list");
+  assert.equal(valid.server.config_error, undefined);
+  assert.deepEqual(valid.backends.map((b: Output) => b.id), ["claude"]);
+  assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
+});
 
 test("the nine tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
   const { tools } = await setup(t);
