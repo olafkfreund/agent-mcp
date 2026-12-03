@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 34
 author: olafkfreund
 ---
@@ -72,25 +72,17 @@ claude-squad do this for the user.
   unchanged.
 - **Error text** never echoes paths or caller input (security §10).
 
-## Open questions
+## Decisions
 
-1. **Where do created worktrees live?** Suggestion: a configurable
-   `worktrees.root`, defaulting to
-   `~/.local/share/agent-mcp/worktrees/<repo>/<branch>`, outside any
-   repository.
-2. **Base.** Suggestion: the base is `cwd`'s current `HEAD` by default,
-   with an optional `base` input (a branch or commit). `cwd` may then be
-   the main checkout, because agent-mcp creates the linked worktree
-   itself.
-3. **Which kinds?** Suggestion: `implement` only. `review` and `ask` read
-   the existing checkout.
-4. **Post-create hook.** Suggestion: leave it out of this change. Copy and
-   symlink cover `.env` and `node_modules` without running commands. A
-   hook can follow as its own issue if needed.
-5. **What `clean` removes.** Suggestion: worktrees agent-mcp created (it
-   keeps a record), whose branch is merged into its base, or which are
-   older than `worktrees.retain_days` with no commits and a clean tree. It
-   removes the branch too when it is merged. `--dry-run` lists without
-   removing.
-6. **Branch name.** Suggestion: `agent/<kind>-<shortid>`, as in the issue,
-   with the run id's first 8 characters.
+Approved by the owner on 2026-12-03 as suggested:
+
+1. Created worktrees live under `worktrees.root`, default
+   `~/.local/share/agent-mcp/worktrees/<repo>/<branch>`.
+2. The base is `cwd`'s `HEAD`, or an optional `base` input; `cwd` may be the
+   main checkout.
+3. `implement` only.
+4. No post-create hook in this change.
+5. `clean` removes only worktrees agent-mcp created: merged into their base,
+   or older than `worktrees.retain_days` with no commits and a clean tree.
+   It deletes the branch when merged. `--dry-run` lists only.
+6. Branch name `agent/<kind>-<first 8 characters of the run id>`.
