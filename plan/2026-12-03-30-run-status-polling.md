@@ -3,12 +3,12 @@ status: draft
 issue: 30
 spec: spec/2026-12-03-30-run-status-polling.md
 coders:
-  1: codex    # poll loop exit condition and terminal result read: small, tricky logic
-  2: coder    # server schema, input and fallback text: routine wiring
+  1: codex    # poll loop exit condition and log-read skip: small, tricky logic
+  2: coder    # result mapping, schema, deadline case and fallback text
   3: coder    # docs, skills and prompt text
 tiers:
   1: standard   # local new logic in runs.ts, with regression tests
-  2: standard   # schema and handler wiring in server.ts, with server tests
+  2: standard   # handler and schema wiring in server.ts, with server tests
   3: light      # documentation and prompt strings
 reviewers:
   - codex     # plan review (team policy default when Claude is the manager)
@@ -35,8 +35,9 @@ Approved decisions (spec and intent review):
   (today's behaviour). `"terminal"` ends the wait only on a terminal state
   or when `wait_s` runs out. `wait_s` stays 0–50, default 20, still bounded
   by the tool deadline.
-- A terminal `run_status` always carries `result`: the same object
-  `run_result` returns, minus `run_id` and `state` (the shape `run_start`
+- A terminal `run_status` carries `result`: the same payload
+  `run_result` returns on the wire, minus `run_id` and `state`; omitted
+  only if the read hits the tool deadline (the shape `run_start`
   already uses for `result`). Not present while queued, running or
   cancelling. `run_result` is unchanged.
 - `tool_call` and `tool_result` events gain `name` only when it is at most
@@ -49,84 +50,104 @@ Approved decisions (spec and intent review):
 
 ## Steps
 
-1. **`src/runs.ts`: `until`, terminal result, tool names.**
+1. **`src/runs.ts`: `until` and tool names.** (`result` is built in step 2.)
    - `type Status` (`src/runs.ts:74-81`): `events` becomes
-     `{ t: number; type: string; name?: string }[]`; add `result?: RunResult`.
+     `{ t: number; type: string; name?: string }[]`.
    - Add a local `const toolName = /^[\w.:@\/-]{1,64}$/;` near the top.
      Don't import from `server.ts` (it imports `runs.ts`; avoid a cycle).
-   - Extract the body of `result()`'s `read` (`src/runs.ts:747-757`) into a
-     private `finished(id, meta)` that reads `final.md` (ENOENT → `""`) and
-     returns `this.toResult(meta, final_text)`. `result()` calls it after its
-     existing meta/terminal check. Behaviour of `result()` is unchanged.
    - `status()` (`:709`) takes `until?: "event" | "terminal"` and passes it to
      `poll()`.
-   - `poll()` (`:717-737`):
-     - events map: keep `t`, `type`; add `name` only when
+   - `poll()` (`:717-737`): rename the `until: number` parameter to `stop`
+     and add `mode: "event" | "terminal"`.
+     - In terminal mode, while the state is not terminal and
+       `performance.now() < stop`, read only `meta` and sleep; do not read
+       the event log (avoids re-reading the whole transcript every 25 ms).
+       Publish a snapshot via `update` on each pass so a deadline still
+       returns the latest state.
+     - When returning (either mode), read the page from the cursor, at most
+       100, as today.
+     - Exit condition:
+       `terminal(meta.state) || performance.now() >= stop ||
+        (mode === "event" && (events.length || (initial && initial !== meta.state)))`.
+       Use `stop` in the sleep calculation (`:735`).
+     - Events map: keep `t`, `type`; add `name` only when
        `(type === "tool_call" || type === "tool_result")` and
-       `typeof name === "string" && toolName.test(name)`.
-     - On a terminal state, set `status.result = await this.finished(id, meta)`
-       minus `run_id`/`state` (`toResult` does not include them; check).
-     - Exit condition (`:733`): with `until === "terminal"`, return only on
-       `terminal(meta.state)` or `performance.now() >= until`. Rename the
-       local deadline parameter (currently `until: number`) to `stop` so it
-       does not clash with the new option.
-     - Events are still read from the cursor on each pass, at most 100; the
-       returned slice is from the last pass.
+       `typeof name === "string" && toolName.test(name)`. No other field.
    - Tests in `test/runs.test.ts`, next to the existing `manager.status` tests
      (`:354-386`):
      - `until: "terminal"` on a run that emits events then finishes returns
-       once, terminal, with `result.final_text`.
+       once, terminal, with all events from the cursor.
      - `until: "terminal"` with `wait_s: 1` on a still-running run returns
-       `running` with no `result`, after about 1 s, not on the first event.
-     - Default still returns on the first event.
-     - A `tool_call` event with name `Read` shows `name: "Read"`; one with a
-       65-character name or a name containing a space has no `name`.
-   → verify: `npm test -- test/runs.test.ts` (or the repo's per-file form) and
-     `npm run check`.
-   Traps: `poll` must not hold past the tool deadline; `within()` already
-   bounds it, do not change `within`. Keep the 25 ms sleep. Do not add any
-   event field other than `name`. Error text must never echo caller input.
-
-2. **`src/server.ts`: schema, input, fallback text.**
-   - Output schema `run_status` (`src/server.ts:73-76`): events item becomes
-     `z.strictObject({ t: z.number(), type: text, name: text.optional() })`;
-     add `result: z.strictObject(runResult).optional()`.
-   - Tool input (`:359-363`): add
-     `until: z.enum(["event", "terminal"]).optional()`; pass it to
-     `manager.status(run_id, { after_event, wait_s, until, deadlineAt: at })`.
-     Update the description to mention `until: "terminal"`.
-   - `fallbackText` (`:557`): the `answer` also uses `output.result?.final_text`
-     when `name === "run_status"`.
-   - Tests in `test/server.test.ts` near `:381-384`:
-     - A finished run's `run_status` has `result` deep-equal to `run_result`
-       without `run_id` and `state`.
-     - `run_status` with `until: "terminal"` validates and returns terminal
-       for a quick fake run.
-     - The text content of a terminal `run_status` includes the final text.
-     - The existing 100-event paging test (`:693-712`) still passes unchanged.
+       `running` after about 1 s, not on the first event; a queued→running
+       change during the hold also does not end it.
+     - Default mode still returns on the first event.
+     - Names: `tool_call` `Read` and `tool_result` `Read` keep `name`; a
+       64-character name is kept; a 65-character name and a name with a space
+       are dropped; a non-tool event (`status`) carrying `name` gets none;
+       assert the exact event object (`{t, type, name}` only, no `input`,
+       `output`, `ok`, `id`).
+     - The existing hygiene assertion at `:620`
+       (`!JSON.stringify(status).includes(prompt)`) must still pass: status
+       from `runs.ts` carries no result.
    → verify: `npm run check`.
-   Traps: output schemas are strict, so every new field must be declared or
-   the call fails validation. Input objects are non-strict on purpose
-   (`:98`); do not make them strict here (that is #32).
+   Traps: do not change `within()` or `deadline()`. Keep the 25 ms sleep.
+   Error text must never echo caller input.
+
+2. **`src/server.ts`: `until` input, terminal `result`, schema, fallback.**
+   - Extract the `run_result` mapping (`src/server.ts:381-385`) into a small
+     local function, e.g. `wire(run, result)` returning
+     `{ run_id, state: verdict?.status ?? run.state, verdict,
+        reason: verdict ? verdict.reason : reason ?? run.reason, ...fields }`.
+     `run_result` uses it unchanged.
+   - `run_status` handler (`:359-369`): accept
+     `until: z.enum(["event", "terminal"]).optional()` and pass it to
+     `manager.status`. If the returned state is terminal, call
+     `manager.result(run_id, { deadlineAt: at })`; if it returns a value, add
+     `result` = `wire(...)` without `run_id` and `state`. If it returns
+     `undefined` (deadline), omit `result`: the caller falls back to
+     `run_result`. Never add `result` to a non-terminal status. Update the
+     description to mention `until: "terminal"` and `result`.
+   - Output schema `run_status` (`:73-76`): events item becomes
+     `z.strictObject({ t: z.number(), type: text, name: text.optional() })`;
+     add `result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional()`
+     (the same keys `run_result` declares at `:77`, minus `run_id`/`state`).
+   - `fallbackText` (`:557`): for `run_status`, `answer` is
+     `output.result?.final_text`.
+   - Tests in `test/server.test.ts`:
+     - The one-line fallback check (`:88-91`) allows multiline text for a
+       `run_status` whose output has `result`; ordinary polls stay one line.
+     - A finished run's `run_status` `result` deep-equals `run_result`
+       without `run_id` and `state`, for: a succeeded run; a failed run with
+       a verdict reason; a persisted refusal with `refused` and `gate`
+       (reuse the fixture at `:612-616`).
+     - `until: "terminal"` returns terminal with `result` for a quick fake
+       run, and its text content includes the final text.
+     - A deadline that expires during the terminal result read returns the
+       terminal state without `result` and passes schema validation.
+     - The 100-event paging test (`:693-712`) still passes.
+   → verify: `npm run check`.
+   Traps: output schemas are strict, so every key must be declared. Input
+   objects stay non-strict (`:98`); strictness is #32.
 
 3. **Docs, skills and built-in prompts.**
-   - `docs/tools.md` `### run_status` (`:106-111`): input `until?`; output
-     `events` now "time, type and, for tool events, a validated `name`";
-     `result?` on a terminal run (same fields as `run_result`). Update the
-     long-poll line (`:18`).
+   - `docs/tools.md` `### run_status` (`:106-111`): input `until?`; `events`
+     are time, type and, for tool events, a validated `name`; `result?` on a
+     terminal run (same fields as `run_result` minus `run_id`/`state`;
+     missing if the read hit the deadline). Update the long-poll line (`:18`)
+     and the Text fallback section (`:241-246`): a terminal `run_status`
+     prints the final text like `run_result`.
    - `docs/security.md` §10 (`:102-106`): one sentence that a validated tool
      name is the only child-supplied value in status events.
-   - `skills/agent-mcp-delegate/SKILL.md` §4 (`:74-80`) and
-     `skills/agent-mcp-review/SKILL.md` §4 (`:64-66`): poll with
+   - `skills/agent-mcp-delegate/SKILL.md` §4 (`:74-80`) and §6 (`:95-99`),
+     and `skills/agent-mcp-review/SKILL.md` §4 (`:64-66`): poll with
      `until: "terminal"`; a terminal status carries `result`; call
-     `run_result` only when `result` is missing (older servers).
-   - `src/server.ts` prompt text (`:503`, `:516`): same instruction in one
-     line each.
+     `run_result` only when `result` is missing.
+   - `src/server.ts` prompt text (`:503`, `:516`): same instruction, one line
+     each. Tighten the regex at `test/server.test.ts:429` to also match
+     `until`.
    - `CHANGELOG.md` Unreleased: one entry (#30).
-   → verify: `npm run check` (prompt test at `test/server.test.ts:429`
-     still matches `run_start…run_status…run_result`).
-   Traps: keep the `run_result` mention in the prompts, or update the
-   regex at `:429` in the same step.
+   → verify: `npm run check`.
+   Traps: none beyond keeping prompts one instruction per line.
 
 ## Tests
 
