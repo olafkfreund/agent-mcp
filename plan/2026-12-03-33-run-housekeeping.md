@@ -301,3 +301,10 @@ everything before deploying, set `retain_days: 0`.
   and only `final_text` is cut.
 - Step 2: the test cap is 2, not 5, because the fake answer is 3
   characters long.
+- Step 3: the MCP `diff` resource test reads a planted finished-run record
+  with a `diff.patch`. A live implement run in a scratch worktree is covered
+  in `test/runs.test.ts` (through `diffText`).
+- Step 3: the exact-cap and failure tests call the exported `captureDiff`
+  with `sh -c` commands, as the injectable runner the plan preferred.
+- Step 3: the no-change implement run ends `failed` (`empty_diff`), not
+  `succeeded`; the test asserts that it has no `diff`.

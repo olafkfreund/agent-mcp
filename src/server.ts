@@ -46,6 +46,7 @@ const runResult = {
   prompt_ignored: z.literal(true).optional(),
   truncated: z.literal(true).optional(),
   final: maybe,
+  diff: maybe,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };
@@ -512,6 +513,13 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       const text = await manager.finalText(String(id));
       if (text === undefined) throw new ResourceNotFoundError(uri.href);
       return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
+    });
+  server.registerResource("run-diff", new ResourceTemplate("agent-mcp://runs/{id}/diff", { list: undefined }),
+    { description: "The diff a finished run made in its worktree", mimeType: "text/x-diff" },
+    async (uri, { id }) => {
+      const text = await manager.diffText(String(id));
+      if (text === undefined) throw new ResourceNotFoundError(uri.href);
+      return { contents: [{ uri: uri.href, mimeType: "text/x-diff", text }] };
     });
   // Two templates: the SDK matches a query variable only when it is present.
   for (const [name, template] of [

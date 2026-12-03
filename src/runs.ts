@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -75,6 +76,7 @@ type RunResult = ResultFields & RunLabels & Refusal & {
   /** final_text was cut at policy.max_result_chars; `final` is the resource with all of it (#33). */
   truncated?: true;
   final?: string;
+  diff?: string;
   final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
 };
 type Status = {
@@ -87,6 +89,8 @@ type Status = {
 };
 type Meta = RunLabels & Refusal & {
   prompt_ignored?: true;
+  /** diff.patch holds this run's change (#33). */
+  has_diff?: true;
   run_id: string;
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string };
   model: string;
@@ -201,9 +205,48 @@ async function stopGroup(pgid: number | undefined, startTime: string | undefined
   while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
 }
 
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+const DIFF_CAP = 1_048_576;
+
+/**
+ * Runs argv and publishes at most DIFF_CAP bytes of its stdout to `file` (0600, via a temp file and rename).
+ * Cutting the output kills the child and still counts as success; any other failure leaves no file (#33).
+ */
+export async function captureDiff(argv: string[], file: string, env: NodeJS.ProcessEnv = gitEnv()): Promise<boolean> {
+  const temp = `${file}.tmp-${randomUUID()}`;
+  try {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let cut = false;
+    const child = spawn(argv[0]!, argv.slice(1), { env, stdio: ["ignore", "pipe", "ignore"] });
+    const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (cut) return;
+      // Overflow shows on the first extra byte, so exactly DIFF_CAP bytes is kept whole.
+      if (chunk.length > DIFF_CAP - size) {
+        chunks.push(chunk.subarray(0, DIFF_CAP - size));
+        cut = true;
+        child.kill("SIGKILL");
+        return;
+      }
+      chunks.push(chunk);
+      size += chunk.length;
+    });
+    const [code, signal] = await closed;
+    if (!cut && (code !== 0 || signal !== null)) return false;
+    const body = Buffer.concat(cut ? [...chunks, Buffer.from("\n# agent-mcp: diff truncated at 1 MiB\n")] : chunks);
+    await writeFile(temp, body, { mode: 0o600, flag: "wx" });
+    await rename(temp, file);
+    return true;
+  } catch {
+    await rm(temp, { force: true }).catch(() => {});
+    return false;
+  }
+}
+
 async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Promise<ResultFields["changed_files"]> {
   if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const env = gitEnv();
   const { stdout } = await exec("git", [
     "-C", cwd, "diff", "--name-status", "-z", "--no-ext-diff", "-M", before.tree, after.tree, "--",
   ], { env });
@@ -583,6 +626,10 @@ export class RunManager {
     const prompt = run.spec.prompt;
     await run.writes;
     await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
+    const before = run.before;
+    const has_diff = files.length > 0 && !before.workspace_unverified && !after.workspace_unverified
+      && await captureDiff(["git", "-C", run.spec.cwd, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
+        before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
     await run.release?.();
     const result: ResultFields = {
       ...(outcome.error && { error: errorCode(outcome.error, run.transientErrors) }),
@@ -599,7 +646,7 @@ export class RunManager {
     const meta: Meta = {
       ...run.meta,
       state: decision.status, reason: decision.reason, verdict: decision, finished_at: this.now(),
-      session_id: session?.replaceAll(prompt, "[redacted]"), result,
+      session_id: session?.replaceAll(prompt, "[redacted]"), result, ...(has_diff && { has_diff: true as const }),
     };
     await atomicMeta(run.spec.runDir, meta);
     run.meta = meta;
@@ -759,13 +806,14 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, result }: Meta, full: string): RunResult {
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result }: Meta, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
     return {
       final_text, verdict, session_id, changed_files: [],
       ...(cut && { truncated: true as const, final: `agent-mcp://runs/${run_id}/final` }),
+      ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(prompt_ignored && { prompt_ignored }),
     };
@@ -787,6 +835,11 @@ export class RunManager {
   /** The full final answer of a finished run, for the final resource; undefined when there is none. */
   async finalText(id: string): Promise<string | undefined> {
     return this.finishedFile(id, "final.md");
+  }
+
+  /** The stored diff of a finished run, for the diff resource; undefined when there is none. */
+  async diffText(id: string): Promise<string | undefined> {
+    return this.finishedFile(id, "diff.patch");
   }
 
   private async finishedFile(id: string, name: string): Promise<string | undefined> {

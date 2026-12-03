@@ -688,6 +688,31 @@ test("long answers are cut at max_result_chars on every result path; the final r
   await assert.rejects(client.readResource({ uri: "agent-mcp://runs/unfinished/final" }));
 });
 
+test("run_result advertises a stored diff, and the diff resource serves it as text/x-diff", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t);
+  const { call, client, request, root } = server;
+  const plain = await call("run_start", request("claude", { wait_s: 4 }));
+  assert.equal((await server.finished(plain.run_id)).diff, undefined);
+  await assert.rejects(client.readResource({ uri: `agent-mcp://runs/${plain.run_id}/diff` }));
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/bad.id/diff" }));
+
+  const dir = join(root, "state", "agent-mcp", "runs", "with-diff");
+  await mkdir(dir, { recursive: true });
+  const verdict = { status: "succeeded", workspace_unverified: false };
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: "with-diff", state: "succeeded", verdict, created_at: 1, finished_at: 2, has_diff: true, model: "m",
+    request: { backend: "claude", kind: "implement", cwd: "/x", timeout_s: 60 }, result: { changed_files: [{ status: "A", path: "a" }] },
+  }));
+  await writeFile(join(dir, "final.md"), "done");
+  await writeFile(join(dir, "diff.patch"), "diff --git a/a b/a\n+DIFF-LINE\n", { mode: 0o600 });
+  const result = await call("run_result", { run_id: "with-diff" });
+  assert.equal(result.diff, "agent-mcp://runs/with-diff/diff");
+  const [content] = (await client.readResource({ uri: result.diff })).contents as { uri: string; mimeType: string; text: string }[];
+  assert.deepEqual([content.uri, content.mimeType], [result.diff, "text/x-diff"]);
+  assert.match(content.text, /^\+DIFF-LINE$/m);
+  assert.ok(!server.seen.join().includes("DIFF-LINE"), "the diff never appears in a tool reply");
+});
+
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 20_000 }, async (t) => {
   const failing = await recording(t, "failing",
     [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);

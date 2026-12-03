@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
-import { RunManager, type RunRequest, type RunState } from "../src/runs.ts";
+import { RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
@@ -871,4 +871,60 @@ test("a dry run leaves an orphaned running record untouched", async (t) => {
   const before = await readFile(join(runs, "orphan", "meta.json"), "utf8");
   assert.equal(await manage().prune({ dryRun: true }), 0);
   assert.equal(await readFile(join(runs, "orphan", "meta.json"), "utf8"), before);
+});
+
+test("an implement run that changes files stores its diff; one that changes nothing does not", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let write = true;
+  adapter.start = async (spec, sink) => {
+    if (write) await writeFile(join(spec.cwd, "changed.txt"), "DIFF-LINE\n");
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request } = await setup(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const result = await manager.result(id, deadline());
+  assert.equal(result?.diff, `agent-mcp://runs/${id}/diff`);
+  const diff = await manager.diffText(id);
+  assert.match(diff ?? "", /^diff --git a\/changed\.txt b\/changed\.txt$/m);
+  assert.match(diff ?? "", /^\+DIFF-LINE$/m);
+  const file = join(root, "state", "runs", id, "diff.patch");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+
+  write = false;
+  await git(linked, "add", "changed.txt");
+  await git(linked, "commit", "-m", "keep");
+  const quiet = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await statusIs(manager, quiet, "failed"); // empty_diff: an implement run that changes nothing
+  assert.equal((await manager.result(quiet, deadline()))?.diff, undefined);
+  assert.equal(await manager.diffText(quiet), undefined);
+  assert.equal(await manager.diffText("bad.id"), undefined);
+});
+
+test("captureDiff keeps exactly 1 MiB whole, cuts more with a marker, and leaves nothing on failure", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-diff-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const MiB = 1_048_576;
+  const exact = join(root, "exact.patch");
+  assert.equal(await captureDiff(["sh", "-c", `head -c ${MiB} /dev/zero | tr '\\0' x`], exact), true);
+  const whole = await readFile(exact, "utf8");
+  assert.equal(whole.length, MiB);
+  assert.ok(!whole.includes("truncated"));
+  assert.equal((await stat(exact)).mode & 0o777, 0o600);
+
+  const over = join(root, "over.patch");
+  assert.equal(await captureDiff(["sh", "-c", `head -c ${MiB * 3} /dev/zero | tr '\\0' x`], over), true);
+  const cut = await readFile(over, "utf8");
+  assert.ok(cut.endsWith("\n# agent-mcp: diff truncated at 1 MiB\n"));
+  assert.equal(cut.length, MiB + "\n# agent-mcp: diff truncated at 1 MiB\n".length);
+
+  const failed = join(root, "failed.patch");
+  assert.equal(await captureDiff(["sh", "-c", "printf partial; exit 3"], failed), false);
+  assert.equal(await captureDiff([join(root, "no-such-binary")], failed), false);
+  assert.deepEqual((await readdir(root)).sort(), ["exact.patch", "over.patch"]);
 });
