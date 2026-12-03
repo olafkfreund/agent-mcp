@@ -513,7 +513,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     "Hand the task below to a subagent with agent-mcp.",
     "1. Call agents_list and pick a backend.",
     "2. Call run_start with kind `implement` (in a linked git worktree) or `ask`, and a self-contained prompt.",
-    "3. Poll run_status until the state is final, then call run_result.",
+    "3. Poll run_status with until set to terminal. A terminal status carries result; call run_result only when result is missing.",
     "4. Check the verdict and the changed files yourself before using the result. Committing stays with you.",
     "",
     `Task: ${task}`,
@@ -526,7 +526,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     "1. Call run_start with kind `review` for a diff, or `ask` for a plan or a question. Set review_target only for a"
       + " plain native review. If the reviewer must follow your own instructions, leave it out and name the target in"
       + " the prompt: with review_target, Codex ignores the prompt.",
-    "2. Poll run_status until the state is final, then call run_result.",
+    "2. Poll run_status with until set to terminal. A terminal status carries result; call run_result only when result is missing.",
     "3. Verify each finding yourself. The review is advice only and never an approval.",
     "",
     `Review target: ${target}`,

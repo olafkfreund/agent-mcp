@@ -16,7 +16,8 @@ queued → running → succeeded | failed | cancelled | timed_out
   20 s, at most 50). A run that finishes in that time returns its result
   inline.
 - `run_status` is a long poll: it returns as soon as there are new events or
-  the state changes, or after `wait_s`.
+  the state changes, or after `wait_s`. With `until: "terminal"` it returns
+  only when the run is final, or after `wait_s`.
 - Every tool call has a budget of 45 s from the start of its handler, so it
   answers within 50 s of the request. A read that runs out of time reports
   `deadline_exceeded`.
@@ -105,10 +106,15 @@ verdicts as before.
 
 ### run_status
 
-Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20).
+Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20),
+`until?` (`event`, the default, or `terminal`).
 
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
-`events` (time and type only, at most 100 per call), `elapsed_s`.
+`events` (time and type, at most 100 per call; tool events add a validated
+`name` of at most 64 characters), `elapsed_s`, and `result?`. A terminal run
+carries `result`: the same fields as `run_result` minus `run_id` and `state`.
+It is missing while the run is queued, running or cancelling, and when the
+read hits the deadline; then call `run_result`.
 
 ### run_result
 
@@ -240,8 +246,8 @@ instead.
 
 ## Text fallback
 
-`run_result`, and `run_start` when it returns a result, put the state, reason,
-run id and then `final_text` in the text content. `agents_list` lists each
+`run_result`, `run_start` when it returns a result, and a terminal `run_status`
+put the state, reason, run id and then `final_text` in the text content. `agents_list` lists each
 backend's availability and delegation; `runs_list` gives a count; the others
 in the run lifecycle give state, reason, error and run id on one line.
 The configuration tools include the diff, loosening list, questions or

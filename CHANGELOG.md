@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `run_status` takes `until: "terminal"` to wait for the final state, and a
+  terminal status carries `result`, so a review needs one poll fewer. Tool
+  events carry a validated `name` (#30).
 - agy `review` and `ask` runs skip permission prompts, so a reviewer can run
   shell commands such as `find` instead of failing with `denied_actions`.
   They stay in plan mode. The workspace checks still fail a run that leaves

@@ -428,7 +428,7 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
   for (const [name, args] of [["handoff", { task: "TASK-X" }], ["second-opinion", { target: "TASK-X" }]] as const) {
     const { messages } = await server.client.getPrompt({ name, arguments: args });
     const content = (messages[0].content as { text: string }).text;
-    assert.match(content, /run_start[\s\S]*run_status[\s\S]*run_result[\s\S]*TASK-X/);
+    assert.match(content, /run_start[\s\S]*run_status[\s\S]*until[\s\S]*run_result[\s\S]*TASK-X/);
     if (name === "second-opinion") assert.match(content, /review_target only for a plain native review/);
   }
   const configure = await server.client.getPrompt({ name: "configure" });
