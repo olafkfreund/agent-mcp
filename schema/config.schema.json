@@ -936,6 +936,18 @@
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
         },
+        "retain_days": {
+          "default": 30,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "max_result_chars": {
+          "default": 20000,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
         "required_guards": {
           "default": {},
           "type": "object",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -111,6 +112,30 @@ async function setup(
   return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
     text: () => latest };
 }
+
+test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { serve: { pruneIntervalMs: 100 } });
+  const runs = join(server.root, "state", "agent-mcp", "runs");
+  const writePolicy = async (retain_days: number) => {
+    const current = JSON.parse(await readFile(server.configPath, "utf8"));
+    await writeFile(server.configPath, JSON.stringify({ ...current, policy: { retain_days } }));
+  };
+  await server.call("agents_list"); // caches the config check for the default 2 s
+  await writePolicy(0);
+  const old = Date.now() - 60 * 86_400_000;
+  await mkdir(join(runs, "old-run"), { recursive: true });
+  await writeFile(join(runs, "old-run", "meta.json"),
+    JSON.stringify({ run_id: "old-run", state: "succeeded", created_at: old, finished_at: old }));
+  await sleep(400);
+  assert.ok(existsSync(join(runs, "old-run")), "retain_days: 0 on disk must stop the timer");
+  await writeFile(server.configPath, "{ not json");
+  await sleep(400);
+  assert.ok(existsSync(join(runs, "old-run")), "a config that failed to load must not prune on the old policy");
+  await writeFile(server.configPath, JSON.stringify({ roles: { explorer: { claude: { model: "m" } } } }));
+  await writePolicy(30);
+  for (let i = 0; i < 40 && existsSync(join(runs, "old-run")); i++) await sleep(50);
+  assert.ok(!existsSync(join(runs, "old-run")), "the timer prunes once retain_days allows it");
+});
 
 test("run_start reloads policy and agents_list reports invalid config until recovery", async (t) => {
   const { call, request, configPath } = await setup(t, { serve: { configTtlMs: 0 } });
@@ -628,6 +653,76 @@ test("a version refusal is a tool error and its stored result explains the gate"
   const { runs } = await call("runs_list");
   assert.equal(runs.length, 1);
   assert.deepEqual([runs[0].run_id, runs[0].refused, "gate" in runs[0]], [run_id, true, false]);
+});
+
+test("long answers are cut at max_result_chars on every result path; the final resource has all of it", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { config: { policy: { max_result_chars: 2 } }, serve: { configTtlMs: 0 } });
+  const { call, request, finished, client, configPath, root } = server;
+  const started = await call("run_start", request("claude", { wait_s: 4 }));
+  assert.equal(started.state, "succeeded");
+  const final = `agent-mcp://runs/${started.run_id}/final`;
+  const status = await call("run_status", { run_id: started.run_id, wait_s: 0, until: "terminal" });
+  const result = await finished(started.run_id);
+  for (const view of [started.result, status.result, result]) {
+    assert.deepEqual([view.final_text.length, view.truncated, view.final], [2, true, final]);
+  }
+  const read = await client.readResource({ uri: final });
+  const [content] = read.contents as { uri: string; mimeType: string; text: string }[];
+  assert.deepEqual([content.uri, content.mimeType], [final, "text/markdown"]);
+  assert.ok(content.text.length > 2 && content.text.startsWith(result.final_text));
+
+  // A reloaded cap applies on the next read.
+  const current = JSON.parse(await readFile(configPath, "utf8"));
+  await writeFile(configPath, JSON.stringify({ ...current, policy: { max_result_chars: 20000 } }));
+  await call("agents_list");
+  const full = await call("run_result", { run_id: started.run_id });
+  assert.deepEqual([full.final_text, full.truncated, full.final], [content.text, undefined, undefined]);
+
+  // Not found: an invalid id, an unknown run, an unfinished run, a missing file. An empty file is "".
+  const runs = join(root, "state", "agent-mcp", "runs");
+  await rm(join(runs, started.run_id, "final.md"));
+  for (const uri of ["agent-mcp://runs/bad.id/final", "agent-mcp://runs/absent/final", final]) {
+    await assert.rejects(client.readResource({ uri }), /not found/i, uri);
+  }
+  await writeFile(join(runs, started.run_id, "final.md"), "");
+  assert.equal(((await client.readResource({ uri: final })).contents[0] as { text: string }).text, "");
+  await mkdir(join(runs, "unfinished"));
+  await writeFile(join(runs, "unfinished", "meta.json"), JSON.stringify({ run_id: "unfinished", state: "running", created_at: 1 }));
+  await writeFile(join(runs, "unfinished", "final.md"), "partial");
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/unfinished/final" }), /not found/i);
+  await mkdir(join(runs, "odd"));
+  await writeFile(join(runs, "odd", "meta.json"), JSON.stringify({ run_id: "odd", state: "unknown", created_at: 1 }));
+  await writeFile(join(runs, "odd", "final.md"), "odd");
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/odd/final" }), /not found/i);
+  await rm(join(runs, started.run_id, "final.md"));
+  await writeFile(join(root, "elsewhere.md"), "elsewhere");
+  await symlink(join(root, "elsewhere.md"), join(runs, started.run_id, "final.md"));
+  await assert.rejects(client.readResource({ uri: final }), /not found/i);
+});
+
+test("run_result advertises a stored diff, and the diff resource serves it as text/x-diff", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t);
+  const { call, client, request, root } = server;
+  const plain = await call("run_start", request("claude", { wait_s: 4 }));
+  assert.equal((await server.finished(plain.run_id)).diff, undefined);
+  await assert.rejects(client.readResource({ uri: `agent-mcp://runs/${plain.run_id}/diff` }), /not found/i);
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/bad.id/diff" }), /not found/i);
+
+  const dir = join(root, "state", "agent-mcp", "runs", "with-diff");
+  await mkdir(dir, { recursive: true });
+  const verdict = { status: "succeeded", workspace_unverified: false };
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: "with-diff", state: "succeeded", verdict, created_at: 1, finished_at: 2, has_diff: true, model: "m",
+    request: { backend: "claude", kind: "implement", cwd: "/x", timeout_s: 60 }, result: { changed_files: [{ status: "A", path: "a" }] },
+  }));
+  await writeFile(join(dir, "final.md"), "done");
+  await writeFile(join(dir, "diff.patch"), "diff --git a/a b/a\n+DIFF-LINE\n", { mode: 0o600 });
+  const result = await call("run_result", { run_id: "with-diff" });
+  assert.equal(result.diff, "agent-mcp://runs/with-diff/diff");
+  const [content] = (await client.readResource({ uri: result.diff })).contents as { uri: string; mimeType: string; text: string }[];
+  assert.deepEqual([content.uri, content.mimeType], [result.diff, "text/x-diff"]);
+  assert.match(content.text, /^\+DIFF-LINE$/m);
+  assert.ok(!server.seen.join().includes("DIFF-LINE"), "the diff never appears in a tool reply");
 });
 
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 20_000 }, async (t) => {

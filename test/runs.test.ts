@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
-import { RunManager, type RunRequest, type RunState } from "../src/runs.ts";
+import { RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
@@ -788,4 +788,168 @@ test("a run with an output schema asks for the bare JSON instead of a summary", 
   await until(() => manager.status(id, deadline()), (status) => status?.state !== "queued" && status?.state !== "running");
   assert.match(seen[0] ?? "", /only the JSON value/);
   assert.doesNotMatch(seen[0] ?? "", /short summary/);
+});
+
+const DAY = 86_400_000;
+async function pruneStore(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-prune-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const runs = join(stateDir, "runs");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  const now = 100 * DAY;
+  const at = (days: number) => now - days * DAY;
+  const plant = async (id: string, meta?: Record<string, unknown>) => {
+    await mkdir(join(runs, id), { mode: 0o700 });
+    if (meta) await writeFile(join(runs, id, "meta.json"), JSON.stringify({ run_id: id, ...meta }));
+  };
+  const manage = (retain_days = 30, serverId = "pruner") => new RunManager({
+    config: { ...config, policy: { ...config.policy, retain_days } }, adapters: new Map(), stateDir,
+    now: () => now, serverId, reconcileOnStart: false,
+  });
+  const left = async () => (await readdir(runs)).sort();
+  return { root, runs, at, plant, manage, left };
+}
+
+test("prune removes only old runs in a persisted terminal state", async (t) => {
+  const { root, runs, at, plant, manage, left } = await pruneStore(t);
+  for (const state of ["succeeded", "failed", "cancelled", "timed_out"]) {
+    await plant(`old-${state}`, { state, created_at: at(60), finished_at: at(40) });
+  }
+  await plant("old-refused", { state: "failed", refused: true, created_at: at(40) });
+  await plant("recent", { state: "succeeded", created_at: at(5), finished_at: at(4) });
+  await plant("old-running", { state: "running", created_at: at(60) });
+  await plant("old-no-state", { created_at: at(60), finished_at: at(40) });
+  await plant("old-odd-state", { state: "done", created_at: at(60), finished_at: at(40) });
+  await plant("old-text-time", { state: "succeeded", created_at: "0", finished_at: "0" });
+  await plant("old-no-time", { state: "succeeded" });
+  await plant("old-null-finish", { state: "succeeded", created_at: at(60), finished_at: null });
+  await plant("no-meta");
+  await plant("other-id", { state: "succeeded", created_at: at(60), finished_at: at(40) });
+  await writeFile(join(runs, "other-id", "meta.json"), JSON.stringify({ run_id: "x", state: "succeeded", finished_at: at(40) }));
+  await mkdir(join(runs, "bad.name"));
+  await writeFile(join(runs, "bad.name", "meta.json"), JSON.stringify({ run_id: "bad.name", state: "failed", finished_at: at(40) }));
+  // A symlink to a real old run, and a run whose meta.json is a symlink to an old terminal record.
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "meta.json"), JSON.stringify({ run_id: "linked-meta", state: "failed", finished_at: at(40) }));
+  const outsideDir = join(root, "outside-dir");
+  await mkdir(outsideDir);
+  await writeFile(join(outsideDir, "meta.json"), JSON.stringify({ run_id: "linked-dir", state: "failed", finished_at: at(40) }));
+  await symlink(outsideDir, join(runs, "linked-dir"));
+  await mkdir(join(runs, "linked-meta"));
+  await symlink(join(outside, "meta.json"), join(runs, "linked-meta", "meta.json"));
+
+  const manager = manage();
+  assert.equal(await manager.prune({ dryRun: true }), 5);
+  assert.equal((await left()).length, 17);
+  assert.equal(await manager.prune(), 5);
+  assert.deepEqual(await left(), [
+    "bad.name", "linked-dir", "linked-meta", "no-meta", "old-no-state", "old-no-time", "old-null-finish", "old-odd-state",
+    "old-running", "old-text-time", "other-id", "recent",
+  ]);
+  assert.ok((await readdir(outside)).includes("meta.json"));
+  assert.ok((await readdir(outsideDir)).includes("meta.json"));
+  assert.equal(await manage(0).prune(), 0);
+});
+
+test("prune follows a reloaded retain_days, and two pruners count one run once", async (t) => {
+  const { at, plant, manage, left } = await pruneStore(t);
+  await plant("ten-days", { state: "succeeded", created_at: at(11), finished_at: at(10) });
+  const manager = manage(30);
+  assert.equal(await manager.prune(), 0);
+  manager.useConfig({ ...config, policy: { ...config.policy, retain_days: 7 } }, new Map());
+  assert.equal(await manager.prune(), 1);
+  assert.deepEqual(await left(), []);
+
+  for (let i = 0; i < 20; i++) await plant(`race-${i}`, { state: "failed", created_at: at(40), finished_at: at(40) });
+  const counts = await Promise.all([manage(30, "a").prune(), manage(30, "b").prune()]);
+  assert.equal(counts[0] + counts[1], 20);
+  assert.deepEqual(await left(), []);
+});
+
+test("a dry run leaves an orphaned running record untouched", async (t) => {
+  const { runs, at, plant, manage } = await pruneStore(t);
+  await plant("orphan", {
+    state: "running", created_at: at(60), owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead",
+  });
+  const before = await readFile(join(runs, "orphan", "meta.json"), "utf8");
+  assert.equal(await manage().prune({ dryRun: true }), 0);
+  assert.equal(await readFile(join(runs, "orphan", "meta.json"), "utf8"), before);
+});
+
+test("an implement run that changes files stores its diff; one that changes nothing does not", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let write = true;
+  adapter.start = async (spec, sink) => {
+    if (write) await writeFile(join(spec.cwd, "changed.txt"), "DIFF-LINE\n");
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request } = await setup(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const result = await manager.result(id, deadline());
+  assert.equal(result?.diff, `agent-mcp://runs/${id}/diff`);
+  const diff = await manager.diffText(id);
+  assert.match(diff ?? "", /^diff --git a\/changed\.txt b\/changed\.txt$/m);
+  assert.match(diff ?? "", /^\+DIFF-LINE$/m);
+  const file = join(root, "state", "runs", id, "diff.patch");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+
+  write = false;
+  await git(linked, "add", "changed.txt");
+  await git(linked, "commit", "-m", "keep");
+  const quiet = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await statusIs(manager, quiet, "failed"); // empty_diff: an implement run that changes nothing
+  assert.equal((await manager.result(quiet, deadline()))?.diff, undefined);
+  assert.equal(await manager.diffText(quiet), undefined);
+  assert.equal(await manager.diffText("bad.id"), undefined);
+});
+
+test("captureDiff keeps exactly 1 MiB whole, cuts more with a marker, and leaves nothing on failure", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-diff-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const MiB = 1_048_576;
+  const exact = join(root, "exact.patch");
+  assert.equal(await captureDiff(["sh", "-c", `head -c ${MiB} /dev/zero | tr '\\0' x`], exact), true);
+  const whole = await readFile(exact, "utf8");
+  assert.equal(whole.length, MiB);
+  assert.ok(!whole.includes("truncated"));
+  assert.equal((await stat(exact)).mode & 0o777, 0o600);
+
+  const over = join(root, "over.patch");
+  assert.equal(await captureDiff(["sh", "-c", `head -c ${MiB * 3} /dev/zero | tr '\\0' x`], over), true);
+  const cut = await readFile(over, "utf8");
+  assert.ok(cut.endsWith("\n# agent-mcp: diff truncated at 1 MiB\n"));
+  assert.equal(cut.length, MiB + "\n# agent-mcp: diff truncated at 1 MiB\n".length);
+
+  const failed = join(root, "failed.patch");
+  assert.equal(await captureDiff(["sh", "-c", "printf partial; exit 3"], failed), false);
+  assert.equal(await captureDiff([join(root, "no-such-binary")], failed), false);
+  // The shell exits 3 while its background writer overflows the cap: a failure, not a truncation.
+  assert.equal(await captureDiff(["sh", "-c", `(head -c ${MiB * 2} /dev/zero | tr '\\0' x) & exit 3`], failed), false);
+  assert.deepEqual((await readdir(root)).sort(), ["exact.patch", "over.patch"]);
+});
+
+test("a run prune can't remove is not counted, and a later pass clears the leftover claim", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const { runs, at, plant, manage, left } = await pruneStore(t);
+  await plant("stuck", { state: "failed", created_at: at(60), finished_at: at(40) });
+  const locked = join(runs, "stuck", "locked");
+  await mkdir(locked);
+  await writeFile(join(locked, "file"), "x");
+  await chmod(locked, 0o500);
+  const manager = manage();
+  assert.equal(await manager.prune(), 0);
+  const [claim] = await left();
+  assert.match(claim ?? "", /^\.pruning-stuck-/);
+  await chmod(join(runs, claim!, "locked"), 0o700);
+  assert.equal(await manager.prune({ dryRun: true }), 0);
+  assert.equal((await left()).length, 1, "a dry run leaves the claim alone");
+  assert.equal(await manager.prune(), 0);
+  assert.deepEqual(await left(), []);
 });

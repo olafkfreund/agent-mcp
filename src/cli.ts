@@ -10,7 +10,7 @@ Commands:
   install   Register agent-mcp with a client
   config    Show, preview or apply agent-mcp settings
   run       Run one agent and print a JSON verdict
-  runs      List, show or report on runs
+  runs      List, show, report on or prune runs
 
   doctor  [--backend X] [--json] [--probe]
   install <claude|codex|agy> [--print] [--yes] [--allow-tools]
@@ -22,6 +22,7 @@ Commands:
           [--timeout-s N] [--wait-s N]
   runs    [list [--state S] [--limit N]] | show <id>
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
+  runs    prune [--dry-run]
 
 Options:
   --help      Show this help

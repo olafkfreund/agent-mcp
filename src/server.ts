@@ -44,6 +44,9 @@ const runResult = {
   tier: maybe,
   escalated_from: maybe,
   prompt_ignored: z.literal(true).optional(),
+  truncated: z.literal(true).optional(),
+  final: maybe,
+  diff: maybe,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };
@@ -193,10 +196,12 @@ export interface ServeOptions {
   /** How long a launcher check stays valid, in milliseconds. */
   staleTtlMs?: number;
   configTtlMs?: number;
+  /** How often a running server prunes old runs (#33). */
+  pruneIntervalMs?: number;
 }
 
 type ConfigSnapshot = { config: Config; adapters: ReadonlyMap<string, Adapter>; error?: "invalid_config" };
-type ConfigSource = { current(): ConfigSnapshot; refresh(): void };
+type ConfigSource = { current(): ConfigSnapshot; refresh(force?: boolean): void };
 type Context = {
   source: ConfigSource;
   manager: RunManager;
@@ -502,6 +507,20 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       if (!run) throw new ResourceNotFoundError(uri.href);
       return json(uri, run);
     });
+  server.registerResource("run-final", new ResourceTemplate("agent-mcp://runs/{id}/final", { list: undefined }),
+    { description: "A finished run's full final answer", mimeType: "text/markdown" },
+    async (uri, { id }) => {
+      const text = await manager.finalText(String(id));
+      if (text === undefined) throw new ResourceNotFoundError(uri.href);
+      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
+    });
+  server.registerResource("run-diff", new ResourceTemplate("agent-mcp://runs/{id}/diff", { list: undefined }),
+    { description: "The diff a finished run made in its worktree", mimeType: "text/x-diff" },
+    async (uri, { id }) => {
+      const text = await manager.diffText(String(id));
+      if (text === undefined) throw new ResourceNotFoundError(uri.href);
+      return { contents: [{ uri: uri.href, mimeType: "text/x-diff", text }] };
+    });
   // Two templates: the SDK matches a query variable only when it is present.
   for (const [name, template] of [
     ["run-events", "agent-mcp://runs/{id}/events"], ["run-events-page", "agent-mcp://runs/{id}/events{?after}"],
@@ -611,9 +630,9 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   let snapshot: ConfigSnapshot = { config, adapters };
   const source: ConfigSource = {
     current: () => snapshot,
-    refresh() {
+    refresh(force = false) {
       const now = Date.now();
-      if (now - checkedAt < (options.configTtlMs ?? 2000)) return;
+      if (!force && now - checkedAt < (options.configTtlMs ?? 2000)) return;
       checkedAt = now;
       const next = readMtimes();
       if (next.length === mtimes.length && next.every((mtime, i) => mtime === mtimes[i])) return;
@@ -633,7 +652,14 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       log("config reloaded");
     },
   };
-  void manager.reconcile().catch(log);
+  void manager.reconcile().then(() => manager.prune()).catch(() => log("prune failed"));
+  // An uncached reload first, so a retain_days the owner just changed on disk applies even without a tool call.
+  // A config that failed to load keeps the old policy, so no scheduled deletion runs on it.
+  setInterval(() => {
+    source.refresh(true);
+    if (source.current().error) return;
+    void manager.prune().catch(() => log("prune failed"));
+  }, options.pruneIntervalMs ?? 86_400_000).unref();
   const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
   let noticed = false;
   const stale = () => {
