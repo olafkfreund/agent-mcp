@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 30
 spec: spec/2026-12-03-30-run-status-polling.md
 coders:
