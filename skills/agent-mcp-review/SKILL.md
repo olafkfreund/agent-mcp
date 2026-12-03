@@ -30,7 +30,8 @@ Call `run_start` with `cwd` set to the repository, the `reviewer` role, and:
 
 `review_target` (`uncommitted`, `base:<ref>` or `commit:<sha>`) also selects
 a diff. On Codex it starts Codex's own review, which ignores your prompt, so
-leave it out when the reviewer must follow your instructions. Codex's native
+leave it out when the reviewer must follow your instructions. A result with
+`prompt_ignored: true` did not follow your instructions. Codex's native
 review doesn't accept `output_schema`.
 
 Both kinds are read-only. A run that changes the workspace fails with

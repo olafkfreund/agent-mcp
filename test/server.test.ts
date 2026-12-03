@@ -87,8 +87,10 @@ async function setup(
     assert.ok(latest);
     const parsed = outputSchemas[name].parse(result.structuredContent) as Output;
     const answers = ["run_start", "run_result", "config_preview", "config_apply"].includes(name) || (name === "run_status" && parsed.result);
-    if (!answers && !latest.includes("\nhint: agent-mcp was upgraded")) {
-      assert.ok(!latest.includes("\n") && latest.length < 300);
+    const base = parsed.ignored_input ? latest.replace(/\nwarning: unknown input keys were ignored$/, "") : latest;
+    if (parsed.ignored_input) assert.notEqual(base, latest);
+    if (!answers && !base.includes("\nhint: agent-mcp was upgraded")) {
+      assert.ok(!base.includes("\n") && base.length < 300);
     }
     return parsed;
   }
@@ -178,6 +180,11 @@ test("the nine tools carry exact annotations, output schemas and small input sch
     assert.equal(tool.outputSchema?.type, "object", tool.name);
     assert.ok(JSON.stringify(tool.inputSchema).length < 3_000, `${tool.name} input schema is too large`);
   }
+  // Published input schemas must not drift, e.g. accepting unknown keys must not publish additionalProperties (#12, #32).
+  const published = Object.fromEntries(tools.map((tool) => [tool.name, tool.inputSchema]));
+  const fixture = fileURLToPath(new URL("fixtures/tool-input-schemas.json", import.meta.url));
+  if (process.env.UPDATE_TOOL_SCHEMAS === "1") await writeFile(fixture, `${JSON.stringify(published, null, 2)}\n`);
+  assert.deepEqual(published, JSON.parse(await readFile(fixture, "utf8")));
 });
 
 for (const mode of ["legacy", "auto"] as const) {
@@ -210,9 +217,11 @@ for (const mode of ["legacy", "auto"] as const) {
     const original = await readFile(server.configPath, "utf8");
     for (const refused of [{ action: "accept", content: { confirm: false } }, { action: "decline" }, { action: "cancel" }] as const) {
       answer = refused;
+      // An extra confirm argument is ignored and flagged; it cannot grant confirmation (#32).
       assert.deepEqual(await server.call("config_apply", { preview_id, confirm: true }), {
-        reason: "owner_action", command: `agent-mcp config apply ${preview_id}`,
+        reason: "owner_action", command: `agent-mcp config apply ${preview_id}`, ignored_input: true,
       });
+      assert.match(server.text(), /\nwarning: unknown input keys were ignored$/);
       assert.equal(await readFile(server.configPath, "utf8"), original);
     }
     assert.match(server.forms.at(-1)!, new RegExp(`^Loosening:[\\s\\S]*--- [\\s\\S]*Apply preview ${preview_id}`));
@@ -429,7 +438,7 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
     const { messages } = await server.client.getPrompt({ name, arguments: args });
     const content = (messages[0].content as { text: string }).text;
     assert.match(content, /run_start[\s\S]*run_status[\s\S]*until[\s\S]*run_result[\s\S]*TASK-X/);
-    if (name === "second-opinion") assert.match(content, /review_target only for a plain native review/);
+    if (name === "second-opinion") assert.match(content, /review_target only for a plain native review[\s\S]*prompt_ignored/);
   }
   const configure = await server.client.getPrompt({ name: "configure" });
   assert.match((configure.messages[0].content as { text: string }).text, /config_preview[\s\S]*config_apply[\s\S]*owner_action/);
@@ -654,6 +663,32 @@ test("a terminal run_status carries the run_result payload; a deadline during th
   assert.ok(!("result" in late));
 });
 
+test("a Codex native review flags prompt_ignored on every result path; other runs do not", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude"), fake("codex")] });
+  const { call, request, finished } = server;
+  const native = await call("run_start", request("codex", { kind: "review", role: "explorer", review_target: "uncommitted", wait_s: 4 }));
+  assert.equal(native.state, "succeeded");
+  assert.equal(native.result.prompt_ignored, true);
+  assert.equal((await finished(native.run_id)).prompt_ignored, true);
+  assert.equal((await call("run_status", { run_id: native.run_id, wait_s: 0, until: "terminal" })).result.prompt_ignored, true);
+  for (const extra of [{ kind: "review", role: "explorer" }, { kind: "ask" }]) {
+    const run = await call("run_start", request("codex", { ...extra, wait_s: 4 }));
+    assert.equal((await finished(run.run_id)).prompt_ignored, undefined, JSON.stringify(extra));
+  }
+  const claude = await call("run_start", request("claude", { kind: "review", role: "explorer", review_target: "uncommitted", wait_s: 4 }));
+  assert.equal((await finished(claude.run_id)).prompt_ignored, undefined);
+
+  // A refused run never started, so nothing was ignored.
+  const gated = await setup(t, {
+    real: ["codex"], shims: { codex: "[ \"$1\" = --version ] && echo 9.9.9" }, backendExtra: { codex: { allow_unverified: false } },
+  });
+  const refused = await gated.call("run_start",
+    gated.request("codex", { kind: "review", role: "explorer", review_target: "uncommitted" }), undefined, true);
+  assert.equal(refused.refused, true);
+  const stored = await gated.finished(refused.run_id);
+  assert.deepEqual([stored.refused, stored.prompt_ignored], [true, undefined]);
+});
+
 test("agents_list reports delegation and drops listings that are not names", { timeout: 20_000 }, async (t) => {
   const fakes = [fake("claude", { models: ["ok-model:1", "user@host/x", "ACCOUNT ID 42", "a\nb"] }), fake("codex")];
   const server = await setup(t, { fakes, config: { backends: { codex: { enabled: false } } } });
@@ -702,10 +737,22 @@ test("progress is sent while any tool is held open", { timeout: 20_000 }, async 
 
 test("invalid arguments never echo unknown keys or rejected values", { timeout: 20_000 }, async (t) => {
   const server = await setup(t);
-  // An unknown key is dropped, not rejected.
-  assert.equal((await server.call("runs_list", { "SENTINEL-KEY": "SENTINEL-VALUE" })).runs.length, 0);
+  // An unknown key is dropped, not rejected, and flagged without its name (#32).
+  const listed = await server.call("runs_list", { "SENTINEL-KEY": "SENTINEL-VALUE" });
+  assert.deepEqual([listed.runs.length, listed.ignored_input], [0, true]);
+  assert.match(server.text(), /\nwarning: unknown input keys were ignored$/);
+  assert.equal((await server.call("runs_list", {})).ignored_input, undefined);
   const ignored = await server.call("run_start", server.request("claude", { "SENTINEL-KEY": 1, wait_s: 4 }));
   assert.equal(ignored.state, "succeeded");
+  assert.equal(ignored.ignored_input, true);
+  const unavailable = await server.call("run_start", server.request("absent", { "SENTINEL-KEY": 1 }), undefined, true);
+  assert.deepEqual([unavailable.state, unavailable.reason, unavailable.ignored_input], ["failed", "backend_unavailable", true]);
+  assert.equal((await server.call("agents_list", { constructor: 1 })).ignored_input, true);
+  // An own __proto__ key is removed by the SDK's request parsing: never flagged, never reaches a handler.
+  const proto = await server.call("run_status", JSON.parse('{"run_id":"absent","__proto__":{"polluted":1}}'), undefined, true);
+  assert.deepEqual([proto.reason, proto.ignored_input], ["not_found", undefined]);
+  assert.equal(({} as { polluted?: number }).polluted, undefined);
+  assert.ok(!server.seen.join().includes("SENTINEL"));
   assert.ok(!Object.hasOwn(ignored.result, "tier") && !Object.hasOwn(ignored.result, "escalated_from"));
   for (const input of [
     { kind: "SENTINEL-VALUE" }, { review_target: "SENTINEL-VALUE" }, { role: "SENTINEL-VALUE" },

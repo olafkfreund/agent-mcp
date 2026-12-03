@@ -43,14 +43,18 @@ const runResult = {
   session_id: maybe,
   tier: maybe,
   escalated_from: maybe,
+  prompt_ignored: z.literal(true).optional(),
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };
 const names = z.array(text);
 const capability = z.boolean();
 
+/** Set when a call carried input keys the tool does not declare; never their names (#32). */
+const ignoredInput = { ignored_input: z.literal(true).optional() };
+
 export const outputSchemas = {
-  agents_list: z.strictObject({
+  agents_list: z.strictObject({ ...ignoredInput,
     backends: z.array(z.strictObject({
       id: text, available: z.boolean(), version: maybe, problems: names,
       models: names, efforts: names, modes: names, agents: names,
@@ -66,19 +70,19 @@ export const outputSchemas = {
     reason: maybe,
     server: z.strictObject({ version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional() }),
   }),
-  run_start: z.strictObject({
+  run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
     refused, gate,
   }),
-  run_status: z.strictObject({
+  run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
     result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
-  run_result: z.strictObject({ run_id: text, state, reason: maybe, refused, gate, ...runResult }),
-  run_send: z.strictObject({ run_id: text, state, reason: maybe, error: maybe }),
-  run_cancel: z.strictObject({ run_id: text, state, reason: maybe }),
-  runs_list: z.strictObject({
+  run_result: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe, refused, gate, ...runResult }),
+  run_send: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe, error: maybe }),
+  run_cancel: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe }),
+  runs_list: z.strictObject({ ...ignoredInput,
     runs: z.array(z.strictObject({
       run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
       tier: maybe, escalated_from: maybe,
@@ -86,17 +90,17 @@ export const outputSchemas = {
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
   }),
-  config_preview: z.strictObject({
+  config_preview: z.strictObject({ ...ignoredInput,
     preview_id: maybe, target: maybe, managed: z.boolean().optional(), config: z.json().optional(),
     diff: maybe, loosening: names.optional(), next: maybe, questions: names.optional(),
     overlay_overrides: names.optional(), reason: maybe,
   }),
-  config_apply: z.strictObject({ reason: maybe, command: maybe, config: maybe, backup: maybe }),
+  config_apply: z.strictObject({ ...ignoredInput, reason: maybe, command: maybe, config: maybe, backup: maybe }),
 };
 
 const runId = z.string().min(1).max(128);
 const waitSeconds = z.number().min(0).max(50);
-// Input objects are not strict: unknown keys are dropped, so their names are never echoed back.
+// Input objects are not strict: unknown keys are dropped (and flagged as ignored_input), so their names are never echoed back.
 // No property descriptions (docs/tools.md has them): agy 1.5.20 drops a tool whose declaration
 // (description + input schema) passes its size budget (#17).
 const startInput = z.object({
@@ -271,8 +275,14 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     failure: (input: z.output<Input>, reason: string, snapshot: ConfigSnapshot) => z.input<(typeof outputSchemas)[Name]>,
   ) {
     const outputSchema: z.ZodObject = outputSchemas[name];
-    const config = { description, inputSchema: inputSchema as z.ZodObject, outputSchema, annotations: annotations[name] };
-    server.registerTool(name, config, async (input, ctx: ServerContext) => {
+    // Accept unknown keys so they can be reported, without publishing additionalProperties (#12, #32).
+    const accepting = inputSchema.loose().meta({ additionalProperties: undefined });
+    const config = { description, inputSchema: accepting as z.ZodObject, outputSchema, annotations: annotations[name] };
+    const known = Object.keys(inputSchema.shape);
+    server.registerTool(name, config, async (raw: Record<string, unknown>, ctx: ServerContext) => {
+      const ignored = Object.keys(raw).some((key) => !known.includes(key));
+      // Handlers only ever see the declared keys; the names of the others are never echoed.
+      const input = Object.fromEntries(known.filter((key) => Object.hasOwn(raw, key)).map((key) => [key, raw[key]]));
       const at = Date.now() + deadlineMs;
       const done = progress(ctx, name);
       let output: z.input<(typeof outputSchemas)[Name]> | InputRequiredResult;
@@ -294,12 +304,14 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       if (isInputRequiredResult(output)) return output;
       // Drops undefined fields, so the wire form is what the schema describes.
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
+      if (ignored) structuredContent.ignored_input = true;
       const isError = name === "run_start"
         ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
           && structuredContent.reason === "not_found";
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
-      return { content: [{ type: "text", text: fallbackText(name, structuredContent, backend) }], structuredContent,
+      const text = fallbackText(name, structuredContent, backend) + (ignored ? "\nwarning: unknown input keys were ignored" : "");
+      return { content: [{ type: "text", text }], structuredContent,
         ...(isError && { isError: true }) };
     });
   }
@@ -525,7 +537,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     "Get a second opinion through agent-mcp from a different agent than the one that did the work.",
     "1. Call run_start with kind `review` for a diff, or `ask` for a plan or a question. Set review_target only for a"
       + " plain native review. If the reviewer must follow your own instructions, leave it out and name the target in"
-      + " the prompt: with review_target, Codex ignores the prompt.",
+      + " the prompt: with review_target, Codex ignores the prompt and the result says prompt_ignored.",
     "2. Poll run_status with until set to terminal. A terminal status carries result; call run_result only when result is missing.",
     "3. Verify each finding yourself. The review is advice only and never an approval.",
     "",

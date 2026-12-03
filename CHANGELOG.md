@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A tool call with input keys the tool doesn't declare still works, but its
+  reply now says `ignored_input: true` and the text ends with a warning; the
+  keys are never named. A Codex native review (`review_target`) says
+  `prompt_ignored: true`, because Codex drops the prompt (#32).
 - `run_status` takes `until: "terminal"` to wait for the final state, and a
   terminal status carries `result`, so a review needs one poll fewer. Tool
   events carry a validated `name` (#30).

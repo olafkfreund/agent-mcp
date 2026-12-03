@@ -32,7 +32,13 @@ queued → running → succeeded | failed | cancelled | timed_out
 ## Tools
 
 Every tool returns `structuredContent` that matches its output schema, and a
-text for clients that only read text. Unknown input keys are ignored.
+text for clients that only read text. Unknown input keys are ignored, and a
+completed reply then carries `ignored_input: true` and ends its text with
+`warning: unknown input keys were ignored`. The flag never names the keys.
+It usually means a misspelled field, unless you are knowingly calling an
+older server with a newer option. Intermediate config-approval replies and
+MCP validation errors don't carry it, and a top-level `__proto__` key is
+removed before agent-mcp sees it.
 Other invalid input gives an MCP error result that names the field and the
 rule, not the value.
 
@@ -96,7 +102,7 @@ client to use it (Claude Code: /mcp → agent-mcp → Reconnect)` when the serve
 is stale.
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
-doesn't accept `output_schema`. Leave it out when the reviewer must follow your
+doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
 instructions. On agy and Claude the target is added to the prompt.
 
 Use routing names such as `economy` or `premium` for tiers. Keep account names,
@@ -122,7 +128,8 @@ Input: `run_id`.
 
 Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `verdict` (`status`, `reason?`, `workspace_unverified`), `error?`, `usage?`,
-`session_id?`, `tier?`, `escalated_from?`, `changed_files` (`status`, `path`,
+`session_id?`, `tier?`, `escalated_from?`, `prompt_ignored?` (a Codex native
+review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`) and `log` (the events resource). A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
 a verdict, `reason` is the stored reason, so a run that failed before it

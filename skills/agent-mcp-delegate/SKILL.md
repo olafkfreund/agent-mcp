@@ -66,6 +66,9 @@ Useful options:
 - `output_schema`: a JSON Schema for a structured answer.
 - `resume_session`: continue an earlier session (see below).
 
+A reply with `ignored_input: true` dropped a field it doesn't know: usually
+a misspelling, unless you are knowingly calling an older server.
+
 A refused request returns `state: failed` with a `reason`, for example
 `backend_unverified`, `linked_worktree_required`, `protected_branch`,
 `staged_changes`, `worktree_locked` or `max_depth`. Fix the cause; don't

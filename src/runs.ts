@@ -70,6 +70,8 @@ type Refusal = {
   gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
 };
 type RunResult = ResultFields & RunLabels & Refusal & {
+  /** Codex native review: the target replaced the prompt (#32). */
+  prompt_ignored?: true;
   final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
 };
 type Status = {
@@ -81,6 +83,7 @@ type Status = {
   elapsed_s: number;
 };
 type Meta = RunLabels & Refusal & {
+  prompt_ignored?: true;
   run_id: string;
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string };
   model: string;
@@ -386,6 +389,8 @@ export class RunManager {
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s }, ...model,
         tier: request.tier, escalated_from: request.escalated_from, caps, state: "queued",
+        // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
+        ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
         created_at: this.now(), owner: this.owner, server_id: this.serverId,
         worktree_lock: workspace.workspace_unverified ? undefined : workspace.lock,
       };
@@ -749,11 +754,11 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, result }: Meta, final_text: string): RunResult {
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, result }: Meta, final_text: string): RunResult {
     return {
       final_text, verdict, session_id, changed_files: [],
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
-      ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }),
+      ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(prompt_ignored && { prompt_ignored }),
     };
   }
 
