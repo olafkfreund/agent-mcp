@@ -72,6 +72,9 @@ type Refusal = {
 type RunResult = ResultFields & RunLabels & Refusal & {
   /** Codex native review: the target replaced the prompt (#32). */
   prompt_ignored?: true;
+  /** final_text was cut at policy.max_result_chars; `final` is the resource with all of it (#33). */
+  truncated?: true;
+  final?: string;
   final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
 };
 type Status = {
@@ -756,9 +759,13 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, result }: Meta, final_text: string): RunResult {
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, result }: Meta, full: string): RunResult {
+    const max = this.setup.config.policy.max_result_chars;
+    const cut = full.length > max;
+    const final_text = cut ? full.slice(0, max) : full;
     return {
       final_text, verdict, session_id, changed_files: [],
+      ...(cut && { truncated: true as const, final: `agent-mcp://runs/${run_id}/final` }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(prompt_ignored && { prompt_ignored }),
     };
@@ -775,6 +782,21 @@ export class RunManager {
       return this.toResult(meta, final_text);
     };
     return this.within(read(), this.deadline(options), () => undefined);
+  }
+
+  /** The full final answer of a finished run, for the final resource; undefined when there is none. */
+  async finalText(id: string): Promise<string | undefined> {
+    return this.finishedFile(id, "final.md");
+  }
+
+  private async finishedFile(id: string, name: string): Promise<string | undefined> {
+    if (!validId.test(id)) return;
+    const meta = await this.meta(id);
+    if (!meta || !terminal(meta.state)) return;
+    return readFile(join(this.dir(id), name), "utf8").catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return undefined;
+    });
   }
 
   async list(options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {

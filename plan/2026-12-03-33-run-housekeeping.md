@@ -295,4 +295,9 @@ everything before deploying, set `retain_days: 0`.
 
 ## Deviations
 
-None yet.
+- Step 2: the parity test doesn't assert that `structured_output` stays
+  intact. The fake Claude backend in `test/server.test.ts` returns none.
+  `toResult` copies `structured_output` from the stored result unchanged,
+  and only `final_text` is cut.
+- Step 2: the test cap is 2, not 5, because the fake answer is 3
+  characters long.

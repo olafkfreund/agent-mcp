@@ -44,6 +44,8 @@ const runResult = {
   tier: maybe,
   escalated_from: maybe,
   prompt_ignored: z.literal(true).optional(),
+  truncated: z.literal(true).optional(),
+  final: maybe,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };
@@ -503,6 +505,13 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       const run = await manager.get(String(id));
       if (!run) throw new ResourceNotFoundError(uri.href);
       return json(uri, run);
+    });
+  server.registerResource("run-final", new ResourceTemplate("agent-mcp://runs/{id}/final", { list: undefined }),
+    { description: "A finished run's full final answer", mimeType: "text/markdown" },
+    async (uri, { id }) => {
+      const text = await manager.finalText(String(id));
+      if (text === undefined) throw new ResourceNotFoundError(uri.href);
+      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
     });
   // Two templates: the SDK matches a query variable only when it is present.
   for (const [name, template] of [

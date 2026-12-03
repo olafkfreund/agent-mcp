@@ -651,6 +651,43 @@ test("a version refusal is a tool error and its stored result explains the gate"
   assert.deepEqual([runs[0].run_id, runs[0].refused, "gate" in runs[0]], [run_id, true, false]);
 });
 
+test("long answers are cut at max_result_chars on every result path; the final resource has all of it", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { config: { policy: { max_result_chars: 2 } }, serve: { configTtlMs: 0 } });
+  const { call, request, finished, client, configPath, root } = server;
+  const started = await call("run_start", request("claude", { wait_s: 4 }));
+  assert.equal(started.state, "succeeded");
+  const final = `agent-mcp://runs/${started.run_id}/final`;
+  const status = await call("run_status", { run_id: started.run_id, wait_s: 0, until: "terminal" });
+  const result = await finished(started.run_id);
+  for (const view of [started.result, status.result, result]) {
+    assert.deepEqual([view.final_text.length, view.truncated, view.final], [2, true, final]);
+  }
+  const read = await client.readResource({ uri: final });
+  const [content] = read.contents as { uri: string; mimeType: string; text: string }[];
+  assert.deepEqual([content.uri, content.mimeType], [final, "text/markdown"]);
+  assert.ok(content.text.length > 2 && content.text.startsWith(result.final_text));
+
+  // A reloaded cap applies on the next read.
+  const current = JSON.parse(await readFile(configPath, "utf8"));
+  await writeFile(configPath, JSON.stringify({ ...current, policy: { max_result_chars: 20000 } }));
+  await call("agents_list");
+  const full = await call("run_result", { run_id: started.run_id });
+  assert.deepEqual([full.final_text, full.truncated, full.final], [content.text, undefined, undefined]);
+
+  // Not found: an invalid id, an unknown run, an unfinished run, a missing file. An empty file is "".
+  const runs = join(root, "state", "agent-mcp", "runs");
+  await rm(join(runs, started.run_id, "final.md"));
+  for (const uri of ["agent-mcp://runs/bad.id/final", "agent-mcp://runs/absent/final", final]) {
+    await assert.rejects(client.readResource({ uri }), uri);
+  }
+  await writeFile(join(runs, started.run_id, "final.md"), "");
+  assert.equal(((await client.readResource({ uri: final })).contents[0] as { text: string }).text, "");
+  await mkdir(join(runs, "unfinished"));
+  await writeFile(join(runs, "unfinished", "meta.json"), JSON.stringify({ run_id: "unfinished", state: "running", created_at: 1 }));
+  await writeFile(join(runs, "unfinished", "final.md"), "partial");
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/unfinished/final" }));
+});
+
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 20_000 }, async (t) => {
   const failing = await recording(t, "failing",
     [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);
