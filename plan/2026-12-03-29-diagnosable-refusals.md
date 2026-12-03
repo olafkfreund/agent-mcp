@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 29
 spec: spec/2026-12-03-29-diagnosable-refusals.md
 coders:
