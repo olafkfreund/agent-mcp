@@ -114,20 +114,24 @@ async function setup(
 }
 
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
-  const server = await setup(t, { serve: { configTtlMs: 0, pruneIntervalMs: 100 } });
+  const server = await setup(t, { serve: { pruneIntervalMs: 100 } });
   const runs = join(server.root, "state", "agent-mcp", "runs");
   const writePolicy = async (retain_days: number) => {
     const current = JSON.parse(await readFile(server.configPath, "utf8"));
     await writeFile(server.configPath, JSON.stringify({ ...current, policy: { retain_days } }));
   };
+  await server.call("agents_list"); // caches the config check for the default 2 s
   await writePolicy(0);
-  await sleep(300);
   const old = Date.now() - 60 * 86_400_000;
   await mkdir(join(runs, "old-run"), { recursive: true });
   await writeFile(join(runs, "old-run", "meta.json"),
     JSON.stringify({ run_id: "old-run", state: "succeeded", created_at: old, finished_at: old }));
   await sleep(400);
   assert.ok(existsSync(join(runs, "old-run")), "retain_days: 0 on disk must stop the timer");
+  await writeFile(server.configPath, "{ not json");
+  await sleep(400);
+  assert.ok(existsSync(join(runs, "old-run")), "a config that failed to load must not prune on the old policy");
+  await writeFile(server.configPath, JSON.stringify({ roles: { explorer: { claude: { model: "m" } } } }));
   await writePolicy(30);
   for (let i = 0; i < 40 && existsSync(join(runs, "old-run")); i++) await sleep(50);
   assert.ok(!existsSync(join(runs, "old-run")), "the timer prunes once retain_days allows it");
@@ -678,14 +682,22 @@ test("long answers are cut at max_result_chars on every result path; the final r
   const runs = join(root, "state", "agent-mcp", "runs");
   await rm(join(runs, started.run_id, "final.md"));
   for (const uri of ["agent-mcp://runs/bad.id/final", "agent-mcp://runs/absent/final", final]) {
-    await assert.rejects(client.readResource({ uri }), uri);
+    await assert.rejects(client.readResource({ uri }), /not found/i, uri);
   }
   await writeFile(join(runs, started.run_id, "final.md"), "");
   assert.equal(((await client.readResource({ uri: final })).contents[0] as { text: string }).text, "");
   await mkdir(join(runs, "unfinished"));
   await writeFile(join(runs, "unfinished", "meta.json"), JSON.stringify({ run_id: "unfinished", state: "running", created_at: 1 }));
   await writeFile(join(runs, "unfinished", "final.md"), "partial");
-  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/unfinished/final" }));
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/unfinished/final" }), /not found/i);
+  await mkdir(join(runs, "odd"));
+  await writeFile(join(runs, "odd", "meta.json"), JSON.stringify({ run_id: "odd", state: "unknown", created_at: 1 }));
+  await writeFile(join(runs, "odd", "final.md"), "odd");
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/odd/final" }), /not found/i);
+  await rm(join(runs, started.run_id, "final.md"));
+  await writeFile(join(root, "elsewhere.md"), "elsewhere");
+  await symlink(join(root, "elsewhere.md"), join(runs, started.run_id, "final.md"));
+  await assert.rejects(client.readResource({ uri: final }), /not found/i);
 });
 
 test("run_result advertises a stored diff, and the diff resource serves it as text/x-diff", { timeout: 20_000 }, async (t) => {
@@ -693,8 +705,8 @@ test("run_result advertises a stored diff, and the diff resource serves it as te
   const { call, client, request, root } = server;
   const plain = await call("run_start", request("claude", { wait_s: 4 }));
   assert.equal((await server.finished(plain.run_id)).diff, undefined);
-  await assert.rejects(client.readResource({ uri: `agent-mcp://runs/${plain.run_id}/diff` }));
-  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/bad.id/diff" }));
+  await assert.rejects(client.readResource({ uri: `agent-mcp://runs/${plain.run_id}/diff` }), /not found/i);
+  await assert.rejects(client.readResource({ uri: "agent-mcp://runs/bad.id/diff" }), /not found/i);
 
   const dir = join(root, "state", "agent-mcp", "runs", "with-diff");
   await mkdir(dir, { recursive: true });

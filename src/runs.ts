@@ -233,7 +233,9 @@ export async function captureDiff(argv: string[], file: string, env: NodeJS.Proc
       size += chunk.length;
     });
     const [code, signal] = await closed;
-    if (!cut && (code !== 0 || signal !== null)) return false;
+    // Publish only a clean exit, or the kill this function sent after cutting the output.
+    const clean = code === 0 && signal === null;
+    if (!clean && !(cut && signal === "SIGKILL")) return false;
     const body = Buffer.concat(cut ? [...chunks, Buffer.from("\n# agent-mcp: diff truncated at 1 MiB\n")] : chunks);
     await writeFile(temp, body, { mode: 0o600, flag: "wx" });
     await rename(temp, file);
@@ -310,6 +312,8 @@ export class RunManager {
     serverId?: string;
     killAfterMs?: number;
     reconcileOnStart?: boolean;
+    /** false: only read an existing store, never create it or change its mode (a dry-run prune). */
+    createStore?: boolean;
   }) {
     this.setup = { config: options.config, adapters: options.adapters };
     this.stateDir = options.stateDir;
@@ -318,7 +322,8 @@ export class RunManager {
     this.serverId = options.serverId ?? randomUUID();
     this.killAfterMs = options.killAfterMs ?? 10_000;
     this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
-    this.ready = mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
+    this.ready = options.createStore === false ? Promise.resolve()
+      : mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
     // Inspection reconciles by default. A report counts only already-published terminal records.
     if (options.reconcileOnStart !== false) void this.reconcile().catch(() => {});
   }
@@ -842,11 +847,19 @@ export class RunManager {
     return this.finishedFile(id, "diff.patch");
   }
 
+  /** A file of a finished run of this store: a persisted terminal state, a matching id, regular files only. */
   private async finishedFile(id: string, name: string): Promise<string | undefined> {
     if (!validId.test(id)) return;
+    const dir = join(this.directory, id);
+    try {
+      if (!(await lstat(join(dir, "meta.json"))).isFile() || !(await lstat(join(dir, name))).isFile()) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return;
+      throw error;
+    }
     const meta = await this.meta(id);
-    if (!meta || !terminal(meta.state)) return;
-    return readFile(join(this.dir(id), name), "utf8").catch((error) => {
+    if (meta?.run_id !== id || !finished.has(meta.state)) return;
+    return readFile(join(dir, name), "utf8").catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return undefined;
     });
@@ -942,32 +955,65 @@ export class RunManager {
     if (!days) return 0;
     const cutoff = this.now() - days * 86_400_000;
     const at = this.deadline(options);
+    const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw new Error("the run store could not be read");
+    });
     let count = 0;
-    for (const entry of await readdir(this.directory, { withFileTypes: true })) {
+    for (const entry of entries) {
       if (this.now() >= at) break;
-      if (!entry.isDirectory() || !validId.test(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
+      // A claim a crashed or failed pass left behind: finish removing it. It is never counted.
+      if (/^\.pruning-[A-Za-z0-9_-]{1,128}-[0-9a-f-]{36}$/.test(entry.name)) {
+        if (!options.dryRun) await rm(join(this.directory, entry.name), { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      if (!validId.test(entry.name)) continue;
       const dir = join(this.directory, entry.name);
-      try {
-        if (!(await lstat(join(dir, "meta.json"))).isFile()) continue;
-        const meta = await this.meta(entry.name);
-        const time = meta?.finished_at ?? meta?.created_at;
-        if (meta?.run_id !== entry.name || !finished.has(meta.state)) continue;
-        if (typeof time !== "number" || !Number.isFinite(time) || time >= cutoff) continue;
-        if (options.dryRun) {
-          count++;
-          continue;
-        }
-        // The rename is the claim: when two servers prune at once, only one of them gets it.
-        const claimed = join(this.directory, `.pruning-${entry.name}-${randomUUID()}`);
-        const won = await rename(dir, claimed).then(() => true, () => false);
-        if (!won) continue;
+      const seen = await this.expired(dir, entry.name, cutoff);
+      if (!seen) continue;
+      if (options.dryRun) {
         count++;
-        await rm(claimed, { recursive: true, force: true });
+        continue;
+      }
+      // The rename is the claim: when two servers prune at once, only one of them gets it.
+      const claimed = join(this.directory, `.pruning-${entry.name}-${randomUUID()}`);
+      try {
+        await rename(dir, claimed);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not prune a run\n");
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not claim a run to prune\n");
+        continue;
+      }
+      // Remove only what was checked: same directory (device and inode) and still an expired, finished run.
+      const now = await this.expired(claimed, entry.name, cutoff);
+      if (!now || now.dev !== seen.dev || now.ino !== seen.ino) {
+        await rename(claimed, dir).catch(() => process.stderr.write("agent-mcp: a claimed run could not be put back\n"));
+        continue;
+      }
+      try {
+        await rm(claimed, { recursive: true });
+        count++;
+      } catch {
+        process.stderr.write("agent-mcp: could not remove a pruned run\n");
       }
     }
     return count;
+  }
+
+  /** The directory's identity when it holds an expired, finished run with this id; undefined otherwise. */
+  private async expired(dir: string, id: string, cutoff: number): Promise<{ dev: number; ino: number } | undefined> {
+    try {
+      const info = await lstat(dir);
+      if (!info.isDirectory() || !(await lstat(join(dir, "meta.json"))).isFile()) return;
+      const meta = await readJson<Meta>(join(dir, "meta.json"));
+      if (meta?.run_id !== id || !finished.has(meta.state)) return;
+      // Fall back to created_at only when finished_at is absent, not when it is null or malformed.
+      const time = meta.finished_at === undefined ? meta.created_at : meta.finished_at;
+      if (typeof time !== "number" || !Number.isFinite(time) || time >= cutoff) return;
+      return { dev: info.dev, ino: info.ino };
+    } catch {
+      return;
+    }
   }
 
   async reconcile(options?: Deadline): Promise<void> {

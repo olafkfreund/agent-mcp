@@ -44,10 +44,10 @@ function utcTimestamp(value: string, option: string): number {
 }
 
 /** The same construction as `serve`. */
-function manage({ reconcileOnStart }: { reconcileOnStart?: boolean } = {}) {
+function manage({ reconcileOnStart, createStore }: { reconcileOnStart?: boolean; createStore?: boolean } = {}) {
   const config = loadConfig();
   const adapters = backendAdapters(config);
-  return { config, adapters, manager: new RunManager({ config, adapters, stateDir: stateDir(), reconcileOnStart }) };
+  return { config, adapters, manager: new RunManager({ config, adapters, stateDir: stateDir(), reconcileOnStart, createStore }) };
 }
 
 async function doctorCommand(args: string[]): Promise<number> {
@@ -185,11 +185,17 @@ async function runsCommand(args: string[]): Promise<number> {
   }
   if (action === "prune") {
     const { values } = parse(rest, { "dry-run": { type: "boolean" } });
-    // No reconcile on start: a dry run must not change the store.
-    const { manager } = manage({ reconcileOnStart: false });
-    const count = await manager.prune({ dryRun: values["dry-run"] });
-    process.stdout.write(`${values["dry-run"] ? "would prune" : "pruned"} ${count} runs\n`);
-    return 0;
+    const dryRun = values["dry-run"] === true;
+    // No reconcile, and for a dry run no store creation: a dry run must not change anything.
+    const { manager } = manage({ reconcileOnStart: false, createStore: !dryRun });
+    try {
+      const count = await manager.prune({ dryRun });
+      process.stdout.write(`${dryRun ? "would prune" : "pruned"} ${count} runs\n`);
+      return 0;
+    } catch {
+      process.stderr.write("agent-mcp runs prune: could not read the run store\n");
+      return 1;
+    }
   }
   if (action !== "show") throw new UsageError("runs takes list, show, report or prune");
   const [id] = parse(rest, {}, 1).positionals;

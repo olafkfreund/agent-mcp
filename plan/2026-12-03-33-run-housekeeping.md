@@ -308,3 +308,29 @@ everything before deploying, set `retain_days: 0`.
   with `sh -c` commands, as the injectable runner the plan preferred.
 - Step 3: the no-change implement run ends `failed` (`empty_diff`), not
   `succeeded`; the test asserts that it has no `diff`.
+- Codex diff review fixes (all 8 findings confirmed):
+  - **Prune identity.** After claiming a run, prune re-checks the claimed
+    directory: same device and inode as the one validated, and still an
+    expired, finished run with the same id. Otherwise the directory is
+    renamed back. The replacement race itself isn't unit-tested, because no
+    hook sits between the check and the rename.
+  - **Timer.** `ConfigSource.refresh(force)` bypasses the 2 s cache. The
+    timer forces a reload and skips pruning while the config is invalid. It
+    is tested with the default TTL, a cached check just before the edit,
+    and a broken config file.
+  - **Null timestamp.** `finished_at` falls back to `created_at` only when
+    it is absent; `null` is kept. Tested.
+  - **Dry run.** A new `RunManager` option `createStore: false` keeps a dry
+    run from creating or `chmod`-ing the store. Tested on an empty home.
+  - **Resources.** `final` and `diff` require a persisted terminal state, a
+    matching `run_id`, and regular files (`lstat`). Tests assert a real
+    not-found for an unknown state and for a symlinked `final.md`.
+  - **Diff.** Publishing is allowed only on a clean exit, or on the
+    function's own SIGKILL after the cut. Tested with a background writer
+    that overflows after the shell exits 3.
+  - **Prune errors.** A lost claim (ENOENT) is silent; other claim errors
+    are logged. A run counts only after `rm` succeeds. Leftover
+    `.pruning-*` claims are removed by later non-dry passes and never
+    counted. Store-wide read errors become fixed messages in the CLI
+    (exit 1) and the server log. Tested with an unremovable subdirectory.
+  - **Docs.** A cut diff is 1 MiB of diff plus the marker line.

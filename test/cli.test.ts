@@ -787,7 +787,9 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
 test("runs prune counts, deletes, and a dry run never touches an orphaned record", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
-  assert.deepEqual([(await prune("--dry-run")).stdout, (await prune()).stdout], ["would prune 0 runs\n", "pruned 0 runs\n"]);
+  assert.equal((await prune("--dry-run")).stdout, "would prune 0 runs\n");
+  assert.ok(!existsSync(join(stateDir, "runs")), "a dry run must not create the store");
+  assert.equal((await prune()).stdout, "pruned 0 runs\n");
   const old = Date.now() - 60 * 86_400_000;
   const plant = async (id: string, meta: object) => {
     await mkdir(join(stateDir, "runs", id), { recursive: true });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -823,6 +823,7 @@ test("prune removes only old runs in a persisted terminal state", async (t) => {
   await plant("old-odd-state", { state: "done", created_at: at(60), finished_at: at(40) });
   await plant("old-text-time", { state: "succeeded", created_at: "0", finished_at: "0" });
   await plant("old-no-time", { state: "succeeded" });
+  await plant("old-null-finish", { state: "succeeded", created_at: at(60), finished_at: null });
   await plant("no-meta");
   await plant("other-id", { state: "succeeded", created_at: at(60), finished_at: at(40) });
   await writeFile(join(runs, "other-id", "meta.json"), JSON.stringify({ run_id: "x", state: "succeeded", finished_at: at(40) }));
@@ -832,19 +833,23 @@ test("prune removes only old runs in a persisted terminal state", async (t) => {
   const outside = join(root, "outside");
   await mkdir(outside);
   await writeFile(join(outside, "meta.json"), JSON.stringify({ run_id: "linked-meta", state: "failed", finished_at: at(40) }));
-  await symlink(outside, join(runs, "linked-dir"));
+  const outsideDir = join(root, "outside-dir");
+  await mkdir(outsideDir);
+  await writeFile(join(outsideDir, "meta.json"), JSON.stringify({ run_id: "linked-dir", state: "failed", finished_at: at(40) }));
+  await symlink(outsideDir, join(runs, "linked-dir"));
   await mkdir(join(runs, "linked-meta"));
   await symlink(join(outside, "meta.json"), join(runs, "linked-meta", "meta.json"));
 
   const manager = manage();
   assert.equal(await manager.prune({ dryRun: true }), 5);
-  assert.equal((await left()).length, 16);
+  assert.equal((await left()).length, 17);
   assert.equal(await manager.prune(), 5);
   assert.deepEqual(await left(), [
-    "bad.name", "linked-dir", "linked-meta", "no-meta", "old-no-state", "old-no-time", "old-odd-state",
+    "bad.name", "linked-dir", "linked-meta", "no-meta", "old-no-state", "old-no-time", "old-null-finish", "old-odd-state",
     "old-running", "old-text-time", "other-id", "recent",
   ]);
   assert.ok((await readdir(outside)).includes("meta.json"));
+  assert.ok((await readdir(outsideDir)).includes("meta.json"));
   assert.equal(await manage(0).prune(), 0);
 });
 
@@ -926,5 +931,25 @@ test("captureDiff keeps exactly 1 MiB whole, cuts more with a marker, and leaves
   const failed = join(root, "failed.patch");
   assert.equal(await captureDiff(["sh", "-c", "printf partial; exit 3"], failed), false);
   assert.equal(await captureDiff([join(root, "no-such-binary")], failed), false);
+  // The shell exits 3 while its background writer overflows the cap: a failure, not a truncation.
+  assert.equal(await captureDiff(["sh", "-c", `(head -c ${MiB * 2} /dev/zero | tr '\\0' x) & exit 3`], failed), false);
   assert.deepEqual((await readdir(root)).sort(), ["exact.patch", "over.patch"]);
+});
+
+test("a run prune can't remove is not counted, and a later pass clears the leftover claim", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const { runs, at, plant, manage, left } = await pruneStore(t);
+  await plant("stuck", { state: "failed", created_at: at(60), finished_at: at(40) });
+  const locked = join(runs, "stuck", "locked");
+  await mkdir(locked);
+  await writeFile(join(locked, "file"), "x");
+  await chmod(locked, 0o500);
+  const manager = manage();
+  assert.equal(await manager.prune(), 0);
+  const [claim] = await left();
+  assert.match(claim ?? "", /^\.pruning-stuck-/);
+  await chmod(join(runs, claim!, "locked"), 0o700);
+  assert.equal(await manager.prune({ dryRun: true }), 0);
+  assert.equal((await left()).length, 1, "a dry run leaves the claim alone");
+  assert.equal(await manager.prune(), 0);
+  assert.deepEqual(await left(), []);
 });

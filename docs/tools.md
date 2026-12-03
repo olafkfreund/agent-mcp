@@ -249,8 +249,8 @@ instead.
 - `agent-mcp://runs/{id}/final`: a finished run's whole answer, as
   `text/markdown`. Results link it as `final` when they cut the answer.
 - `agent-mcp://runs/{id}/diff`: the unified diff a finished run made in its
-  worktree, as `text/x-diff`, at most 1 MiB (a longer diff ends with
-  `# agent-mcp: diff truncated at 1 MiB`). Results link it as `diff` when it
+  worktree, as `text/x-diff`: at most 1 MiB of diff, and a longer one is cut
+  there and ends with the line `# agent-mcp: diff truncated at 1 MiB`. Results link it as `diff` when it
   exists. It can hold anything in the worktree, secrets included, and never
   appears in a tool reply.
 

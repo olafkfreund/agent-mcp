@@ -201,7 +201,7 @@ export interface ServeOptions {
 }
 
 type ConfigSnapshot = { config: Config; adapters: ReadonlyMap<string, Adapter>; error?: "invalid_config" };
-type ConfigSource = { current(): ConfigSnapshot; refresh(): void };
+type ConfigSource = { current(): ConfigSnapshot; refresh(force?: boolean): void };
 type Context = {
   source: ConfigSource;
   manager: RunManager;
@@ -630,9 +630,9 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   let snapshot: ConfigSnapshot = { config, adapters };
   const source: ConfigSource = {
     current: () => snapshot,
-    refresh() {
+    refresh(force = false) {
       const now = Date.now();
-      if (now - checkedAt < (options.configTtlMs ?? 2000)) return;
+      if (!force && now - checkedAt < (options.configTtlMs ?? 2000)) return;
       checkedAt = now;
       const next = readMtimes();
       if (next.length === mtimes.length && next.every((mtime, i) => mtime === mtimes[i])) return;
@@ -652,11 +652,13 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       log("config reloaded");
     },
   };
-  void manager.reconcile().then(() => manager.prune()).catch(log);
-  // Reload first, so a retain_days the owner just changed on disk applies even without a tool call.
+  void manager.reconcile().then(() => manager.prune()).catch(() => log("prune failed"));
+  // An uncached reload first, so a retain_days the owner just changed on disk applies even without a tool call.
+  // A config that failed to load keeps the old policy, so no scheduled deletion runs on it.
   setInterval(() => {
-    source.refresh();
-    void manager.prune().catch(log);
+    source.refresh(true);
+    if (source.current().error) return;
+    void manager.prune().catch(() => log("prune failed"));
   }, options.pruneIntervalMs ?? 86_400_000).unref();
   const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
   let noticed = false;
