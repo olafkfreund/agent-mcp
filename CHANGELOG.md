@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- agy `review` and `ask` runs skip permission prompts, so a reviewer can run
+  shell commands such as `find` instead of failing with `denied_actions`.
+  They stay in plan mode, and the workspace checks still fail a run that
+  edits the repository (#23).
+
 ## 0.1.0 — 2026-12-02
 
 - Guided configuration through MCP and `agent-mcp config`, with a configure

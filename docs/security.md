@@ -44,13 +44,17 @@ overrides.
 | Backend | `review` and `ask` | `implement` (default) |
 | --- | --- | --- |
 | Codex | sandbox `read-only` | sandbox `workspace-write` |
-| agy | `--mode plan` | `--mode accept-edits` |
+| agy | `--mode plan`, permission prompts skipped | `--mode accept-edits` |
 | Claude | `--permission-mode plan` | `--permission-mode acceptEdits` (role default) |
 
 A role may set a stronger or weaker permission for `implement`. A request can
 only lower it. Codex approval requests are declined without asking anyone.
-agy skips permission prompts only when the role sets
-`permission_mode: "bypassPermissions"` for an `implement` run.
+agy skips permission prompts on every `review` and `ask` run, and on
+`implement` only when the role sets `permission_mode: "bypassPermissions"`.
+A read-only agy run relies on plan mode and the after-the-fact workspace
+checks, not on permission prompts. Those checks detect, but do not prevent,
+net changes to tracked or non-ignored files, the index, HEAD or the branch in
+a Git worktree.
 
 ### 5. Child MCP allowlist
 
@@ -109,7 +113,8 @@ the events resource. The prompt is not stored in run metadata.
 - **A3.** Tool deadlines count from the request: 45 s of work plus a reserve.
 - **A4.** `run_start` is always annotated as destructive.
 - **A5.** The kind caps permissions, and a resumed session gets the current
-  policy, not the one it started with.
+  policy, not the one it started with. For agy, a read-only kind means plan
+  mode with permission prompts skipped, backed by the workspace checks (#23).
 - **A6.** Runs belong to the server that started them. Only runs whose owner
   process is gone are reaped.
 
@@ -139,6 +144,11 @@ only.
   HEAD or an edited workspace after the fact. It doesn't undo them, and it
   doesn't see ignored files, files outside the repository, pushes or network
   calls.
+- **Read-only agy runs can run any command.** They skip permission prompts,
+  so a `review` or `ask` run on agy can write ignored files, files outside
+  the repository, or anything when `cwd` is not a Git worktree, push, or call
+  the network, without agent-mcp noticing. Edits to tracked or non-ignored
+  files in a Git worktree fail the run but are not undone.
 - **Backend enforcement.** Plan modes and sandboxes are the vendors'. Guards
   can have gaps.
 - **Network.** agent-mcp restricts no network access.
