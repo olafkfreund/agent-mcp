@@ -16,6 +16,7 @@ files:
   - src/runs.ts
   - test/server.test.ts
   - test/runs.test.ts
+  - test/fixtures/tool-input-schemas.json  # published input schemas, captured before step 1
   - docs/tools.md
   - skills/agent-mcp-review/SKILL.md
   - skills/agent-mcp-delegate/SKILL.md
@@ -33,13 +34,23 @@ Approved decisions (intent and spec):
   `warning: unknown input keys were ignored`. `isError` is unchanged.
   Handlers receive only known keys, as today. Prompts (`registerPrompt`) are
   out of scope.
+- **Boundary (from plan review):**
+  - The flag is on *completed* tool results whose known arguments are
+    valid.
+  - Intermediate `InputRequiredResult` replies (config elicitation) and SDK
+    input-validation errors are unchanged. The final reply after an
+    elicitation does carry it.
+  - A top-level `__proto__` key is removed by the SDK's request parsing
+    before the wrapper runs, so it can't be flagged. It is never flagged and
+    never reaches a handler. This narrows the spec's "every unknown key".
 - Published tool declarations must not change. In particular, no
   `additionalProperties` may appear (agy hides such tools, #12).
 - The Codex review API can't take a target and instructions together
   (`ReviewTarget` is exactly one of `uncommittedChanges`, `baseBranch`,
   `commit` or `custom`), so the result is flagged instead.
-- The flag is `prompt_ignored: true` on every run with backend `codex`,
-  kind `review` and a `review_target`. It is set from the request in
+- The flag is `prompt_ignored: true` on every **accepted** run with backend
+  `codex`, kind `review` and a `review_target`. A refused run never started,
+  so nothing was ignored; refusal records carry no flag. It is set from the request in
   `RunManager`, stored in run metadata and returned on every result path
   (`run_result`, `run_start`'s inline `result`, and `run_status`'s `result`).
   The run still starts. Claude and agy are unchanged.
@@ -49,6 +60,12 @@ Approved decisions (intent and spec):
 ## Steps
 
 1. **`src/server.ts`: `ignored_input` in the `tool()` wrapper.**
+   - First, before any code change: write
+     `test/fixtures/tool-input-schemas.json`, mapping each tool name to its
+     `inputSchema` exactly as `listTools()` publishes it today. Add a test
+     that compares every published input schema against that file
+     (deep-equal, keyed by tool name). It must pass before and after the
+     change.
    - In `tool()` (`src/server.ts:265-303`), register with
      `inputSchema.loose().meta({ additionalProperties: undefined })` instead of
      `inputSchema` (same trick as `output_schema`, `:108-109`).
@@ -61,18 +78,16 @@ Approved decisions (intent and spec):
    - After `structuredContent` is built (`:296`), add
      `if (ignored) structuredContent.ignored_input = true;` before `isError`
      and the fallback text. A refusal or failure keeps its reason.
-   - `outputSchemas` (`:58-95`): add `ignored_input: z.literal(true).optional()`
+   - `outputSchemas` (`:52-95`): add `ignored_input: z.literal(true).optional()`
      to every tool's strict object. Define it once, e.g.
      `const ignoredInput = { ignored_input: z.literal(true).optional() };`,
      and spread it into each.
-   - `fallbackText`: when `output.ignored_input`, append
-     `\nwarning: unknown input keys were ignored` to whatever it returns,
-     on every branch: `agents_list`, `runs_list`, config and the
-     lifecycle tools.
+   - Fallback text: append `\nwarning: unknown input keys were ignored`
+     once, where the wrapper uses `fallbackText(...)` (`:302`). That covers
+     all of its return paths.
    - Tests in `test/server.test.ts`:
-     - The declaration tests at `:150-180` must pass unchanged. Add one that
-       `JSON.stringify(tool.inputSchema)` contains no `additionalProperties`
-       for every tool.
+     - The declaration tests at `:150-180` and the snapshot test above pass
+       unchanged.
      - `agents_list` with `{ bogus_key: 1 }` → `ignored_input: true`; the
        text ends with the warning line and does not contain `bogus_key`.
      - `run_start` with a valid request plus `SENTINEL_KEY: "SENTINEL_VALUE"`
@@ -82,11 +97,18 @@ Approved decisions (intent and spec):
        existing fixture) plus an unknown key keeps its `reason` and gets the
        flag.
      - A call without unknown keys has no `ignored_input`.
-     - `__proto__` as an input key does not reach the handler (for example,
-       `run_status` with `{ run_id, "__proto__": { polluted: 1 } }` behaves
-       as without it, and `({}).polluted` stays undefined).
-     - The one-line fallback check (`:88-93`) allows the extra warning line
-       when `ignored_input` is set.
+     - `__proto__`: send arguments built with
+       `JSON.parse('{"run_id":"x","__proto__":{"polluted":1}}')` to
+       `run_status`. Expect the normal `not_found` reply, no `ignored_input`,
+       and `({}).polluted` still undefined. `constructor: 1` is flagged.
+     - The one-line fallback check (`:88-93`) strips the exact warning suffix
+       first, then applies its existing check.
+     - The owner-confirmation test (`:211-216`) already passes an extra
+       `confirm: true` to `config_apply`. Its expected reply becomes
+       `{ reason, command, ignored_input: true }` in both protocol modes;
+       the text ends with the warning; and the file-unchanged assertion
+       stays. This also proves that a tool argument can't grant
+       confirmation.
    → verify: `npm run check`.
    Traps: output schemas are strict. Error text must never echo caller
    input. Don't change the non-strict behaviour of known keys (zod
@@ -112,23 +134,32 @@ Approved decisions (intent and spec):
    - In `test/server.test.ts`: one `run_result` that carries the flag passes
      schema validation.
    → verify: `npm run check`.
-   Traps: a refusal record created through `refuse()` doesn't need the flag.
-   Don't change what the adapters receive.
+     - Extend the parity test (`test/server.test.ts:624`) with a Codex
+       `review` plus `review_target: "uncommitted"`. The flag must appear in
+       `run_start.result` (when inline), `run_result` and the terminal
+       `run_status.result`.
+     - Negative cases: a Codex review without a target, and a refused Codex
+       review with a target. Neither has the flag.
+   Traps: the flag is set only on the accepted path (`:388`), never in
+   `refuse()`. Don't change what the adapters receive.
 
 3. **Docs, skills, prompt and changelog.**
    - `docs/tools.md`:
-     - In the shared conventions near the top (`:12-30`), add an
-       "Ignored input" paragraph: the flag, the warning line, and that it
-       usually means a typo unless you are calling an older server.
+     - Replace "Unknown input keys are ignored." (`:35`) with the flag, the
+       warning line, the boundary above, and that it usually means a typo
+       unless you are calling an older server.
      - `### run_result` output list (`:119-128`): add `prompt_ignored?`.
      - Point the note at `:98` at the flag.
    - `skills/agent-mcp-review/SKILL.md` (`:31`) and the second-opinion
      prompt (`src/server.ts:526-528`): `prompt_ignored` means the review did
      not follow your instructions.
-   - `skills/agent-mcp-delegate/SKILL.md`: one line on `ignored_input`.
+   - `skills/agent-mcp-delegate/SKILL.md`: one line saying `ignored_input`
+     means a misspelled field, unless you know you are calling an older
+     server.
    - `CHANGELOG.md` Unreleased: one entry (#32).
-   → verify: `npm run check` (the prompt test at `test/server.test.ts:429`
-     and the review_target test after it still match).
+   → verify: `npm run check`. Extend the prompt assertion
+     (`test/server.test.ts:432`) to require `prompt_ignored` in the
+     second-opinion prompt.
 
 ## Tests
 
