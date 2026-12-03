@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 34
 spec: spec/2026-12-03-34-worktree-lifecycle.md
 # coders: none. Every step builds on the one before (config → creation → clean all share src/worktrees.ts and the record format), so the manager implements them in order.
