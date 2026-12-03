@@ -164,4 +164,8 @@ additive, so callers written for either version keep working.
 
 ## Deviations
 
-None yet.
+- Step 1: `npm run check` cannot pass on its own. Real tool names now reach
+  `run_status`, and its strict output schema rejects `name` until step 2
+  declares it (`test/server.test.ts` "no tool result or progress message…":
+  `events.3: Unrecognized key: "name"`). Step 1 is committed with that one
+  known failure; step 2 must bring the suite back to green.
