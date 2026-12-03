@@ -685,7 +685,8 @@ test("a Codex native review flags prompt_ignored on every result path; other run
   const refused = await gated.call("run_start",
     gated.request("codex", { kind: "review", role: "explorer", review_target: "uncommitted" }), undefined, true);
   assert.equal(refused.refused, true);
-  assert.equal((await gated.finished(refused.run_id)).prompt_ignored, undefined);
+  const stored = await gated.finished(refused.run_id);
+  assert.deepEqual([stored.refused, stored.prompt_ignored], [true, undefined]);
 });
 
 test("agents_list reports delegation and drops listings that are not names", { timeout: 20_000 }, async (t) => {
