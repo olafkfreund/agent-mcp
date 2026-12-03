@@ -21,13 +21,16 @@ by `capFor` (`src/policy.ts:259`), so the argv for a read-only kind becomes:
 
 Nothing else changes:
 - MCP deny rules still go in `--settings`.
-- The verdict still fails any `denied_actions`, for example an MCP call
-  blocked by the allowlist.
-- Read-only runs still fail with `modified_workspace`, `head_moved` or
-  `branch_changed`.
+- An MCP call outside the allowlist is still blocked. The tool call fails;
+  the run itself may still succeed, as it does today.
+- The verdict still fails any `denied_actions` agy reports.
+- Read-only runs in a Git worktree still fail with `modified_workspace`,
+  `head_moved` or `branch_changed`.
 
 **Rule A5 is amended.** For agy, "read-only" now means plan mode plus
-agent-mcp's workspace checks, not a permission prompt. Codex (read-only
+agent-mcp's after-the-fact workspace checks, not a permission prompt. Those
+checks detect net changes to tracked or non-ignored files, the index, HEAD
+and the branch in a Git worktree. They do not enforce read-only access. Codex (read-only
 sandbox) and Claude (`--permission-mode plan`) keep vendor-enforced
 read-only runs.
 
@@ -52,12 +55,14 @@ agent-mcp's argv):
 
 ## Risks
 
-- **Writes outside the repository.** A read-only agy run can now write
-  to ignored files, files outside the repository, push, or call the
-  network. agent-mcp notices none of these (`docs/security.md`, "What is
+- **Writes agent-mcp cannot see.** A read-only agy run can now write
+  ignored files, files outside the repository, or anything at all when
+  its `cwd` is not a Git worktree (there is no workspace check there). It
+  can also push or call the network. agent-mcp notices none of these (`docs/security.md`, "What is
   not protected"). The owner accepted this, as for `agy-review` (#2812).
-- **Writes inside the repository** are noticed after the fact: the run
-  fails with `modified_workspace`. They are not undone.
+- **Writes to tracked or non-ignored files in a Git worktree** are
+  noticed after the fact: the run fails with `modified_workspace`. They
+  are not undone.
 - **agy changes plan mode.** If a future agy lets plan mode edit files,
   the workspace checks still catch edits inside the repository.
 
@@ -68,6 +73,8 @@ agent-mcp's argv):
   role, and that `implement` keeps its current rules.
 - Live: `agent-mcp run --backend agy --kind ask --role reviewer` in a
   scratch repository with a prompt that needs `find`. It finishes
-  `succeeded` with a non-empty answer.
-- Live: a read-only agy run asked to `touch` a file in the repository
-  ends `failed: modified_workspace`.
+  `succeeded`, and its events show a successful `run_command`.
+- Live: a read-only agy run asked to create a fresh, non-ignored file. If
+  the file was created, the run ends `failed: modified_workspace`. If agy
+  declines, the check is inconclusive; `test/policy.test.ts` covers the
+  verdict.
