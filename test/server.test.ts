@@ -663,6 +663,31 @@ test("a terminal run_status carries the run_result payload; a deadline during th
   assert.ok(!("result" in late));
 });
 
+test("a Codex native review flags prompt_ignored on every result path; other runs do not", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude"), fake("codex")] });
+  const { call, request, finished } = server;
+  const native = await call("run_start", request("codex", { kind: "review", role: "explorer", review_target: "uncommitted", wait_s: 4 }));
+  assert.equal(native.state, "succeeded");
+  assert.equal(native.result.prompt_ignored, true);
+  assert.equal((await finished(native.run_id)).prompt_ignored, true);
+  assert.equal((await call("run_status", { run_id: native.run_id, wait_s: 0, until: "terminal" })).result.prompt_ignored, true);
+  for (const extra of [{ kind: "review", role: "explorer" }, { kind: "ask" }]) {
+    const run = await call("run_start", request("codex", { ...extra, wait_s: 4 }));
+    assert.equal((await finished(run.run_id)).prompt_ignored, undefined, JSON.stringify(extra));
+  }
+  const claude = await call("run_start", request("claude", { kind: "review", role: "explorer", review_target: "uncommitted", wait_s: 4 }));
+  assert.equal((await finished(claude.run_id)).prompt_ignored, undefined);
+
+  // A refused run never started, so nothing was ignored.
+  const gated = await setup(t, {
+    real: ["codex"], shims: { codex: "[ \"$1\" = --version ] && echo 9.9.9" }, backendExtra: { codex: { allow_unverified: false } },
+  });
+  const refused = await gated.call("run_start",
+    gated.request("codex", { kind: "review", role: "explorer", review_target: "uncommitted" }), undefined, true);
+  assert.equal(refused.refused, true);
+  assert.equal((await gated.finished(refused.run_id)).prompt_ignored, undefined);
+});
+
 test("agents_list reports delegation and drops listings that are not names", { timeout: 20_000 }, async (t) => {
   const fakes = [fake("claude", { models: ["ok-model:1", "user@host/x", "ACCOUNT ID 42", "a\nb"] }), fake("codex")];
   const server = await setup(t, { fakes, config: { backends: { codex: { enabled: false } } } });

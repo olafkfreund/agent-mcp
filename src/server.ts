@@ -43,6 +43,7 @@ const runResult = {
   session_id: maybe,
   tier: maybe,
   escalated_from: maybe,
+  prompt_ignored: z.literal(true).optional(),
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };

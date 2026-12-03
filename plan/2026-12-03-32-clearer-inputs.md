@@ -174,4 +174,11 @@ Revert the merge commit. Both flags are optional, additive output fields.
 
 ## Deviations
 
-None yet.
+- Step 2: the `prompt_ignored` tests live in `test/server.test.ts` only,
+  where the plan also listed `test/runs.test.ts`. Through MCP they cover
+  every path: a Codex review with a target on `run_start.result`,
+  `run_result` (read back from stored `meta.json`) and terminal
+  `run_status.result`; a Codex review without a target; a Codex `ask`; a
+  Claude review with a target; and a gate-refused Codex review.
+  The review requests use `role: "explorer"`, because the test config
+  defines no reviewer role.
