@@ -193,6 +193,8 @@ export interface ServeOptions {
   /** How long a launcher check stays valid, in milliseconds. */
   staleTtlMs?: number;
   configTtlMs?: number;
+  /** How often a running server prunes old runs (#33). */
+  pruneIntervalMs?: number;
 }
 
 type ConfigSnapshot = { config: Config; adapters: ReadonlyMap<string, Adapter>; error?: "invalid_config" };
@@ -633,7 +635,12 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       log("config reloaded");
     },
   };
-  void manager.reconcile().catch(log);
+  void manager.reconcile().then(() => manager.prune()).catch(log);
+  // Reload first, so a retain_days the owner just changed on disk applies even without a tool call.
+  setInterval(() => {
+    source.refresh();
+    void manager.prune().catch(log);
+  }, options.pruneIntervalMs ?? 86_400_000).unref();
   const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
   let noticed = false;
   const stale = () => {

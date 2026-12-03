@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -788,4 +788,87 @@ test("a run with an output schema asks for the bare JSON instead of a summary", 
   await until(() => manager.status(id, deadline()), (status) => status?.state !== "queued" && status?.state !== "running");
   assert.match(seen[0] ?? "", /only the JSON value/);
   assert.doesNotMatch(seen[0] ?? "", /short summary/);
+});
+
+const DAY = 86_400_000;
+async function pruneStore(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-prune-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const runs = join(stateDir, "runs");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  const now = 100 * DAY;
+  const at = (days: number) => now - days * DAY;
+  const plant = async (id: string, meta?: Record<string, unknown>) => {
+    await mkdir(join(runs, id), { mode: 0o700 });
+    if (meta) await writeFile(join(runs, id, "meta.json"), JSON.stringify({ run_id: id, ...meta }));
+  };
+  const manage = (retain_days = 30, serverId = "pruner") => new RunManager({
+    config: { ...config, policy: { ...config.policy, retain_days } }, adapters: new Map(), stateDir,
+    now: () => now, serverId, reconcileOnStart: false,
+  });
+  const left = async () => (await readdir(runs)).sort();
+  return { root, runs, at, plant, manage, left };
+}
+
+test("prune removes only old runs in a persisted terminal state", async (t) => {
+  const { root, runs, at, plant, manage, left } = await pruneStore(t);
+  for (const state of ["succeeded", "failed", "cancelled", "timed_out"]) {
+    await plant(`old-${state}`, { state, created_at: at(60), finished_at: at(40) });
+  }
+  await plant("old-refused", { state: "failed", refused: true, created_at: at(40) });
+  await plant("recent", { state: "succeeded", created_at: at(5), finished_at: at(4) });
+  await plant("old-running", { state: "running", created_at: at(60) });
+  await plant("old-no-state", { created_at: at(60), finished_at: at(40) });
+  await plant("old-odd-state", { state: "done", created_at: at(60), finished_at: at(40) });
+  await plant("old-text-time", { state: "succeeded", created_at: "0", finished_at: "0" });
+  await plant("old-no-time", { state: "succeeded" });
+  await plant("no-meta");
+  await plant("other-id", { state: "succeeded", created_at: at(60), finished_at: at(40) });
+  await writeFile(join(runs, "other-id", "meta.json"), JSON.stringify({ run_id: "x", state: "succeeded", finished_at: at(40) }));
+  await mkdir(join(runs, "bad.name"));
+  await writeFile(join(runs, "bad.name", "meta.json"), JSON.stringify({ run_id: "bad.name", state: "failed", finished_at: at(40) }));
+  // A symlink to a real old run, and a run whose meta.json is a symlink to an old terminal record.
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "meta.json"), JSON.stringify({ run_id: "linked-meta", state: "failed", finished_at: at(40) }));
+  await symlink(outside, join(runs, "linked-dir"));
+  await mkdir(join(runs, "linked-meta"));
+  await symlink(join(outside, "meta.json"), join(runs, "linked-meta", "meta.json"));
+
+  const manager = manage();
+  assert.equal(await manager.prune({ dryRun: true }), 5);
+  assert.equal((await left()).length, 16);
+  assert.equal(await manager.prune(), 5);
+  assert.deepEqual(await left(), [
+    "bad.name", "linked-dir", "linked-meta", "no-meta", "old-no-state", "old-no-time", "old-odd-state",
+    "old-running", "old-text-time", "other-id", "recent",
+  ]);
+  assert.ok((await readdir(outside)).includes("meta.json"));
+  assert.equal(await manage(0).prune(), 0);
+});
+
+test("prune follows a reloaded retain_days, and two pruners count one run once", async (t) => {
+  const { at, plant, manage, left } = await pruneStore(t);
+  await plant("ten-days", { state: "succeeded", created_at: at(11), finished_at: at(10) });
+  const manager = manage(30);
+  assert.equal(await manager.prune(), 0);
+  manager.useConfig({ ...config, policy: { ...config.policy, retain_days: 7 } }, new Map());
+  assert.equal(await manager.prune(), 1);
+  assert.deepEqual(await left(), []);
+
+  for (let i = 0; i < 20; i++) await plant(`race-${i}`, { state: "failed", created_at: at(40), finished_at: at(40) });
+  const counts = await Promise.all([manage(30, "a").prune(), manage(30, "b").prune()]);
+  assert.equal(counts[0] + counts[1], 20);
+  assert.deepEqual(await left(), []);
+});
+
+test("a dry run leaves an orphaned running record untouched", async (t) => {
+  const { runs, at, plant, manage } = await pruneStore(t);
+  await plant("orphan", {
+    state: "running", created_at: at(60), owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead",
+  });
+  const before = await readFile(join(runs, "orphan", "meta.json"), "utf8");
+  assert.equal(await manage().prune({ dryRun: true }), 0);
+  assert.equal(await readFile(join(runs, "orphan", "meta.json"), "utf8"), before);
 });

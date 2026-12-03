@@ -784,6 +784,25 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     assert.ok(!reported.stdout.includes("SENTINEL-PROMPT"));
   });
 
+test("runs prune counts, deletes, and a dry run never touches an orphaned record", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
+  assert.deepEqual([(await prune("--dry-run")).stdout, (await prune()).stdout], ["would prune 0 runs\n", "pruned 0 runs\n"]);
+  const old = Date.now() - 60 * 86_400_000;
+  const plant = async (id: string, meta: object) => {
+    await mkdir(join(stateDir, "runs", id), { recursive: true });
+    await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({ run_id: id, created_at: old, ...meta }));
+  };
+  await plant("orphan", { state: "running", owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead" });
+  await plant("done", { state: "succeeded", finished_at: old });
+  const orphan = await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8");
+  assert.equal((await prune("--dry-run")).stdout, "would prune 1 runs\n");
+  assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
+  assert.equal((await prune()).stdout, "pruned 1 runs\n");
+  assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
+  assert.equal((await exec([cli, "runs", "nope"], env, root)).code, 2);
+});
+
 test("runs report validates UTC bounds and fails without totals when the store cannot be scanned",
   { timeout: 30_000 }, async (t) => {
     const { root, env, stateDir } = await home(t);

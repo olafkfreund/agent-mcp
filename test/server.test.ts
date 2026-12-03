@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -111,6 +112,26 @@ async function setup(
   return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
     text: () => latest };
 }
+
+test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { serve: { configTtlMs: 0, pruneIntervalMs: 100 } });
+  const runs = join(server.root, "state", "agent-mcp", "runs");
+  const writePolicy = async (retain_days: number) => {
+    const current = JSON.parse(await readFile(server.configPath, "utf8"));
+    await writeFile(server.configPath, JSON.stringify({ ...current, policy: { retain_days } }));
+  };
+  await writePolicy(0);
+  await sleep(300);
+  const old = Date.now() - 60 * 86_400_000;
+  await mkdir(join(runs, "old-run"), { recursive: true });
+  await writeFile(join(runs, "old-run", "meta.json"),
+    JSON.stringify({ run_id: "old-run", state: "succeeded", created_at: old, finished_at: old }));
+  await sleep(400);
+  assert.ok(existsSync(join(runs, "old-run")), "retain_days: 0 on disk must stop the timer");
+  await writePolicy(30);
+  for (let i = 0; i < 40 && existsSync(join(runs, "old-run")); i++) await sleep(50);
+  assert.ok(!existsSync(join(runs, "old-run")), "the timer prunes once retain_days allows it");
+});
 
 test("run_start reloads policy and agents_list reports invalid config until recovery", async (t) => {
   const { call, request, configPath } = await setup(t, { serve: { configTtlMs: 0 } });

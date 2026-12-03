@@ -183,7 +183,15 @@ async function runsCommand(args: string[]): Promise<number> {
       return 1;
     }
   }
-  if (action !== "show") throw new UsageError("runs takes list, show or report");
+  if (action === "prune") {
+    const { values } = parse(rest, { "dry-run": { type: "boolean" } });
+    // No reconcile on start: a dry run must not change the store.
+    const { manager } = manage({ reconcileOnStart: false });
+    const count = await manager.prune({ dryRun: values["dry-run"] });
+    process.stdout.write(`${values["dry-run"] ? "would prune" : "pruned"} ${count} runs\n`);
+    return 0;
+  }
+  if (action !== "show") throw new UsageError("runs takes list, show, report or prune");
   const [id] = parse(rest, {}, 1).positionals;
   if (!id) throw new UsageError("runs show needs a run id");
   const { manager } = manage();

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -126,6 +126,8 @@ type Run = {
 };
 const terminal = (state: RunState): state is Verdict["status"] =>
   state !== "queued" && state !== "running" && state !== "cancelling";
+/** The persisted terminal states; unlike terminal(), anything else (missing, unknown) is not finished. */
+const finished = new Set<unknown>(["succeeded", "failed", "cancelled", "timed_out"]);
 const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 const VERSION_TTL_MS = 30_000;
 const exec = promisify(execFile);
@@ -853,6 +855,44 @@ export class RunManager {
       else if (report && meta !== undefined) throw new Error("invalid run id in metadata");
     }
     return result;
+  }
+
+  /**
+   * Removes finished runs older than policy.retain_days and returns how many this call removed (#33).
+   * Keeps anything it can't prove is an old, finished run of this store: symlinks, bad names, odd metadata.
+   */
+  async prune(options: Partial<Deadline> & { dryRun?: boolean } = {}): Promise<number> {
+    await this.ready;
+    const days = this.setup.config.policy.retain_days;
+    if (!days) return 0;
+    const cutoff = this.now() - days * 86_400_000;
+    const at = this.deadline(options);
+    let count = 0;
+    for (const entry of await readdir(this.directory, { withFileTypes: true })) {
+      if (this.now() >= at) break;
+      if (!entry.isDirectory() || !validId.test(entry.name)) continue;
+      const dir = join(this.directory, entry.name);
+      try {
+        if (!(await lstat(join(dir, "meta.json"))).isFile()) continue;
+        const meta = await this.meta(entry.name);
+        const time = meta?.finished_at ?? meta?.created_at;
+        if (meta?.run_id !== entry.name || !finished.has(meta.state)) continue;
+        if (typeof time !== "number" || !Number.isFinite(time) || time >= cutoff) continue;
+        if (options.dryRun) {
+          count++;
+          continue;
+        }
+        // The rename is the claim: when two servers prune at once, only one of them gets it.
+        const claimed = join(this.directory, `.pruning-${entry.name}-${randomUUID()}`);
+        const won = await rename(dir, claimed).then(() => true, () => false);
+        if (!won) continue;
+        count++;
+        await rm(claimed, { recursive: true, force: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not prune a run\n");
+      }
+    }
+    return count;
   }
 
   async reconcile(options?: Deadline): Promise<void> {

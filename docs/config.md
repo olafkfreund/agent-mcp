@@ -190,6 +190,19 @@ numeric value is **safe**. Other changes are **loosening**.
 Number of active runs before further runs queue. Defaults to `4`.
 Changes are **loosening**.
 
+### `retain_days`
+
+Days a finished run's directory is kept before it is pruned. Pruning runs
+at server start, once a day, and on `agent-mcp runs prune`. Only finished
+runs are removed. Defaults to `30`; `0` keeps every run. Changes are
+**loosening**.
+
+### `max_result_chars`
+
+The longest `final_text` a tool reply carries. A longer answer is cut, and
+the result says `truncated: true` and links the full text as `final`.
+Defaults to `20000`. Changes are **loosening**.
+
 ### `required_guards`
 
 Per-backend lists of guards checked before `implement`. Defaults to
