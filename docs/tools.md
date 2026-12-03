@@ -128,7 +128,9 @@ Input: `run_id`.
 
 Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `verdict` (`status`, `reason?`, `workspace_unverified`), `error?`, `usage?`,
-`session_id?`, `tier?`, `escalated_from?`, `prompt_ignored?` (a Codex native
+`session_id?`, `tier?`, `escalated_from?`, `truncated?` and `final?` (the answer
+was cut at `policy.max_result_chars`; `final` is the resource with all of it),
+`diff?` (the resource with the run's diff), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`) and `log` (the events resource). A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
@@ -244,6 +246,13 @@ instead.
 - `agent-mcp://runs/{id}/events`: the event log, 100 events per read, as
   `{events, total, next?}`. Read `agent-mcp://runs/{id}/events?after=<next>`
   for the next page. This is where transcript text is.
+- `agent-mcp://runs/{id}/final`: a finished run's whole answer, as
+  `text/markdown`. Results link it as `final` when they cut the answer.
+- `agent-mcp://runs/{id}/diff`: the unified diff a finished run made in its
+  worktree, as `text/x-diff`, at most 1 MiB (a longer diff ends with
+  `# agent-mcp: diff truncated at 1 MiB`). Results link it as `diff` when it
+  exists. It can hold anything in the worktree, secrets included, and never
+  appears in a tool reply.
 
 ## Prompts
 
@@ -266,7 +275,13 @@ follow-up command when applicable.
 agent-mcp runs
 agent-mcp runs list --state failed --limit 5
 agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
+agent-mcp runs prune --dry-run
 ```
+
+- `agent-mcp runs prune` removes finished runs older than
+  `policy.retain_days` and prints `pruned <n> runs`; `--dry-run` only counts
+  (`would prune <n> runs`) and changes nothing. A running server also prunes
+  at start and once a day.
 
 - `agent-mcp runs show <id>` prints one run as a JSON line, without the answer
   or structured output. Both `runs list` and `runs show` include saved labels

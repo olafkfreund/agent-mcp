@@ -105,7 +105,11 @@ Tool results carry fixed codes instead of backend error text, and never
 environment values, raw config, stderr or transcripts. Transcripts are only in
 the events resource. The prompt is not stored in run metadata. A refusal
 record holds metadata only: no prompt, environment or config. A validated tool
-name is the only child-supplied value in status events.
+name is the only child-supplied value in status events. The `final` and `diff`
+resources, like the events resource, hold child and worktree content: the diff
+is stored with mode 0600 in the private run directory and is never put in a
+tool reply. Pruning deletes only run directories it can prove are old,
+finished runs of the store: never a symlink, an unknown name or a running run.
 
 ## Amendments from review
 

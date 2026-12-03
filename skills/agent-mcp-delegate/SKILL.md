@@ -106,7 +106,11 @@ is missing.
 - `error` is a short code such as `owner_action` (the user must approve
   something in their own session), `approval_unanswered`, `agent_selection`
   or `backend_error`. Details are in the event log named by `log`.
-- `final_text` and `structured_output` hold the answer.
+- `final_text` and `structured_output` hold the answer. With
+  `truncated: true`, `final_text` was cut; read the `final` resource for all
+  of it.
+- `diff`, when present, is the resource with the run's unified diff: read it
+  to review an implement run's change.
 - `changed_files` lists what changed in the working directory.
 - `session_id` resumes the session: pass it as `resume_session` in a new
   `run_start`. The new run gets the permissions of its own kind and role, not

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Old runs are pruned: finished runs older than `policy.retain_days` (default
+  30, `0` keeps all) go at server start, once a day, and on
+  `agent-mcp runs prune [--dry-run]`. A result's `final_text` is cut at
+  `policy.max_result_chars` (default 20000) with `truncated: true` and a
+  `final` resource holding all of it. A run that changes files stores its diff
+  (up to 1 MiB), served as `agent-mcp://runs/{id}/diff` (#33).
 - A tool call with input keys the tool doesn't declare still works, but its
   reply now says `ignored_input: true` and the text ends with a warning; the
   keys are never named. A Codex native review (`review_target`) says
