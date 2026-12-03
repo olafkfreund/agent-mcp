@@ -121,8 +121,8 @@ export function agyAdapter(config: Config): Adapter {
     // and appends that to the response. The schema goes in the first turn and the reply is parsed.
     if (deny.length) argv.push("--settings", JSON.stringify({ permissions: { deny } }));
     argv.push("--disable-slash-commands");
-    // A5: review, ask and plan mode never skip permissions, whatever the role says.
-    if (implement && spec.mode !== "plan" && role && config.roles[role]?.agy?.permission_mode === "bypassPermissions") {
+    // A5 (#23): review and ask run in plan mode with permissions skipped; the verdict's workspace checks are the backstop.
+    if (!implement || (spec.mode !== "plan" && role && config.roles[role]?.agy?.permission_mode === "bypassPermissions")) {
       argv.push("--dangerously-skip-permissions");
     }
     // --print must be empty and last, or it takes the next flag as the prompt.

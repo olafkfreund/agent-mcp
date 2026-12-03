@@ -105,7 +105,7 @@ Codex accepts `read-only`, `workspace-write` (default for `implement`) or
 
 Claude defaults to `acceptEdits` for `implement` because headless
 `default` mode denies edits. For agy, `bypassPermissions` skips permission
-prompts on `implement`. Changes are **loosening**.
+prompts on `implement`; `review` and `ask` always skip them. Changes are **loosening**.
 
 #### `agent`
 

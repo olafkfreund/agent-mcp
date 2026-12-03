@@ -77,7 +77,7 @@ test("agy ask maps argv and stdin, and closes stdin after the result", { timeout
   assert.deepEqual((await fake.runs())[0], [
     "--input-format", "stream-json", "--output-format", "stream-json", "--model", "fake-model", "--effort", "low",
     "--mode", "plan", "--sandbox", "--settings", '{"permissions":{"deny":["mcp(blocked/*)"]}}',
-    "--disable-slash-commands", "--print-timeout", "7s", "--print=",
+    "--disable-slash-commands", "--dangerously-skip-permissions", "--print-timeout", "7s", "--print=",
   ]);
   for (const type of ["status", "message_delta", "usage"]) assert.ok(fake.events.some((event) => event.type === type));
   assert.equal(await fake.read("worktree"), "");
@@ -95,11 +95,11 @@ test("agy resume, agent, inherit and review target follow the current spec", { t
   assert.equal(valueOf(argv, "--agent"), "known-agent");
   assert.equal(valueOf(argv, "--mode"), "plan");
   assert.ok(!argv.includes("--settings"));
-  assert.ok(!argv.includes("--dangerously-skip-permissions"));
+  assert.ok(argv.includes("--dangerously-skip-permissions"));
   assert.equal((await fake.turns())[0].message.content, "Review target: base:main\n\nTest prompt");
 });
 
-test("agy skips permissions only for an implement role that asks, and marks the worktree", { timeout: 20_000 }, async (t) => {
+test("agy read-only kinds always skip permissions; implement only when its role asks, and marks the worktree", { timeout: 20_000 }, async (t) => {
   const plain = await harness(t);
   await (await plain.start({ kind: "implement", mode: "accept-edits" })).done;
   assert.ok(!(await plain.runs())[0].includes("--dangerously-skip-permissions"));
