@@ -65,6 +65,20 @@ const policy = z.strictObject({
   coder_markers: z.record(name, z.record(name, z.string())).default({}),
 });
 
+// A path inside the checkout: relative, normalized, never above it, never git's own directory, never an option.
+export function safeRelative(path: string): boolean {
+  const parts = path.split("/");
+  return !path.startsWith("-") && parts.every((part) => part !== "" && part !== "." && part !== "..") && parts[0] !== ".git";
+}
+const checkoutPath = name.refine(safeRelative, "must be a relative path inside the checkout");
+
+const worktrees = z.strictObject({
+  root: absolutePath.optional(),
+  copy: z.array(checkoutPath).default([]),
+  symlink: z.array(checkoutPath).default([]),
+  retain_days: z.int().nonnegative().default(7), // 0 never removes a worktree by age (#34)
+});
+
 export const configSchema = z
   .strictObject({
     $schema: z.string().optional(),
@@ -78,6 +92,7 @@ export const configSchema = z
       .prefault({}),
     backends: backends.prefault({}),
     policy: policy.prefault({}),
+    worktrees: worktrees.prefault({}),
     herdr: z
       .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
       .prefault({}),
@@ -117,6 +132,7 @@ function xdg(env: Env, variable: string, fallback: string): string {
 
 export const configDir = (env: Env = process.env): string => xdg(env, "XDG_CONFIG_HOME", ".config");
 export const stateDir = (env: Env = process.env): string => xdg(env, "XDG_STATE_HOME", ".local/state");
+export const worktreeRoot = (env: Env = process.env): string => join(xdg(env, "XDG_DATA_HOME", ".local/share"), "worktrees");
 
 export function expandHome(path: string, env: Env = process.env): string {
   return path === "~" || path.startsWith("~/") ? home(env) + path.slice(1) : path;
@@ -209,5 +225,6 @@ export function loadConfig(env: Env = process.env): Config {
     if (entry.binary) entry.binary = expand(entry.binary);
   }
   config.herdr.wrapper = expand(config.herdr.wrapper);
+  config.worktrees.root = config.worktrees.root ? expand(config.worktrees.root) : worktreeRoot(env);
   return config;
 }
