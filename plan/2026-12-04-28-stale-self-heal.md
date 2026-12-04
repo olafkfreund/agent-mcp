@@ -6,7 +6,7 @@ coders:
   1: claude   # independent of the other four roadmap items in flight (#36, #38, #39, #40): own branch and worktree, runs in parallel
   2: claude   # same worker, continues step 1 in its worktree
 tiers:
-  1: standard   # exit logic in serve() behind four conditions, with an in-process test harness
+  1: heavy      # process exit with calls, elicitations and run preparation in flight
   2: light      # docs and changelog
 reviewers:
   - codex     # plan review (team policy default when Claude is the manager)
@@ -29,6 +29,42 @@ restarts an exited stdio server on the next call and names itself
 refuses runs for being stale; it exits only for clients in
 `RESPAWNING_CLIENTS = new Set(["claude-code"])`, only when stale, idle (no
 tool call in progress, no active run) and through the existing `stop()`.
+
+## Plan review
+
+Codex (gpt-6.2-astra) reviewed this draft: NOT READY, 5 findings, all
+confirmed against the code. The rules below are part of the plan and
+override the steps where they differ.
+
+1. **A call counts until its final reply.** The in-flight counter covers a
+   tool call from entry until a reply that is not `inputRequired`; a
+   `config_apply` waiting for the owner's confirmation (legacy elicitation,
+   `src/server.ts:265`, `:320`, `:482`) keeps the server busy until it is
+   answered or abandoned.
+2. **Run preparation counts as busy.** `RunManager.busy()` is true while any
+   `prepare()` is in progress (a counter incremented on entry and
+   decremented in its `finally`, after cleanup), including the preparations
+   `followReview` starts, as well as while `active` is not empty.
+3. **The exit boundary.** Once `stopping` is set, every tool (not only
+   `run_start`) answers `server_exiting` at once. `stop()` then waits, within
+   the existing shutdown budget, for in-flight calls to reply, and for
+   `process.stdout` to flush (the write callback of an empty write) before
+   `process.exit`. The stale log line is written inside the same one-time
+   transition, so it appears once.
+4. **Tests use the existing child-process harness** (`setup()` in
+   `test/server.test.ts`, the stdout and real-exit pattern at
+   `:583-601`), not an injected exit function: the harness gains a
+   client-name option (default `"test"`) and captures stderr. Cases: stale +
+   `claude-code` + idle → the child exits after the reply is on stdout;
+   stale + `"test"` → it never exits; an idle timer alone triggers the exit
+   (no further call); a pending `config_apply` confirmation across a timer
+   tick delays the exit until answered; a `run_start` whose preparation is
+   slow (a fake backend with a slow version lookup) delays it; a launcher
+   that disappears after start is not stale.
+5. **Live check restored:** on p620, with a Claude Code session idle about
+   30 s after a deploy and no call in between, the next `agents_list` shows
+   the new version and `server.stale: false`; `run_result` for a run
+   finished before the exit works from the new server.
 
 ## Steps
 
