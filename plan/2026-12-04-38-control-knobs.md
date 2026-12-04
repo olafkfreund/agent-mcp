@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 38
 spec: spec/2026-12-04-38-control-knobs.md
 # coders: none. The manager implements part a in order (config → request → queue); steps share src/runs.ts.
