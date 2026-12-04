@@ -82,7 +82,7 @@ async function modelProbe(
     );
     if (!("run_id" in started)) return { passed: false, reason: started.reason };
     let { state, reason } = started;
-    while (state === "queued" || state === "running" || state === "cancelling") {
+    while (state === "queued" || state === "running" || state === "cancelling" || state === "reviewing") {
       const status = await manager.status(started.run_id, { deadlineAt: Date.now() + 50_000, wait_s: 5 });
       if (!status) break;
       ({ state, reason } = status);

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { Client, isInputRequiredResult, type ElicitResult } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { processIdentity } from "../src/policy.ts";
-import { outputSchemas } from "../src/server.ts";
+import { fallbackText, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
 import { fakeBackend } from "./fake-adapter.ts";
 
@@ -970,4 +970,17 @@ test("a created worktree is named on run_start, its result, run_result and a ter
   assert.deepEqual(started.result.worktree, worktree);
   assert.deepEqual((await finished(run_id)).worktree, worktree);
   assert.deepEqual((await call("run_status", { run_id, wait_s: 0, until: "terminal" })).result.worktree, worktree);
+});
+
+test("a text-only client sees a chained review next to the implementer's answer", () => {
+  const review = { run_id: "r1", backend: "codex", state: "succeeded", final_text: "FINDINGS" };
+  const result = { final_text: "ANSWER", review };
+  const status = fallbackText("run_status", { run_id: "i1", state: "succeeded", result });
+  assert.match(status, /ANSWER\nreview succeeded\nFINDINGS/);
+  const direct = fallbackText("run_result", { run_id: "i1", state: "succeeded", ...result, review: { state: "failed", reason: "backend_unverified" } });
+  assert.match(direct, /ANSWER\nreview failed: backend_unverified$/);
+  assert.doesNotMatch(fallbackText("run_result", { run_id: "i1", state: "succeeded", final_text: "ANSWER" }), /review/);
+  // The run_result output schema accepts the review field and the reviewing state.
+  outputSchemas.run_result.parse({ run_id: "i1", state: "reviewing", review });
+  outputSchemas.run_status.parse({ run_id: "i1", state: "reviewing", review: { run_id: "r1" } });
 });

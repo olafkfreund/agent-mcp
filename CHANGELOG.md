@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- An `implement` run can be reviewed by another backend: with
+  `review_by: "<backend>"`, a succeeded run stays `reviewing` while a
+  read-only review of its diff runs, then ends with its own verdict and a
+  `review` field holding the findings. The reviewer sees the task and the
+  diff, never the implementer's answer; refusals are `review_unsupported`,
+  `review_same_backend` and `review_backend_unavailable` (#35).
 - `run_start` can create the worktree for an `implement` run:
   `worktree: "<base>"` branches `agent/implement-<id>` under
   `worktrees.root`, with hooks off, copies the git-ignored files in

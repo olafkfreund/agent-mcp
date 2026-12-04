@@ -27,13 +27,18 @@ const TOOL_BUDGET_MS = 45_000;
 const SHUTDOWN_BUDGET_MS = 1_500;
 const safeName = /^[\w.:@\/-]+$/;
 
-const state = z.enum(["queued", "running", "cancelling", "succeeded", "failed", "cancelled", "timed_out"]);
+const state = z.enum(["queued", "running", "cancelling", "reviewing", "succeeded", "failed", "cancelled", "timed_out"]);
 const text = z.string();
 const maybe = text.optional();
 const count = z.number().optional();
 const verdict = z.strictObject({ status: state, reason: maybe, workspace_unverified: z.boolean() });
 const refused = z.literal(true).optional();
 const gate = z.strictObject({ installed_version: maybe, tested_version: maybe, state: z.enum(["unverified", "failed"]) }).optional();
+/** The review chained to an implement run (#35). */
+const review = z.strictObject({
+  run_id: maybe, backend: maybe, state: z.union([state, z.literal("skipped")]), reason: maybe,
+  final_text: maybe, truncated: z.literal(true).optional(), final: maybe,
+}).optional();
 const runResult = {
   final_text: maybe,
   structured_output: z.unknown().optional(),
@@ -48,6 +53,7 @@ const runResult = {
   final: maybe,
   diff: maybe,
   worktree: z.strictObject({ path: text, branch: text }).optional(),
+  review,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };
@@ -76,11 +82,12 @@ export const outputSchemas = {
   }),
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
-    refused, gate, worktree: runResult.worktree,
+    refused, gate, worktree: runResult.worktree, review,
   }),
   run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
+    review: z.strictObject({ run_id: text }).optional(),
     result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
   run_result: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe, refused, gate, ...runResult }),
@@ -89,8 +96,8 @@ export const outputSchemas = {
   runs_list: z.strictObject({ ...ignoredInput,
     runs: z.array(z.strictObject({
       run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
-      tier: maybe, escalated_from: maybe,
-      request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number() }),
+      tier: maybe, escalated_from: maybe, review_of: maybe, review_run: maybe,
+      request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number(), review_by: maybe }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
   }),
@@ -112,6 +119,9 @@ const startInput = z.object({
   // A refine, not a regex: agy compiles a published pattern as Go RE2, which rejects \0 (#10).
   review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
   cwd: z.string().min(1),
+  // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
+  resume_session: z.string().optional(),
+  review_by: z.string().optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
   // Extra keys are kept, but not published: agy rejects `additionalProperties: {}` (#12).
   output_schema: z.looseObject({ type: z.string().optional() }).meta({ additionalProperties: undefined }).optional(),
@@ -371,7 +381,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       backends: [], depth: 0, max_depth: config.policy.max_depth, reason, server: { version, stale: stale(), config_error: error },
     }));
 
-  tool("run_start", "Start a subagent run. Returns the result if it finishes within wait_s.", startInput,
+  tool("run_start", "Start a subagent run; waits up to wait_s for its result.", startInput,
     async (input, at) => ({ ...await manager.start(input, { deadlineAt: at }), ...stale() && { stale_server: true as const } }),
     (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
 
@@ -395,7 +405,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       if (!run) return unknown(run_id);
       const status = await manager.status(run_id, { after_event, wait_s, until, deadlineAt: at })
         ?? { run_id, state: run.state, reason: "deadline_exceeded" };
-      if (["queued", "running", "cancelling"].includes(status.state)) return status;
+      if (["queued", "running", "cancelling", "reviewing"].includes(status.state)) return status;
       const result = await manager.result(run_id, { deadlineAt: at });
       if (!result) return status;
       const { run_id: _id, state: _state, ...rest } = wire(status, run_id, result);
@@ -410,7 +420,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       if (!run) return unknown(run_id);
       const result = await manager.result(run_id, { deadlineAt: at });
       if (!result) {
-        const unfinished = ["queued", "running", "cancelling"].includes(run.state);
+        const unfinished = ["queued", "running", "cancelling", "reviewing"].includes(run.state);
         return { run_id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" };
       }
       return wire(run, run_id, result);
@@ -575,7 +585,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
 }
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
-function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
+export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
   if (name === "config_preview") {
     return [
       output.reason, output.target && `Target: ${output.target}`, output.managed && "Managed configuration",
@@ -607,7 +617,11 @@ function fallbackText(name: keyof typeof outputSchemas, output: Record<string, a
   const hint = reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
     ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
     : "\nhint: run `agent-mcp doctor --probe` for this backend";
-  return `${answer ? `${head}\n${answer}` : head}${hint}${reconnect}`;
+  // A text-only client must see the chained review too, not only the implementer's answer (#35).
+  const chained = name === "run_result" ? output.review : output.result?.review;
+  const reviewed = chained && [`review ${chained.state}${chained.reason ? `: ${chained.reason}` : ""}`, chained.final_text]
+    .filter(Boolean).join("\n");
+  return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${reconnect}`;
 }
 
 export const backendAdapters = (config: Config) => new Map<string, Adapter>([

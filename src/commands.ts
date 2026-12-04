@@ -146,7 +146,7 @@ async function runOnce(args: string[]): Promise<number> {
     const { run_id } = started;
     for (;;) {
       const status = await manager.status(run_id, { ...deadline(), wait_s: 50, after_event: Number.MAX_SAFE_INTEGER });
-      if (status && !["queued", "running", "cancelling"].includes(status.state)) break;
+      if (status && !["queued", "running", "cancelling", "reviewing"].includes(status.state)) break;
     }
     const result = await manager.result(run_id, deadline());
     const run = await manager.get(run_id, deadline());

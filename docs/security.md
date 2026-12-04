@@ -21,6 +21,33 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
+### Chained reviews (#35)
+
+- `review_by` starts the review through the same checks as any `review`
+  run: version gate, role settings, read-only capabilities (Codex
+  `read-only` sandbox), and a verdict that fails it if a file changed. It
+  runs at the server's own depth, so it adds no delegation level, and it
+  counts against `max_concurrent_runs`.
+- The reviewer's prompt holds the `implement` prompt, the changed paths and
+  the diff, marked as material to review, and never the implementer's
+  answer, events or session. That is a prompt guarantee only: like any
+  child, the reviewer can read files your user can read, including the run
+  store, and its write limits are those of a direct `review` run on that
+  backend (see "What is not protected"). A review that changes files fails,
+  and its edits stay for you to inspect.
+- Both of the review's snapshots leave out the files a created worktree
+  copied or linked (#34), so a reviewer in that worktree can't put a copied
+  secret into git's object store either.
+- An unknown `review_by` value is refused and never stored. The review
+  checks run after the backend check, so an unknown `backend` is refused as
+  `backend_unavailable`, as before.
+- The worktree lock is held until the review ends. Server exit stops the
+  review's process before the `implement` run's lock goes (with a 0.5 s
+  wait for it to exit), and the next start's reconcile looks the review up
+  by `review_of` once the owner is known to be gone and stops it first. Not
+  covered: a review whose process started but whose process group wasn't
+  recorded yet when the server was killed, the same gap every run has.
+
 ### Created worktrees (#34)
 
 - `run_start` with `worktree` checks the planned path against

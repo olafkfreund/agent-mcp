@@ -71,8 +71,7 @@
         }
       },
       "resume_session": {
-        "type": "string",
-        "minLength": 1
+        "type": "string"
       },
       "review_target": {
         "type": "string"
@@ -83,6 +82,9 @@
         "maximum": 9007199254740991
       },
       "worktree": {
+        "type": "string"
+      },
+      "review_by": {
         "type": "string"
       },
       "wait_s": {
@@ -196,6 +198,7 @@
           "queued",
           "running",
           "cancelling",
+          "reviewing",
           "succeeded",
           "failed",
           "cancelled",

@@ -7,7 +7,8 @@ stdio. Only protocol messages go to stdout.
 
 ```text
 queued → running → succeeded | failed | cancelled | timed_out
-                └→ cancelling (while a stop is in progress)
+                ├→ cancelling (while a stop is in progress)
+                └→ reviewing → succeeded (an implement run with review_by)
 ```
 
 - `run_start` checks the request, applies policy and starts the backend, or
@@ -91,8 +92,9 @@ Listing entries that aren't plain names are dropped.
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default 20 |
 | `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
+| `review_by` | no | `implement` only: another backend that reviews the run's diff when it succeeds |
 
-Output: `run_id?`, `state`, `reason?`, `worktree?`, `result?` (as `run_result`),
+Output: `run_id?`, `state`, `reason?`, `worktree?`, `review?`, `result?` (as `run_result`),
 `stale_server?` (`true` when the server is stale, refusals included) and, for
 a refusal, `refused` and `gate?`. See [refusals](#refusals).
 
@@ -118,6 +120,23 @@ are removed again. Refusals: `worktree_unsupported` (not `implement`),
 or git, a copy or a link failed). Run `agent-mcp worktree clean` after
 merging.
 
+`review_by` chains a read-only review to an `implement` run (#35). When the
+run succeeds with a diff, it stays `reviewing` while agent-mcp starts a
+`review` run as `reviewer` on that backend, in the same `cwd`, with the
+policy's default timeout. The reviewer gets fixed review instructions, the
+`implement` prompt, the changed files and the diff (at most 120 KiB in all,
+cut with a note); its prompt never holds the implementer's answer. The review goes through
+the usual version gate and queue, and adds no delegation level. The
+worktree lock is held until it ends. Then the run ends with its own verdict,
+which the review never changes, and the result has `review`: `run_id?`,
+`backend?`, `state`, `reason?`, `final_text?` (cut at
+`policy.max_result_chars`, with `truncated?` and `final?`). A failed
+`implement` or one with no diff gets `review: { state: "skipped", reason:
+"implement_not_succeeded" | "no_diff" }`. Refusals, before anything starts:
+`review_unsupported` (not `implement`), `review_same_backend` and
+`review_backend_unavailable` (unknown or disabled). A refused or failed
+review shows in `review.state` and `review.reason`.
+
 Use routing names such as `economy` or `premium` for tiers. Keep account names,
 task data and other private details out of labels. Both labels are optional
 for older callers and records. They leave model selection, permissions and
@@ -130,9 +149,10 @@ Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20),
 
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
 `events` (time and type, at most 100 per call; tool events add a validated
-`name` of at most 64 characters), `elapsed_s`, and `result?`. A terminal run
-carries `result`: the same fields as `run_result` minus `run_id` and `state`.
-It is missing while the run is queued, running or cancelling, and when the
+`name` of at most 64 characters), `elapsed_s`, `review?` (`run_id` of a
+chained review, once it exists) and `result?`. A terminal run carries
+`result`: the same fields as `run_result` minus `run_id` and `state`. It is
+missing while the run is queued, running, cancelling or reviewing, and when the
 read hits the deadline; then call `run_result`.
 
 ### run_result
@@ -144,7 +164,7 @@ Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `session_id?`, `tier?`, `escalated_from?`, `truncated?` and `final?` (the answer
 was cut at `policy.max_result_chars`; `final` is the resource with all of it),
 `diff?` (the resource with the run's diff), `worktree?` (`path` and `branch`
-of the worktree agent-mcp created), `prompt_ignored?` (a Codex native
+of the worktree agent-mcp created), `review?` (the chained review), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`) and `log` (the events resource). A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
@@ -164,14 +184,19 @@ as the next turn. Codex in exec mode supports neither.
 
 ### run_cancel
 
-Input: `run_id`. Output: `run_id`, `state` (final, or `cancelling`),
-`reason?`. `run_not_owned` means another server process started the run.
+Input: `run_id`. Output: `run_id`, `state` (final, `cancelling`, or
+`reviewing` while a chained review is still stopping), `reason?`. `run_not_owned` means another server process started the run.
+On a `reviewing` run it cancels the review; the run then ends with its own
+verdict and `review.state: "cancelled"`. `run_send` on a `reviewing` run
+answers `run_finished`.
 
 ### runs_list
 
 Input: `state?`, `limit?` (at most 200, default 50). Output: `runs`, newest
 first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
-(`backend`, `kind`, `cwd`, `role`, `timeout_s`), the times, `tier?`,
+(`backend`, `kind`, `cwd`, `role`, `timeout_s`, `review_by?`), the times,
+`review_of?` (on a chained review: its `implement` run), `review_run?` (on an
+`implement` run: its review), `tier?`,
 `escalated_from?` and `retried?`. The retry flag refers to an internal
 backend retry. A refusal is listed with `refused: true`.
 
@@ -210,6 +235,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
+`review_unsupported`, `review_same_backend`, `review_backend_unavailable`,
 `role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`.
@@ -278,7 +304,9 @@ instead.
 ## Text fallback
 
 `run_result`, `run_start` when it returns a result, and a terminal `run_status`
-put the state, reason, run id and then `final_text` in the text content. `agents_list` lists each
+put the state, reason, run id and then `final_text` in the text content,
+followed by `review <state>[: <reason>]` and the review's text when there is a
+chained review. `agents_list` lists each
 backend's availability and delegation; `runs_list` gives a count; the others
 in the run lifecycle give state, reason, error and run id on one line.
 The configuration tools include the diff, loosening list, questions or

@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import type { Adapter, BackendOutcome, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { UnsupportedError } from "./backends/types.ts";
-import { roleContract } from "./roles.ts";
+import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError, stripSecrets,
@@ -44,6 +44,8 @@ export const runRequestSchema = z.strictObject({
   timeout_s: z.int().min(1).optional(), // min, not positive: agy rejects exclusiveMinimum (#15)
   // The base to branch a new worktree from ("HEAD" for cwd's); implement only (#34). Checked in prepare.
   worktree: z.string().optional(),
+  // A second backend that reviews the implement run's diff when it succeeds (#35).
+  review_by: name.optional(),
   wait_s: waitSeconds.default(20),
 });
 export type RunRequest = z.input<typeof runRequestSchema>;
@@ -51,7 +53,8 @@ type RunLabels = Pick<RunRequest, "tier" | "escalated_from">;
 
 type Verdict = ReturnType<typeof verdict>;
 type Stopped = "cancelled" | "timed_out";
-export type RunState = Verdict["status"] | "queued" | "running" | "cancelling";
+// reviewing: the implement run has its verdict and waits for its chained review (#35).
+export type RunState = Verdict["status"] | "queued" | "running" | "cancelling" | "reviewing";
 type Deadline = { deadlineAt: number };
 type ResultFields = {
   structured_output?: unknown;
@@ -74,9 +77,15 @@ type Refusal = {
   gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
 };
 type CreatedWorktree = { path: string; branch: string };
+/** The review chained to an implement run (#35). */
+type Review = {
+  run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;
+  final_text?: string; truncated?: true; final?: string;
+};
 type RunResult = ResultFields & RunLabels & Refusal & {
   /** The worktree agent-mcp created for this run (#34). */
   worktree?: CreatedWorktree;
+  review?: Review;
   /** Codex native review: the target replaced the prompt (#32). */
   prompt_ignored?: true;
   /** final_text was cut at policy.max_result_chars; `final` is the resource with all of it (#33). */
@@ -92,14 +101,18 @@ type Status = {
   after_event: number;
   events: { t: number; type: string; name?: string }[];
   elapsed_s: number;
+  review?: { run_id: string };
 };
 type Meta = RunLabels & Refusal & {
   prompt_ignored?: true;
   worktree?: CreatedWorktree;
+  review?: Review;
+  /** This run reviews that implement run (#35). */
+  review_of?: string;
   /** diff.patch holds this run's change (#33). */
   has_diff?: true;
   run_id: string;
-  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string };
+  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
   model: string;
   effort?: string;
   caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
@@ -135,13 +148,18 @@ type Run = {
   stopStarted: Promise<void>;
   resolveStopStarted: () => void;
   finishing?: boolean;
+  /** finish() left the run reviewing; followReview() owns the rest (#35). */
+  reviewing?: boolean;
+  review?: Run;
+  /** A stop asked for while reviewing, kept until the review is attached. */
+  reviewStop?: Stopped;
   result?: RunResult;
   writes: Promise<void>;
   done: Promise<void>;
   resolveDone: () => void;
 };
 const terminal = (state: RunState): state is Verdict["status"] =>
-  state !== "queued" && state !== "running" && state !== "cancelling";
+  state !== "queued" && state !== "running" && state !== "cancelling" && state !== "reviewing";
 /** The persisted terminal states; unlike terminal(), anything else (missing, unknown) is not finished. */
 const finished = new Set<unknown>(["succeeded", "failed", "cancelled", "timed_out"]);
 const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
@@ -283,9 +301,9 @@ function errorCode(error: string, transient: string[]): string {
 }
 
 /** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
-function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused }: Meta) {
+function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused, review_of, review }: Meta) {
   return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried,
-    ...(refused && { refused }) };
+    ...(refused && { refused }), ...(review_of && { review_of }), ...(review?.run_id && { review_run: review.run_id }) };
 }
 
 function redactPrompt(value: unknown, prompt: string): unknown {
@@ -386,17 +404,23 @@ export class RunManager {
     if ("reason" in prepared) return { state: "failed" as const, ...prepared };
     const run = prepared;
     await this.within(run.done, Math.min(at, this.now() + request.data.wait_s * 1000), () => undefined);
-    const { run_id, state, reason, worktree } = run.meta;
-    return { run_id, state, reason, ...(worktree && { worktree }), ...(run.result && { result: run.result }) };
+    const { run_id, state, reason, worktree, review } = run.meta;
+    return { run_id, state, reason, ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
   }
 
-  private async prepare(request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean) {
+  private async prepare(
+    request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean,
+    link?: { review_of: string; exclude: string[] },
+  ) {
+    const review_of = link?.review_of;
     const { config, adapters } = this.setup;
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
     const { backend, kind, prompt } = request;
     const timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
     const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
+    // Recorded only when it names a known backend: anything else may be caller text, and runs_list is shared.
+    const review_by = request.review_by !== undefined && adapters.has(request.review_by) ? request.review_by : undefined;
     // Recorded only once resolved: a refused raw path is caller input, and runs_list is shared.
     let cwd = "";
     let model: ReturnType<typeof resolveModel> = { model: "" };
@@ -416,6 +440,13 @@ export class RunManager {
       const adapter = adapters.get(backend);
       if (!adapter || config.backends[backend]?.enabled === false) {
         throw new PolicyError("backend_unavailable", "backend is unavailable");
+      }
+      if (request.review_by !== undefined) {
+        if (kind !== "implement") throw new PolicyError("review_unsupported", "review_by is only for implement runs");
+        if (request.review_by === backend) throw new PolicyError("review_same_backend", "the reviewer must be another backend");
+        if (!review_by || config.backends[review_by]?.enabled === false) {
+          throw new PolicyError("review_backend_unavailable", "the review backend is unavailable");
+        }
       }
       // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
       // A run that writes always asks the binary again; the read-only kinds may use the cache.
@@ -453,15 +484,16 @@ export class RunManager {
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
       await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
-      const exclude = made?.placed ?? [];
+      // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
+      const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
       const before = await snapshot(cwd, exclude);
       if (expired()) return;
       const meta: Meta = {
-        run_id, request: { backend, kind, cwd, role, timeout_s }, ...model,
+        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
         tier: request.tier, escalated_from: request.escalated_from, caps, state: "queued",
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
         ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
-        ...(made && { worktree: { path: made.path, branch: made.branch } }),
+        ...(made && { worktree: { path: made.path, branch: made.branch } }), ...(review_of && { review_of }),
         created_at: this.now(), owner: this.owner, server_id: this.serverId,
         worktree_lock: workspace.workspace_unverified ? undefined : workspace.lock,
       };
@@ -503,8 +535,8 @@ export class RunManager {
     const now = this.now();
     try {
       await this.refuse(runDir, {
-        run_id, request: { backend, kind, cwd, role, timeout_s }, model: model.model,
-        state: "failed", reason, refused: true, gate, created_at: now, finished_at: now,
+        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, model: model.model,
+        state: "failed", reason, refused: true, gate, ...(review_of && { review_of }), created_at: now, finished_at: now,
         owner: this.owner, server_id: this.serverId,
       });
     } catch {
@@ -611,11 +643,19 @@ export class RunManager {
       await this.finish(run, outcome);
     } finally {
       clearTimeout(timer);
-      await this.dispose(run);
+      // Not awaited: the review needs a slot of its own, and this run would hold one while it waits (#35).
+      if (run.reviewing) void this.followReview(run).catch(() => {});
+      else await this.dispose(run);
     }
   }
 
   private requestStop(run: Run, status: Stopped): void {
+    if (run.meta.state === "reviewing" || (run.finishing && !terminal(run.meta.state))) {
+      // The implementer is done (or finishing): stop a review it may chain; followReview() ends the run (#35).
+      run.reviewStop ??= status;
+      if (run.review) this.requestStop(run.review, status);
+      return;
+    }
     if (run.stop || run.finishing || terminal(run.meta.state)) return;
     run.stop = status;
     const queued = run.meta.state === "queued";
@@ -655,7 +695,10 @@ export class RunManager {
     const has_diff = files.length > 0 && !before.workspace_unverified && !after.workspace_unverified
       && await captureDiff(["git", "-C", run.spec.cwd, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
         before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
-    await run.release?.();
+    const review_by = run.meta.request.review_by;
+    const chained = review_by !== undefined && decision.status === "succeeded" && has_diff;
+    // A chained review keeps the lock, so no other implement changes the tree it reads.
+    if (!chained) await run.release?.();
     const result: ResultFields = {
       ...(outcome.error && { error: errorCode(outcome.error, run.transientErrors) }),
       structured_output: redactPrompt(outcome.structured_output, prompt),
@@ -670,12 +713,76 @@ export class RunManager {
     };
     const meta: Meta = {
       ...run.meta,
-      state: decision.status, reason: decision.reason, verdict: decision, finished_at: this.now(),
+      state: chained ? "reviewing" : decision.status, reason: decision.reason, verdict: decision,
+      ...(!chained && { finished_at: this.now() }),
       session_id: session?.replaceAll(prompt, "[redacted]"), result, ...(has_diff && { has_diff: true as const }),
+      ...(review_by !== undefined && !chained && {
+        review: { state: "skipped" as const, reason: decision.status === "succeeded" ? "no_diff" : "implement_not_succeeded" },
+      }),
     };
     await atomicMeta(run.spec.runDir, meta);
     run.meta = meta;
-    run.result = this.toResult(meta, outcome.final_text);
+    if (chained) run.reviewing = true;
+    else run.result = this.toResult(meta, outcome.final_text);
+  }
+
+  /**
+   * Runs the review chained to a reviewing implement run, then ends that run with its own verdict (#35).
+   * The only place that finalizes it: the lock is released after the review run has stopped.
+   */
+  private async followReview(run: Run): Promise<void> {
+    const backend = run.meta.request.review_by!;
+    let child: Run | undefined;
+    let review: Review = { backend, state: "cancelled", reason: "cancelled" };
+    try {
+      if (!run.reviewStop) {
+        const diff = await readFile(join(run.spec.runDir, "diff.patch"), "utf8");
+        const prompt = reviewPrompt(run.spec.prompt, run.meta.result?.changed_files ?? [], diff);
+        const at = this.now() + 45_000;
+        const request = runRequestSchema.parse({
+          backend, kind: "review", role: "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0,
+        });
+        // A stop asked for meanwhile counts as expiry, so the review is never queued.
+        const prepared = await this.prepare(request, at, () => this.now() >= at || !!run.reviewStop, {
+          review_of: run.meta.run_id, exclude: run.exclude,
+        });
+        if (!prepared && run.reviewStop) review = { backend, state: "cancelled", reason: "cancelled" };
+        else if (!prepared || "reason" in prepared) {
+          const run_id = prepared && "run_id" in prepared ? prepared.run_id : undefined;
+          review = { ...(run_id && { run_id }), backend, state: "failed", reason: prepared?.reason ?? "deadline_exceeded" };
+        } else {
+          child = prepared;
+          run.review = child;
+          const run_id = child.meta.run_id;
+          await this.persist(run, { review: { run_id, backend, state: "queued" } });
+          if (run.reviewStop) this.requestStop(child, run.reviewStop);
+          await child.done;
+          const result = await this.result(run_id);
+          review = {
+            run_id, backend, state: child.meta.state, ...(child.meta.reason && { reason: child.meta.reason }),
+            ...(result && { final_text: result.final_text }),
+            ...(result?.truncated && { truncated: true as const, final: result.final }),
+          };
+        }
+      }
+    } catch {
+      if (child) {
+        this.requestStop(child, "cancelled");
+        await child.done;
+      }
+      review = { ...(child && { run_id: child.meta.run_id }), backend, state: "failed", reason: "review_failed" };
+    }
+    try {
+      await run.writes.catch(() => {});
+      const text = await readFile(join(run.spec.runDir, "final.md"), "utf8").catch(() => "");
+      // In memory first: if the write fails, dispose() must not turn the implement verdict into run_store_failed.
+      Object.assign(run.meta, { state: run.meta.verdict!.status, finished_at: this.now(), review });
+      run.result = this.toResult(run.meta, text);
+      await atomicMeta(run.spec.runDir, { ...run.meta });
+    } finally {
+      await run.release?.().catch(() => {});
+      await this.dispose(run);
+    }
   }
 
   private async dispose(run: Run): Promise<void> {
@@ -706,7 +813,7 @@ export class RunManager {
     if (this.now() >= at) return { run_id: id, state: run.meta.state };
     this.requestStop(run, "cancelled");
     const state = await this.within(run.done.then(() => run.meta.state), at,
-      () => terminal(run.meta.state) ? run.meta.state : "cancelling" as const);
+      () => terminal(run.meta.state) || run.meta.state === "reviewing" ? run.meta.state : "cancelling" as const);
     return { run_id: id, state };
   }
 
@@ -715,7 +822,9 @@ export class RunManager {
     const run = this.active.get(id);
     if (!run) {
       const meta = await this.get(id, options);
-      return meta && { run_id: id, state: meta.state, error: terminal(meta.state) ? "run_finished" : "run_not_owned" };
+      if (!meta) return;
+      const done = terminal(meta.state) || meta.state === "reviewing";
+      return { run_id: id, state: meta.state, error: done ? "run_finished" : "run_not_owned" };
     }
     const answer = (error?: string) => ({ run_id: id, state: run.meta.state, ...(error && { error }) });
     if (terminal(run.meta.state) || run.stop || run.finishing) return answer("run_finished");
@@ -753,12 +862,33 @@ export class RunManager {
     this.closed = true;
     // All stops are requested before any slot frees up, so no queued run starts.
     await Promise.allSettled([...this.active.keys()].map((id) => this.cancel(id, options)));
-    await Promise.allSettled([...this.active.values()].map((run) => this.abandon(run)));
+    // Chained reviews first: a reviewing parent's lock may go only after its review's process is gone (#35).
+    const runs = [...this.active.values()];
+    await Promise.allSettled(runs.filter((run) => run.meta.review_of).map((run) => this.abandon(run)));
+    await Promise.allSettled(runs.filter((run) => !run.meta.review_of).map((run) => this.abandon(run)));
   }
 
   /** A run that outlasted the shutdown budget is killed and recorded now, because this process is about to exit. */
   private async abandon(run: Run): Promise<void> {
     if (terminal(run.meta.state)) return;
+    if (run.meta.state === "reviewing") {
+      // The implementer is done: end with its own verdict once the review's process is gone.
+      if (run.review) {
+        await this.abandon(run.review);
+        // abandon() sends KILL without waiting; give the review's process a moment to be gone before the lock goes.
+        const gone = run.review.handle?.done.then(() => undefined, () => undefined) ?? Promise.resolve();
+        await this.within(gone, this.now() + 500, () => undefined);
+      }
+      await run.release?.();
+      Object.assign(run.meta, {
+        state: run.meta.verdict!.status, finished_at: this.now(),
+        review: { ...run.meta.review, backend: run.meta.request.review_by, state: "cancelled", reason: "cancelled" },
+      });
+      const meta = { ...run.meta };
+      run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
+      await run.writes;
+      return;
+    }
     run.stop ??= "cancelled";
     run.finishing = true;
     await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
@@ -806,6 +936,7 @@ export class RunManager {
       const status: Status = {
         run_id: id, state: meta.state, reason: meta.reason, after_event: cursor, events: [],
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
+        ...(meta.review?.run_id && { review: { run_id: meta.review.run_id } }),
       };
       if (mode === "terminal") update(status);
       if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
@@ -831,7 +962,7 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree }: Meta, full: string): RunResult {
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review }: Meta, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
@@ -841,7 +972,7 @@ export class RunManager {
       ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(prompt_ignored && { prompt_ignored }),
-      ...(worktree && { worktree }),
+      ...(worktree && { worktree }), ...(review && { review }),
     };
   }
 
@@ -1045,19 +1176,37 @@ export class RunManager {
   private async reap(): Promise<void> {
     await this.ready;
     if (process.platform !== "linux") return;
-    await Promise.all((await this.records()).filter((meta) => !terminal(meta.state) && ownerGone(meta.owner)).map(async (meta) => {
-      const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
-      // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
-      if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
-      if (worktree_lock) removeStaleLock(worktree_lock, run_id);
-      // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
-      await rm(join(this.dir(run_id), "mcp.json"), { force: true });
-      const current = await this.meta(run_id);
-      if (!current || terminal(current.state)) return;
-      const decision: Verdict = { status: "failed", reason: "server_exited", workspace_unverified: true };
+    const orphans = (await this.records()).filter((meta) => !terminal(meta.state) && ownerGone(meta.owner));
+    // Two passes: chained reviews are stopped before a reviewing parent's lock is removed (#35).
+    await Promise.all(orphans.filter((meta) => meta.state !== "reviewing").map((meta) => this.reapOne(meta)));
+    await Promise.all(orphans.filter((meta) => meta.state === "reviewing").map((meta) => this.reapOne(meta)));
+  }
+
+  private async reapOne(meta: Meta): Promise<void> {
+    const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
+    // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
+    if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
+    if (meta.state === "reviewing") {
+      // A review may have started after the first listing: look again now that the owner is known to be gone (#35).
+      const reviews = (await this.records()).filter((other) => other.review_of === run_id && !terminal(other.state));
+      await Promise.all(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other)));
+    }
+    if (worktree_lock) removeStaleLock(worktree_lock, run_id);
+    // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
+    await rm(join(this.dir(run_id), "mcp.json"), { force: true });
+    const current = await this.meta(run_id);
+    if (!current || terminal(current.state)) return;
+    if (current.state === "reviewing" && current.verdict) {
+      // The implementer finished; only its review was cut short (#35).
       await atomicMeta(this.dir(run_id), {
-        ...current, state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
+        ...current, state: current.verdict.status, finished_at: this.now(),
+        review: { ...current.review, backend: current.request.review_by, state: "failed", reason: "server_exited" },
       });
-    }));
+      return;
+    }
+    const decision: Verdict = { status: "failed", reason: "server_exited", workspace_unverified: true };
+    await atomicMeta(this.dir(run_id), {
+      ...current, state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
+    });
   }
 }
