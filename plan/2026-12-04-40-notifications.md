@@ -159,3 +159,26 @@ Revert the merge commit; a config with `notifications` must drop it.
 - **Tests.** The queue cap of 20 has no test of its own. "A reconciled orphan
   is never announced" is by construction (`reapOne` has no announce path)
   rather than a test; the refusal case is tested.
+
+Diff review (Codex gpt-6.2-astra, NOT READY, 7 findings; 6 fixed, 1 accepted
+as a documented limit):
+
+- A run is announced only after its final record was written (a
+  `persisted` flag set by each final write): a hook never reports a state
+  `meta.json` doesn't hold. Test, red without the flag.
+- Only a reply that carries a verdict, a result or a refusal marks a run as
+  reported; a tool error naming the run (a read past its deadline) no longer
+  hides its later notice.
+- The command's `PATH` keeps only absolute entries, and the supervisor runs
+  in `/`, so a bare command name can't resolve inside a checkout.
+- Reported runs are remembered for 10 minutes instead of the last 100, so a
+  late notice can't be evicted and shown again.
+- Tests added: the server closes its client during a run, the hook runs once
+  with `cancelled`, and its TERM-ignoring grandchild dies by the deadline
+  after the server has exited; a reviewing parent alone is announced on exit.
+- The published config schema describes the `on_finish[0]` rule (JSON
+  Schema can't express it; the server enforces it).
+- Accepted limit: a hook that fails after the server has exited is killed by
+  its supervisor but nothing logs `on_finish failed`, since no process with a
+  log is left. Documented in `docs/security.md`.
+

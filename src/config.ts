@@ -100,6 +100,7 @@ const worktrees = z.strictObject({
 // path relative to wherever the server runs (a checkout's `./hook`).
 const notifications = z.strictObject({
   on_finish: z.array(name).min(1).max(16)
+    .meta({ description: "The command and its arguments; the first is a command name or an absolute path, never a relative path." })
     .refine((argv) => argv[0] === undefined || !argv[0].includes("/") || isAbsolute(argv[0]), "must start with a command name or an absolute path")
     .optional(),
   timeout_s: z.int().min(1).max(60).default(10),

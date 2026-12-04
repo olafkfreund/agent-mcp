@@ -363,7 +363,11 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
       const own = typeof structuredContent.run_id === "string" ? structuredContent.run_id : undefined;
       const state = typeof structuredContent.state === "string" ? structuredContent.state : "";
-      if (own && ["succeeded", "failed", "cancelled", "timed_out"].includes(state)) notices.reported(own);
+      // A real final report carries the verdict or result; a tool error that names the run (a read past its
+      // deadline) does not, and must not hide the run's own notice later.
+      const final = structuredContent.verdict !== undefined || structuredContent.result !== undefined
+        || structuredContent.refused === true;
+      if (own && final && ["succeeded", "failed", "cancelled", "timed_out"].includes(state)) notices.reported(own);
       const finished = notices.take().filter((run) => run.run_id !== own);
       if (finished.length) structuredContent.finished = finished;
       const text = fallbackText(name, structuredContent, backend, respawns)
@@ -688,13 +692,14 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   // Finished runs wait here for the next final tool reply; at most 20, oldest dropped (#40).
   const queued: Fields[] = [];
-  const shown = new Set<string>();
+  // Runs a reply already showed as final, until their own notice arrives (milliseconds later) or 10 minutes pass.
+  const shown = new Map<string, number>();
   const notices: Context["notices"] = {
     take: () => queued.splice(0),
     reported: (run_id) => {
-      shown.add(run_id);
-      // Bounded: only a run finishing right around the reply that showed it needs remembering.
-      if (shown.size > 100) shown.delete(shown.values().next().value!);
+      const now = Date.now();
+      for (const [id, at] of shown) if (now - at > 600_000) shown.delete(id);
+      shown.set(run_id, now);
     },
   };
   const manager = new RunManager({

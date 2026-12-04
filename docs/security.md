@@ -33,7 +33,9 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
   answers, reasons or paths.
 - A detached supervisor kills the command's whole process group after
   `timeout_s`, even after the server has exited. A failure logs one fixed
-  line and never changes a run or a reply.
+  line and never changes a run or a reply; one that happens after the server
+  has exited is not logged. The command's `PATH` keeps only absolute
+  entries, and it runs from `/`.
 - The `finished` notices in tool replies carry the same four fixed fields.
 
 ### Plugin hook, commands and status line (#37)

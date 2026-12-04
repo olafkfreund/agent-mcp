@@ -1166,7 +1166,8 @@
           "items": {
             "type": "string",
             "minLength": 1
-          }
+          },
+          "description": "The command and its arguments; the first is a command name or an absolute path, never a relative path."
         },
         "timeout_s": {
           "default": 10,

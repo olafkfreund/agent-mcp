@@ -48,6 +48,7 @@ test("argv fills the four placeholders and nothing else; env is the allowlist pl
   assert.deepEqual(argv(["notify-send", "agent-mcp", "{backend} {kind} {state}", "$HOME {run_id} {other}"], f),
     ["notify-send", "agent-mcp", "claude implement failed", `$HOME ${id} {other}`]);
   const made = env(f, { PATH: "/bin", HOME: "/h", DISPLAY: ":0", ANTHROPIC_API_KEY: "SECRET", OTHER: "x" });
+  assert.equal(env(f, { PATH: "/bin::rel:./x:/usr/bin" }).PATH, "/bin:/usr/bin", "no empty or relative PATH entry");
   assert.deepEqual(made, {
     PATH: "/bin", HOME: "/h", DISPLAY: ":0",
     AGENT_MCP_RUN_ID: id, AGENT_MCP_BACKEND: "claude", AGENT_MCP_KIND: "implement", AGENT_MCP_STATE: "failed",

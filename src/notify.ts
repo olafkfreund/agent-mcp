@@ -33,6 +33,8 @@ export function argv(template: readonly string[], f: Fields): string[] {
 /** The command's whole environment: an allowlist from the server's, plus the four fields. */
 export function env(f: Fields, source: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const kept = Object.fromEntries(ENV_KEYS.flatMap((key) => source[key] === undefined ? [] : [[key, source[key]!]]));
+  // A bare command name is looked up in PATH: an empty or relative entry would resolve inside a checkout.
+  if (kept.PATH !== undefined) kept.PATH = kept.PATH.split(":").filter((dir) => dir.startsWith("/")).join(":");
   return {
     ...kept,
     AGENT_MCP_RUN_ID: f.run_id, AGENT_MCP_BACKEND: f.backend, AGENT_MCP_KIND: f.kind, AGENT_MCP_STATE: f.state,
@@ -84,7 +86,7 @@ export function runOnFinish(
   };
   try {
     const supervisor = spawn(process.execPath, ["-e", SUPERVISOR, String(timeoutS * 1000), JSON.stringify(argv(command, f))], {
-      detached: true, stdio: "ignore", env: env(f),
+      detached: true, stdio: "ignore", env: env(f), cwd: "/",
     });
     supervisor.on("error", failed);
     supervisor.on("exit", (status) => { if (status !== 0) failed(); });

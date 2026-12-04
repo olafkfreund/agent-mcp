@@ -152,6 +152,8 @@ type Run = {
   finishing?: boolean;
   /** finish() left the run reviewing; followReview() owns the rest (#35). */
   reviewing?: boolean;
+  /** The run's final record was written: only then is it announced (#40). */
+  persisted?: boolean;
   review?: Run;
   /** A stop asked for while reviewing, kept until the review is attached. */
   reviewStop?: Stopped;
@@ -797,6 +799,7 @@ export class RunManager {
     };
     await atomicMeta(run.spec.runDir, meta);
     run.meta = meta;
+    if (!chained) run.persisted = true;
     if (chained) run.reviewing = true;
     else run.result = this.toResult(meta, outcome.final_text);
   }
@@ -854,6 +857,7 @@ export class RunManager {
       Object.assign(run.meta, { state: run.meta.verdict!.status, finished_at: this.now(), review });
       run.result = this.toResult(run.meta, text);
       await atomicMeta(run.spec.runDir, { ...run.meta });
+      run.persisted = true;
     } finally {
       await run.release?.().catch(() => {});
       await this.dispose(run);
@@ -870,11 +874,12 @@ export class RunManager {
         await atomicMeta(run.spec.runDir, Object.assign(run.meta, {
           state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
         }));
+        run.persisted = true;
       }
     } finally {
       await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
       this.active.delete(run.meta.run_id);
-      this.announce(run.meta);
+      if (run.persisted) this.announce(run.meta);
       run.resolveDone();
     }
   }
@@ -963,9 +968,9 @@ export class RunManager {
       });
       const meta = { ...run.meta };
       run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
-      await run.writes.catch(() => {});
+      const written = await run.writes.then(() => true, () => false);
       await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
-      this.announce(run.meta);
+      if (written) this.announce(run.meta);
       return;
     }
     run.stop ??= "cancelled";

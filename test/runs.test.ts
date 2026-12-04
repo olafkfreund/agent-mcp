@@ -1584,3 +1584,38 @@ test("on_finish runs the owner's command for a finished run (#40)", { skip: !lin
   assert.equal((await readFile(out, "utf8")).trim(), "agy succeeded");
 });
 
+test("a run whose final record can't be written is not announced (#40)", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let runDir = "";
+  adapter.start = async (spec, sink) => {
+    runDir = spec.runDir;
+    const handle = await start(spec, sink);
+    // The run directory turns read-only before the run ends: neither the record nor its fallback can be written.
+    return { ...handle, done: handle.done.then(async (outcome) => { await chmod(runDir, 0o500); return outcome; }) };
+  };
+  const { manager, request, heard } = await announcing(t, adapter);
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => manager.busy(), (busy) => !busy);
+  await sleep(200);
+  await chmod(runDir, 0o700);
+  assert.deepEqual(heard.filter((f) => f.run_id === id), []);
+});
+
+test("server exit announces a reviewing parent alone (#40)", { skip: !linux }, async (t) => {
+  const context = await chained(t, { reviewer: ["--sleep", "60000"] });
+  const heard: string[] = [];
+  const manager = new RunManager({
+    config: configSchema.parse({
+      ...config, backends: { agy: { enabled: true }, codex: { enabled: true } },
+      roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+    }),
+    adapters: context.adapters, stateDir: context.stateDir, killAfterMs: 250, onFinished: (f) => heard.push(f.run_id),
+  });
+  const id = idOf(await manager.start(context.input, deadline()));
+  await until(() => manager.status(id, { ...deadline(), wait_s: 0 }), (s) => !!s?.review);
+  await manager.shutdown({ deadlineAt: Date.now() + 300 });
+  await sleep(200);
+  assert.deepEqual(heard, [id]);
+});
+

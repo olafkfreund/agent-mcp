@@ -1127,3 +1127,26 @@ test("the next reply announces a finished run once, and never one a reply alread
   assert.ok(!seenIn(await call("agents_list"), second.run_id), "only once");
 });
 
+test("on_finish runs once for a run the server ends on exit, and its deadline outlives the server (#40)", { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
+  const box = await mkdtemp(join(tmpdir(), "agent-mcp-finish-"));
+  t.after(() => rm(box, { recursive: true, force: true }));
+  const calls = join(box, "calls");
+  const pidFile = join(box, "grandchild.pid");
+  const hook = join(box, "hook");
+  await writeFile(hook, `#!/bin/sh\necho "$AGENT_MCP_STATE" >> ${calls}\n${process.execPath} -e 'process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)' &\nexit 0\n`, { mode: 0o700 });
+  const server = await setup(t, {
+    fakes: [fake("claude", { args: ["--sleep", "60000"] })],
+    config: { notifications: { on_finish: [hook], timeout_s: 1 } },
+  });
+  const started = await server.call("run_start", server.request("claude"));
+  assert.ok(started.run_id);
+  await server.client.close();
+  await server.exit;
+  for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(25);
+  const pid = Number(await readFile(pidFile, "utf8"));
+  assert.deepEqual((await readFile(calls, "utf8")).trim().split("\n"), ["cancelled"], "once, for the cancelled run");
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  for (let i = 0; i < 240 && alive(); i++) await sleep(25);
+  assert.equal(alive(), false, "killed by the supervisor after the server exited");
+});
+
