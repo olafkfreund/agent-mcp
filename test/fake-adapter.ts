@@ -17,6 +17,7 @@ export interface FakeOptions {
   cancelDelayMs?: number;
   sendDelayMs?: number;
   describeDelayMs?: number;
+  versionDelayMs?: number;
   models?: string[];
   killAfterMs?: number;
 }
@@ -35,7 +36,10 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
   return {
     id: options.id ?? "fake",
     testedVersion: "0.0.0",
-    version: async () => "0.0.0",
+    async version() {
+      if (options.versionDelayMs) await sleep(options.versionDelayMs, undefined, { ref: false });
+      return "0.0.0";
+    },
     probe: async () => ({ available: true, version: "0.0.0", auth: "subscription", problems: [] }),
     async describe() {
       if (options.describeDelayMs) await sleep(options.describeDelayMs, undefined, { ref: false });

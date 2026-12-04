@@ -29,7 +29,7 @@ async function setup(
     env = {} as Record<string, string>, mode = "legacy" as "legacy" | "auto", backendExtra = {} as Record<string, Output>,
     shutdownMs = undefined as number | undefined, serve = {} as Output,
     elicit = undefined as ((message: string) => ElicitResult | Promise<ElicitResult>) | undefined,
-    advertiseForm = Boolean(elicit) } = {},
+    advertiseForm = Boolean(elicit), clientName = "test" } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-server-"));
   const cwd = join(root, "workspace");
@@ -55,8 +55,9 @@ async function setup(
   const transport = new StdioClientTransport({
     command: process.execPath, args: [file("fake-server.ts"), JSON.stringify(options)], env: environment, stderr: "pipe",
   });
-  transport.stderr!.on("data", () => {});
-  const client = new Client({ name: "test", version: "0" }, {
+  let stderr = "";
+  transport.stderr!.on("data", (chunk) => { stderr += chunk; });
+  const client = new Client({ name: clientName, version: "0" }, {
     versionNegotiation: { mode }, capabilities: advertiseForm ? { elicitation: { form: {} } } : undefined,
   });
   const forms: string[] = [];
@@ -69,6 +70,9 @@ async function setup(
     await client.close();
     await rm(root, { recursive: true, force: true });
   });
+  let exited = false;
+  /** Resolves when the server process has gone away. */
+  const exit = new Promise<void>((resolve) => { client.onclose = () => { exited = true; resolve(); }; });
   await client.connect(transport);
   const { tools } = await client.listTools();
   /** Every message the client was shown, for the hygiene check. */
@@ -110,7 +114,7 @@ async function setup(
     return JSON.parse((contents[0] as { text: string }).text);
   }
   return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
-    text: () => latest };
+    text: () => latest, stderr: () => stderr, exit, exited: () => exited };
 }
 
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
@@ -952,6 +956,103 @@ test("a launcher change is not seen before the check expires, or without a launc
   assert.equal((await slow.call("agents_list")).server.stale, false);
   const none = await setup(t, { serve: { launcherName: "agent-test-absent", staleTtlMs: 0 } });
   assert.equal((await none.call("agents_list")).server.stale, false);
+});
+
+const EXITING = "agent-mcp: stale and idle; exiting so the client starts the new build";
+
+/** A launcher on PATH that a test can point at a new build, or remove. */
+async function launcher(t: TestContext) {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-launcher-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  for (const name of ["a", "b"]) await writeFile(join(bin, name), "#!/bin/sh\n", { mode: 0o700 });
+  const link = join(bin, "agent-test-launcher");
+  await symlink(join(bin, "a"), link);
+  return {
+    env: { PATH: `${bin}:${process.env.PATH}` },
+    serve: { launcherName: "agent-test-launcher", staleTtlMs: 100 },
+    upgrade: async () => { await rm(link); await symlink(join(bin, "b"), link); },
+    remove: () => rm(link),
+  };
+}
+
+async function exits(server: { exit: Promise<void>; stderr: () => string }) {
+  await Promise.race([server.exit, sleep(3_000, undefined, { ref: false }).then(() => assert.fail("the server did not exit"))]);
+  assert.equal(server.stderr().split(EXITING).length - 1, 1, "one exit line");
+}
+
+test("a stale server exits for Claude Code once idle, after the reply in flight", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, clientName: "claude-code", fakes: [fake("claude", { describeDelayMs: 1_500 })] });
+  const listing = server.call("agents_list");
+  await sleep(300);
+  await upgrade();
+  await sleep(500); // several stale checks while the call is in flight
+  assert.ok(!server.stderr().includes(EXITING));
+  assert.equal((await listing).server.stale, true);
+  await exits(server);
+});
+
+test("a stale server keeps running for other clients", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve });
+  await upgrade();
+  await sleep(600);
+  assert.equal((await server.call("agents_list")).server.stale, true);
+  await sleep(300);
+  assert.equal(server.exited(), false);
+  assert.ok(!server.stderr().includes(EXITING));
+});
+
+test("an idle stale server exits on its timer, without a further call", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, clientName: "claude-code" });
+  await upgrade();
+  await exits(server);
+});
+
+test("a pending configuration confirmation delays the exit until answered", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  let answer!: () => void;
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  const server = await setup(t, {
+    env, serve, clientName: "claude-code",
+    elicit: async () => { await answered; return { action: "accept", content: { confirm: true } }; },
+  });
+  const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":0}}' });
+  const applying = server.call("config_apply", { preview_id });
+  for (let i = 0; i < 100 && !server.forms.length; i++) await sleep(20);
+  assert.equal(server.forms.length, 1);
+  await upgrade();
+  await sleep(600); // timer ticks while only the confirmation is pending
+  assert.ok(!server.stderr().includes(EXITING));
+  answer();
+  assert.equal((await applying).reason, undefined, "the configuration was written");
+  await exits(server);
+});
+
+test("a run_start whose preparation is slow delays the exit until its run ends", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, clientName: "claude-code", fakes: [fake("claude", { versionDelayMs: 1_000 })] });
+  const starting = server.call("run_start", server.request());
+  await sleep(200);
+  await upgrade();
+  await sleep(500);
+  assert.ok(!server.stderr().includes(EXITING));
+  const { run_id } = await starting;
+  await exits(server);
+  const meta = JSON.parse(await readFile(join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json"), "utf8"));
+  assert.equal(meta.state, "succeeded");
+});
+
+test("a launcher that disappears after start does not make the server exit", { timeout: 15_000 }, async (t) => {
+  const { env, serve, remove } = await launcher(t);
+  const server = await setup(t, { env, serve, clientName: "claude-code" });
+  await remove();
+  await sleep(600);
+  assert.equal((await server.call("agents_list")).server.stale, false);
+  await sleep(300);
+  assert.equal(server.exited(), false);
+  assert.ok(!server.stderr().includes(EXITING));
 });
 
 test("a created worktree is named on run_start, its result, run_result and a terminal run_status", { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {

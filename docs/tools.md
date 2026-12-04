@@ -70,6 +70,23 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 upgrade); reconnect the client to use the new version. `config_error` is
 `invalid_config` while the last change to the config files does not load.
 
+A stale server exits by itself when its client is Claude Code (MCP client
+name `claude-code`) and it is idle: no tool call is waiting for its reply or
+for the owner's confirmation, and no run is queued, being prepared, running,
+cancelling or reviewing. It checks after each reply and every 30 s, writes
+`agent-mcp: stale and idle; exiting so the client starts the new build` to
+stderr, and Claude Code starts the new build on the next call. A call that
+arrives while it exits gets `reason: server_exiting`; call again. Runs
+finished before the exit are read from the new server as usual. Other
+clients keep the stale server and need a reconnect (`/mcp` → Reconnect) or
+a restart: Codex 0.173.0 doesn't restart an exited server, and agy is
+untested.
+
+To retest a client: a stdio MCP server that records each start and exits
+right after answering one `tools/call`, called twice from the client. A
+client that restarts servers shows two starts and a working second call;
+add its client name to `RESPAWNING_CLIENTS` in `src/server.ts` (#28).
+
 Listing entries that aren't plain names are dropped.
 
 ### run_start

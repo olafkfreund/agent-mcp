@@ -110,4 +110,20 @@ Revert the merge commit; sessions go back to the hint only.
 
 ## Deviations
 
-None yet.
+Steps 1 and 2 were implemented by a Claude worker (agent-mcp run 9ad72dcb,
+Opus, heavy). Its run ended `denied_actions` because the guard blocked one
+shell command that accidentally contained `git checkout -p`; nothing in it
+ran. The manager verified the branch, HEAD and empty index, reran
+`npm run check` (247 pass) and reviewed the diff before committing.
+
+- No injectable exit function: the plan review's rule 4 (the child-process
+  harness) replaces it.
+- `test/fake-adapter.ts` gains a `versionDelayMs` option for the
+  slow-preparation test; it was not in the file list.
+- `serve()` reads the client name from the `McpServer` it keeps, at check
+  time, instead of a getter in `Context`.
+- "Not stale → never exits" has no test of its own: every test with the
+  default client name and the disappearing-launcher test cover it.
+- A client on the 2026-07-28 protocol answers a confirmation with a new
+  request id; the server then stays busy until the `deadlineMs + 1 s` hold
+  expires: cautious, not wrong. Claude Code uses the legacy flow.
