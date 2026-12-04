@@ -18,7 +18,7 @@ import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import type { Fields } from "./notify.ts";
-import { RunManager, resultWire as wire, runRequestSchema } from "./runs.ts";
+import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { staleness } from "./staleness.ts";
 
 const EVENTS_PER_PAGE = 100;
@@ -73,6 +73,18 @@ const ignoredInput = {
   finished: z.array(z.strictObject({ run_id: text, backend: text, kind: text, state: text })).optional(),
 };
 
+const fullResult = { run_id: text, state, reason: maybe, refused, gate, ...runResult };
+const batchOutput = z.strictObject({
+  ...ignoredInput, batch_id: maybe, state: z.enum(["running", "done", "failed"]), reason: maybe,
+  members: z.array(z.strictObject({
+    backend: text, run_id: maybe, state: z.union([state, z.literal("pending")]), reason: maybe,
+    result: z.strictObject(fullResult).optional(),
+  })).optional(),
+}).meta({ oneOf: [
+  { properties: { state: { enum: ["running", "done"] } }, required: ["batch_id", "members"] },
+  { properties: { state: { const: "failed" } }, required: ["reason"] },
+] });
+
 export const outputSchemas = {
   agents_list: z.strictObject({ ...ignoredInput,
     backends: z.array(z.strictObject({
@@ -100,7 +112,9 @@ export const outputSchemas = {
     review: z.strictObject({ run_id: text }).optional(),
     result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
-  run_result: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe, refused, gate, ...runResult }),
+  run_result: z.strictObject({ ...ignoredInput, ...fullResult }),
+  run_batch: batchOutput,
+  batch_status: batchOutput,
   run_send: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe, error: maybe }),
   run_cancel: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe }),
   runs_list: z.strictObject({ ...ignoredInput,
@@ -146,6 +160,8 @@ const annotations = {
   // Asks the vendors' CLIs for their catalogues.
   agents_list: { ...local(true), openWorldHint: true },
   run_start: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  run_batch: { ...local(false), openWorldHint: true },
+  batch_status: local(true),
   run_status: local(true),
   run_result: local(true),
   run_send: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -329,17 +345,19 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
 
     async function answer(raw: Record<string, unknown>, ctx: ServerContext): Promise<CallToolResult | InputRequiredResult> {
       const ignored = Object.keys(raw).some((key) => !known.includes(key));
+      const batchTarget = name === "run_batch" && Object.hasOwn(raw, "review_target");
       // Handlers only ever see the declared keys; the names of the others are never echoed.
       const input = Object.fromEntries(known.filter((key) => Object.hasOwn(raw, key)).map((key) => [key, raw[key]]));
       const at = Date.now() + deadlineMs;
       const done = progress(ctx, name);
       let output: z.input<(typeof outputSchemas)[Name]> | InputRequiredResult;
-      if (name === "agents_list" || name === "run_start" || name === "config_preview" || name === "config_apply") {
+      if (name === "agents_list" || name === "run_start" || name === "run_batch" || name === "config_preview" || name === "config_apply") {
         source.refresh();
       }
       const snapshot = source.current();
       try {
         output = stopping() ? failure(input as z.output<Input>, "server_exiting", snapshot)
+          : batchTarget ? failure(input as z.output<Input>, "review_target_unsupported", snapshot)
           : await handle(input as z.output<Input>, at, ctx, snapshot);
       } catch (error) {
         const reason = error instanceof PolicyError ? error.reason : "internal_error";
@@ -354,21 +372,27 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       // Drops undefined fields, so the wire form is what the schema describes.
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
       if (ignored) structuredContent.ignored_input = true;
-      const isError = name === "run_start"
+      const isBatch = name === "run_batch" || name === "batch_status";
+      const isError = isBatch ? structuredContent.state === "failed" : name === "run_start"
         ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
           && structuredContent.reason === "not_found";
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
       const respawns = RESPAWNING_CLIENTS.has(server.server.getClientVersion()?.name ?? "");
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
-      const own = typeof structuredContent.run_id === "string" ? structuredContent.run_id : undefined;
-      const state = typeof structuredContent.state === "string" ? structuredContent.state : "";
-      // A real final report carries the verdict or result; a tool error that names the run (a read past its
-      // deadline) does not, and must not hide the run's own notice later.
-      const final = structuredContent.verdict !== undefined || structuredContent.result !== undefined
-        || structuredContent.refused === true;
-      if (own && final && ["succeeded", "failed", "cancelled", "timed_out"].includes(state)) notices.reported(own);
-      const finished = notices.take().filter((run) => run.run_id !== own);
+      // The runs this reply reports: its own run, or a batch's members (#36).
+      const reports = [structuredContent, ...(Array.isArray(structuredContent.members) ? structuredContent.members : [])]
+        .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && typeof entry.run_id === "string");
+      const own = new Set(reports.map((entry) => entry.run_id as string));
+      for (const entry of reports) {
+        // A real final report carries the verdict or result; a tool error that names the run (a read past its
+        // deadline) does not, and must not hide the run's own notice later.
+        const final = entry.verdict !== undefined || entry.result !== undefined || entry.refused === true;
+        if (final && ["succeeded", "failed", "cancelled", "timed_out"].includes(String(entry.state))) {
+          notices.reported(entry.run_id as string);
+        }
+      }
+      const finished = notices.take().filter((run) => !own.has(run.run_id));
       if (finished.length) structuredContent.finished = finished;
       const text = fallbackText(name, structuredContent, backend, respawns)
         + finished.map((run) => `\nagent-mcp: run ${run.run_id} ${run.state} (${run.backend} ${run.kind})`).join("")
@@ -430,6 +454,14 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   tool("run_start", "Start a subagent run; waits up to wait_s for its result.", startInput,
     async (input, at) => ({ ...await manager.start(input, { deadlineAt: at }), ...stale() && { stale_server: true as const } }),
     (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
+
+  const failedBatch = (_input: unknown, reason: string) => ({ state: "failed" as const, reason });
+  tool("run_batch", "Ask several providers to review or answer the same prompt.",
+    z.object({ ...batchRequestSchema.shape, backends: z.array(text), kind: text }),
+    async (input, at) => manager.startBatch(input, { deadlineAt: at }), failedBatch);
+  tool("batch_status", "Wait for batch members and read their results.",
+    z.object({ batch_id: runId, wait_s: waitSeconds.default(20) }),
+    async ({ batch_id, wait_s }, at) => manager.batchStatus(batch_id, wait_s, { deadlineAt: at }), failedBatch);
 
   /** The run_result wire shape, shared by run_result and a terminal run_status. */
   tool("run_status",
@@ -634,6 +666,15 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
 export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string, respawns = false): string {
+  if ((name === "run_batch" || name === "batch_status") && output.members) {
+    const members: Record<string, any>[] = output.members;
+    const states = members.map(m => m.backend + " " + m.state + (m.reason ? " (" + m.reason + ")" : ""));
+    const answers = members.flatMap(m => {
+      const answer = m.result?.final_text || JSON.stringify(m.result?.structured_output);
+      return answer ? ["## " + m.backend + "\n" + answer] : [];
+    });
+    return [output.batch_id, ...states, ...answers].join("\n");
+  }
   if (name === "config_preview") {
     return [
       output.reason, output.target && `Target: ${output.target}`, output.managed && "Managed configuration",

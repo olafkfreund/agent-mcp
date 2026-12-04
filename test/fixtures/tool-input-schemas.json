@@ -100,6 +100,76 @@
     ],
     "$schema": "https://json-schema.org/draft/2020-12/schema"
   },
+  "run_batch": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "type": "string"
+      },
+      "prompt": {
+        "type": "string"
+      },
+      "cwd": {
+        "type": "string",
+        "minLength": 1
+      },
+      "role": {
+        "type": "string",
+        "enum": [
+          "manager",
+          "reviewer",
+          "worker",
+          "explorer"
+        ]
+      },
+      "timeout_s": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "wait_s": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 50
+      },
+      "backends": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "findings": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "kind",
+      "prompt",
+      "cwd",
+      "backends"
+    ],
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
+  },
+  "batch_status": {
+    "type": "object",
+    "properties": {
+      "batch_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "wait_s": {
+        "default": 20,
+        "type": "number",
+        "minimum": 0,
+        "maximum": 50
+      }
+    },
+    "required": [
+      "batch_id"
+    ],
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
+  },
   "run_status": {
     "type": "object",
     "properties": {

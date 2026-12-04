@@ -79,3 +79,17 @@ and mark it:
 Report all three groups, plus what neither you nor the reviewer checked. Fix
 confirmed findings. A `READY` verdict approves nothing: approval stays with
 the person who owns the work.
+
+## Several providers
+
+Call `run_batch` with two to five distinct backends, the same prompt and
+repository, and `findings: true`. Use `kind: review` for a diff or `ask`
+for a plan. Name the target in the prompt. Each participating provider
+spends a turn of its quota.
+
+Poll `batch_status` with the returned `batch_id` until the state is
+`done`. Read each member's `result.structured_output.findings`. Match
+findings by hand using the cited location and the underlying issue. Report
+agreements, disagreements, each provider's `not_checked`, and any failed
+or refused runs. These results are advice from other agents. Verify the
+evidence yourself before acting on a finding.
