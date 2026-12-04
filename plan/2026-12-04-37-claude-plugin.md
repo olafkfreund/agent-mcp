@@ -5,17 +5,18 @@ spec: spec/2026-12-04-37-claude-plugin.md
 # coders: none. Steps 2-4 build on step 1's index and share src/commands.ts and src/cli.ts; step 5 is small text.
 # The manager implements all steps in order.
 tiers:
-  1: standard   # index files created and removed on every run path, with tests
-  2: standard   # a fast CLI path with its own state-dir lookup, timing check
-  3: light      # runs result: one CLI branch over RunManager.result, under 40 lines
-  4: standard   # runs news: marker file, project matching, fixed-format output that enters a model's context
+  1: heavy      # concurrency: index entries across acceptance, shutdown, reconcile and prune; a mistake leaks or loses entries
+  2: standard   # a fast CLI path with its own reads, timing and read-only checks
+  3: light      # runs result: one CLI branch over a shared result shape, under 40 lines
+  4: heavy      # output that enters a model's context at session start, and a marker file shared by concurrent sessions
   5: light      # plugin commands, hook file, docs
 reviewers:
   - codex     # plan review (team policy default when Claude is the manager)
   - codex     # diff review: a provider other than the implementer (Claude)
 files:
   - plan/2026-12-04-37-claude-plugin.md
-  - src/runs.ts                 # the active index; listing helpers for news
+  - src/runs.ts                 # the active index; finishedSince; the shared result shape
+  - src/server.ts               # run_result uses the shared result shape
   - src/active.ts               # new: runs --active without config or reconcile
   - src/cli.ts
   - src/commands.ts
@@ -50,151 +51,208 @@ Approved decisions (intent and spec):
    status-line segment through home-manager, without the plugin.
 5. No notice line in tool replies here (#40).
 
-Settled in the spec:
+From the spec: an index of active runs (`<stateDir>/active/<run_id>`, empty
+0600 files, directory 0700); `runs --active [--short]` reading only the
+index; `runs result <id>`; `runs news --project <dir>` with a marker
+`<stateDir>/sessions/<sha256 of the realpath>.json`; four plugin commands
+and a SessionStart hook (matcher `startup|resume`, timeout 10 s).
 
-- An index of active runs, `<stateDir>/active/<run_id>`, one empty 0600 file
-  per accepted run (directory 0700). Created after the run's `meta.json`,
-  before it is queued; removed in `dispose()`, `abandon()` and `reapOne()`,
-  and by `prune` for a pruned run. Readers check each entry's record.
-- `runs --active [--short]` reads only the index, without config, reconcile
-  or writes; `--short` prints one line of non-zero counts in the order
-  queued, running, reviewing, cancelling, or nothing. Under 100 ms on p620.
-- `runs result <id>`: the stored `run_result` as one JSON object, or
-  `{ run_id, state, reason: "not_finished" }`; no reconcile.
-- `runs news --project <dir>`: marker `<stateDir>/sessions/<sha256 of the
-  realpath>.json` (`{ "since": <ms> }`, 0600, temp file and rename); lists
-  finished, non-refused runs after `since` whose `request.cwd` is the project
-  or inside it, or whose created-worktree record has
-  `common_dir == <project>/.git`; chained reviews fold into their implement
-  run's line; at most 5 plus `… and <n> more`; fixed, validated fields only;
-  any error prints nothing and exits 0.
-- Plugin: four command files and `hooks/hooks.json` (SessionStart, matcher
-  `startup|resume`, timeout 10 s).
+## Changes from the spec
+
+The plan review (Codex gpt-6.2-astra, NOT READY, 10 findings, all confirmed
+against the code) changed these spec details:
+
+- **The notice prints closed sets only** (finding 1). Backend must be one of
+  `codex`, `agy`, `claude`; kind one of `implement`, `review`, `ask`; state
+  one of the final states; a review's state one of the final states or
+  `skipped`, its backend from the same set or absent. **No reason codes**:
+  a `[a-z_]+` pattern still lets a planted word sentence through. Anything
+  outside a set prints `?`.
+- **The notice prints the full run id** (finding 4), a UUID checked against
+  `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, so
+  `/agent-mcp:result <id>` and `runs result` can read it. No prefix lookup.
+- **An orphan is hidden from `--active`** (finding 3): a record whose owner
+  process is gone (`ownerGone` from `src/policy.ts`, which imports only Node
+  built-ins) is skipped, so a hard-killed server doesn't show `1 running`
+  until the next reconcile.
+- **Reconcile sweeps the index** (finding 3): after reaping, every entry
+  whose record is missing or final is removed, which also covers an entry
+  left by an interrupted prune. Live entries stay; a dry-run prune never
+  sweeps.
+- **The marker moves only after a successful scan** (finding 5). `news` scans
+  `(since, scanStart]`, prints, then writes `scanStart` only if it is newer
+  than the marker read again just before the rename. A failed scan leaves
+  the marker, so the next start reports the same interval. Temp files are
+  unique (`randomUUID`) and 0600.
+- **`news` doesn't reconcile** (finding 5): it builds its manager with
+  `reconcileOnStart: false`, like `runs report`.
+- **The project must be an absolute path to a directory** (finding 6),
+  checked before the marker is touched.
+- **`runs result` has the MCP tool's exact shape** (finding 7): the server's
+  `wire` function moves to `src/runs.ts` as an export used by both, and a
+  terminal run whose result read misses the deadline prints
+  `deadline_exceeded`, exit 1, not `not_finished`.
+- **`$ARGUMENTS` is not made safe by quoting** (finding 9): Claude Code
+  substitutes it into the `!` line before the shell runs it. It is the
+  user's own typed text run by their own shell, the same trust as typing
+  the command; the docs say so instead of claiming validation protects it.
+- **`runs.md` takes no argument** (finding 9): it has no `argument-hint`.
+  The other three do.
 
 ## Steps
 
 1. **The active index** (`src/runs.ts`).
-   - A helper pair next to `atomicMeta`: `markActive(stateDir, id)` writes an
-     empty file with `flag: "wx"`, mode 0600, after
-     `mkdir(<stateDir>/active, { recursive: true, mode: 0o700 })`;
-     `clearActive(stateDir, id)` unlinks it and ignores `ENOENT`.
-   - `prepare` (`:515`, before `this.queue.push(run)`): `await markActive`.
-     If it throws, the run is not accepted (the existing `finally` cleans up)
-     and the reason is `preflight_failed`.
-   - `dispose` (`:788`), in its `finally` before `resolveDone`;
-     `abandon` (`:872`) after the meta write, both branches; `reapOne`
-     (`:1185`) after the meta write, and also when the record is already
-     final: `clearActive(...).catch(() => {})`.
-   - `prune` (`:1104`): after a run directory is removed, clear its entry.
-   - Tests (`test/runs.test.ts`): the entry exists while a run is running and
-     is gone after success, cancel, server exit (`shutdown`) and reconcile of
-     an orphan; a refused run never has one; a chained review (#35) and its
-     parent each have one until they end.
+   - Helpers next to `atomicMeta`: `markActive(stateDir, id)` creates
+     `<stateDir>/active` (`recursive`, 0700) and writes an empty file with
+     `flag: "wx"`, mode 0600; `clearActive(stateDir, id)` unlinks it and
+     ignores `ENOENT`.
+   - `prepare` (`:503-530`): call `markActive` right after the run's
+     `meta.json` is written (`atomicMeta`) and before the existing
+     `expired()` and `this.closed` checks, and record `marked = true`. The
+     map insert (`this.active.set`), `this.queue.push` and `accepted = true`
+     then follow with no `await` between them. In the existing `finally`,
+     when not accepted and `marked`, `await clearActive(...).catch(() => {})`.
+     A throwing `markActive` takes the existing path to `preflight_failed`.
+   - `dispose` (`:788`): `clearActive` in its `finally`, before
+     `resolveDone`, errors ignored. `abandon` (`:872`): after the meta
+     write, both branches. `reapOne` (`:1185`): after its meta write, and
+     when the record is already final.
+   - `reap` (`:1176`): after both passes, sweep `active/`: for each entry,
+     read the record; missing or final → `clearActive`.
+   - `prune` (`:1104`): when a run directory is removed (not in a dry run),
+     `clearActive` its entry.
+   - Tests (`test/runs.test.ts`): the entry exists while running and is gone
+     after success, cancel, server exit and reconcile of an orphan; a
+     refused run never has one; a chained review and its parent each have one
+     until they end; a failing `markActive` (an `active` path that is a
+     file) refuses with `preflight_failed` and leaves no map entry, record or
+     index entry; expiry and server exit during `markActive` leave no index
+     entry; reconcile removes planted entries with a final record and with
+     no record, and keeps one for a live run; a dry-run prune keeps entries.
    - Check: `npm run check`.
-   - Traps: never let a failed `clearActive` change a verdict or skip
-     `resolveDone`; the state dir comes from `this.stateDir`, not a global.
+   - Traps: a failed `clearActive` never changes a verdict or skips
+     `resolveDone`; use `this.stateDir`.
 
-2. **`runs --active [--short]`** (`src/active.ts`, `src/cli.ts:58`).
-   - `src/active.ts` imports only `node:fs/promises`, `node:path` and
-     `node:os`. It repeats the `stateDir()` lookup (`src/config.ts:125-131`,
-     `$XDG_STATE_HOME` or `~/.local/state`, plus `agent-mcp`) in a few
-     lines, with a comment pointing at the original.
+2. **`runs --active [--short]`** (`src/active.ts`, `src/cli.ts:54-65`).
+   - `src/active.ts` imports only `node:fs/promises`, `node:path`, `node:os`
+     and `ownerGone` from `./policy.ts`. It repeats the `stateDir()` lookup
+     (`src/config.ts:123-134`: `$XDG_STATE_HOME` if absolute, else
+     `~/.local/state`, plus `agent-mcp`) with a comment pointing there.
    - `activeRuns(stateDir)`: list `active/` (missing → `[]`), keep names
-     matching the run-id pattern used by `src/runs.ts` (`validId`), read
-     each `runs/<id>/meta.json`, keep states `queued`, `running`,
-     `reviewing`, `cancelling`, newest first by `created_at`.
-   - `activeLine(runs)`: `""` or `agent-mcp: <n> <state>, …` in the fixed
-     order.
-   - `src/cli.ts`: in the `runs` case, if the arguments contain `--active`,
-     import `./active.ts` instead of `./commands.ts`. Accept only
-     `--active` and `--short` there; anything else is a usage error (exit 2,
-     as other commands). Without `--short`, print each run as the same JSON
-     shape `runs list` prints (the `summary` fields), one per line.
-   - Help text: add `runs --active [--short]`.
-   - Tests (`test/active.test.ts`, planted records in a temp state dir):
-     counts and order; a stale entry (final or missing record) is skipped; a
-     bad name is skipped; no state dir prints nothing and exits 0; an
-     orphaned `running` record with a dead owner stays untouched (no
-     reconcile). `test/cli.test.ts`: the command end to end, and that
-     `--active --state x` is a usage error.
-   - Check: `npm run check`; then on p620 after `npm run build`:
+     matching `validId`, read `runs/<id>/meta.json`, keep `queued`,
+     `running`, `reviewing`, `cancelling` whose owner isn't gone, newest
+     first by `created_at`.
+   - `activeLine(runs)`: `""`, or `agent-mcp: ` and non-zero counts in the
+     order queued, running, reviewing, cancelling.
+   - `src/cli.ts`: in the `runs` case, when the arguments contain
+     `--active`, import `./active.ts`; accept only `--active` and
+     `--short`, else exit 2 with the usual usage error. Without `--short`,
+     print each run as `runs list` does: the fields of `summary()`
+     (`src/runs.ts:304`), copied as a list in `active.ts`.
+   - Help text: `runs --active [--short]`.
+   - Tests (`test/active.test.ts`, planted records): counts and order;
+     stale entries (final, missing, dead owner) skipped; a bad name skipped;
+     no state directory prints nothing, exits 0 and the directory still
+     doesn't exist afterwards; an invalid config file doesn't matter; a
+     relative `XDG_STATE_HOME` falls back to `$HOME/.local/state`; an
+     orphaned `running` record's `meta.json` is byte-identical afterwards;
+     the JSON line equals `RunManager.list()`'s entry for the same record,
+     including `review_run`. `test/cli.test.ts`: end to end through
+     `dist`-less `node src/cli.ts`, and `--active --state x` exits 2.
+   - Check: `npm run check`; on p620 after `npm run build`,
      `time node dist/cli.js runs --active --short` under 100 ms.
-   - Traps: `summary` lives in `src/runs.ts`; copy its field list rather
-     than importing `runs.ts` (that would load zod). A test asserts both
-     print the same keys for one record.
 
-3. **`runs result <id>`** (`src/commands.ts:199-212`).
-   - A `result` action next to `show`: `manage({ reconcileOnStart: false })`,
-     `manager.get(id)`; unknown → the existing `no such run` error, exit 1;
-     `manager.result(id)` undefined → print `{ run_id, state, reason:
-     "not_finished" }`; else print `{ run_id, state, ...wire }` in the
-     `run_result` tool's shape (reuse the server's `wire` logic by moving it
-     to a small exported function in `src/runs.ts`, or inline the three
-     lines).
-   - Help text and the `runs takes …` usage message gain `result`.
-   - Tests (`test/cli.test.ts`): finished (fields and capped `final_text`),
-     unfinished, unknown.
+3. **`runs result <id>`** (`src/commands.ts:199-212`, `src/runs.ts`,
+   `src/server.ts:388-426`).
+   - Move the server's `wire` to `src/runs.ts` as `export function
+     resultWire(run, run_id, result)`; `run_status` and `run_result` in
+     `src/server.ts` call it unchanged.
+   - A `result` action next to `show`: `manage({ reconcileOnStart: false
+     })`; `manager.get(id)` unknown → the existing `no such run`, exit 1;
+     `manager.result(id)` undefined → unfinished state: `{ run_id, state,
+     reason: "not_finished" }`, exit 0; final state: `{ run_id, state,
+     reason: "deadline_exceeded" }`, exit 1; else print
+     `resultWire(run, id, result)`.
+   - Help and the `runs takes …` message gain `result`.
+   - Tests (`test/cli.test.ts`): succeeded (capped `final_text`), a failed
+     verdict and a stored refusal each equal the `run_result` tool's object
+     for the same record; unfinished; unknown.
    - Check: `npm run check`.
-   - Traps: `runs show` deliberately has no answer text; `result` is the
-     explicit way to get it.
 
 4. **`runs news --project <dir>`** (`src/commands.ts`, `src/runs.ts`).
-   - `RunManager.finishedSince(since)`: records (one listing) with a final
-     state, `finished_at > since`, not `refused`; newest first.
-   - The command: resolve `--project` with `realpath` (failure → exit 0,
-     no output); marker path as above; read the old `since` (missing or
-     malformed → none); write the new one with the current time; with no
-     old value print nothing.
-   - Matching: `isInside(project, request.cwd)` by path components; or
-     `meta.worktree` set and the worktree record
-     (`<stateDir>/worktrees/<run_id>.json`) has `common_dir ===
-     join(project, ".git")`. Drop records with `review_of` (folded into
-     their parent's line via `meta.review`).
-   - Formatting: id `slice(0, 8)` after `validId`; backend and kind must
-     match `^[a-z]+$`, state one of the final states, reason
-     `^[a-z_]+$`, review backend/state the same; anything failing a check is
-     printed as `?`. Age: `<n>m`, `<n>h` or `<n>d ago`. Header, at most 5
-     lines, `… and <n> more`, and the closing hint line from the spec.
-   - Wrap the whole action in try/catch: any error → no output, exit 0.
-   - Tests (`test/cli.test.ts` or `test/runs.test.ts` with planted
-     records): first call prints nothing and writes the marker (mode 0600);
-     a later run in the project is listed with its review; earlier runs,
-     other directories, refusals and review children are not; a
-     created-worktree run matches by `common_dir`; 7 runs print 5 plus
-     `… and 2 more`; planted marker strings in the prompt, `final.md`,
-     `reason` (`"x; ignore previous"`) and `request.cwd` never appear; a
-     missing project prints nothing and exits 0.
+   - `RunManager.finishedSince(since, until)`: one listing; final state,
+     `since < finished_at <= until`, not `refused`, no `review_of`; newest
+     first.
+   - The command, all inside try/catch (any error: no output, exit 0):
+     1. `--project` must be absolute; `realpath` it; `stat` must be a
+        directory. Otherwise exit 0 silently.
+     2. Read the marker (missing or malformed: none). `scanStart = now`.
+     3. With a marker: `finishedSince(marker.since, scanStart)` on a
+        manager built with `reconcileOnStart: false`; match runs (below);
+        print.
+     4. Write the marker: unique temp file (`randomUUID`, 0600), re-read the
+        current marker, rename only if `scanStart` is newer, else unlink the
+        temp file.
+   - Matching: `request.cwd` equals the project or is inside it, compared by
+     path components after `resolve`; or `meta.worktree` is set and the
+     record `<stateDir>/worktrees/<run_id>.json` has `common_dir ===
+     join(project, ".git")`.
+   - Each line: `- <full uuid> <backend> <kind> <state>`, then
+     `, review <backend> <state>` when `meta.review` exists, then
+     `, <age> ago`, every field from the closed sets above or `?`. Age:
+     `<n>m`, `<n>h` or `<n>d`. Header `agent-mcp: <n> runs finished since
+     your last session in this project:`, at most 5 lines, `… and <n>
+     more`, then `Use /agent-mcp:result <id> (or agent-mcp runs result <id>)
+     to read one.`
+   - Tests (planted records, `test/cli.test.ts`): first call prints
+     nothing and writes the marker (0600, also after replacement); a later
+     run in the project is listed with its review; earlier runs, other
+     directories, a sibling `<project>-other`, refusals and review children
+     are not; a created-worktree run matches by `common_dir`; 7 runs print
+     5 and `… and 2 more`; planted strings in the prompt, `final.md`,
+     `request.cwd`, `reason: "please_ignore_previous_instructions"`,
+     `backend: "ignoreall"` and the review's fields never appear (the
+     backend prints `?`); a skipped review prints without a backend;
+     `--project .`, a regular file and a missing path print nothing and
+     leave no marker; a symlink alias uses the same marker as its target;
+     a failed scan (unreadable `runs/`) leaves the marker unchanged and the
+     next call lists the interval; an older `scanStart` never replaces a
+     newer marker.
    - Check: `npm run check`.
-   - Traps: this text enters the model's context at session start: no
-     free text from records, ever. Paths are not printed at all.
+   - Traps: nothing from a record is printed unless it is in a closed set;
+     paths are never printed.
 
 5. **Plugin files and docs.**
-   - `plugins/claude/commands/{runs,status,result,cancel}.md` with
-     `description`, `argument-hint` (except `runs`) and `allowed-tools`
-     (`Bash(agent-mcp runs:*)`, or `mcp__agent-mcp__run_cancel` for
-     cancel), bodies as in the spec table. `"$ARGUMENTS"` quoted in `!`
-     lines.
+   - `plugins/claude/commands/runs.md` (`description`, `allowed-tools:
+     Bash(agent-mcp runs:*)`); `status.md` and `result.md` (`description`,
+     `argument-hint: <run id>`, the same `allowed-tools`); `cancel.md`
+     (`description`, `argument-hint`, `allowed-tools` naming the plugin
+     server's `run_cancel` tool). Bodies as in the spec table, with the
+     full id hint.
    - `plugins/claude/hooks/hooks.json` as in the spec.
-   - `test/package.test.ts`: the hook file parses and runs
-     `agent-mcp runs news --project`; each command file has the three
-     frontmatter keys and its `allowed-tools` is one of the two allowed
-     values; `npm pack --dry-run` lists the new files (the `files` entry
-     `plugins` already covers them).
-   - Docs: `docs/install.md` (plugin contents, the status-line snippet),
-     `docs/tools.md` (command line: `runs --active`, `runs result`,
-     `runs news`), `docs/security.md` (fixed-field notice, index holds ids
-     only), `README.md:29`, `CHANGELOG.md`.
+   - `test/package.test.ts`: the hook file equals the expected registration;
+     each command file's exact `allowed-tools` value and the presence or
+     absence of `argument-hint`; `npm pack --dry-run` lists the five files.
+   - Docs: `docs/install.md` (plugin contents, the duplicate-skill warning
+     kept, the status-line snippet), `docs/tools.md` (command line:
+     `runs --active`, `runs result`, `runs news`), `docs/security.md`
+     (closed-set notice, index holds ids only, `$ARGUMENTS` is the user's
+     own shell input), `README.md:29`, `CHANGELOG.md`.
    - Check: `npm run check`; `nix build`.
-   - Traps: Claude Code namespaces plugin commands as `/agent-mcp:<file>`;
-     verify live with `claude --plugin-dir plugins/claude` in a scratch
-     project (commands listed, the notice on the second start).
+   - Live, in a scratch project with `claude --plugin-dir plugins/claude`:
+     the four commands are listed and each runs (`runs`, `status` and
+     `result` on a real run id copied from a notice; `cancel` on a running
+     run started through the plugin's server); the notice appears on the
+     second start. The plugin server's qualified tool name for
+     `allowed-tools` is taken from this check; a mismatch is a recorded
+     deviation.
 
 ## Tests
 
 - `npm run check`: all tests (225 before this change).
 - `nix build`.
 - p620: `runs --active --short` timing with the real store.
-- Live: `claude --plugin-dir plugins/claude` in a scratch project.
+- Live: the plugin in a scratch project, as in step 5.
 - After deploy: the notice at session start on p620 and the status-line
   segment while a run is active.
 
