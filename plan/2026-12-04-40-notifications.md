@@ -39,6 +39,43 @@ final state, from the server that finished it, never from reconcile and never
 for refusals; no built-in bus posting; a notice line in the next tool reply,
 once per run.
 
+## Plan review
+
+Codex (gpt-6.2-astra) reviewed this draft: NOT READY, 6 findings, all
+confirmed against the code. The rules below are part of the plan and
+override the steps where they differ.
+
+1. **The timeout outlives the server.** `runOnFinish` starts a small
+   detached supervisor (`process.execPath` with an inline script and the
+   argv and timeout as arguments) in its own process group. The supervisor
+   starts the command in a new process group, kills that whole group (TERM,
+   then KILL after 2 s) when `timeout_s` passes, and exits. The server never
+   waits for it, so `process.exit` after shutdown leaves the deadline in
+   force. Test through the child-process server harness: close the client
+   while a run finishes, observe the hook run once, and check that a
+   TERM-ignoring grandchild is dead by the deadline even when its leader
+   exited first.
+2. **The executable.** `on_finish[0]` must be a bare command name (no `/`)
+   or an absolute path; `./hook` and `hooks/finish` fail validation. Tests
+   for both rejections and both accepted forms.
+3. **Backend membership.** `fields()` takes the set of configured adapter
+   ids; a well-formed but unknown id becomes `?` in argv, environment, the
+   structured notice and the text line (tested in all four).
+4. **The notice queue.** A tool reply that is final (not `inputRequired`)
+   takes the whole queue and emits every entry except one whose id is the
+   reply's own `run_id`, which is dropped, not kept. An `inputRequired`
+   reply leaves the queue untouched. Test: terminal `run_status` for run A,
+   then `agents_list` doesn't announce A. The shared test helper accepts
+   multiline text for these replies.
+5. **Every final write announces once.** Tests force the `dispose()`
+   fallback (make `final.md` unwritable while `meta.json` stays writable)
+   and expect one announcement matching the stored `run_store_failed`
+   record; distinguish a graceful cancel from a forced `abandon()` at
+   shutdown; and cover `abandon()`'s reviewing-parent branch.
+6. **The failure log.** A missing executable and a non-zero exit each
+   produce exactly one `agent-mcp: on_finish failed` line on stderr, with no
+   executable, argument or child output in it.
+
 ## Steps
 
 1. **Config** (`src/config.ts`, `src/configure.ts`, schema, docs/config.md).
