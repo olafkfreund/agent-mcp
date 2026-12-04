@@ -1427,3 +1427,51 @@ test("wait_s defaults to config.defaults.wait_s (#38)", async (t) => {
   assert.equal("state" in started && started.state, "succeeded", "it waited for the run");
 });
 
+test("a run at its backend's or role's cap waits without blocking runs behind it (#38)", async (t) => {
+  const { manager, request, adapters } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "600"] }));
+  adapters.set("codex", fakeAdapter({ args: ["--replay", replay, "--sleep", "600"] }));
+  const use = (policy: object) => manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } },
+    roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
+    policy: { ...config.policy, ...policy },
+  }), adapters);
+  const state = async (id: string) => (await manager.get(id, deadline()))?.state;
+
+  use({ max_concurrent_per_backend: { codex: 1 } });
+  const first = idOf(await manager.start({ ...request, backend: "codex" }, deadline()));
+  const second = idOf(await manager.start({ ...request, backend: "codex" }, deadline()));
+  const other = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, other, "running");
+  assert.equal(await state(second), "queued", "the second Codex run waits");
+  assert.equal(await state(first), "running");
+  await statusIs(manager, first, "succeeded");
+  await statusIs(manager, second, "succeeded");
+
+  use({ max_concurrent_per_role: { explorer: 1 } });
+  const a = idOf(await manager.start(request, deadline()));
+  const b = idOf(await manager.start({ ...request, backend: "codex" }, deadline()));
+  await statusIs(manager, a, "running");
+  assert.equal(await state(b), "queued", "same role, other backend: still capped");
+  await statusIs(manager, b, "succeeded");
+
+  use({ max_concurrent_runs: 1, max_concurrent_per_backend: { codex: 5 } });
+  const c = idOf(await manager.start(request, deadline()));
+  const d = idOf(await manager.start({ ...request, backend: "codex" }, deadline()));
+  await statusIs(manager, c, "running");
+  assert.equal(await state(d), "queued", "the global cap still wins");
+  await statusIs(manager, d, "succeeded");
+});
+
+test("a chained review obeys its backend's cap (#38)", { skip: !linux }, async (t) => {
+  const { manager, input, cwd } = await chained(t, { reviewer: ["--sleep", "600"], policy: { max_concurrent_per_backend: { codex: 1 } } });
+  // In the main checkout: a review in the worktree the implementer writes to would fail on its changes.
+  const blocker = idOf(await manager.start({ ...input, backend: "codex", kind: "review", role: "reviewer", review_by: undefined, cwd }, deadline()));
+  await statusIs(manager, blocker, "running");
+  const id = idOf(await manager.start(input, deadline()));
+  const status = await until(() => manager.status(id, { ...deadline(), wait_s: 0 }), (s) => !!s?.review);
+  assert.equal((await manager.get(status!.review!.run_id, deadline()))?.state, "queued");
+  await statusIs(manager, blocker, "succeeded");
+  await statusIs(manager, id, "succeeded");
+  assert.equal((await manager.result(id, deadline()))?.review?.state, "succeeded");
+});
+

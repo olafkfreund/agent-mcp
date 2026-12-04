@@ -350,6 +350,8 @@ export class RunManager {
   private readonly active = new Map<string, Run>();
   private readonly queue: Run[] = [];
   private running = 0;
+  /** Active runs per `backend:<id>` and `role:<role>`, for the per-backend and per-role caps (#38). */
+  private readonly runningBy = new Map<string, number>();
   private reaping?: Promise<void>;
   private closed = false;
   /** prepare() calls in progress, including a chained review's (#28). */
@@ -622,13 +624,30 @@ export class RunManager {
     return cached.value;
   }
 
+  /**
+   * Starts queued runs in order while under max_concurrent_runs. A run whose backend or role is at its own cap
+   * (#38) keeps its place, and the runs behind it that are under their caps start meanwhile.
+   */
   private drain(): void {
-    while (this.running < this.setup.config.policy.max_concurrent_runs && this.queue.length) {
-      const run = this.queue.shift()!;
-      if (run.stop) continue;
-      run.transientErrors = [...this.setup.config.policy.transient_errors];
+    const { policy } = this.setup.config;
+    const count = (key: string) => this.runningBy.get(key) ?? 0;
+    const free = (run: Run) => {
+      const backendCap = policy.max_concurrent_per_backend[run.meta.request.backend];
+      const roleCap = policy.max_concurrent_per_role[run.spec.role as keyof typeof policy.max_concurrent_per_role];
+      return (backendCap === undefined || count(`backend:${run.meta.request.backend}`) < backendCap)
+        && (roleCap === undefined || count(`role:${run.spec.role}`) < roleCap);
+    };
+    while (this.running < policy.max_concurrent_runs) {
+      for (let i = this.queue.length - 1; i >= 0; i--) if (this.queue[i]!.stop) this.queue.splice(i, 1);
+      const index = this.queue.findIndex(free);
+      if (index === -1) return;
+      const [run] = this.queue.splice(index, 1) as [Run];
+      run.transientErrors = [...policy.transient_errors];
+      const keys = [`backend:${run.meta.request.backend}`, `role:${run.spec.role}`];
+      for (const key of keys) this.runningBy.set(key, count(key) + 1);
       this.running++;
       void this.execute(run).finally(() => {
+        for (const key of keys) this.runningBy.set(key, count(key) - 1);
         this.running--;
         this.drain();
       }).catch(() => {});
