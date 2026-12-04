@@ -96,6 +96,16 @@ const worktrees = z.strictObject({
   retain_days: z.int().nonnegative().default(7), // 0 never removes a worktree by age (#34)
 });
 
+// The owner's command for a finished run (#40). Its first word is a command name or an absolute path, never a
+// path relative to wherever the server runs (a checkout's `./hook`).
+const notifications = z.strictObject({
+  on_finish: z.array(name).min(1).max(16)
+    .meta({ description: "The command and its arguments; the first is a command name or an absolute path, never a relative path." })
+    .refine((argv) => argv[0] === undefined || !argv[0].includes("/") || isAbsolute(argv[0]), "must start with a command name or an absolute path")
+    .optional(),
+  timeout_s: z.int().min(1).max(60).default(10),
+});
+
 export const configSchema = z
   .strictObject({
     $schema: z.string().optional(),
@@ -111,6 +121,7 @@ export const configSchema = z
     policy: policy.prefault({}),
     worktrees: worktrees.prefault({}),
     defaults: defaults.prefault({}),
+    notifications: notifications.prefault({}),
     herdr: z
       .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
       .prefault({}),

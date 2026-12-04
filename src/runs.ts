@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import type { Adapter, BackendOutcome, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { UnsupportedError } from "./backends/types.ts";
+import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
@@ -151,6 +152,8 @@ type Run = {
   finishing?: boolean;
   /** finish() left the run reviewing; followReview() owns the rest (#35). */
   reviewing?: boolean;
+  /** The run's final record was written: only then is it announced (#40). */
+  persisted?: boolean;
   review?: Run;
   /** A stop asked for while reviewing, kept until the review is attached. */
   reviewStop?: Stopped;
@@ -350,6 +353,9 @@ export class RunManager {
   private readonly active = new Map<string, Run>();
   private readonly queue: Run[] = [];
   private running = 0;
+  /** Runs already announced (#40): every exit path may call announce(), only the first one counts. */
+  private readonly announced = new Set<string>();
+  private readonly onFinished?: (fields: Fields) => void;
   /** Active runs per `backend:<id>` and `role:<role>`, for the per-backend and per-role caps (#38). */
   private readonly runningBy = new Map<string, number>();
   private reaping?: Promise<void>;
@@ -369,7 +375,10 @@ export class RunManager {
     reconcileOnStart?: boolean;
     /** false: only read an existing store, never create it or change its mode (a dry-run prune). */
     createStore?: boolean;
+    /** Called once per finished run this manager owns, with fixed fields only (#40). */
+    onFinished?: (fields: Fields) => void;
   }) {
+    this.onFinished = options.onFinished;
     this.setup = { config: options.config, adapters: options.adapters };
     this.stateDir = options.stateDir;
     this.directory = join(options.stateDir, "runs");
@@ -790,6 +799,7 @@ export class RunManager {
     };
     await atomicMeta(run.spec.runDir, meta);
     run.meta = meta;
+    if (!chained) run.persisted = true;
     if (chained) run.reviewing = true;
     else run.result = this.toResult(meta, outcome.final_text);
   }
@@ -847,6 +857,7 @@ export class RunManager {
       Object.assign(run.meta, { state: run.meta.verdict!.status, finished_at: this.now(), review });
       run.result = this.toResult(run.meta, text);
       await atomicMeta(run.spec.runDir, { ...run.meta });
+      run.persisted = true;
     } finally {
       await run.release?.().catch(() => {});
       await this.dispose(run);
@@ -863,10 +874,12 @@ export class RunManager {
         await atomicMeta(run.spec.runDir, Object.assign(run.meta, {
           state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
         }));
+        run.persisted = true;
       }
     } finally {
       await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
       this.active.delete(run.meta.run_id);
+      if (run.persisted) this.announce(run.meta);
       run.resolveDone();
     }
   }
@@ -955,8 +968,9 @@ export class RunManager {
       });
       const meta = { ...run.meta };
       run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
-      await run.writes;
+      const written = await run.writes.then(() => true, () => false);
       await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
+      if (written) this.announce(run.meta);
       return;
     }
     run.stop ??= "cancelled";
@@ -971,6 +985,25 @@ export class RunManager {
     run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
     await run.writes;
     await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
+    this.announce(run.meta);
+  }
+
+  /**
+   * Tells the owner a run finished (#40): the on_finish command and the server's notice line. Once per run, after
+   * its final record; never for a refusal, a chained review (its implement run speaks for it) or an unfinished run.
+   * Never throws into the run lifecycle.
+   */
+  private announce(meta: Meta): void {
+    if (!terminal(meta.state) || meta.refused || meta.review_of || this.announced.has(meta.run_id)) return;
+    this.announced.add(meta.run_id);
+    try {
+      const { config, adapters } = this.setup;
+      const fields = notifyFields(meta, new Set(adapters.keys()));
+      if (config.notifications.on_finish) runOnFinish(config.notifications.on_finish, fields, config.notifications.timeout_s);
+      this.onFinished?.(fields);
+    } catch {
+      // A notification is never worth a run.
+    }
   }
 
   private async bounded<T>(task: Promise<T>, options?: Partial<Deadline>): Promise<T> {

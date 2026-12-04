@@ -102,6 +102,9 @@ test("the loosening table covers every config schema path", () => {
   for (const kind of ["implement", "review", "ask"]) add(`defaults.kinds.${kind}`, "codex", "claude", true);
   add("defaults.roles", { worker: "codex" }, undefined, true);
   for (const role of ["manager", "reviewer", "worker", "explorer"]) add(`defaults.roles.${role}`, "codex", "claude", true);
+  add("notifications", { on_finish: ["notify-send"] }, undefined);
+  add("notifications.on_finish", ["notify-send"], ["/bin/other"]);
+  add("notifications.timeout_s", 10, 30, true);
   add("worktrees", { copy: [".env"] }, undefined);
   add("worktrees.root", "/a", "/b");
   add("worktrees.copy", [], [".env"]);

@@ -17,6 +17,7 @@ import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
+import type { Fields } from "./notify.ts";
 import { RunManager, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { staleness } from "./staleness.ts";
 
@@ -63,8 +64,14 @@ const runResult = {
 const names = z.array(text);
 const capability = z.boolean();
 
-/** Set when a call carried input keys the tool does not declare; never their names (#32). */
-const ignoredInput = { ignored_input: z.literal(true).optional() };
+/**
+ * On every tool's reply: `ignored_input` when a call carried input keys the tool does not declare, never their
+ * names (#32); `finished`, the runs this server finished since its last reply, fixed fields only (#40).
+ */
+const ignoredInput = {
+  ignored_input: z.literal(true).optional(),
+  finished: z.array(z.strictObject({ run_id: text, backend: text, kind: text, state: text })).optional(),
+};
 
 export const outputSchemas = {
   agents_list: z.strictObject({ ...ignoredInput,
@@ -227,6 +234,11 @@ type Context = {
   stale: () => boolean;
   /** True once the server has begun to exit: every tool answers server_exiting. */
   stopping: () => boolean;
+  /**
+   * Runs finished since the last final reply, oldest first; taking them empties the queue. `reported` marks a run
+   * a reply already showed as final, so a notice that arrives after it is not shown again (#40).
+   */
+  notices: { take(): Fields[]; reported(run_id: string): void };
   /** Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). */
   calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
 };
@@ -258,7 +270,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls }: Context): McpServer {
+function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls, notices }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -348,7 +360,18 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
           && structuredContent.reason === "not_found";
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
       const respawns = RESPAWNING_CLIENTS.has(server.server.getClientVersion()?.name ?? "");
+      // A final reply takes every queued notice; one about the run this reply already reports is dropped.
+      const own = typeof structuredContent.run_id === "string" ? structuredContent.run_id : undefined;
+      const state = typeof structuredContent.state === "string" ? structuredContent.state : "";
+      // A real final report carries the verdict or result; a tool error that names the run (a read past its
+      // deadline) does not, and must not hide the run's own notice later.
+      const final = structuredContent.verdict !== undefined || structuredContent.result !== undefined
+        || structuredContent.refused === true;
+      if (own && final && ["succeeded", "failed", "cancelled", "timed_out"].includes(state)) notices.reported(own);
+      const finished = notices.take().filter((run) => run.run_id !== own);
+      if (finished.length) structuredContent.finished = finished;
       const text = fallbackText(name, structuredContent, backend, respawns)
+        + finished.map((run) => `\nagent-mcp: run ${run.run_id} ${run.state} (${run.backend} ${run.kind})`).join("")
         + (ignored ? "\nwarning: unknown input keys were ignored" : "");
       return { content: [{ type: "text", text }], structuredContent,
         ...(isError && { isError: true }) };
@@ -667,7 +690,26 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const config = loadConfig();
   const adapters = options.adapters ?? backendAdapters(config);
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  const manager = new RunManager({ config, adapters, stateDir: stateDir() });
+  // Finished runs wait here for the next final tool reply; at most 20, oldest dropped (#40).
+  const queued: Fields[] = [];
+  // Runs a reply already showed as final, until their own notice arrives (milliseconds later) or 10 minutes pass.
+  const shown = new Map<string, number>();
+  const notices: Context["notices"] = {
+    take: () => queued.splice(0),
+    reported: (run_id) => {
+      const now = Date.now();
+      for (const [id, at] of shown) if (now - at > 600_000) shown.delete(id);
+      shown.set(run_id, now);
+    },
+  };
+  const manager = new RunManager({
+    config, adapters, stateDir: stateDir(),
+    onFinished: (fields) => {
+      if (shown.delete(fields.run_id)) return;
+      queued.push(fields);
+      if (queued.length > 20) queued.shift();
+    },
+  });
   let snapshot: ConfigSnapshot = { config, adapters };
   const source: ConfigSource = {
     current: () => snapshot,
@@ -730,7 +772,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     },
   };
   const context: Context = {
-    source, manager, version, stale, stopping: () => stopping, calls,
+    source, manager, version, stale, stopping: () => stopping, calls, notices,
     deadlineMs, progressMs: options.progressMs ?? 8_000,
   };
   let server: McpServer | undefined;
