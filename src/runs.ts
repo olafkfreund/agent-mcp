@@ -103,7 +103,7 @@ type Status = {
   elapsed_s: number;
   review?: { run_id: string };
 };
-type Meta = RunLabels & Refusal & {
+export type Meta = RunLabels & Refusal & {
   prompt_ignored?: true;
   worktree?: CreatedWorktree;
   review?: Review;
@@ -1045,6 +1045,18 @@ export class RunManager {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return undefined;
     });
+  }
+
+  /** Finished runs, not refusals or chained reviews, that ended in (since, until], newest first (#37). */
+  async finishedSince(since: number, until: number): Promise<Meta[]> {
+    await this.ready;
+    const records = await this.records().catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    return records.filter((meta) => finished.has(meta.state) && !meta.refused && !meta.review_of
+      && typeof meta.finished_at === "number" && meta.finished_at > since && meta.finished_at <= until)
+      .sort((a, b) => b.finished_at! - a.finished_at!);
   }
 
   async list(options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {

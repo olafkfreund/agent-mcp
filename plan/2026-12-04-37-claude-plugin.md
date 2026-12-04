@@ -279,3 +279,12 @@ Step 1:
 - No test for expiry or server exit during `markActive`: there is no seam to
   pause between the index write and the checks that follow. Both paths take
   the same `finally` branch as the tested failing write.
+
+Steps 2 to 4:
+
+- The CLI tests for `runs --active`, `runs result` and `runs news` live in
+  the new `test/active.test.ts` (one helper that plants records and runs
+  `src/cli.ts` with a private `HOME` and XDG directories), not in
+  `test/cli.test.ts`.
+- `runs result` is checked against `resultWire` (the function the MCP tool
+  now calls) for the same records, rather than through a running server.

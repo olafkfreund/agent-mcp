@@ -1,14 +1,14 @@
 // The argument handling of `doctor`, `install`, `config`, `run`, `runs` and `worktree`.
-import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { doctor } from "./doctor.ts";
 import { clients, install, type Client } from "./install.ts";
-import { RunManager, resultWire, type RunState } from "./runs.ts";
+import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
 import { cleanWorktrees } from "./worktrees.ts";
 
@@ -161,6 +161,81 @@ async function runOnce(args: string[]): Promise<number> {
   }
 }
 
+// Only values from these sets reach the SessionStart notice, which enters a model's context (#37).
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const BACKENDS = ["codex", "agy", "claude"];
+const KINDS = ["implement", "review", "ask"];
+const FINAL = ["succeeded", "failed", "cancelled", "timed_out"];
+const pick = (value: unknown, set: string[]) => typeof value === "string" && set.includes(value) ? value : "?";
+
+function age(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+function newsLine(meta: Meta, now: number): string {
+  const review = meta.review
+    ? `, review ${meta.review.backend === undefined ? "" : `${pick(meta.review.backend, BACKENDS)} `}${pick(meta.review.state, [...FINAL, "skipped"])}`
+    : "";
+  return `- ${UUID.test(meta.run_id) ? meta.run_id : "?"} ${pick(meta.request?.backend, BACKENDS)} ${pick(meta.request?.kind, KINDS)}`
+    + ` ${pick(meta.state, FINAL)}${review}, ${age(now - meta.finished_at!)} ago`;
+}
+
+/** `runs news --project <dir>`: what finished in this project since the last session started here (#37). */
+async function news(args: string[]): Promise<number> {
+  const { values } = parse(args, { project: { type: "string" } });
+  if (!values.project || !isAbsolute(values.project)) return 0;
+  const project = await realpath(values.project);
+  if (!(await stat(project)).isDirectory()) return 0;
+  const dir = join(stateDir(), "sessions");
+  const marker = join(dir, `${createHash("sha256").update(project).digest("hex")}.json`);
+  const readSince = async () => {
+    try {
+      const since = JSON.parse(await readFile(marker, "utf8")).since;
+      return Number.isFinite(since) ? since as number : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const since = await readSince();
+  const scanStart = Date.now();
+  if (since !== undefined) {
+    const inside = (path: unknown) => {
+      if (typeof path !== "string" || !isAbsolute(path)) return false;
+      const rel = relative(project, resolve(path));
+      return rel === "" || (rel.split(sep)[0] !== ".." && !isAbsolute(rel));
+    };
+    const madeHere = async (meta: Meta) => {
+      if (!meta.worktree || !/^[A-Za-z0-9_-]{1,128}$/.test(meta.run_id)) return false;
+      const record = JSON.parse(await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch(() => "{}"));
+      return record.common_dir === join(project, ".git");
+    };
+    const { manager } = manage({ reconcileOnStart: false, createStore: false });
+    const runs: Meta[] = [];
+    for (const meta of await manager.finishedSince(since, scanStart)) {
+      if (inside(meta.request?.cwd) || await madeHere(meta)) runs.push(meta);
+    }
+    if (runs.length) {
+      process.stdout.write([
+        `agent-mcp: ${runs.length} runs finished since your last session in this project:`,
+        ...runs.slice(0, 5).map((meta) => newsLine(meta, scanStart)),
+        ...(runs.length > 5 ? [`… and ${runs.length - 5} more`] : []),
+        "Use /agent-mcp:result <id> (or agent-mcp runs result <id>) to read one.",
+      ].join("\n") + "\n");
+    }
+  }
+  // Moved only after a successful scan, and never backwards when two sessions start together.
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temp = join(dir, `.${randomUUID()}.tmp`);
+  await writeFile(temp, JSON.stringify({ since: scanStart }), { mode: 0o600 });
+  const current = await readSince();
+  if (current !== undefined && current >= scanStart) await unlink(temp);
+  else await rename(temp, marker);
+  return 0;
+}
+
 async function runsCommand(args: string[]): Promise<number> {
   const [action = "list", ...rest] = args[0]?.startsWith("-") ? ["list", ...args] : args;
   if (action === "list") {
@@ -198,7 +273,11 @@ async function runsCommand(args: string[]): Promise<number> {
       return 1;
     }
   }
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, report or prune");
+  if (action === "news") {
+    // A SessionStart hook must never break a session: any failure prints nothing.
+    return news(rest).catch(() => 0);
+  }
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, news, report or prune");
   const [id] = parse(rest, {}, 1).positionals;
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {
