@@ -318,6 +318,16 @@ instead.
 - `second-opinion` (`target`): how to get a read-only review and verify it.
 - `configure` guides the owner through previewing and applying configuration.
 
+## Finished runs in replies
+
+Every tool reply may carry `finished`: the runs this server finished since
+its previous reply, each `{ run_id, backend, kind, state }` (fixed values;
+anything else is `?`), with one text line per run:
+`agent-mcp: run <id> <state> (<backend> <kind>)`. A run appears once, never
+on the reply that already reports it as final, and at most 20 wait for the
+next reply. A reply that asks for input (`config_apply` waiting for the
+owner) leaves them for the next one (#40).
+
 ## Text fallback
 
 `run_result`, `run_start` when it returns a result, and a terminal `run_status`

@@ -147,4 +147,15 @@ Revert the merge commit; a config with `notifications` must drop it.
 
 ## Deviations
 
-None yet.
+- **Where runs are announced.** Instead of four call sites, `announce()` is
+  called from `dispose()` (every run the server owns passes there once,
+  after its final record: a normal end, a chained review's parent through
+  `followReview()`, and the `run_store_failed` fallback) and from both
+  branches of `abandon()` (server exit). A per-run set keeps it to once.
+- **A notice the reply already covered.** A run's final record is written
+  just before it is announced, so a `run_status` can show it final first.
+  The server remembers runs a reply showed as final (bounded at 100) and
+  drops their late notice, so an unrelated reply never repeats them.
+- **Tests.** The queue cap of 20 has no test of its own. "A reconciled orphan
+  is never announced" is by construction (`reapOne` has no announce path)
+  rather than a test; the refusal case is tested.

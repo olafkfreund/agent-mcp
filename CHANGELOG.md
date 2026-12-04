@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Notifications: `notifications.on_finish` runs the owner's command once for
+  every finished run, without a shell, with only the run id, backend, kind
+  and state (placeholders `{run_id}`, `{backend}`, `{kind}`, `{state}` and
+  `AGENT_MCP_*` variables), under a timeout that outlives the server. Every
+  tool reply carries `finished`, the runs this server finished since its last
+  reply, once each (#40).
 - `agent-mcp runs --follow [<id>]` shows live states, event types and final
   summaries for one run or all active runs. It fits in a herdr pane and
   keeps prompts, event text and answers out of the display (#39).

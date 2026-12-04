@@ -21,6 +21,21 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
+### Notifications (#40)
+
+- `notifications.on_finish` comes only from the owner's config; changing it
+  is a loosening change. Its first word is a command name or an absolute
+  path, never a relative one.
+- It runs without a shell. Its arguments and environment hold only the run
+  id (UUID form), backend (a configured id), kind and final state, plus
+  `PATH`, `HOME`, `USER`, `LANG`, `DISPLAY`, `WAYLAND_DISPLAY`,
+  `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`. No API keys, prompts,
+  answers, reasons or paths.
+- A detached supervisor kills the command's whole process group after
+  `timeout_s`, even after the server has exited. A failure logs one fixed
+  line and never changes a run or a reply.
+- The `finished` notices in tool replies carry the same four fixed fields.
+
 ### Plugin hook, commands and status line (#37)
 
 - The SessionStart notice (`runs news`) enters the model's context, so it

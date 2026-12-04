@@ -92,7 +92,10 @@ async function setup(
     assert.ok(latest);
     const parsed = outputSchemas[name].parse(result.structuredContent) as Output;
     const answers = ["run_start", "run_result", "config_preview", "config_apply"].includes(name) || (name === "run_status" && parsed.result);
-    const base = parsed.ignored_input ? latest.replace(/\nwarning: unknown input keys were ignored$/, "") : latest;
+    const warned = parsed.ignored_input ? latest.replace(/\nwarning: unknown input keys were ignored$/, "") : latest;
+    // Notices of finished runs (#40) end the text, one line each.
+    const base = warned.replace(/(\nagent-mcp: run [^\n]*)+$/, "");
+    assert.equal(warned === base, !parsed.finished?.length);
     if (parsed.ignored_input) assert.notEqual(base, latest);
     if (!answers && !base.includes("\nhint: agent-mcp was upgraded")) {
       assert.ok(!base.includes("\n") && base.length < 300);
@@ -1103,5 +1106,24 @@ test("run_start without a backend or a default is a recorded refusal that names 
   const listed = runs.find((run: { run_id: string }) => run.run_id === started.run_id);
   assert.deepEqual([listed.request.backend, listed.reason, listed.refused], ["", "backend_required", true]);
   assert.ok(!JSON.stringify(runs).includes("PROMPT-TEXT"));
+});
+
+test("the next reply announces a finished run once, and never one a reply already reported (#40)", { timeout: 20_000 }, async (t) => {
+  const { call, request, finished, text } = await setup(t);
+  const seenIn = (output: { finished?: { run_id: string }[] }, id: string) => (output.finished ?? []).some((run) => run.run_id === id);
+  const first = await call("run_start", request("claude"));
+  await finished(first.run_id);
+  await sleep(200);
+  assert.ok(!seenIn(await call("agents_list"), first.run_id), "its own run_result already reported it");
+
+  const second = await call("run_start", request("claude"));
+  let carried: { finished?: { run_id: string }[] } = {};
+  for (let i = 0; i < 200 && !seenIn(carried, second.run_id); i++) {
+    await sleep(25);
+    carried = await call("runs_list");
+  }
+  assert.ok(seenIn(carried, second.run_id), "an unrelated reply carries it");
+  assert.match(text(), new RegExp(`\\nagent-mcp: run ${second.run_id} succeeded \\(claude ask\\)`));
+  assert.ok(!seenIn(await call("agents_list"), second.run_id), "only once");
 });
 
