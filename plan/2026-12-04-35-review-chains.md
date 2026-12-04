@@ -1,0 +1,243 @@
+---
+status: draft
+issue: 35
+spec: spec/2026-12-04-35-review-chains.md
+# coders: none. Steps 1 and 3 both change RunManager in src/runs.ts and step 3 builds on step 1's input; step 2 is
+# small (one function). The manager implements all steps in order.
+tiers:
+  1: standard   # new input and three refusals, plus the schema budget, with tests
+  2: light      # one pure function in src/roles.ts with a unit test, under 40 lines
+  3: heavy      # concurrency slots, the worktree lock, cancellation, shutdown and reconcile; a mistake deadlocks or leaks a lock
+  4: light      # documentation and skill text
+reviewers:
+  - codex     # plan review (team policy default when Claude is the manager)
+  - codex     # diff review: a provider other than the implementer (Claude)
+files:
+  - plan/2026-12-04-35-review-chains.md
+  - src/runs.ts
+  - src/roles.ts
+  - src/server.ts
+  - src/commands.ts             # CLI wait loop: reviewing is unfinished
+  - src/doctor.ts               # probe wait loop: reviewing is unfinished
+  - test/fixtures/tool-input-schemas.json   # regenerated with UPDATE_TOOL_SCHEMAS=1
+  - test/runs.test.ts
+  - test/roles.test.ts          # new, or the existing roles test file if there is one
+  - test/server.test.ts
+  - test/fake-adapter.ts        # only if a reviewer needs a second named fake backend
+  - docs/tools.md
+  - docs/security.md
+  - skills/agent-mcp-delegate/SKILL.md
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: Review chains after implement
+
+Approved decisions (intent and spec):
+
+1. `run_start` gains `review_by: "<backend>"`, `implement` only. One
+   reviewer, one round, no automatic fixing. Off by default.
+2. Refused before the version gate, with fixed text:
+   `review_unsupported` (kind isn't `implement`), `review_same_backend`
+   (equals `backend`), `review_backend_unavailable` (no adapter, or
+   `enabled: false`).
+3. A new non-terminal state `reviewing`. When the `implement` verdict is
+   `succeeded` and a diff was stored, the run stays `reviewing` while a
+   read-only `kind: review`, `role: reviewer` run on `review_by` reviews it.
+   Then the run ends with its own verdict's status. The `implement` verdict
+   never changes.
+4. Otherwise the run ends as today with
+   `review: { state: "skipped", reason: "implement_not_succeeded" | "no_diff" }`.
+5. The review is started through the normal `prepare()`: depth (the
+   server's own, no extra level), version gate, guards, queue and
+   `max_concurrent_runs`. Its `cwd` is the `implement` run's resolved
+   `cwd`; its timeout is the policy default.
+6. Its prompt: a fixed reviewer contract, the `implement` prompt under
+   `## Task` (cut at 16 KiB), the changed files and the diff under
+   `## Diff` (cut at 96 KiB), each cut with a note. Never the implementer's
+   answer, events or session.
+7. The worktree lock is held until the review ends. `run_cancel` on a
+   `reviewing` run cancels the review. `run_send` answers `run_finished`.
+8. Reconcile ends a `reviewing` record with a dead owner with its stored
+   verdict's status and `review: { state: "failed", reason: "server_exited" }`.
+9. The result gains
+   `review: { run_id?, backend?, state, reason?, final_text?, truncated? }`.
+   `final_text` is cut at `policy.max_result_chars`. `run_start`'s reply
+   and `run_status` carry `review.run_id` once known. The review's record
+   has `review_of`, and `meta.request` has `review_by`.
+10. Schema budget: `review_by` publishes as `{"type":"string"}` (+30
+    bytes). The `run_start` description becomes
+    `Start a subagent run; waits up to wait_s for its result.` (−14), and
+    `resume_session` publishes without `minLength` (−14): 990 of 1000
+    bytes.
+
+## Changes from the spec
+
+None yet. Three details the spec left open are settled here:
+
+- **The review must not wait inside the implement run's concurrency slot.**
+  `drain()` (`src/runs.ts:544`) counts a slot until `execute()` returns.
+  If `execute()` waited for the review, `max_concurrent_runs: 1` would
+  deadlock: the review is queued behind the run that waits for it. So
+  `execute()` returns after `finish()`, and a separate `followReview()`
+  waits for the review, then finalizes and disposes the `implement` run.
+- **The review's text is copied into the `implement` record** when the
+  review ends (cut at `max_result_chars`), so `toResult` stays synchronous
+  and needs no second file read.
+- **`runs_list` shows the link:** `summary()` adds `review_of`, and
+  `request.review_by` is published in the `runs_list` output schema.
+
+## Steps
+
+1. **Input and refusals** (`src/runs.ts:28-48`, `:393-435`, `:96-120`;
+   `src/server.ts:111-121`, `:374`; the fixture).
+   - `runRequestSchema` gains `review_by: name.optional()`.
+   - In `prepare`, right after the `max_timeout_s` check and before
+     `checkDepth`: the three refusals as `PolicyError`s, in table order.
+     `review_backend_unavailable` uses `adapters.get(review_by)` and
+     `config.backends[review_by]?.enabled === false`, as the existing
+     `backend_unavailable` check does.
+   - `Meta.request` gains optional `review_by`, written in both `meta` and
+     the refusal record.
+   - `startInput` publishes `review_by: z.string().optional()` and
+     `resume_session: z.string().optional()`; the description changes to
+     the text in decision 10.
+   - Regenerate the fixture: `UPDATE_TOOL_SCHEMAS=1 npm test`.
+   - Tests (`test/runs.test.ts`): each refusal, with the fake backend's
+     spawn counter or marker file proving nothing started; `review_by` on
+     `implement` with a valid second backend is accepted (until step 3, it
+     only runs the implement).
+   - Check: `npm run check`, including the 1000-byte budget test
+     (`test/server.test.ts:199`).
+   - Traps: error text never echoes the input. agy rejects
+     `exclusiveMinimum` and patterns with `\0` (#10, #15); `{"type":"string"}`
+     has neither.
+
+2. **The reviewer's prompt** (`src/roles.ts`, new test).
+   - `export function reviewPrompt(task: string, files: {status: string; path: string}[], diff: string): string`.
+   - Fixed text (spec section 5), then `## Task`, the changed files one per
+     line as `<status> <path>`, then `## Diff` in a fenced block whose
+     fence is longer than any backtick run in the diff.
+   - Cut `task` at 16 KiB and `diff` at 96 KiB by UTF-8 bytes, on a
+     character boundary, each followed by a fixed note
+     (`[agent-mcp: cut at 96 KiB; read the changed files for the rest]`).
+   - Tests: contains task, files, diff; fence survives a diff containing
+     ```` ``` ````; long inputs are cut, carry the note, and the whole
+     prompt stays under 120 KiB.
+   - Check: `npm run check`.
+   - Traps: none.
+
+3. **The chain** (`src/runs.ts`, `src/server.ts`, `src/commands.ts:149`,
+   `src/doctor.ts:85`).
+   - **State.** `RunState` gains `reviewing`. `terminal()` (`:143`)
+     treats it as non-terminal. Add it to the server's `state` enum
+     (`src/server.ts:30`), and to the unfinished lists at
+     `src/server.ts:398`, `:413`, `src/commands.ts:149` and
+     `src/doctor.ts:85`.
+   - **Run fields.** `Run` gains `review?: Run` (the review run) and
+     `reviewOf?: Run`, or a callback, whichever is smaller. `Meta` gains
+     `review?: ReviewField` and `review_of?: string`.
+   - **finish()** (`:642`). After the verdict and diff are stored:
+     - no `review_by` → unchanged;
+     - verdict not `succeeded` → `review: {state: "skipped", reason: "implement_not_succeeded"}`;
+       no diff → `reason: "no_diff"`; end as today;
+     - otherwise: do **not** release the lock. Persist `state: "reviewing"`
+       with the verdict, and set `run.result` to undefined, so
+       `run_result` answers `not_finished`. Mark the run for
+       `followReview`.
+   - **execute()** (`:564`): when the run is marked, skip `dispose` and
+     call `void this.followReview(run)` instead, so the slot is freed.
+   - **followReview(run).**
+     - Build the prompt with `reviewPrompt(run.spec.prompt, files, diff)`.
+       Read the diff from `run.spec.runDir/diff.patch`.
+     - Call `this.prepare({ backend: review_by, kind: "review", role:
+       "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0 }, at, expired)`,
+       with `at = now + 45 s` and `expired = () => now >= at`. Parse that
+       object with `runRequestSchema` first, so defaults apply as for a
+       caller.
+     - Refused or undefined → `review: {run_id?, state: "failed", reason}`.
+     - Accepted → set `review_of` on the review's meta (persist), store
+       `review: {run_id, backend, state: "queued"}` on the implement meta,
+       and `await review.done`.
+     - Then read the review's final state and text (from its `Run` object
+       or `this.result(id)`), copy them into `meta.review` cut at
+       `max_result_chars` with `truncated`, set `state` to
+       `meta.verdict.status`, release the lock, write the meta, set
+       `run.result = toResult(...)`, then `dispose(run)`.
+     - Wrap it all in try/finally so a thrown error still releases the
+       lock, ends the run with its verdict and
+       `review: {state: "failed", reason: "review_failed"}`, and disposes.
+   - **Cancel.** `requestStop` (`:618`): if the run is `reviewing` and has
+     a live review, call `requestStop(review, status)` and return; the
+     `implement` run then ends through `followReview`. Make sure
+     `requestStop` reaches this branch before its `run.finishing` early
+     return.
+   - **Shutdown.** `abandon` (`:760`) on a `reviewing` run ends it with
+     `meta.verdict.status` and `review: {state: "cancelled"}`, not
+     `cancelled`. The review run is abandoned on its own.
+   - **Reconcile.** `reap` (`:1045`): a `reviewing` record ends with
+     `current.verdict.status` (or `failed` if no verdict) and
+     `review: {...current.review, state: "failed", reason: "server_exited"}`.
+   - **Reply shapes.** `start()` (`:389`) returns `review` from
+     `run.meta` when set. `Status` and `poll()` add `review: {run_id}` when
+     known. `toResult` spreads `meta.review`. `summary()` adds
+     `review_of`. In `src/server.ts`, add `review` to `runResult` and to
+     the `run_start` and `run_status` outputs, `review_of` to the
+     `runs_list` row, and `review_by` to its `request`.
+   - **Tests** (`test/runs.test.ts`, fake backends `claude` and `codex`):
+     - happy path: state passes through `reviewing`, ends `succeeded`,
+       `review.state: "succeeded"`; the reviewer's recorded prompt
+       contains the task and diff and not the implementer's answer;
+     - `max_concurrent_runs: 1` completes (no deadlock);
+     - implement fails → skipped, no second run directory;
+     - reviewer refused (unverified gate), failing, timing out, or
+       changing a file → implement verdict stays `succeeded`, `review`
+       carries the reason;
+     - cancel while `reviewing` → review `cancelled`, implement ends
+       `succeeded`;
+     - the lock file exists until the review ends, then is gone;
+     - reconcile of a `reviewing` record with a dead owner;
+     - `run_send` on `reviewing` → `run_finished`;
+     - `test/server.test.ts`: `run_status` with `until: "terminal"`
+       returns once, with `result.review`.
+   - Check: `npm run check`; then `nix build`.
+   - Traps: never `await` the review inside `execute()` (deadlock);
+     release the lock exactly once (`release` is idempotent, but check);
+     error text and `reason` values are fixed codes; the review's prompt
+     contains the implement prompt, so it must not leak into `runs_list`
+     (it doesn't: `summary` never includes prompts).
+
+4. **Docs and skills** (`docs/tools.md`, `docs/security.md`,
+   `skills/agent-mcp-delegate/SKILL.md`, `CHANGELOG.md`).
+   - `docs/tools.md`: `review_by`, the three refusals, `reviewing`, the
+     `review` field, the `review_of` link.
+   - `docs/security.md`: the reviewer is read-only, sees only the task and
+     diff, and runs under the normal gate and guards; the lock is held
+     during the review.
+   - The delegate skill: add `reviewing` to the unfinished states (line
+     83), and suggest `review_by` with another provider for a diff review.
+   - `CHANGELOG.md` under Unreleased.
+   - Check: `npm run check` (the plugin skill copy test, if any).
+
+## Tests
+
+- `npm run check`: typecheck, lint, all tests (209 before this change).
+- `nix build`.
+- After deploy, on p620: an `implement` on `claude` with
+  `review_by: "codex"` in a scratch worktree; one `run_status` with
+  `until: "terminal"` returns the change and the review.
+
+## After merge
+
+- nixos_config deploy PR: flake bump, rebase the herdr patch, and a bullet
+  in the `handoff` skill about `review_by`.
+
+## Rollback
+
+Revert the merge commit, then the nixos_config bump. Callers that don't
+pass `review_by` never see the new state; no stored data needs migrating
+(old records have no `reviewing` state).
+
+## Deviations
+
+None yet.
