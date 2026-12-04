@@ -44,9 +44,9 @@ A new `src/project.ts` parses it with a strict zod schema:
 |---|---|
 | `protected_paths` | Up to 64 entries. An absolute entry is used as written; a relative one is resolved against the top level. Added to the owner's list. |
 | `protected_branches` | Up to 64 branch names (the config's `name` rule). Added to the owner's list. |
-| `max_timeout_s` | A positive integer, at most the owner's `max_timeout_s`. |
-| `max_concurrent_runs` | A positive integer, at most the owner's `max_concurrent_runs`. |
-| `max_depth` | A nonnegative integer, at most the owner's `max_depth`. |
+| `max_timeout_s` | A positive integer. The effective limit is the lower of it and the owner's. |
+| `max_concurrent_runs` | A positive integer. The effective limit is the lower of it and the owner's. |
+| `max_depth` | A nonnegative integer. The effective limit is the lower of it and the owner's. |
 | `backends` | Configured backend ids only. Each value is exactly `{ "enabled": false }`. |
 
 **Reading the file:**
@@ -56,12 +56,17 @@ A new `src/project.ts` parses it with a strict zod schema:
 - The size limit is 64 KiB.
 - The parsed object must be a plain JSON object.
 
-**Fixed refusal reasons:**
-- `project_policy_invalid`: the file can't be read, isn't JSON, or has an
-  unknown key or a wrong type.
-- `project_policy_loosening`: a limit is above the owner's, or a backend has
-  `enabled: true`.
-- Neither reason text quotes the file, a key or a value.
+**A limit above the owner's is not a refusal.** Taking the lower value
+can never loosen anything. Refusing would make the same committed file work
+on one host and stop every run on another whose owner config is stricter.
+That mismatch is the likeliest way a correct file breaks a project. This
+narrows the intent's "loosening keys are refused": the schema has no way to
+express loosening at all, because `enabled` accepts only `false` and the
+lists only add.
+
+**One fixed refusal reason:** `project_policy_invalid`. The file can't be
+read, isn't JSON, or has an unknown key or a wrong type (which includes
+`enabled: true`). The reason text never quotes the file, a key or a value.
 
 Unknown keys are refused, not ignored. Ignoring them would let a typo such
 as `protected_path` silently protect nothing.
@@ -97,10 +102,10 @@ as `protected_path` silently protect nothing.
      `backend_unavailable` and `review_backend_unavailable`.
    - A default backend that the project disables is refused. It doesn't
      fall through to another default.
-4. The run record gets `project_policy: true` whenever a file applied,
-   whether the run was accepted or refused. `runs_list` and `run_status`
-   show it, so a refusal can be traced to the project file without the
-   reply naming a path.
+4. The run record gets `project_policy` (`"applied"` or `"invalid"`,
+   see §3) whenever a file was found. `runs_list` and `run_status` show it,
+   so a refusal can be traced to the project file without the reply naming
+   a path.
 
 **Created worktrees:** the file is read before `createWorktree`, at the top
 level of the source checkout, which is what decision 4 says.
@@ -113,7 +118,43 @@ or deleted. So `followReview` passes the parent's effective config through
 **Batches (#36):** each `run_batch` member goes through `prepareRun` and
 reads the file itself.
 
-### 3. Concurrency (`drain`)
+### 3. Diagnosing and fixing a broken file
+
+A broken file has to be easy to prevent, easy to see and quick to fix.
+
+**Prevent:**
+- `agent-mcp project check [dir]` validates the file at the top level of
+  `dir` (default: the current directory) against the same parser and the
+  local owner config. It exits 0 for valid or absent and 1 for invalid, so a
+  repository can run it in pre-commit or CI.
+- `schema/project.schema.json` is published next to `config.schema.json`.
+  A `"$schema"` key is allowed in the file, so editors flag a typo while it
+  is typed.
+
+**See:**
+- A refused run's reply and record carry `project_policy: "invalid"`. An
+  accepted or limit-refused run under a valid file carries
+  `project_policy: "applied"`.
+- The text fallback adds a fixed hint:
+  `project policy invalid: run agent-mcp project check in this repository`.
+- `agent-mcp doctor`, run inside a git work tree, adds a `project-policy`
+  check line: absent, valid, or invalid.
+
+**Explain:**
+- `project check` prints, to the owner's own terminal and never to a tool
+  reply, each problem as a JSON path and a fixed rule. Examples:
+  `/max_timeout_s: must be a positive integer` and `/backends/agy/enabled:
+  must be false`.
+- It also prints the effective limits, so the owner can see what is
+  actually in force.
+- An unknown key is shown with control characters escaped and cut to 64
+  characters, because the file is repository content.
+
+**Fix:** edit or delete the file in that checkout. It is read fresh for
+every run, so the next run sees the change. No restart or reconnect is
+needed.
+
+### 4. Concurrency (`drain`)
 
 A run carries its project key (the top level) and the project's
 `max_concurrent_runs` when the file sets one. `drain()`'s `free()` gains a
@@ -121,24 +162,27 @@ third check, `project:<top level>`, counted in `runningBy` like the
 backend and role keys. The same rules apply: a capped run keeps its place in
 the queue, and runs for other projects start ahead of it.
 
-### 4. What doesn't change
+### 5. What doesn't change
 
 - `agents_list` takes no cwd, so it keeps reporting the owner's `max_depth`
   and `enabled`.
-- `config_preview`, `config_apply` and `doctor` read only the owner's file.
+- `config_preview` and `config_apply` read only the owner's file.
 - The tool input schemas are untouched, so the agy byte budget is
   unaffected.
 
-### 5. Docs
+### 6. Docs
 
 - `docs/config.md`: a new "Per-project policy" section covering the
   schema, the merge rules and the reasons.
 - `docs/security.md`: a §"Per-project policy (#38)" trust note. The file
   is repository content; it can only tighten; it is not read through
   symlinks; nothing from it reaches a child's argv or env.
-- `docs/tools.md`: `project_policy` on the record, and the two new reasons.
+- `docs/tools.md`: `project_policy` on the record and the new reason.
+- `docs/project-policy.md`: a short troubleshooting page covering the
+  symptom, `project check`, and the fix.
 - `CHANGELOG.md`.
-- The `agent-mcp-delegate` skill: one line naming the two reasons.
+- The `agent-mcp-delegate` skill: on `project_policy_invalid`, tell the
+  owner to run `agent-mcp project check`. Never edit the file for them.
 
 ## Alternatives rejected
 
@@ -147,9 +191,9 @@ the queue, and runs for other projects start ahead of it.
   tightens, the worst an edit can do is fall back to the owner's config.
   Reading the working file also lets the owner try a change before
   committing it.
-- **Clamp loosening values silently instead of refusing.** The intent says
-  to refuse. A silent clamp would hide a project author's mistake, such as
-  a `max_timeout_s` that they believe is in force.
+- **Refuse a limit above the owner's.** A file valid on one host would
+  stop every run on a stricter one. `project check` prints the effective
+  limits instead, so the author still sees what is in force.
 - **Walk up to the nearest `.agent-mcp.json`, as `.editorconfig` does.**
   Decision 4 says the top level only. Walking up would also let a file
   outside the repository apply.
@@ -158,9 +202,10 @@ the queue, and runs for other projects start ahead of it.
 
 ## Risks
 
-- **A broken or loosening file stops every run in that repository** (fail
-  closed). The fixed reason and `project_policy: true` make the cause
-  findable; the fix is to edit or delete the file.
+- **A broken file stops every run in that repository** (fail closed). §3
+  covers it: `project check` in CI or pre-commit catches it before it is
+  committed; the reply's hint and `doctor` name the cause; editing or
+  deleting the file fixes the next run.
 - **The order of refusals changes.** A bad `cwd` is now refused before
   `backend_required` or `backend_unavailable`. That is visible only to a
   caller that sends both mistakes in one call; tests that assert the old
@@ -177,10 +222,17 @@ the queue, and runs for other projects start ahead of it.
 
 - `npm run check` with new tests in `src/project.test.ts` and
   `src/runs.test.ts`:
-  - **Parsing:** each key accepted; an unknown key, a wrong type, a value
-    above the owner's limit, `enabled: true`, a non-object, more than
-    64 KiB, a symlink and a FIFO are refused with the right fixed reason,
-    and that reason text contains no part of the file.
+  - **Parsing:** each key and `$schema` accepted; an unknown key, a wrong
+    type, `enabled: true`, a non-object, more than 64 KiB, a symlink and a
+    FIFO are refused with `project_policy_invalid`, and no reply text
+    contains any part of the file; a limit above the owner's is accepted
+    and the owner's applies.
+  - **`project check`:** exit codes 0 and 1; one JSON-path line per
+    problem; an unknown key with control characters is printed escaped;
+    the effective limits are printed. `doctor` shows the `project-policy`
+    line inside a repository and omits it outside one.
+  - **Schema parity:** `schema/project.schema.json` accepts and rejects the
+    same fixtures as the zod parser.
   - **No project policy:** no file, and a cwd outside git, both run under
     the owner's config.
   - **Merging:**
@@ -191,8 +243,9 @@ the queue, and runs for other projects start ahead of it.
       the default;
     - a disabled backend is refused even when it is the configured
       default.
-  - **The record:** `project_policy: true` on accepted and refused runs, and
-    absent without a file.
+  - **The record:** `project_policy: "applied"` on accepted and
+    limit-refused runs, `"invalid"` on a broken file, and absent without a
+    file.
   - **Chained review:** after the implementer deletes the file in its
     worktree, the review still runs under the parent's effective config.
   - **Concurrency:** with `max_concurrent_runs: 1` in project A, a second
@@ -202,5 +255,6 @@ the queue, and runs for other projects start ahead of it.
 - `nix build`.
 - **Live after the deploy:** a scratch repository with a
   `.agent-mcp.json` that disables `codex` gets `backend_unavailable` and
-  `project_policy: true` for a Codex ask; after the file is deleted, the
-  same ask succeeds.
+  `project_policy: "applied"` for a Codex ask. A typo in the file gives
+  `project_policy_invalid`, and `project check` names the key. After the
+  file is fixed, the same ask succeeds without a restart.
