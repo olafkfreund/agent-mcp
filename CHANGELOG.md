@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `run_start` can create the worktree for an `implement` run:
+  `worktree: "<base>"` branches `agent/implement-<id>` under
+  `worktrees.root`, with hooks off, copies the git-ignored files in
+  `worktrees.copy` and links `worktrees.symlink`, and names the worktree in
+  the reply and result. `agent-mcp worktree clean [--dry-run]` removes created
+  worktrees once merged, or old with no commits (#34).
 - Old runs are pruned: finished runs older than `policy.retain_days` (default
   30, `0` keeps all) go at server start, once a day, and on
   `agent-mcp runs prune [--dry-run]`. A result's `final_text` is cut at

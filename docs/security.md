@@ -21,6 +21,36 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
+### Created worktrees (#34)
+
+- `run_start` with `worktree` checks the planned path against
+  `protected_paths` before writing anything, and refuses a source `cwd` under
+  them. Directories it creates under `worktrees.root` must be real
+  directories, not symlinks.
+- `git worktree add` runs with `core.hooksPath=/dev/null` and
+  `core.fsmonitor=false`, so committed hooks (such as husky's) never run.
+  Every git command agent-mcp runs drops `GIT_*` and API keys from its
+  environment. Your own git config (global and the checkout's `.git/config`)
+  is trusted, as for any `implement` run: filters and other drivers it
+  configures still run.
+- `worktrees.copy` and `worktrees.symlink` come only from your config. A
+  source must resolve inside the checkout and outside `.git`. A copy must be
+  a regular file, read through a descriptor opened without following
+  symlinks and checked again after opening; it is written with `O_EXCL`
+  under parents that are real directories, and must be git-ignored, so the
+  pre-run snapshot never stores it in the shared object store. Copying a
+  secret such as `.env` hands it to the child. A symlink gives the child the
+  live source.
+- The record of a created worktree is in
+  `$XDG_STATE_HOME/agent-mcp/worktrees/`, outside the worktree and the run
+  store. Like the run store, any process of your user can edit it.
+- `agent-mcp worktree clean` holds the worktree's implement lock while it
+  checks and removes, and never removes a worktree with uncommitted or
+  untracked work, a live lock, unmerged commits, or a branch or repository
+  that no longer matches the record. It uses `git worktree remove` and
+  `git branch -d` without force, so git refuses anything dirty or unmerged
+  too. Ignored files are treated as disposable.
+
 ### 2. Environment
 
 A child gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`,
