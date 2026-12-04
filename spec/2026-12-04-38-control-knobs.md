@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 38
 intent: intent/2026-12-04-38-control-knobs.md
 ---
