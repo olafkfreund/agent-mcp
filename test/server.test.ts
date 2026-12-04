@@ -91,7 +91,7 @@ async function setup(
     latest = content.text;
     assert.ok(latest);
     const parsed = outputSchemas[name].parse(result.structuredContent) as Output;
-    const answers = ["run_start", "run_result", "config_preview", "config_apply"].includes(name) || (name === "run_status" && parsed.result);
+    const answers = ["run_start", "run_result", "run_batch", "batch_status", "config_preview", "config_apply"].includes(name) || (name === "run_status" && parsed.result);
     const warned = parsed.ignored_input ? latest.replace(/\nwarning: unknown input keys were ignored$/, "") : latest;
     // Notices of finished runs (#40) end the text, one line each.
     const base = warned.replace(/(\nagent-mcp: run [^\n]*)+$/, "");
@@ -166,12 +166,14 @@ test("run_start reloads policy and agents_list reports invalid config until reco
   assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
 });
 
-test("the nine tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
+test("the tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
   const { tools } = await setup(t);
   const hints = (readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean) =>
     ({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint });
   assert.deepEqual(Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations])), {
     agents_list: hints(true, false, true, true),
+    run_batch: hints(false, false, false, true),
+    batch_status: hints(true, false, true, false),
     run_start: hints(false, true, false, true),
     run_status: hints(true, false, true, false),
     run_result: hints(true, false, true, false),
@@ -1150,3 +1152,36 @@ test("on_finish runs once for a run the server ends on exit, and its deadline ou
   assert.equal(alive(), false, "killed by the supervisor after the server exited");
 });
 
+test("batch tools refuse unsupported input before admission, reload config and publish full results", async t => {
+  const structured_output = { findings: [{ severity: "nit", summary: "example" }], not_checked: "runtime" };
+  const trace = await recording(t, "batch", [{ event: "result", result: { status: "SUCCESS", response: "review", structured_output } }]);
+  const { call, cwd, configPath, text, seen } = await setup(t, {
+    fakes: [fake("codex", { args: ["--replay", trace] }), fake("claude")], real: ["agy"],
+    shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" }, serve: { configTtlMs: 0 },
+  });
+  const input = { backends: ["codex", "claude", "agy", "SENTINEL-BACKEND"], cwd, prompt: "inspect", kind: "ask", findings: true };
+  const refused = await call("run_batch", { ...input, review_target: "uncommitted" }, undefined, true);
+  assert.equal(refused.reason, "review_target_unsupported");
+  assert.equal(refused.ignored_input, true);
+  assert.equal((await call("run_batch", { ...input, kind: "implement" }, undefined, true)).reason, "batch_kind_unsupported");
+  assert.deepEqual((await call("runs_list")).runs, []);
+  assert.equal((await call("batch_status", { batch_id: "missing" }, undefined, true)).reason, "not_found");
+
+  const config = JSON.parse(await readFile(configPath, "utf8"));
+  config.backends.claude = { enabled: false };
+  await writeFile(configPath, JSON.stringify(config));
+  const batch = await call("run_batch", input);
+  assert.equal(batch.state, "done");
+  assert.deepEqual(batch.members.map((m: Output) => m.reason ?? m.state),
+    ["succeeded", "backend_unavailable", "backend_unverified", "backend_unavailable"]);
+  assert.deepEqual(batch.members[0].result.structured_output, structured_output);
+  assert.ok(batch.members[2].result.gate && batch.members[2].result.refused);
+  assert.deepEqual(await call("batch_status", { batch_id: batch.batch_id }), batch);
+  assert.ok(text().startsWith(batch.batch_id + "\n"));
+  assert.match(text(), /claude failed \(backend_unavailable\)/);
+  assert.match(text(), /## codex\nreview/);
+  for (const member of batch.members.slice(0, 3)) {
+    assert.deepEqual(member.result, await call("run_result", { run_id: member.run_id }));
+  }
+  assert.ok(!seen.join("").includes("SENTINEL-BACKEND"));
+});

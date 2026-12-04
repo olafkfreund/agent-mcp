@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `run_batch` sends one review or question to several providers.
+  Poll `batch_status` for individual results, including structured findings
+  when requested (#36).
+
 - Notifications: `notifications.on_finish` runs the owner's command once for
   every finished run, without a shell, with only the run id, backend, kind
   and state (placeholders `{run_id}`, `{backend}`, `{kind}`, `{state}` and

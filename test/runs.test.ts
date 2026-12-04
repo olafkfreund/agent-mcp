@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
-import { RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
+import { FINDINGS_SCHEMA, RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
@@ -1619,3 +1619,101 @@ test("server exit announces a reviewing parent alone (#40)", { skip: !linux }, a
   assert.deepEqual(heard, [id]);
 });
 
+test("batch members use ordinary slots and results, in order, across managers", async t => {
+  const adapter = fakeAdapter({ args: ["--replay", replay], startDelayMs: 250 });
+  const { manager, adapters, stateDir, cwd } = await setup(t, adapter);
+  const backends = ["codex", "claude", "agy"];
+  const schemas: unknown[] = [];
+  const start = adapter.start;
+  adapter.start = (spec, sink) => { schemas.push(spec.output_schema); return start(spec, sink); };
+  for (const id of backends) adapters.set(id, adapter);
+  const config = configSchema.parse({
+    roles: { reviewer: Object.fromEntries(backends.map(id => [id, { model: "test" }])) }, policy: { max_concurrent_runs: 1 },
+  });
+  manager.useConfig(config, adapters);
+  const other = new RunManager({ config, adapters, stateDir });
+  const input = { kind: "review", prompt: "review test", cwd, backends, findings: true, wait_s: 0 };
+  const started = await manager.startBatch(input, deadline());
+  assert.ok("batch_id" in started);
+  assert.equal(started.state, "running");
+  assert.equal(started.members[2].state, "queued");
+  const dir = join(stateDir, "batches");
+  assert.equal((await stat(dir)).mode & 0o777, 0o700);
+  const path = join(dir, started.batch_id + ".json");
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const done = await other.batchStatus(started.batch_id, 4, deadline());
+  assert.ok("members" in done);
+  assert.equal(done.state, "done");
+  assert.deepEqual(done.members.map(m => [m.backend, m.state, m.result?.final_text]), backends.map(id => [id, "succeeded", "ok\n"]));
+  assert.deepEqual(schemas, backends.map(() => FINDINGS_SCHEMA));
+  const partial = await manager.startBatch({ ...input, backends: ["agy", "unknown-SENTINEL", "codex"], wait_s: 3 }, deadline());
+  assert.ok("batch_id" in partial);
+  assert.deepEqual(partial.members.map(m => m.state), ["succeeded", "failed", "succeeded"]);
+  assert.deepEqual(partial.members[1], { backend: "?", state: "failed", reason: "backend_unavailable" });
+  assert.ok(!JSON.stringify(await other.batchStatus(partial.batch_id, 0, deadline())).includes("SENTINEL"));
+  assert.ok(!(await readFile(join(dir, partial.batch_id + ".json"), "utf8")).includes("SENTINEL"));
+  assert.equal((await manager.list(deadline())).length, 5);
+});
+
+test("batch validates the whole request before admission", async t => {
+  const { manager, cwd } = await setup(t, fakeAdapter());
+  const input = { kind: "ask", prompt: "inspect", cwd, backends: ["codex", "agy"] };
+  for (const backends of [["agy"], ["agy", "agy"], ["", "agy"], ["a", "b", "c", "d", "e", "f"]]) {
+    assert.deepEqual(await manager.startBatch({ ...input, backends }, deadline()), { state: "failed", reason: "batch_backends_invalid" });
+  }
+  for (const [extra, reason] of [[{ kind: "implement" }, "batch_kind_unsupported"],
+    [{ review_target: null }, "review_target_unsupported"], [{ extra: true }, "invalid_request"]] as const) {
+    assert.deepEqual(await manager.startBatch({ ...input, ...extra }, deadline()), { state: "failed", reason });
+  }
+  assert.deepEqual(await manager.startBatch(input, deadline(0)), { state: "failed", reason: "deadline_exceeded" });
+  assert.deepEqual(await manager.list(deadline()), []);
+});
+
+test("batch publishes admissions before a hung lookup and skips remaining members on deadline", async t => {
+  const { manager, adapters, stateDir, cwd } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const entered = deferred<void>();
+  const hung = fakeAdapter();
+  hung.version = () => { entered.resolve(); return new Promise(() => {}); };
+  adapters.set("codex", hung);
+  let thirdLookups = 0;
+  adapters.set("claude", { ...fakeAdapter(), version: async () => { thirdLookups++; return "0.0.0"; } });
+  const expires = deadline(500);
+  const keepAlive = sleep(650);
+  const pending = manager.startBatch({ kind: "ask", prompt: "inspect", cwd, backends: ["agy", "codex", "claude"] }, expires);
+  await entered.promise;
+  const [filename] = await readdir(join(stateDir, "batches"));
+  const other = new RunManager({ config, adapters, stateDir });
+  const during = await other.batchStatus(filename.replace(/\.json$/, ""), 0, deadline());
+  assert.ok("members" in during && during.members[0].run_id);
+  assert.equal(during.members[2].state, "pending");
+  const batch = await pending;
+  assert.ok(Date.now() < expires.deadlineAt + 100);
+  assert.ok("members" in batch);
+  assert.equal(batch.members[0].run_id, during.members[0].run_id);
+  assert.deepEqual(batch.members.slice(1).map(m => m.reason), ["deadline_exceeded", "deadline_exceeded"]);
+  const final = await other.batchStatus(batch.batch_id, 0, deadline());
+  assert.ok("members" in final);
+  assert.deepEqual(final.members.slice(1).map(m => m.reason), ["deadline_exceeded", "deadline_exceeded"]);
+  assert.equal(thirdLookups, 0);
+  assert.equal((await manager.list(deadline())).length, 1);
+  await keepAlive;
+});
+
+
+test("batch status bounds final result reads by the supplied deadline", { skip: !linux }, async t => {
+  const { manager, cwd, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const batch = await manager.startBatch({ kind: "ask", prompt: "inspect", cwd, backends: ["agy", "unknown"] }, deadline());
+  assert.ok("members" in batch && batch.members[0].run_id);
+  const final = join(stateDir, "runs", batch.members[0].run_id, "final.md");
+  await rm(final);
+  await exec("mkfifo", [final]);
+  const expires = deadline(150);
+  const keepAlive = sleep(250);
+  try {
+    assert.deepEqual(await manager.batchStatus(batch.batch_id, 50, expires), { state: "failed", reason: "deadline_exceeded" });
+    assert.ok(Date.now() < expires.deadlineAt + 100);
+  } finally {
+    await writeFile(final, "");
+    await keepAlive;
+  }
+});

@@ -47,6 +47,8 @@ rule, not the value.
 | --- | --- | --- | --- | --- |
 | `agents_list` | yes | no | yes | yes |
 | `run_start` | no | yes | no | yes |
+| `run_batch` | no | no | no | yes |
+| `batch_status` | yes | no | yes | no |
 | `run_status` | yes | no | yes | no |
 | `run_result` | yes | no | yes | no |
 | `run_send` | no | yes | no | yes |
@@ -158,6 +160,36 @@ Use routing names such as `economy` or `premium` for tiers. Keep account names,
 task data and other private details out of labels. Both labels are optional
 for older callers and records. They leave model selection, permissions and
 verdicts as before.
+
+### run_batch and batch_status
+
+Call `run_batch` with two to five distinct IDs in `backends`, a shared
+`kind` (`review` or `ask`), `prompt` and absolute `cwd`. Optional fields
+are `role`, `timeout_s`, `wait_s` and `findings`. Name the diff or plan
+in the prompt. Each provider runs independently and uses its own quota.
+
+The reply includes a `batch_id`, a state of `running` or `done`, and
+`members` in input order. Each member has a backend, state, and, when
+available, a run ID and a reason. A finished run carries its full
+`run_result` in `result`. A refused member leaves its peers running.
+An unknown backend appears as `?` with reason `backend_unavailable`.
+
+Poll `batch_status` with `batch_id` and optional `wait_s`. Both tools
+wait for all members, for up to 20 seconds by default (maximum 50),
+within the tool deadline. A member still awaiting admission is `pending`.
+Members left unadmitted at the deadline fail with `deadline_exceeded`.
+An unknown batch ID returns `not_found`.
+
+Whole-batch refusals have `state: failed` and a `reason`. Invalid backend
+counts, empty names and duplicates give `batch_backends_invalid`. An
+unsupported kind gives `batch_kind_unsupported`. Supplying `review_target`
+gives `review_target_unsupported`.
+
+With `findings: true`, each provider receives an output schema requiring a
+`findings` array. Each finding requires `severity` (`important` or `nit`)
+and a string `summary`, with optional `file` (string) and `line` (integer).
+An optional top-level `not_checked` string records gaps. Compare the
+providers' `result.structured_output` values to identify agreement.
 
 ### run_status
 
