@@ -190,6 +190,15 @@ numeric value is **safe**. Other changes are **loosening**.
 Number of active runs before further runs queue. Defaults to `4`.
 Changes are **loosening**.
 
+### `max_concurrent_per_backend` and `max_concurrent_per_role`
+
+Extra caps under `max_concurrent_runs`: a map from a configured backend id,
+or from a role (`manager`, `reviewer`, `worker`, `explorer`), to a positive
+number of active runs. A run waits for a free slot of its backend and of its
+role; runs for other backends and roles start meanwhile, in queue order.
+Default `{}` (no extra cap). Adding a cap or lowering one is **safe**; raising
+or removing one is **loosening**.
+
 ### `retain_days`
 
 Days a finished run's directory is kept before it is pruned. Pruning runs
@@ -263,6 +272,27 @@ live source. Defaults to `[]`. Changes are **loosening**.
 
 Days `agent-mcp worktree clean` keeps a created worktree with no commits.
 Defaults to `7`; `0` never removes one by age. Changes are **loosening**.
+
+## `defaults`
+
+What a `run_start` (or `agent-mcp run`) that leaves something out uses:
+
+```json
+"defaults": {
+  "kinds": { "review": "codex", "ask": "codex" },
+  "roles": { "worker": "claude" },
+  "wait_s": 20
+}
+```
+
+- `kinds` (`implement`, `review`, `ask`) and `roles` (the four roles) name
+  a configured backend. Without `backend`, a run uses the request's role
+  (given, or derived from its kind), then its kind; with no match it is
+  refused with `backend_required`.
+- `wait_s`: 0 to 50, default `20`, when the request has no `wait_s`.
+
+Changes are **safe**: they only choose among backends the config already
+allows.
 
 ## `herdr`
 
