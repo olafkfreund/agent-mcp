@@ -234,6 +234,36 @@ Error text patterns that get one retry. Defaults to
 Per-backend environment variables set for `implement` children so hooks
 can recognise them. Defaults to `{}`. Changes are **loosening**.
 
+## `worktrees`
+
+Worktrees that `run_start` creates for an `implement` run given `worktree`
+(#34), and `agent-mcp worktree clean`. Entries in `copy` and `symlink` are
+paths relative to the source checkout's top level: no `..`, no leading `-`,
+not `.git`. They come only from this config, never from the repository.
+
+### `root`
+
+Where created worktrees live, as `<root>/<repo>/agent/<kind>-<id>`.
+Defaults to `$XDG_DATA_HOME/agent-mcp/worktrees`
+(`~/.local/share/agent-mcp/worktrees`). Checked against `protected_paths`.
+Changes are **loosening**.
+
+### `copy`
+
+Files copied into a new worktree, such as `.env`. Regular files only, which
+must be git-ignored; a missing file is skipped. Copying a secret hands it to
+the child. Defaults to `[]`. Changes are **loosening**.
+
+### `symlink`
+
+Paths linked into a new worktree, such as `node_modules`. The child sees the
+live source. Defaults to `[]`. Changes are **loosening**.
+
+### `retain_days`
+
+Days `agent-mcp worktree clean` keeps a created worktree with no commits.
+Defaults to `7`; `0` never removes one by age. Changes are **loosening**.
+
 ## `herdr`
 
 The wrapper is used only when the server runs inside herdr (`HERDR_ENV=1`)

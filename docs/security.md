@@ -21,6 +21,44 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
+### Created worktrees (#34)
+
+- `run_start` with `worktree` checks the planned path against
+  `protected_paths` before writing anything, and refuses a source `cwd` under
+  them. Every directory below `worktrees.root` must be a real directory, not
+  a symlink.
+- Every git command agent-mcp runs (creation, snapshots, rollback, clean)
+  has `core.hooksPath=/dev/null` and `core.fsmonitor=false`, so committed
+  hooks (such as husky's) never run, and drops `GIT_*` and API keys from its
+  environment. Your own git config (global and the checkout's `.git/config`)
+  is trusted, as for any `implement` run: filters and other drivers it
+  configures still run.
+- `worktrees.copy` and `worktrees.symlink` come only from your config. A
+  source must resolve inside the checkout and outside `.git`. A copy must be
+  a regular file, read through a descriptor opened without following
+  symlinks and checked again after opening; it is written with `O_EXCL`
+  under parents that are real directories, and must be git-ignored. Both
+  snapshots leave copied and linked paths out even if the child edits
+  `.gitignore`, so they never reach the shared object store or the run's
+  diff. Copying a secret such as `.env` hands it to the child. A symlink
+  gives the child the live source. Not covered: another process of your user
+  swapping a parent directory for a symlink between the check and the write;
+  such a process can read the source file anyway.
+- A refused run removes its new worktree only while it is untouched: branch
+  at the base, no lock of another run, nothing in the tree but the copies.
+  A failed `git worktree add` removes nothing.
+- The worktree's git directory holds a random marker that the record repeats,
+  so `clean` never removes a worktree re-added at a recorded path.
+- The record of a created worktree is in
+  `$XDG_STATE_HOME/agent-mcp/worktrees/`, outside the worktree and the run
+  store. Like the run store, any process of your user can edit it.
+- `agent-mcp worktree clean` holds the worktree's implement lock while it
+  checks and removes, and never removes a worktree with uncommitted or
+  untracked work, a live lock, unmerged commits, or a branch or repository
+  that no longer matches the record. It uses `git worktree remove` and
+  `git branch -d` without force, so git refuses anything dirty or unmerged
+  too. Ignored files are treated as disposable.
+
 ### 2. Environment
 
 A child gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`,

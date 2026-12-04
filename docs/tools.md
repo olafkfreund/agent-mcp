@@ -78,7 +78,7 @@ Listing entries that aren't plain names are dropped.
 | `backend` | yes | `codex`, `agy` or `claude` |
 | `kind` | yes | `implement`, `review` or `ask` |
 | `prompt` | yes | goes to the child on stdin or in the protocol |
-| `cwd` | yes | absolute path; `implement` needs a linked git worktree |
+| `cwd` | yes | absolute path; `implement` needs a linked git worktree, unless `worktree` is set |
 | `role` | no | `manager`, `reviewer`, `worker`, `explorer`; default `worker`, `reviewer` or `explorer` by kind |
 | `model`, `effort` | no | override the role; `model` must be in `allowed_models` when that is set |
 | `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
@@ -90,8 +90,9 @@ Listing entries that aren't plain names are dropped.
 | `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default 20 |
+| `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
 
-Output: `run_id?`, `state`, `reason?`, `result?` (as `run_result`),
+Output: `run_id?`, `state`, `reason?`, `worktree?`, `result?` (as `run_result`),
 `stale_server?` (`true` when the server is stale, refusals included) and, for
 a refusal, `refused` and `gate?`. See [refusals](#refusals).
 
@@ -104,6 +105,18 @@ is stale.
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
 instructions. On agy and Claude the target is added to the prompt.
+
+`worktree` makes agent-mcp create a linked worktree for the run (#34), so
+`cwd` may be the main checkout. It branches `agent/implement-<id>` from the
+base, at `<worktrees.root>/<repo>/agent/implement-<id>`, with the repository's
+hooks off, copies and links the files `worktrees.copy` and
+`worktrees.symlink` name, then applies every usual `implement` check there.
+The reply names it as `worktree: { path, branch }`, also while the run is
+still running. If the run is refused after creation, the worktree and branch
+are removed again. Refusals: `worktree_unsupported` (not `implement`),
+`invalid_base` (not a commit) and `worktree_create_failed` (the name exists,
+or git, a copy or a link failed). Run `agent-mcp worktree clean` after
+merging.
 
 Use routing names such as `economy` or `premium` for tiers. Keep account names,
 task data and other private details out of labels. Both labels are optional
@@ -130,7 +143,8 @@ Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `verdict` (`status`, `reason?`, `workspace_unverified`), `error?`, `usage?`,
 `session_id?`, `tier?`, `escalated_from?`, `truncated?` and `final?` (the answer
 was cut at `policy.max_result_chars`; `final` is the resource with all of it),
-`diff?` (the resource with the run's diff), `prompt_ignored?` (a Codex native
+`diff?` (the resource with the run's diff), `worktree?` (`path` and `branch`
+of the worktree agent-mcp created), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`) and `log` (the events resource). A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
@@ -195,6 +209,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `backend_unavailable`, `backend_unverified`, `invalid_cwd`, `protected_path`,
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
+`worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
 `role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`.
@@ -276,7 +291,16 @@ agent-mcp runs
 agent-mcp runs list --state failed --limit 5
 agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
 agent-mcp runs prune --dry-run
+agent-mcp worktree clean --dry-run
 ```
+
+- `agent-mcp worktree clean` removes worktrees agent-mcp created, with
+  their branches, once merged into their base (at least one commit), or once
+  older than `worktrees.retain_days` with no commits. It keeps any with
+  uncommitted or untracked work, in use by a run, or no longer matching their
+  record, and prints one line per worktree (`removed`, `kept (<why>)`,
+  `dropped`) and a total. `--dry-run` changes nothing. It runs only when you
+  run it.
 
 - `agent-mcp runs prune` removes finished runs older than
   `policy.retain_days` and prints `pruned <n> runs`; `--dry-run` only counts

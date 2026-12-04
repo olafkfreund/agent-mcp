@@ -92,6 +92,11 @@ test("the loosening table covers every config schema path", () => {
   add("policy.coder_markers", { claude: { NAME: "old" } }, undefined);
   add("policy.coder_markers.*", { NAME: "old" }, undefined);
   add("policy.coder_markers.*.*", "old", "new");
+  add("worktrees", { copy: [".env"] }, undefined);
+  add("worktrees.root", "/a", "/b");
+  add("worktrees.copy", [], [".env"]);
+  add("worktrees.symlink", [], ["node_modules"]);
+  add("worktrees.retain_days", 7, 1);
   add("herdr", {}, undefined);
   add("herdr.enabled", true, false);
   add("herdr.wrapper", "/old", "/new");

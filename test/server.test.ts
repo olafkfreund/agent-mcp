@@ -953,3 +953,21 @@ test("a launcher change is not seen before the check expires, or without a launc
   const none = await setup(t, { serve: { launcherName: "agent-test-absent", staleTtlMs: 0 } });
   assert.equal((await none.call("agents_list")).server.stale, false);
 });
+
+test("a created worktree is named on run_start, its result, run_result and a terminal run_status", { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
+  const server = await setup(t, { config: { worktrees: { root: "~/trees" } } });
+  const { call, request, finished, cwd, root } = server;
+  const git = (...args: string[]) => new Promise((done, fail) => spawn("git", [
+    "-C", cwd, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false", ...args,
+  ], { stdio: "ignore" }).on("exit", (code) => code ? fail(new Error(`git ${args[0]}`)) : done(0)));
+  await git("init", "-b", "main");
+  await git("commit", "--allow-empty", "-m", "base");
+  // The fake child changes nothing, so the run fails with empty_diff; the worktree is named all the same.
+  const started = await call("run_start", request("claude", { kind: "implement", worktree: "HEAD", wait_s: 4 }));
+  const { run_id, worktree } = started;
+  assert.equal(worktree.branch, `agent/implement-${run_id.slice(0, 8)}`);
+  assert.ok(worktree.path.startsWith(join(root, "trees")));
+  assert.deepEqual(started.result.worktree, worktree);
+  assert.deepEqual((await finished(run_id)).worktree, worktree);
+  assert.deepEqual((await call("run_status", { run_id, wait_s: 0, until: "terminal" })).result.worktree, worktree);
+});

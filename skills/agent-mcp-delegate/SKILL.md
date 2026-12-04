@@ -47,7 +47,9 @@ override the role, and only when there is a reason.
 
 For `implement`, `cwd` must be a linked git worktree (not the main
 checkout), on a branch that is not protected (by default `main` and
-`master`), with nothing staged. Create the worktree before you start the run.
+`master`), with nothing staged. Or pass `worktree: "HEAD"` (or a branch) and
+any checkout as `cwd`: agent-mcp creates the worktree and returns its `path`
+and `branch`. Run `agent-mcp worktree clean` after merging.
 Only one `implement` run can use a worktree at a time.
 
 ## 3. Start the run

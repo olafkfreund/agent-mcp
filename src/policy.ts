@@ -106,6 +106,12 @@ export async function resolveCwd(path: string, config: Config): Promise<string> 
   const cwd = await realpath(path).catch(() => {
     throw new PolicyError("invalid_cwd", "cwd does not exist");
   });
+  await checkProtected(cwd, config);
+  return cwd;
+}
+
+/** Refuses a resolved path at or under a configured protected path. */
+export async function checkProtected(cwd: string, config: Config): Promise<void> {
   for (const entry of config.policy.protected_paths) {
     const protectedPath = await realpath(entry).catch(() => {
       throw new PolicyError("protected_path_unresolved", "a configured protected path could not be resolved");
@@ -115,17 +121,19 @@ export async function resolveCwd(path: string, config: Config): Promise<string> 
       throw new PolicyError("protected_path", "cwd is inside a protected path");
     }
   }
-  return cwd;
 }
 
 const exec = promisify(execFile);
 
-async function git(cwd: string, args: string[], index?: string): Promise<string> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+/** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */
+export async function git(cwd: string, args: string[], index?: string): Promise<string> {
+  const env: NodeJS.ProcessEnv = stripSecrets(Object.fromEntries(Object.entries(process.env)
+    .filter((entry): entry is [string, string] => !entry[0].startsWith("GIT_") && entry[1] !== undefined)));
   env.LC_ALL = "C";
   env.GIT_OPTIONAL_LOCKS = "0";
   if (index !== undefined) env.GIT_INDEX_FILE = index;
-  const { stdout } = await exec("git", ["-C", cwd, ...args], { env });
+  // Hooks and fsmonitor off for every command: a repository can point core.hooksPath at committed files (#34).
+  const { stdout } = await exec("git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { env });
   return stdout.replace(/\n$/, "");
 }
 
@@ -167,6 +175,28 @@ export async function checkWorkspace(
   if (gitDir === commonDir) {
     throw new PolicyError("linked_worktree_required", "implement requires a linked git worktree");
   }
+  const lock = await acquireLock(gitDir, owner);
+  let release: Promise<void> | undefined;
+  // The lock goes away with a created worktree that was rolled back first.
+  const releaseLock = () => release ??= unlink(lock).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  });
+  try {
+    const branch = await git(cwd, ["branch", "--show-current"]);
+    if (!branch) throw new PolicyError("detached_head", "implement requires a branch");
+    if (config.policy.protected_branches.includes(branch)) {
+      throw new PolicyError("protected_branch", "implement is forbidden on a protected branch");
+    }
+    if (!(await indexEmpty(cwd))) throw new PolicyError("staged_changes", "implement requires an empty index");
+    return { workspace_unverified: false, lock, release: releaseLock };
+  } catch (error) {
+    await releaseLock();
+    throw error;
+  }
+}
+
+/** Takes a worktree's implement lock (replacing a stale one) and returns its path; worktree_locked when held. */
+export async function acquireLock(gitDir: string, owner?: LockOwner | (ProcessOwner & { run_id: null })): Promise<string> {
   const lock = join(gitDir, "agent-mcp.lock");
   const temp = await mkdtemp(join(gitDir, "agent-mcp-lock-"));
   try {
@@ -188,23 +218,11 @@ export async function checkWorkspace(
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
-  let release: Promise<void> | undefined;
-  const releaseLock = () => release ??= unlink(lock);
-  try {
-    const branch = await git(cwd, ["branch", "--show-current"]);
-    if (!branch) throw new PolicyError("detached_head", "implement requires a branch");
-    if (config.policy.protected_branches.includes(branch)) {
-      throw new PolicyError("protected_branch", "implement is forbidden on a protected branch");
-    }
-    if (!(await indexEmpty(cwd))) throw new PolicyError("staged_changes", "implement requires an empty index");
-    return { workspace_unverified: false, lock, release: releaseLock };
-  } catch (error) {
-    await releaseLock();
-    throw error;
-  }
+  return lock;
 }
 
-export async function snapshot(cwd: string): Promise<Snapshot> {
+/** `exclude`: paths agent-mcp copied or linked into a created worktree, never part of the run's tree (#34). */
+export async function snapshot(cwd: string, exclude: string[] = []): Promise<Snapshot> {
   if (!(await insideWorktree(cwd))) return { workspace_unverified: true };
 
   const [branch, head, realIndex, empty] = await Promise.all([
@@ -230,7 +248,12 @@ export async function snapshot(cwd: string): Promise<Snapshot> {
     }
     // The staged state, so a read-only run that stages files is caught even when content is unchanged.
     const indexTree = await git(cwd, ["write-tree"], index);
-    await git(cwd, ["add", "-A"], index);
+    // Only unignored entries need excluding; git add refuses (exit 1) a pathspec naming an ignored path, even an exclusion.
+    const visible = [];
+    for (const path of exclude) {
+      if (!(await git(cwd, ["check-ignore", "-q", "--", path]).then(() => true, () => false))) visible.push(path);
+    }
+    await git(cwd, visible.length ? ["add", "-A", "--", ":/", ...visible.map((path) => `:(top,exclude,literal)${path}`)] : ["add", "-A"], index);
     const tree = await git(cwd, ["write-tree"], index);
     return { workspace_unverified: false, branch: branch || null, head, tree, indexTree, indexEmpty: empty };
   } finally {

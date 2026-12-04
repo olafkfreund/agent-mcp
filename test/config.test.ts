@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { configFiles, configSchema, loadConfig, renderSchema, stateDir } from "../src/config.ts";
+import { configFiles, configSchema, loadConfig, renderSchema, stateDir, worktreeRoot } from "../src/config.ts";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const example = JSON.parse(read("examples/config.example.json"));
@@ -114,4 +114,23 @@ test("bad configs are rejected, naming the file and path", (t) => {
 
 test("the committed JSON Schema is current", () => {
   assert.equal(read("schema/config.schema.json"), renderSchema());
+});
+
+test("worktrees: the default root, ~/ expansion, and safe entries only (#34)", (t) => {
+  const { home, env } = setup(t, {});
+  assert.equal(loadConfig(env).worktrees.root, join(home, ".local/share/agent-mcp/worktrees"));
+  assert.equal(worktreeRoot({ HOME: home, XDG_DATA_HOME: "/data" }), "/data/agent-mcp/worktrees");
+  assert.equal(worktreeRoot({ HOME: home, XDG_DATA_HOME: "relative" }), join(home, ".local/share/agent-mcp/worktrees"));
+  const custom = setup(t, { worktrees: { root: "~/trees" } });
+  assert.equal(loadConfig(custom.env).worktrees.root, join(custom.home, "trees"));
+  const defaults = configSchema.parse({}).worktrees;
+  assert.deepEqual([defaults.copy, defaults.symlink, defaults.retain_days], [[], [], 7]);
+  for (const retain_days of [-1, 1.5]) assert.ok(!configSchema.safeParse({ worktrees: { retain_days } }).success, String(retain_days));
+  for (const entry of ["../x", "/abs", "a/../b", "./a", "-x", ".git", ".git/config", "a//b", "a/", ""]) {
+    for (const key of ["copy", "symlink"]) {
+      assert.ok(!configSchema.safeParse({ worktrees: { [key]: [entry] } }).success, `${key} ${entry}`);
+    }
+  }
+  assert.ok(configSchema.safeParse({ worktrees: { copy: [".env", "config/local.json"], symlink: ["node_modules"] } }).success);
+  assert.ok(!configSchema.safeParse({ worktrees: { root: "relative" } }).success);
 });

@@ -11,11 +11,12 @@ import { UnsupportedError } from "./backends/types.ts";
 import { roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError,
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError, stripSecrets,
   processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
+import { createWorktree, type Created } from "./worktrees.ts";
 
 const name = z.string().min(1);
 const toolName = /^[\w.:@\/-]{1,64}$/;
@@ -41,6 +42,8 @@ export const runRequestSchema = z.strictObject({
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
   timeout_s: z.int().min(1).optional(), // min, not positive: agy rejects exclusiveMinimum (#15)
+  // The base to branch a new worktree from ("HEAD" for cwd's); implement only (#34). Checked in prepare.
+  worktree: z.string().optional(),
   wait_s: waitSeconds.default(20),
 });
 export type RunRequest = z.input<typeof runRequestSchema>;
@@ -70,7 +73,10 @@ type Refusal = {
   refused?: true;
   gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
 };
+type CreatedWorktree = { path: string; branch: string };
 type RunResult = ResultFields & RunLabels & Refusal & {
+  /** The worktree agent-mcp created for this run (#34). */
+  worktree?: CreatedWorktree;
   /** Codex native review: the target replaced the prompt (#32). */
   prompt_ignored?: true;
   /** final_text was cut at policy.max_result_chars; `final` is the resource with all of it (#33). */
@@ -89,6 +95,7 @@ type Status = {
 };
 type Meta = RunLabels & Refusal & {
   prompt_ignored?: true;
+  worktree?: CreatedWorktree;
   /** diff.patch holds this run's change (#33). */
   has_diff?: true;
   run_id: string;
@@ -117,6 +124,8 @@ type Run = {
   transientErrors: string[];
   spec: RunSpec;
   before: Snapshot;
+  /** Paths agent-mcp put into a created worktree; left out of both snapshots (#34). */
+  exclude: string[];
   /** The backend version that passed the gate. */
   version?: string;
   release?: () => Promise<void>;
@@ -205,7 +214,8 @@ async function stopGroup(pgid: number | undefined, startTime: string | undefined
   while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
 }
 
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+const gitEnv = (): NodeJS.ProcessEnv => stripSecrets(Object.fromEntries(Object.entries(process.env)
+  .filter((entry): entry is [string, string] => !entry[0].startsWith("GIT_") && entry[1] !== undefined)));
 const DIFF_CAP = 1_048_576;
 
 /**
@@ -376,8 +386,8 @@ export class RunManager {
     if ("reason" in prepared) return { state: "failed" as const, ...prepared };
     const run = prepared;
     await this.within(run.done, Math.min(at, this.now() + request.data.wait_s * 1000), () => undefined);
-    const { run_id, state, reason } = run.meta;
-    return { run_id, state, reason, ...(run.result && { result: run.result }) };
+    const { run_id, state, reason, worktree } = run.meta;
+    return { run_id, state, reason, ...(worktree && { worktree }), ...(run.result && { result: run.result }) };
   }
 
   private async prepare(request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean) {
@@ -393,6 +403,7 @@ export class RunManager {
     let gate: Refusal["gate"];
     let reason: string;
     let release: Run["release"];
+    let made: Created | undefined;
     let created = false;
     let accepted = false;
     try {
@@ -422,6 +433,11 @@ export class RunManager {
         throw new PolicyError("backend_unverified", "backend version did not pass the gate");
       }
       cwd = await resolveCwd(request.cwd, config);
+      if (request.worktree !== undefined) {
+        if (kind !== "implement") throw new PolicyError("worktree_unsupported", "worktree is only for implement runs");
+        made = await createWorktree({ source: cwd, runId: run_id, kind, base: request.worktree, config, stateDir: this.stateDir });
+        cwd = made.path;
+      }
       const workspace = await checkWorkspace(kind, cwd, config, { ...this.owner, run_id });
       release = workspace.workspace_unverified ? undefined : workspace.release;
       model = resolveModel(config, role, backend, request);
@@ -437,13 +453,15 @@ export class RunManager {
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
       await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
-      const before = await snapshot(cwd);
+      const exclude = made?.placed ?? [];
+      const before = await snapshot(cwd, exclude);
       if (expired()) return;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s }, ...model,
         tier: request.tier, escalated_from: request.escalated_from, caps, state: "queued",
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
         ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
+        ...(made && { worktree: { path: made.path, branch: made.branch } }),
         created_at: this.now(), owner: this.owner, server_id: this.serverId,
         worktree_lock: workspace.workspace_unverified ? undefined : workspace.lock,
       };
@@ -458,7 +476,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, release, version: installed, transientErrors: [],
+        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [],
         writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -473,6 +491,8 @@ export class RunManager {
       reason = error.reason;
     } finally {
       if (!accepted) {
+        // Remove a created worktree while its lock is still held, so no run can start in it meanwhile.
+        await made?.rollback();
         await release?.();
         if (created) await rm(runDir, { recursive: true, force: true });
       }
@@ -621,7 +641,7 @@ export class RunManager {
 
   private async finish(run: Run, outcome: BackendOutcome): Promise<void> {
     await run.stopping;
-    const after = await snapshot(run.spec.cwd).catch((): Snapshot => ({ workspace_unverified: true }));
+    const after = await snapshot(run.spec.cwd, run.exclude).catch((): Snapshot => ({ workspace_unverified: true }));
     const files = await changedFiles(run.spec.cwd, run.before, after).catch(() => []);
     run.finishing = true;
     await run.stopping;
@@ -811,7 +831,7 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result }: Meta, full: string): RunResult {
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree }: Meta, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
@@ -821,6 +841,7 @@ export class RunManager {
       ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(prompt_ignored && { prompt_ignored }),
+      ...(worktree && { worktree }),
     };
   }
 

@@ -880,3 +880,13 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   assert.equal(await closed, 1);
   assert.equal(JSON.parse(stdout).state, "cancelled");
 });
+
+test("worktree clean reports an empty store and refuses an unknown action", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const clean = (...args: string[]) => exec([cli, "worktree", ...args], env, root);
+  assert.equal((await clean("clean", "--dry-run")).stdout, "would remove 0 worktrees\n");
+  assert.equal((await clean("clean")).stdout, "removed 0 worktrees\n");
+  assert.ok(!existsSync(join(stateDir, "worktrees")), "clean never creates the record store");
+  const unknown = await clean("purge").catch((error: { code: number; stderr: string }) => error);
+  assert.equal((unknown as { code: number }).code, 2);
+});

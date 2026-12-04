@@ -1,4 +1,4 @@
-// The argument handling of `doctor`, `install`, `config`, `run` and `runs`.
+// The argument handling of `doctor`, `install`, `config`, `run`, `runs` and `worktree`.
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -10,6 +10,7 @@ import { doctor } from "./doctor.ts";
 import { clients, install, type Client } from "./install.ts";
 import { RunManager, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
+import { cleanWorktrees } from "./worktrees.ts";
 
 export class UsageError extends Error {}
 
@@ -263,6 +264,28 @@ async function configCommand([action, ...args]: string[]): Promise<number> {
   return 0;
 }
 
+async function worktreeCommand(args: string[]): Promise<number> {
+  const [action, ...rest] = args;
+  if (action !== "clean") throw new UsageError("worktree takes clean");
+  const { values } = parse(rest, { "dry-run": { type: "boolean" } });
+  const dryRun = values["dry-run"] === true;
+  let entries;
+  try {
+    entries = await cleanWorktrees({ stateDir: stateDir(), config: loadConfig(), dryRun });
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    process.stderr.write("agent-mcp worktree clean: could not read the worktree records\n");
+    return 1;
+  }
+  for (const { path, outcome, why } of entries) {
+    process.stdout.write(`${outcome} ${printable(path)}${why ? ` (${why})` : ""}\n`);
+  }
+  const removed = entries.filter(({ outcome }) => outcome === (dryRun ? "would remove" : "removed")).length;
+  process.stdout.write(`${dryRun ? "would remove" : "removed"} ${removed} worktrees\n`);
+  return 0;
+}
+
 export const commands: Record<string, (args: string[]) => Promise<number>> = {
   doctor: doctorCommand, install: installCommand, config: configCommand, run: runCommand, runs: runsCommand,
+  worktree: worktreeCommand,
 };
