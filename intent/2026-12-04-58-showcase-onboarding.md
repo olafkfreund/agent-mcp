@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 58
 author: olafkfreund
 ---
@@ -90,3 +90,12 @@ reference and the changelog.
    (`gpt-6.2-astra`, `opus`) as they appeared, or keep them generic
    ("the Codex reviewer")? Suggested: name them, with the date, because
    model names age.
+
+## Decisions
+
+Approved by the owner on 2026-12-04 as suggested:
+
+1. Markdown in the repository; a web page later if wanted.
+2. About 300 lines for the showcase and 400 for the how-to; the reference
+   docs keep the detail.
+3. Model names are given as they appeared, with the date.
