@@ -319,6 +319,15 @@ function summary({ run_id, request, state, reason, model, effort, tier, escalate
     ...(refused && { refused }), ...(review_of && { review_of }), ...(review?.run_id && { review_run: review.run_id }) };
 }
 
+/** The run_result wire shape, shared by the MCP tools and `agent-mcp runs result` (#37). */
+export function resultWire(run: { state: RunState; reason?: string }, run_id: string, result: RunResult) {
+  const { verdict, reason, ...fields } = result;
+  return {
+    run_id, state: verdict?.status ?? run.state, verdict,
+    reason: verdict ? verdict.reason : reason ?? run.reason, ...fields,
+  };
+}
+
 function redactPrompt(value: unknown, prompt: string): unknown {
   if (typeof value === "string") return value.replaceAll(prompt, "[redacted]");
   if (Array.isArray(value)) return value.map((item) => redactPrompt(item, prompt));

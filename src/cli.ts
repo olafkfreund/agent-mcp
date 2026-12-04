@@ -22,7 +22,7 @@ Commands:
           [--review-target T] [--resume-session S] [--output-schema F]
           [--timeout-s N] [--wait-s N]
   runs    [list [--state S] [--limit N]] | show <id>
-  runs    --active [--short]
+  runs    --active [--short] | result <id>
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
   runs    prune [--dry-run]
   worktree clean [--dry-run]

@@ -8,7 +8,7 @@ import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { doctor } from "./doctor.ts";
 import { clients, install, type Client } from "./install.ts";
-import { RunManager, type RunState } from "./runs.ts";
+import { RunManager, resultWire, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
 import { cleanWorktrees } from "./worktrees.ts";
 
@@ -198,9 +198,26 @@ async function runsCommand(args: string[]): Promise<number> {
       return 1;
     }
   }
-  if (action !== "show") throw new UsageError("runs takes list, show, report or prune");
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, report or prune");
   const [id] = parse(rest, {}, 1).positionals;
-  if (!id) throw new UsageError("runs show needs a run id");
+  if (!id) throw new UsageError(`runs ${action} needs a run id`);
+  if (action === "result") {
+    // The answer text, on request: show leaves it out (#37). Same shape as the run_result tool.
+    const { manager } = manage({ reconcileOnStart: false });
+    const run = await manager.get(id);
+    if (!run) {
+      process.stderr.write("agent-mcp runs: no such run\n");
+      return 1;
+    }
+    const result = await manager.result(id);
+    if (result) {
+      print(resultWire(run, id, result));
+      return 0;
+    }
+    const unfinished = ["queued", "running", "cancelling", "reviewing"].includes(run.state);
+    print({ run_id: id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" });
+    return unfinished ? 0 : 1;
+  }
   const { manager } = manage();
   const run = await manager.get(id);
   if (!run) {

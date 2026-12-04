@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { activeLine, activeRuns, activeStateDir } from "../src/active.ts";
 import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
-import { RunManager } from "../src/runs.ts";
+import { RunManager, resultWire } from "../src/runs.ts";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -74,6 +74,33 @@ test("the status line prints nothing without a store, creates nothing and ignore
 test("a relative XDG_STATE_HOME falls back to HOME, as the config module does", () => {
   assert.equal(activeStateDir({ HOME: "/h", XDG_STATE_HOME: "relative" }), "/h/.local/state/agent-mcp");
   assert.equal(activeStateDir({ HOME: "/h", XDG_STATE_HOME: "/s" }), "/s/agent-mcp");
+});
+
+test("runs result prints the run_result tool's object, and says why when there is none", async (t) => {
+  const { root, stateDir, plant, run } = await store(t);
+  const verdict = (status: string, reason?: string) => ({ status, ...(reason && { reason }), workspace_unverified: false });
+  await plant("ok", { state: "succeeded", created_at: 1, finished_at: 2, verdict: verdict("succeeded"),
+    result: { changed_files: [{ status: "M", path: "a.ts" }] } }, false);
+  await writeFile(join(stateDir, "runs", "ok", "final.md"), "LONG-ANSWER-TEXT");
+  await plant("bad", { state: "failed", reason: "exit_nonzero", created_at: 1, finished_at: 2, verdict: verdict("failed", "exit_nonzero"),
+    result: { changed_files: [] } }, false);
+  await plant("refused", { state: "failed", reason: "backend_unverified", refused: true, created_at: 1, finished_at: 1 }, false);
+  await plant("busy", { state: "running", created_at: 1 }, false);
+  const config = { policy: { max_result_chars: 4 } };
+  await mkdir(join(root, "config", "agent-mcp"), { recursive: true });
+  await writeFile(join(root, "config", "agent-mcp", "config.json"), JSON.stringify(config));
+  const env = { XDG_CONFIG_HOME: join(root, "config") };
+  const manager = new RunManager({ config: configSchema.parse(config), adapters: new Map(), stateDir, reconcileOnStart: false });
+  const at = () => ({ deadlineAt: Date.now() + 4000 });
+  for (const id of ["ok", "bad", "refused"]) {
+    const expected = resultWire((await manager.get(id, at()))!, id, (await manager.result(id, at()))!);
+    assert.deepEqual(JSON.parse((await run(["runs", "result", id], env)).stdout), JSON.parse(JSON.stringify(expected)), id);
+  }
+  const ok = JSON.parse((await run(["runs", "result", "ok"], env)).stdout);
+  assert.deepEqual([ok.final_text, ok.truncated, ok.final], ["LONG", true, "agent-mcp://runs/ok/final"]);
+  assert.deepEqual(JSON.parse((await run(["runs", "result", "busy"], env)).stdout), { run_id: "busy", state: "running", reason: "not_finished" });
+  await assert.rejects(run(["runs", "result", "absent"], env), (error: { code: number; stderr: string }) =>
+    error.code === 1 && error.stderr === "agent-mcp runs: no such run\n");
 });
 
 test("the JSON lines equal runs list for the same record", { skip: !linux }, async (t) => {
