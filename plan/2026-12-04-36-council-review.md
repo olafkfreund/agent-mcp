@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 36
 spec: spec/2026-12-04-36-council-review.md
 coders:
