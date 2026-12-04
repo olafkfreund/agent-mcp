@@ -380,14 +380,19 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
       const respawns = RESPAWNING_CLIENTS.has(server.server.getClientVersion()?.name ?? "");
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
-      const own = typeof structuredContent.run_id === "string" ? structuredContent.run_id : undefined;
-      const state = typeof structuredContent.state === "string" ? structuredContent.state : "";
-      // A real final report carries the verdict or result; a tool error that names the run (a read past its
-      // deadline) does not, and must not hide the run's own notice later.
-      const final = structuredContent.verdict !== undefined || structuredContent.result !== undefined
-        || structuredContent.refused === true;
-      if (own && final && ["succeeded", "failed", "cancelled", "timed_out"].includes(state)) notices.reported(own);
-      const finished = notices.take().filter((run) => run.run_id !== own);
+      // The runs this reply reports: its own run, or a batch's members (#36).
+      const reports = [structuredContent, ...(Array.isArray(structuredContent.members) ? structuredContent.members : [])]
+        .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && typeof entry.run_id === "string");
+      const own = new Set(reports.map((entry) => entry.run_id as string));
+      for (const entry of reports) {
+        // A real final report carries the verdict or result; a tool error that names the run (a read past its
+        // deadline) does not, and must not hide the run's own notice later.
+        const final = entry.verdict !== undefined || entry.result !== undefined || entry.refused === true;
+        if (final && ["succeeded", "failed", "cancelled", "timed_out"].includes(String(entry.state))) {
+          notices.reported(entry.run_id as string);
+        }
+      }
+      const finished = notices.take().filter((run) => !own.has(run.run_id));
       if (finished.length) structuredContent.finished = finished;
       const text = fallbackText(name, structuredContent, backend, respawns)
         + finished.map((run) => `\nagent-mcp: run ${run.run_id} ${run.state} (${run.backend} ${run.kind})`).join("")

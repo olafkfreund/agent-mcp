@@ -167,3 +167,13 @@ findings and a nit; the manager fixed three):
   deadline answers `deadline_exceeded` as a whole (rule 4), and a
   `batch_status` read that misses its deadline answers `deadline_exceeded`.
 
+Rebase onto #28, #38, #39 and #40 (manager):
+
+- `wait_s` is optional since #38: a batch waits `defaults.wait_s` when the
+  request leaves it out (rule 6).
+- A batch reply reports its members, so the server treats them like a run
+  reply's own run for #40's notices: their notices are dropped from that
+  reply and, when final with a result, marked as reported.
+- The server test compares a member's `result` with `run_result` minus its
+  `finished` notices.
+

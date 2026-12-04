@@ -1181,7 +1181,9 @@ test("batch tools refuse unsupported input before admission, reload config and p
   assert.match(text(), /claude failed \(backend_unavailable\)/);
   assert.match(text(), /## codex\nreview/);
   for (const member of batch.members.slice(0, 3)) {
-    assert.deepEqual(member.result, await call("run_result", { run_id: member.run_id }));
+    // The run_result reply may also carry #40's notices of other finished runs; the run's own fields must match.
+    const { finished: _notices, ...own } = await call("run_result", { run_id: member.run_id });
+    assert.deepEqual(member.result, own);
   }
   assert.ok(!seen.join("").includes("SENTINEL-BACKEND"));
 });
