@@ -217,6 +217,8 @@ test("follow reports unknown IDs, invalid arguments, and discovery errors with f
   await assert.rejects(run(["--follow", "unknown", "sentinel"]), failed(2));
   await assert.rejects(run(["--follow", "../sentinel"]), failed(2));
   await assert.rejects(run(["--active", "--follow"]), failed(2));
+  await assert.rejects(run(["--follow", "--short"]), failed(2));
+  await assert.rejects(run(["--follow", "-sentinel"]), failed(2));
   await rm(index, { recursive: true });
   await writeFile(index, "sentinel");
   await assert.rejects(run(["--follow"]), failed(1));
@@ -265,3 +267,27 @@ test("Ctrl-C exits the follow CLI with status zero after its first line", { time
   assert.equal(child.kill("SIGINT"), true);
   assert.deepEqual(await closed, [0, null]);
 });
+
+test("follow drops a run whose server died in any active state, and one with an unknown state", { timeout }, async (t) => {
+  const { plant, follow } = await store(t);
+  const dead = { pid: 2 ** 22 - 3, start_time: "1" };
+  await plant("reviewing", { state: "reviewing", owner: dead, review: { run_id: "x", state: "queued" } });
+  await plant("queued", { state: "queued", owner: dead });
+  await plant("odd", { state: "something-new" });
+  const view = follow();
+  assert.equal(await view.done, 0, "exits instead of following them forever");
+  assert.deepEqual([...view.lines].sort(), [tick + "odd gone", tick + "queued gone", tick + "reviewin gone"]);
+});
+
+test("follow prints a review's backend only from the closed set", { timeout }, async (t) => {
+  const { plant, follow } = await store(t);
+  await plant("done", {
+    state: "succeeded", started_at, finished_at, review: { run_id: "x", backend: "ignoreall", state: "succeeded" },
+  });
+  const view = follow("done");
+  assert.equal(await view.done, 0);
+  assert.equal(view.lines.length, 1);
+  assert.match(view.lines[0]!, /review \? succeeded/);
+  assert.doesNotMatch(view.lines.join("\n"), /ignoreall/);
+});
+

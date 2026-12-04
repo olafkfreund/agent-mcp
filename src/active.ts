@@ -158,7 +158,10 @@ export async function followCommand(args: string[], {
     process.stderr.write("agent-mcp runs: follow failed\n");
     return code;
   };
-  if (flag !== "--follow" || args.length > 2 || (named !== undefined && !validId.test(named))) return fail(2);
+  // An id never starts with "-": `runs --follow --short` is a usage error, not a missing run.
+  if (flag !== "--follow" || args.length > 2 || (named !== undefined && (!validId.test(named) || named.startsWith("-")))) {
+    return fail(2);
+  }
 
   const controller = new AbortController();
   const { signal } = controller;
@@ -190,8 +193,10 @@ export async function followCommand(args: string[], {
           if (finalStates.includes(state)) {
             if (!first) await followEvents(join(dir, "events.ndjson"), cursor, line, signal);
             if (!signal.aborted && (named || !first)) line(finalLine(meta));
-          } else if (ownerGone(meta.owner) && (first || state === "running")) {
-            if (state === "running") line("gone");
+          } else if (ownerGone(meta.owner) || state === "?") {
+            // Its server died in any active state, or the record holds a state this build doesn't know:
+            // nothing will move it forward, so say so and stop following it.
+            line("gone");
           } else {
             if (state !== cursor.state) {
               const { backend, kind } = meta.request ?? {};
@@ -200,11 +205,9 @@ export async function followCommand(args: string[], {
                 ? `queued ${allowed(backend, backends)} ${allowed(kind, kinds)} (model ${model})`
                 : state);
             }
-            if (state !== "?") {
-              cursor.state = state;
-              await followEvents(join(dir, "events.ndjson"), cursor, line, signal);
-              continue;
-            }
+            cursor.state = state;
+            await followEvents(join(dir, "events.ndjson"), cursor, line, signal);
+            continue;
           }
         } catch (error) {
           if (signal.aborted) return 0;
