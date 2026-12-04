@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -178,6 +178,19 @@ async function atomicMeta(dir: string, meta: Meta): Promise<void> {
   const temp = join(dir, `${randomUUID()}.tmp`);
   await writeFile(temp, JSON.stringify(meta), { mode: 0o600 });
   await rename(temp, join(dir, "meta.json"));
+}
+
+/** The index of active runs (#37): one empty file per accepted run, so a status line reads only these. */
+async function markActive(stateDir: string, id: string): Promise<void> {
+  const dir = join(stateDir, "active");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, id), "", { flag: "wx", mode: 0o600 });
+}
+
+async function clearActive(stateDir: string, id: string): Promise<void> {
+  await unlink(join(stateDir, "active", id)).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  });
 }
 
 function emptyOutcome(status: BackendOutcome["status"], error?: string): BackendOutcome {
@@ -429,6 +442,7 @@ export class RunManager {
     let release: Run["release"];
     let made: Created | undefined;
     let created = false;
+    let marked = false;
     let accepted = false;
     try {
       if (this.closed) return { reason: "server_exiting" };
@@ -501,6 +515,9 @@ export class RunManager {
       created = true;
       await writeFile(join(runDir, "events.ndjson"), "", { mode: 0o600 });
       await atomicMeta(runDir, meta);
+      // Before the last checks, so the map, the queue and acceptance below follow with no await between them.
+      await markActive(this.stateDir, run_id);
+      marked = true;
       if (expired()) return;
       if (this.closed) return { reason: "server_exiting" };
       let resolveDone!: () => void;
@@ -526,6 +543,7 @@ export class RunManager {
         // Remove a created worktree while its lock is still held, so no run can start in it meanwhile.
         await made?.rollback();
         await release?.();
+        if (marked) await clearActive(this.stateDir, run_id).catch(() => {});
         if (created) await rm(runDir, { recursive: true, force: true });
       }
     }
@@ -797,6 +815,7 @@ export class RunManager {
         }));
       }
     } finally {
+      await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
       this.active.delete(run.meta.run_id);
       run.resolveDone();
     }
@@ -887,6 +906,7 @@ export class RunManager {
       const meta = { ...run.meta };
       run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
       await run.writes;
+      await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
       return;
     }
     run.stop ??= "cancelled";
@@ -900,6 +920,7 @@ export class RunManager {
     const meta = { ...run.meta };
     run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
     await run.writes;
+    await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
   }
 
   private async bounded<T>(task: Promise<T>, options?: Partial<Deadline>): Promise<T> {
@@ -1144,6 +1165,7 @@ export class RunManager {
       }
       try {
         await rm(claimed, { recursive: true });
+        await clearActive(this.stateDir, entry.name).catch(() => {});
         count++;
       } catch {
         process.stderr.write("agent-mcp: could not remove a pruned run\n");
@@ -1180,6 +1202,16 @@ export class RunManager {
     // Two passes: chained reviews are stopped before a reviewing parent's lock is removed (#35).
     await Promise.all(orphans.filter((meta) => meta.state !== "reviewing").map((meta) => this.reapOne(meta)));
     await Promise.all(orphans.filter((meta) => meta.state === "reviewing").map((meta) => this.reapOne(meta)));
+    await this.sweepActive();
+  }
+
+  /** Removes index entries whose run is final or gone: reaped orphans, hard kills, interrupted prunes (#37). */
+  private async sweepActive(): Promise<void> {
+    const names = await readdir(join(this.stateDir, "active")).catch(() => [] as string[]);
+    await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
+      const meta = await this.meta(name).catch(() => undefined);
+      if (!meta || terminal(meta.state)) await clearActive(this.stateDir, name).catch(() => {});
+    }));
   }
 
   private async reapOne(meta: Meta): Promise<void> {

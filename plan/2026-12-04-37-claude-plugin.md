@@ -270,4 +270,12 @@ Revert the merge commit and the nixos_config bump. The `active/` and
 
 ## Deviations
 
-None yet.
+Step 1:
+
+- `reapOne()` doesn't clear entries itself: `reap()` ends with
+  `sweepActive()`, which removes every entry whose record is final or missing,
+  so reaped orphans, their chained reviews and interrupted prunes are all
+  covered by one path.
+- No test for expiry or server exit during `markActive`: there is no seam to
+  pause between the index write and the checks that follow. Both paths take
+  the same `finally` branch as the tested failing write.
