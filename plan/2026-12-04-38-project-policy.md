@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 38
 spec: spec/2026-12-04-38-project-policy.md
 coders:
