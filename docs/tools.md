@@ -339,8 +339,9 @@ agent-mcp worktree clean --dry-run
   finished since the previous call for the same project, with their id,
   backend, kind, state and any chained review's state. The first call only
   records the time. It prints only those fixed values and never fails: on any
-  error it prints nothing and exits 0. The Claude plugin's SessionStart hook
-  runs it.
+  error it prints nothing and exits 0. When two sessions start in the same
+  project at once, only one of them prints. The Claude plugin's SessionStart
+  hook runs it.
 
 - `agent-mcp worktree clean` removes worktrees agent-mcp created, with
   their branches, once merged into their base (at least one commit), or once

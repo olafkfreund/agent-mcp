@@ -1,6 +1,6 @@
 // The argument handling of `doctor`, `install`, `config`, `run`, `runs` and `worktree`.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, type ParseArgsConfig } from "node:util";
@@ -191,17 +191,35 @@ async function news(args: string[]): Promise<number> {
   if (!(await stat(project)).isDirectory()) return 0;
   const dir = join(stateDir(), "sessions");
   const marker = join(dir, `${createHash("sha256").update(project).digest("hex")}.json`);
-  const readSince = async () => {
-    try {
-      const since = JSON.parse(await readFile(marker, "utf8")).since;
-      return Number.isFinite(since) ? since as number : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  const since = await readSince();
-  const scanStart = Date.now();
-  if (since !== undefined) {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  // One session at a time per project: a second one starting at the same moment prints nothing.
+  const lock = `${marker}.lock`;
+  try {
+    await mkdir(lock, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    // shortcut: a lock older than 60 s is taken as left by a killed session; a scan running longer could race.
+    if (Date.now() - (await stat(lock)).mtimeMs <= 60_000) return 0;
+    await rmdir(lock);
+    await mkdir(lock, { mode: 0o700 });
+  }
+  try {
+    // Missing or malformed: a first use. Any other read error: stop, and leave the marker for the next start.
+    const saved = await readFile(marker, "utf8").then((text) => {
+      try {
+        return JSON.parse(text) as { since?: unknown; seen?: unknown };
+      } catch {
+        return undefined;
+      }
+    }, (error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    });
+    const since = Number.isFinite(saved?.since) ? saved!.since as number : undefined;
+    const seen = new Set(Array.isArray(saved?.seen) ? saved!.seen.filter((id) => typeof id === "string") : []);
+    const now = Date.now();
+    const { manager } = manage({ reconcileOnStart: false, createStore: false });
+    const records = await manager.newsRecords(since ?? now);
     const inside = (path: unknown) => {
       if (typeof path !== "string" || !isAbsolute(path)) return false;
       const rel = relative(project, resolve(path));
@@ -209,31 +227,45 @@ async function news(args: string[]): Promise<number> {
     };
     const madeHere = async (meta: Meta) => {
       if (!meta.worktree || !/^[A-Za-z0-9_-]{1,128}$/.test(meta.run_id)) return false;
-      const record = JSON.parse(await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch(() => "{}"));
-      return record.common_dir === join(project, ".git");
+      const text = await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "{}";
+        throw error;
+      });
+      return JSON.parse(text).common_dir === join(project, ".git");
     };
-    const { manager } = manage({ reconcileOnStart: false, createStore: false });
-    const runs: Meta[] = [];
-    for (const meta of await manager.finishedSince(since, scanStart)) {
-      if (inside(meta.request?.cwd) || await madeHere(meta)) runs.push(meta);
+    const here = async (list: Meta[]) => {
+      const kept: Meta[] = [];
+      for (const meta of list) if (inside(meta.request?.cwd) || await madeHere(meta)) kept.push(meta);
+      return kept;
+    };
+    const done = await here(records.finished);
+    const pending = await here(records.pending);
+    const shown = since === undefined ? [] : done.filter((meta) => !seen.has(meta.run_id));
+    // A run still going may publish a finished_at earlier than now; the next window starts before it, and
+    // `seen` keeps what this one already reported from being reported again.
+    const next = Math.min(now, ...pending.map((meta) => meta.created_at - 1));
+    const state = { since: next, seen: done.filter((meta) => meta.finished_at! > next).map((meta) => meta.run_id) };
+    const temp = join(dir, `.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temp, JSON.stringify(state), { mode: 0o600 });
+      await rename(temp, marker);
+    } catch (error) {
+      await unlink(temp).catch(() => {});
+      throw error;
     }
-    if (runs.length) {
+    // Printed only once the marker has moved, so a failed write never shows a notice twice.
+    if (shown.length) {
       process.stdout.write([
-        `agent-mcp: ${runs.length} runs finished since your last session in this project:`,
-        ...runs.slice(0, 5).map((meta) => newsLine(meta, scanStart)),
-        ...(runs.length > 5 ? [`… and ${runs.length - 5} more`] : []),
+        `agent-mcp: ${shown.length} runs finished since your last session in this project:`,
+        ...shown.slice(0, 5).map((meta) => newsLine(meta, now)),
+        ...(shown.length > 5 ? [`… and ${shown.length - 5} more`] : []),
         "Use /agent-mcp:result <id> (or agent-mcp runs result <id>) to read one.",
       ].join("\n") + "\n");
     }
+    return 0;
+  } finally {
+    await rmdir(lock).catch(() => {});
   }
-  // Moved only after a successful scan, and never backwards when two sessions start together.
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const temp = join(dir, `.${randomUUID()}.tmp`);
-  await writeFile(temp, JSON.stringify({ since: scanStart }), { mode: 0o600 });
-  const current = await readSince();
-  if (current !== undefined && current >= scanStart) await unlink(temp);
-  else await rename(temp, marker);
-  return 0;
 }
 
 async function runsCommand(args: string[]): Promise<number> {

@@ -302,3 +302,27 @@ Step 5:
   denied. `runs`, `status` and `result` now end with "Answer from this
   output only; don't call any tools.", and a rerun used only the output.
 
+Diff review (Codex gpt-6.2-astra, NOT READY, 6 findings, all confirmed and
+fixed):
+
+- **A run could be skipped by every notice:** `finished_at` is stamped
+  before the final record is published. `news` now also reads unfinished
+  runs in the project: the next window starts just before the oldest of
+  them (`created_at - 1`), and the marker keeps the ids it already
+  reported (`seen`) so the overlap never shows a run twice. Test: a run
+  that publishes an earlier finish after a scan is reported once.
+- **Concurrent sessions:** a per-project lock directory
+  (`<marker>.lock`, taken over after 60 s) replaces the read-compare-rename
+  step; a second session starting at the same moment prints nothing.
+- **Index sweep:** keeps an entry when its record can't be read for certain
+  or has an unknown state, and judges by the persisted final states. Not
+  tested for the unreadable case: an unreadable record already makes
+  reconcile's own listing fail before the sweep (existing behaviour).
+- **Read errors in `news`:** an unreadable marker or worktree record stops
+  the command silently and leaves the marker; only a missing or malformed
+  marker counts as a first use.
+- **Pre-acceptance cleanup:** the index entry is removed first, so a failing
+  rollback or lock release can't leave it behind.
+- **Output order:** the notice is printed only after the marker moved, and
+  a failed write removes its temp file.
+

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -211,21 +211,46 @@ test("runs news shows five runs and a count, and the project must be an absolute
   assert.equal((await markers()).length, 1, "an alias shares its target's marker");
 });
 
-test("runs news keeps the marker when the scan fails, and never moves it backwards", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+test("runs news keeps its marker when a read fails, and a second session at the same moment prints nothing", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
   const { stateDir, plant, sessions, setMarker, news, finished, markers } = await newsStore(t);
   await news();
   const since = Date.now() - 60 * 60_000;
   await setMarker(since);
+  const [marker] = await markers();
+  const path = join(sessions, marker!);
+  const saved = await readFile(path, "utf8");
   await plant(randomUUID(), finished(1), false);
   await chmod(join(stateDir, "runs"), 0o000);
   t.after(() => chmod(join(stateDir, "runs"), 0o700).catch(() => {}));
   assert.equal(await news(), "");
-  const [marker] = await markers();
-  assert.equal(JSON.parse(await readFile(join(sessions, marker!), "utf8")).since, since, "unchanged after a failed scan");
+  assert.equal(await readFile(path, "utf8"), saved, "unchanged after a failed scan");
   await chmod(join(stateDir, "runs"), 0o700);
-  assert.match(await news(), /1 runs finished/);
-  const future = Date.now() + 3_600_000;
-  await setMarker(future);
+
+  await chmod(path, 0o000);
+  assert.equal(await news(), "", "an unreadable marker is not a first use");
+  await chmod(path, 0o600);
+  assert.equal(await readFile(path, "utf8"), saved);
+
+  await mkdir(`${path}.lock`);
+  assert.equal(await news(), "", "another session holds the lock");
+  assert.equal(await readFile(path, "utf8"), saved);
+  const old = new Date(Date.now() - 120_000);
+  await utimes(`${path}.lock`, old, old);
+  assert.match(await news(), /1 runs finished/, "a stale lock is taken over");
+  assert.equal(existsSync(`${path}.lock`), false);
+  assert.deepEqual((await readdir(sessions)).filter((name) => name.endsWith(".tmp")), []);
+});
+
+test("runs news reports a run that publishes an earlier finish after a scan, once", { skip: !linux }, async (t) => {
+  const { stateDir, plant, setMarker, news, finished } = await newsStore(t);
   await news();
-  assert.equal(JSON.parse(await readFile(join(sessions, marker!), "utf8")).since, future, "a newer marker wins");
+  await setMarker(Date.now() - 60 * 60_000);
+  const slow = randomUUID();
+  await plant(slow, finished(0, { state: "running", created_at: Date.now() - 30 * 60_000, finished_at: undefined }), false);
+  assert.equal(await news(), "", "still running");
+  // The writer stamped finished_at before this scan but published the record after it.
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", slow, "meta.json"), "utf8"));
+  await writeFile(join(stateDir, "runs", slow, "meta.json"), JSON.stringify({ ...meta, state: "succeeded", finished_at: Date.now() - 60_000 }));
+  assert.match(await news(), new RegExp(`^- ${slow} `, "m"));
+  assert.equal(await news(), "", "not twice");
 });

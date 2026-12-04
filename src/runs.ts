@@ -549,10 +549,10 @@ export class RunManager {
       reason = error.reason;
     } finally {
       if (!accepted) {
+        if (marked) await clearActive(this.stateDir, run_id).catch(() => {});
         // Remove a created worktree while its lock is still held, so no run can start in it meanwhile.
         await made?.rollback();
         await release?.();
-        if (marked) await clearActive(this.stateDir, run_id).catch(() => {});
         if (created) await rm(runDir, { recursive: true, force: true });
       }
     }
@@ -1047,16 +1047,21 @@ export class RunManager {
     });
   }
 
-  /** Finished runs, not refusals or chained reviews, that ended in (since, until], newest first (#37). */
-  async finishedSince(since: number, until: number): Promise<Meta[]> {
+  /**
+   * For `runs news` (#37): runs that aren't refusals or chained reviews, split into finished ones that ended after
+   * `since` (newest first) and ones not finished yet, whose finished_at, once published, may be earlier than now.
+   */
+  async newsRecords(since: number): Promise<{ finished: Meta[]; pending: Meta[] }> {
     await this.ready;
-    const records = await this.records().catch((error) => {
+    const records = (await this.records().catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
-    });
-    return records.filter((meta) => finished.has(meta.state) && !meta.refused && !meta.review_of
-      && typeof meta.finished_at === "number" && meta.finished_at > since && meta.finished_at <= until)
-      .sort((a, b) => b.finished_at! - a.finished_at!);
+    })).filter((meta) => !meta.refused && !meta.review_of);
+    return {
+      finished: records.filter((meta) => finished.has(meta.state) && typeof meta.finished_at === "number"
+        && meta.finished_at > since).sort((a, b) => b.finished_at! - a.finished_at!),
+      pending: records.filter((meta) => !finished.has(meta.state)),
+    };
   }
 
   async list(options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
@@ -1230,8 +1235,9 @@ export class RunManager {
   private async sweepActive(): Promise<void> {
     const names = await readdir(join(this.stateDir, "active")).catch(() => [] as string[]);
     await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
-      const meta = await this.meta(name).catch(() => undefined);
-      if (!meta || terminal(meta.state)) await clearActive(this.stateDir, name).catch(() => {});
+      // A read error other than "missing" is no proof the run ended: keep the entry for the next sweep.
+      const meta = await this.meta(name).then((found) => found ?? "missing" as const, () => undefined);
+      if (meta === "missing" || (meta && finished.has(meta.state))) await clearActive(this.stateDir, name).catch(() => {});
     }));
   }
 

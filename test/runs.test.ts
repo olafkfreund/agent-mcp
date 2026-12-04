@@ -1368,9 +1368,11 @@ test("reconcile sweeps index entries of final and missing runs and keeps live on
   await plant("finished", { state: "succeeded", created_at: at(2), finished_at: at(1), owner: live });
   await plant("running", { state: "running", created_at: at(1), owner: live });
   await plant("old", { state: "failed", created_at: at(60), finished_at: at(40), owner: live });
-  for (const id of ["finished", "running", "missing"]) await writeFile(join(active, id), "");
+  await plant("odd", { state: "something-new", created_at: at(1), owner: live });
+  for (const id of ["finished", "running", "missing", "odd"]) await writeFile(join(active, id), "");
   await manage().reconcile(deadline());
-  assert.deepEqual((await readdir(active)).sort(), linux ? ["running"] : ["finished", "missing", "running"]);
+  // Kept: a live run, and an unknown state, which is no proof the run ended.
+  assert.deepEqual((await readdir(active)).sort(), linux ? ["odd", "running"] : ["finished", "missing", "odd", "running"]);
 
   await writeFile(join(active, "old"), "");
   assert.equal(await manage().prune({ dryRun: true }), 1);
