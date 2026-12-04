@@ -109,7 +109,7 @@ async function runOnce(args: string[]): Promise<number> {
     mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
     "timeout-s": text, "wait-s": text,
   });
-  if (!values.backend || !values.kind) throw new UsageError("run needs --backend and --kind");
+  if (!values.kind) throw new UsageError("run needs --kind");
   if ((values.prompt === undefined) === (values["prompt-file"] === undefined)) {
     throw new UsageError("run needs exactly one of --prompt and --prompt-file");
   }
@@ -122,7 +122,8 @@ async function runOnce(args: string[]): Promise<number> {
     tier: values.tier, escalated_from: values["escalated-from"],
     review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
     timeout_s: integer(values["timeout-s"], "timeout-s"),
-    wait_s: Math.min(50, integer(values["wait-s"], "wait-s") ?? 50),
+    // Omitted: the manager uses config.defaults.wait_s, as for an MCP call (#38).
+    wait_s: values["wait-s"] === undefined ? undefined : Math.min(50, integer(values["wait-s"], "wait-s")!),
   };
   const { manager } = manage();
   // Cancels the run, and kills it if it does not stop at once.
@@ -138,7 +139,9 @@ async function runOnce(args: string[]): Promise<number> {
     if (!("run_id" in started) || ("refused" in started && started.refused)) {
       print(started);
       if (started.reason === "backend_unverified") {
-        const id = /^[A-Za-z0-9_-]{1,64}$/.test(request.backend) ? ` --backend ${request.backend}` : "";
+        // The backend may come from config.defaults (#38): the refusal record names the one used.
+        const used = request.backend ?? ("run_id" in started ? (await manager.get(started.run_id))?.request.backend : undefined);
+        const id = used && /^[A-Za-z0-9_-]{1,64}$/.test(used) ? ` --backend ${used}` : "";
         process.stderr.write(`hint: run \`agent-mcp doctor --probe${id}\`\n`);
       }
       return 1;

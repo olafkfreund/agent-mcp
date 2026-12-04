@@ -16,7 +16,7 @@ Commands:
   doctor  [--backend X] [--json] [--probe]
   install <claude|codex|agy> [--print] [--yes] [--allow-tools]
   config  show | preview <patch.json> | apply <preview_id> [--yes]
-  run     --backend X --kind implement|review|ask (--prompt P | --prompt-file F)
+  run     [--backend X] --kind implement|review|ask (--prompt P | --prompt-file F)
           [--cwd D] [--role R] [--model M] [--effort E] [--mode M] [--agent A]
           [--tier T] [--escalated-from ID]
           [--review-target T] [--resume-session S] [--output-schema F]

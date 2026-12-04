@@ -88,14 +88,12 @@
         "type": "string"
       },
       "wait_s": {
-        "default": 20,
         "type": "number",
         "minimum": 0,
         "maximum": 50
       }
     },
     "required": [
-      "backend",
       "kind",
       "prompt",
       "cwd"

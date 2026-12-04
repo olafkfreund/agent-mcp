@@ -92,6 +92,16 @@ test("the loosening table covers every config schema path", () => {
   add("policy.coder_markers", { claude: { NAME: "old" } }, undefined);
   add("policy.coder_markers.*", { NAME: "old" }, undefined);
   add("policy.coder_markers.*.*", "old", "new");
+  add("policy.max_concurrent_per_backend", { claude: 1 }, undefined);
+  add("policy.max_concurrent_per_backend.*", 2, 1, true);
+  add("policy.max_concurrent_per_role", { worker: 1 }, undefined);
+  for (const role of ["manager", "reviewer", "worker", "explorer"]) add(`policy.max_concurrent_per_role.${role}`, 2, 1, true);
+  add("defaults", { wait_s: 5 }, undefined, true);
+  add("defaults.wait_s", 20, 50, true);
+  add("defaults.kinds", { ask: "codex" }, undefined, true);
+  for (const kind of ["implement", "review", "ask"]) add(`defaults.kinds.${kind}`, "codex", "claude", true);
+  add("defaults.roles", { worker: "codex" }, undefined, true);
+  for (const role of ["manager", "reviewer", "worker", "explorer"]) add(`defaults.roles.${role}`, "codex", "claude", true);
   add("worktrees", { copy: [".env"] }, undefined);
   add("worktrees.root", "/a", "/b");
   add("worktrees.copy", [], [".env"]);
@@ -305,4 +315,11 @@ test("loosening lines and printable keep model-written text on its own line", as
   const lines = looseningLines([key]).join("\n").split("\n");
   assert.equal(lines.length, 1);
   assert.equal(printable("a\u0085b\u001b[2Jc\nd"), "a\\u0085b\\u001b[2Jc\nd");
+});
+
+test("concurrency caps: a first or lower cap is safe, a raised or removed one is loosening (#38)", () => {
+  const caps = (per: Record<string, number>) => ({ policy: { max_concurrent_per_backend: per } });
+  assert.deepEqual(loosening({}, caps({ claude: 1 })), []);
+  assert.deepEqual(loosening(caps({ claude: 2 }), caps({ claude: 3 })), ["policy.max_concurrent_per_backend.claude"]);
+  assert.deepEqual(loosening(caps({ claude: 2, codex: 2 }), caps({ claude: 1 })), ["policy.max_concurrent_per_backend.codex"]);
 });

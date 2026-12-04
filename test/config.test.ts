@@ -134,3 +134,22 @@ test("worktrees: the default root, ~/ expansion, and safe entries only (#34)", (
   assert.ok(configSchema.safeParse({ worktrees: { copy: [".env", "config/local.json"], symlink: ["node_modules"] } }).success);
   assert.ok(!configSchema.safeParse({ worktrees: { root: "relative" } }).success);
 });
+
+test("defaults and concurrency caps name only configured backends and the four roles (#38)", () => {
+  const parsed = configSchema.parse({
+    defaults: { kinds: { review: "codex" }, roles: { worker: "claude" }, wait_s: 5 },
+    policy: { max_concurrent_per_backend: { codex: 1 }, max_concurrent_per_role: { worker: 2 } },
+  });
+  assert.deepEqual(parsed.defaults, { kinds: { review: "codex" }, roles: { worker: "claude" }, wait_s: 5 });
+  assert.equal(configSchema.parse({}).defaults.wait_s, 20);
+  for (const bad of [
+    { defaults: { kinds: { review: "nope" } } },
+    { defaults: { roles: { worker: "nope" } } },
+    { defaults: { kinds: { plan: "codex" } } },
+    { defaults: { wait_s: 51 } },
+    { policy: { max_concurrent_per_backend: { nope: 1 } } },
+    { policy: { max_concurrent_per_backend: { codex: 0 } } },
+    { policy: { max_concurrent_per_role: { workre: 1 } } },
+  ]) assert.equal(configSchema.safeParse(bad).success, false, JSON.stringify(bad));
+});
+

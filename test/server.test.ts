@@ -1095,3 +1095,13 @@ test("a client that restarts the server gets a hint that says so; runs_list says
   outputSchemas.runs_list.parse({ runs: [], reason: "server_exiting" });
 });
 
+test("run_start without a backend or a default is a recorded refusal that names no backend (#38)", async (t) => {
+  const { call, cwd } = await setup(t);
+  const started = await call("run_start", { kind: "ask", prompt: "PROMPT-TEXT", cwd, wait_s: 0 }, undefined, true);
+  assert.deepEqual([started.state, started.reason, started.refused], ["failed", "backend_required", true]);
+  const { runs } = await call("runs_list");
+  const listed = runs.find((run: { run_id: string }) => run.run_id === started.run_id);
+  assert.deepEqual([listed.request.backend, listed.reason, listed.refused], ["", "backend_required", true]);
+  assert.ok(!JSON.stringify(runs).includes("PROMPT-TEXT"));
+});
+
