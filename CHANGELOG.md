@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `run_batch` sends one review or question to several providers.
+  Poll `batch_status` for individual results, including structured findings
+  when requested (#36).
+
 - The Claude plugin brings `/agent-mcp:runs`, `:status`, `:result` and
   `:cancel`, and a SessionStart hook that lists the runs in this project that
   finished since the last session (fixed fields only). New commands:

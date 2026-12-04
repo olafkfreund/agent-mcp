@@ -9,6 +9,11 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
 
 ## What is enforced
 
+A `run_batch` member is an ordinary read-only `review` or `ask` run.
+Each member goes through the version gate, workspace checks and concurrency
+limit, and gets its own verdict. The batch record links member IDs in an
+owner-only directory. Treat each answer as advice that needs verification.
+
 ### 1. Workspace
 
 - `cwd` must be absolute and exist. It is resolved through symlinks first, then

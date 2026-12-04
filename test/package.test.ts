@@ -17,7 +17,7 @@ const exec = promisify(execFile);
 const skillTools = {
   "agent-mcp-configure": ["config_apply", "config_preview"],
   "agent-mcp-delegate": ["agents_list", "run_cancel", "run_result", "run_send", "run_start", "run_status", "runs_list"],
-  "agent-mcp-review": ["agents_list", "run_result", "run_start", "run_status"],
+  "agent-mcp-review": ["agents_list", "batch_status", "run_batch", "run_result", "run_start", "run_status"],
 };
 const skills = Object.keys(skillTools);
 
@@ -52,8 +52,9 @@ test("each skill has plain frontmatter, no client syntax and only registered too
 
     assert.ok(!content.includes("mcp__"), `${skill} uses a client's tool prefix`);
     assert.doesNotMatch(content, /(^|[\s`("])\/[a-z][\w:-]*/m, `${skill} uses slash-command syntax`);
-    const named = new Set(content.match(/\b(?:agents|runs?|config)_[a-z_]+\b/g));
-    // `run_id` is the one field that looks like a tool.
+    const named = new Set(content.match(/\b(?:agents|batch|runs?|config)_[a-z_]+\b/g));
+    // These identifiers are fields.
+    named.delete("batch_id");
     named.delete("run_id");
     assert.deepEqual([...named].sort(), expectedTools, skill);
     assert.ok(expectedTools.every((name) => tools.includes(name)), skill);

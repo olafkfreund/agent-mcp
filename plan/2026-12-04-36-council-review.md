@@ -144,4 +144,6 @@ Revert the merge commit; batch records under `batches/` are inert.
 
 ## Deviations
 
-None yet.
+Step 1 persists the admission deadline alongside the planned batch fields so another process can recognize expired pending members before the final rename or after an interrupted admission.
+
+Step 3 also updates `test/package.test.ts`, which owns the skill tool-name check specified in that step.

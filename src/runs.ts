@@ -48,6 +48,33 @@ export const runRequestSchema = z.strictObject({
   review_by: name.optional(),
   wait_s: waitSeconds.default(20),
 });
+export const FINDINGS_SCHEMA = {
+  type: "object", required: ["findings"], properties: {
+    findings: { type: "array", items: { type: "object", required: ["severity", "summary"], properties: {
+      file: { type: "string" }, line: { type: "integer" },
+      severity: { type: "string", enum: ["important", "nit"] }, summary: { type: "string" },
+    } } },
+    not_checked: { type: "string" },
+  },
+};
+export const batchRequestSchema = runRequestSchema.pick({
+  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true,
+}).extend({
+  kind: z.enum(["review", "ask"]),
+  backends: z.array(name).min(2).max(5).refine(ids => new Set(ids).size === ids.length),
+  findings: z.boolean().optional(),
+});
+type BatchMember = {
+  backend: string; run_id?: string; state: RunState | "pending"; reason?: string; result?: ReturnType<typeof resultWire>;
+};
+type BatchRecord = {
+  batch_id: string; created_at: number; admission_deadline: number; kind: "review" | "ask"; members: BatchMember[];
+};
+const batchFailure = (reason: string) => ({ state: "failed" as const, reason });
+function batchReply(batch_id: string, members: BatchMember[]) {
+  return { batch_id, state: members.every(m => finished.has(m.state)) ? "done" as const : "running" as const, members };
+}
+
 export type RunRequest = z.input<typeof runRequestSchema>;
 type RunLabels = Pick<RunRequest, "tier" | "escalated_from">;
 
@@ -174,10 +201,10 @@ async function readJson<T>(path: string): Promise<T | undefined> {
   }
 }
 
-async function atomicMeta(dir: string, meta: Meta): Promise<void> {
+async function atomicMeta(dir: string, meta: Meta | BatchRecord, filename = "meta.json"): Promise<void> {
   const temp = join(dir, `${randomUUID()}.tmp`);
   await writeFile(temp, JSON.stringify(meta), { mode: 0o600 });
-  await rename(temp, join(dir, "meta.json"));
+  await rename(temp, join(dir, filename));
 }
 
 /** The index of active runs (#37): one empty file per accepted run, so a status line reads only these. */
@@ -428,6 +455,124 @@ export class RunManager {
     await this.within(run.done, Math.min(at, this.now() + request.data.wait_s * 1000), () => undefined);
     const { run_id, state, reason, worktree, review } = run.meta;
     return { run_id, state, reason, ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
+  }
+
+  async startBatch(input: unknown, options: Deadline) {
+    const at = this.deadline(options);
+    if (this.now() >= at) return batchFailure("deadline_exceeded");
+    if (input && typeof input === "object" && Object.hasOwn(input, "review_target")) {
+      return batchFailure("review_target_unsupported");
+    }
+    const parsed = batchRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      const fields = parsed.error.issues.map(issue => issue.path[0]);
+      return batchFailure(fields.includes("kind") ? "batch_kind_unsupported"
+        : fields.includes("backends") ? "batch_backends_invalid" : "invalid_request");
+    }
+    const { backends, findings, wait_s, ...shared } = parsed.data;
+    const batch_id = randomUUID();
+    const dir = join(this.stateDir, "batches");
+    const members: BatchMember[] = backends.map(backend => ({
+      backend: this.setup.adapters.has(backend) ? backend : "?", state: "pending",
+    }));
+    const record = { batch_id, created_at: this.now(), admission_deadline: at, kind: shared.kind, members };
+    const runs = new Map<string, Run>();
+    const refusals = new Map<string, RunResult>();
+    // Serialize snapshots even when a slow write outlives this call.
+    let writing: Promise<unknown> = mkdir(dir, { recursive: true, mode: 0o700 });
+    const save = () => {
+      const snapshot = { ...record, members: members.map(m => ({ ...m })) };
+      writing = writing.then(() => atomicMeta(dir, snapshot, batch_id + ".json"));
+      return this.within(writing.then(() => true), at, () => false);
+    };
+    let saved = await save();
+    for (const member of members) {
+      if (!saved || this.now() >= at) break;
+      if (member.backend === "?") Object.assign(member, batchFailure("backend_unavailable"));
+      else {
+        const request = runRequestSchema.parse({
+          ...shared, backend: member.backend, output_schema: findings ? FINDINGS_SCHEMA : undefined,
+        });
+        let expired = false;
+        const prepared = await this.within(this.prepare(request, at, () => expired || this.now() >= at), at, () => {
+          expired = true;
+          return undefined;
+        });
+        if (!prepared) break;
+        if ("reason" in prepared) {
+          Object.assign(member, batchFailure(prepared.reason));
+          if ("run_id" in prepared) {
+            member.run_id = prepared.run_id;
+            refusals.set(prepared.run_id, this.toResult(prepared, ""));
+          }
+        } else {
+          member.run_id = prepared.meta.run_id;
+          member.state = prepared.meta.state;
+          runs.set(prepared.meta.run_id, prepared);
+        }
+      }
+      saved = await save();
+    }
+    if (members.some(m => m.state === "pending")) {
+      for (const m of members) if (m.state === "pending") Object.assign(m, batchFailure("deadline_exceeded"));
+      await save();
+      if (members.every(m => !m.run_id)) return batchFailure("deadline_exceeded");
+    }
+    await this.within(Promise.all([...runs.values()].map(run => run.done)), Math.min(at, this.now() + wait_s * 1000), () => undefined);
+    if (this.now() < at) {
+      try {
+        return await this.batchView(batch_id, { deadlineAt: at });
+      } catch (error) {
+        if (!(error instanceof PolicyError && error.reason === "deadline_exceeded")) throw error;
+      }
+    }
+    // Waiting or reading exhausted the deadline. Use only results already in memory.
+    return batchReply(batch_id, members.map(member => {
+      if (!member.run_id) return member;
+      const run = runs.get(member.run_id);
+      const result = run?.result ?? refusals.get(member.run_id);
+      const state = run?.meta.state ?? "failed";
+      const reason = run?.meta.reason ?? member.reason;
+      return { ...member, state, reason, ...(result && { result: resultWire({ state, reason }, member.run_id, result) }) };
+    }));
+  }
+
+  async batchView(batch_id: string, options: Deadline) {
+    if (!validId.test(batch_id)) return batchFailure("not_found");
+    const record = await this.bounded(readJson<BatchRecord>(join(this.stateDir, "batches", batch_id + ".json")), options);
+    if (!record || record.batch_id !== batch_id || !Array.isArray(record.members)
+      || record.members.some(m => m.run_id !== undefined && (typeof m.run_id !== "string" || !validId.test(m.run_id)))) return batchFailure("not_found");
+    const members = await Promise.all(record.members.map(async (member): Promise<BatchMember> => {
+      const id = member.run_id;
+      // A reader can beat the final rename, or the admitting process can exit with pending members.
+      if (!id) return member.state === "pending" && this.now() >= record.admission_deadline
+        ? { ...member, ...batchFailure("deadline_exceeded") } : member;
+      const run = await this.get(id, options);
+      if (!run) return { ...member, ...batchFailure("not_found") };
+      const result = terminal(run.state) ? await this.result(id, options) : undefined;
+      if (terminal(run.state) && !result) throw new PolicyError("deadline_exceeded", "result unavailable");
+      return { ...member, state: run.state, reason: run.reason, ...(result && { result: resultWire(run, id, result) }) };
+    }));
+    return batchReply(batch_id, members);
+  }
+
+  async batchStatus(batch_id: string, wait_s: number, options: Deadline) {
+    const at = this.deadline(options);
+    const duration = Math.min(at - this.now(), Math.max(0, Math.min(wait_s, 50)) * 1000);
+    const stop = performance.now() + duration;
+    let latest: Awaited<ReturnType<RunManager["batchView"]>> = batchFailure("deadline_exceeded");
+    do {
+      try {
+        latest = await this.batchView(batch_id, { deadlineAt: at });
+      } catch (error) {
+        if (!(error instanceof PolicyError && error.reason === "deadline_exceeded")) throw error;
+        break;
+      }
+      const remaining = stop - performance.now();
+      if (latest.state !== "running" || remaining <= 0) break;
+      await sleep(Math.min(250, remaining));
+    } while (this.now() < at);
+    return latest;
   }
 
   private async prepare(
@@ -992,7 +1137,9 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review }: Meta, full: string): RunResult {
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review }:
+    Pick<Meta, "run_id" | "verdict" | "reason" | "refused" | "gate" | "session_id" | "tier" | "escalated_from" |
+      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review">, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
