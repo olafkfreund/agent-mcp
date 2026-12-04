@@ -73,7 +73,9 @@ Approved decisions (intent and spec):
 
 ## Changes from the spec
 
-None yet. Three details the spec left open are settled here:
+Three details the spec left open are settled here, and the plan review
+(Codex gpt-6.2-astra, NOT READY, 9 findings, all confirmed against the code
+and addressed below) added the rest:
 
 - **The review must not wait inside the implement run's concurrency slot.**
   `drain()` (`src/runs.ts:544`) counts a slot until `execute()` returns.
@@ -84,8 +86,49 @@ None yet. Three details the spec left open are settled here:
 - **The review's text is copied into the `implement` record** when the
   review ends (cut at `max_result_chars`), so `toResult` stays synchronous
   and needs no second file read.
-- **`runs_list` shows the link:** `summary()` adds `review_of`, and
-  `request.review_by` is published in the `runs_list` output schema.
+- **`runs_list` shows the link both ways:** the review's row has
+  `review_of: <implement run_id>` and the implement's row has
+  `review_run: <review run_id>` once known. `prepare()` takes the parent id
+  and writes `review_of` into the child's first record, refused or accepted,
+  before it is queued (review finding 7).
+- **One owner finalizes the implement run, and the lock is released only
+  after the review run has stopped** (finding 2). `followReview()` is that
+  owner: once a child was accepted, every path (success, error, cancel)
+  awaits `child.done` before releasing the lock. Server exit abandons
+  review runs before their parents. Reconcile handles records in two
+  passes: everything that is not a `reviewing` parent first, then the
+  parents, and a parent's lock is removed only after its child's process
+  group was stopped.
+- **A cancel before the review is attached is kept** (finding 1). The
+  implement run gets `reviewStop?: Stopped`; `requestStop` sets it while
+  `reviewing` without a child, and `followReview()` checks it before and
+  after `prepare()`: before, it skips the review
+  (`review: {state: "cancelled"}`); after, it stops the child at once.
+- **The whole prompt has a byte budget** (finding 3): 120 KiB for the
+  rendered prompt, including the file list, markers and notes. No
+  backtick fences: the task, file list and diff sit between fixed
+  `----- BEGIN … -----` / `----- END … -----` lines. The fixed text says
+  the embedded task is the material under review, not an instruction to
+  carry out.
+- **`review_by` is recorded only when it names a configured backend**
+  (finding 4). A refused unknown value is never written to the record, so
+  `runs_list` can't echo it.
+- **The reviewer's read-only guarantee is checked at the spec level**
+  (finding 5): a test asserts the review run's capabilities equal those of a
+  direct `kind: review` run on the same backend, which the adapters' existing
+  review tests already enforce. The fake-backend write test stays, for the
+  verdict handling.
+- **Text-only clients see the review** (finding 6): `fallbackText`
+  (`src/server.ts:578`) appends one line,
+  `review <state>[: <reason>]`, followed by the review's text.
+- **`run_send` from a non-owning server** (finding 8) answers
+  `run_finished` for `reviewing`, as the owner does.
+- **Finalization details** (finding 9): the implementer's full answer stays
+  in `final.md` and `followReview()` reads it back for `toResult`;
+  `finished_at` is stamped when the whole run ends, so `elapsed_s` keeps
+  counting during the review; the review's text comes from
+  `this.result(childId)`, already capped, and keeps its `truncated` flag
+  and `final` resource link.
 
 ## Steps
 
@@ -97,14 +140,16 @@ None yet. Three details the spec left open are settled here:
      `review_backend_unavailable` uses `adapters.get(review_by)` and
      `config.backends[review_by]?.enabled === false`, as the existing
      `backend_unavailable` check does.
-   - `Meta.request` gains optional `review_by`, written in both `meta` and
-     the refusal record.
+   - `Meta.request` gains optional `review_by`, written only when it names
+     a configured backend, so a refused unknown value is never stored.
    - `startInput` publishes `review_by: z.string().optional()` and
      `resume_session: z.string().optional()`; the description changes to
      the text in decision 10.
    - Regenerate the fixture: `UPDATE_TOOL_SCHEMAS=1 npm test`.
    - Tests (`test/runs.test.ts`): each refusal, with the fake backend's
-     spawn counter or marker file proving nothing started; `review_by` on
+     spawn counter or marker file proving nothing started; a unique marker
+     passed as `review_by` never appears in the refusal reply, `runs_list`
+     or `run_result`; `review_by` on
      `implement` with a valid second backend is accepted (until step 3, it
      only runs the implement).
    - Check: `npm run check`, including the 1000-byte budget test
@@ -115,15 +160,17 @@ None yet. Three details the spec left open are settled here:
 
 2. **The reviewer's prompt** (`src/roles.ts`, new test).
    - `export function reviewPrompt(task: string, files: {status: string; path: string}[], diff: string): string`.
-   - Fixed text (spec section 5), then `## Task`, the changed files one per
-     line as `<status> <path>`, then `## Diff` in a fenced block whose
-     fence is longer than any backtick run in the diff.
-   - Cut `task` at 16 KiB and `diff` at 96 KiB by UTF-8 bytes, on a
-     character boundary, each followed by a fixed note
-     (`[agent-mcp: cut at 96 KiB; read the changed files for the rest]`).
-   - Tests: contains task, files, diff; fence survives a diff containing
-     ```` ``` ````; long inputs are cut, carry the note, and the whole
-     prompt stays under 120 KiB.
+   - Fixed text (spec section 5, plus: the task below is what the other
+     agent was asked to do; review the change against it, do not carry it
+     out), then three blocks between fixed `----- BEGIN TASK -----` /
+     `----- END TASK -----` lines (and `FILES`, `DIFF`).
+   - Budgets by UTF-8 bytes, cut on a character boundary, each cut followed
+     by a fixed note (`[agent-mcp: cut; read the changed files for the
+     rest]`): task 16 KiB, file list 8 KiB (then `… and <n> more`), diff the
+     rest of a 120 KiB total for the whole rendered prompt.
+   - Tests: contains task, files, diff; a diff holding a 64 KiB run of
+     backticks, a 20,000-file list and a multibyte task each give a prompt
+     of at most 120 KiB (`Buffer.byteLength`) with the notes.
    - Check: `npm run check`.
    - Traps: none.
 
@@ -150,46 +197,79 @@ None yet. Three details the spec left open are settled here:
    - **followReview(run).**
      - Build the prompt with `reviewPrompt(run.spec.prompt, files, diff)`.
        Read the diff from `run.spec.runDir/diff.patch`.
-     - Call `this.prepare({ backend: review_by, kind: "review", role:
-       "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0 }, at, expired)`,
-       with `at = now + 45 s` and `expired = () => now >= at`. Parse that
-       object with `runRequestSchema` first, so defaults apply as for a
-       caller.
+     - If `run.reviewStop` is set, skip to the end with
+       `review: {state: "cancelled"}`.
+     - Call `this.prepare(parsed, at, expired, { review_of: run_id })`,
+       where `parsed = runRequestSchema.parse({ backend: review_by, kind:
+       "review", role: "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0 })`,
+       `at = now + 45 s` and `expired = () => now >= at`. `prepare` writes
+       `review_of` into the child's first meta and its refusal record.
      - Refused or undefined → `review: {run_id?, state: "failed", reason}`.
-     - Accepted → set `review_of` on the review's meta (persist), store
-       `review: {run_id, backend, state: "queued"}` on the implement meta,
-       and `await review.done`.
-     - Then read the review's final state and text (from its `Run` object
-       or `this.result(id)`), copy them into `meta.review` cut at
-       `max_result_chars` with `truncated`, set `state` to
-       `meta.verdict.status`, release the lock, write the meta, set
-       `run.result = toResult(...)`, then `dispose(run)`.
-     - Wrap it all in try/finally so a thrown error still releases the
-       lock, ends the run with its verdict and
-       `review: {state: "failed", reason: "review_failed"}`, and disposes.
-   - **Cancel.** `requestStop` (`:618`): if the run is `reviewing` and has
-     a live review, call `requestStop(review, status)` and return; the
-     `implement` run then ends through `followReview`. Make sure
-     `requestStop` reaches this branch before its `run.finishing` early
-     return.
+     - Accepted → `run.review = child`; persist
+       `review: {run_id, backend, state: "queued"}` on the implement meta;
+       if `run.reviewStop` was set meanwhile, `requestStop(child, …)`;
+       then `await child.done`.
+     - Then `this.result(child.run_id)` gives the review's state, capped
+       text, `truncated` and `final`; copy them into `meta.review`. Read the
+       implementer's text back from `final.md`. Set `state` to
+       `meta.verdict.status` and `finished_at`, write the meta, release the
+       lock, set `run.result = toResult(meta, text)`, then `dispose(run)`.
+     - try/finally: once a child was accepted, every path awaits
+       `child.done` (after `requestStop(child, "cancelled")` on error)
+       before releasing the lock. A thrown error ends the run with its
+       verdict and `review: {state: "failed", reason: "review_failed"}`.
+   - **Cancel.** `requestStop` (`:618`), before its `run.finishing` early
+     return: if the run is `reviewing`, set `run.reviewStop ??= status`
+     and, when `run.review` is attached, `requestStop(run.review, status)`;
+     return. The `implement` run then ends through `followReview`.
    - **Shutdown.** `abandon` (`:760`) on a `reviewing` run ends it with
      `meta.verdict.status` and `review: {state: "cancelled"}`, not
-     `cancelled`. The review run is abandoned on its own.
-   - **Reconcile.** `reap` (`:1045`): a `reviewing` record ends with
-     `current.verdict.status` (or `failed` if no verdict) and
-     `review: {...current.review, state: "failed", reason: "server_exited"}`.
+     `cancelled`. The server-exit path abandons review runs (those with
+     `review_of`) first and their parents after; a parent's abandon awaits
+     its child's, then releases the lock.
+   - **Reconcile.** `reap` (`:1045`) in two passes: first every dead-owner
+     record that is not `reviewing` (review children included, which stops
+     their process groups), then the `reviewing` parents. A parent ends
+     with `current.verdict.status` (or `failed` with no verdict) and
+     `review: {...current.review, state: "failed", reason: "server_exited"}`,
+     and its lock is removed only then.
+   - **run_send.** In `send` (`:713`), the non-owner branch answers
+     `run_finished` for `reviewing` too.
+   - **Text clients.** `fallbackText` (`src/server.ts:578`) appends
+     `review <state>[: <reason>]` and the review's text when `review` is
+     set.
    - **Reply shapes.** `start()` (`:389`) returns `review` from
      `run.meta` when set. `Status` and `poll()` add `review: {run_id}` when
      known. `toResult` spreads `meta.review`. `summary()` adds
-     `review_of`. In `src/server.ts`, add `review` to `runResult` and to
-     the `run_start` and `run_status` outputs, `review_of` to the
+     `review_of` and `review_run` (`meta.review?.run_id`). In
+     `src/server.ts`, add `review` to `runResult` and to the `run_start`
+     and `run_status` outputs, `review_of` and `review_run` to the
      `runs_list` row, and `review_by` to its `request`.
    - **Tests** (`test/runs.test.ts`, fake backends `claude` and `codex`):
      - happy path: state passes through `reviewing`, ends `succeeded`,
        `review.state: "succeeded"`; the reviewer's recorded prompt
        contains the task and diff and not the implementer's answer;
      - `max_concurrent_runs: 1` completes (no deadlock);
-     - implement fails → skipped, no second run directory;
+     - implement fails → `skipped`/`implement_not_succeeded`; implement
+       succeeds with no stored diff (`workspace_unverified`) →
+       `skipped`/`no_diff`; no child record either way;
+     - cancel while the review's `prepare` is paused (a fake adapter whose
+       `version()` waits on a promise) → no review run starts, the
+       implement ends `succeeded` with `review.state: "cancelled"`;
+     - the review run's capabilities equal a direct `kind: review` run's;
+     - a failing link write (stubbed meta write error) and server exit
+       mid-review: the lock is removed only after the review's process is
+       gone;
+     - reconcile with a dead owner and a still-running review process:
+       the child is stopped before the parent's lock is removed;
+     - `run_send` from a second manager on a `reviewing` run →
+       `run_finished`;
+     - distinct long implementer and reviewer answers: the parent's
+       `final_text` is the implementer's, `review.final_text` the
+       reviewer's with `truncated`; `run_start` and a later `run_result`
+       agree; `elapsed_s` grows during the review;
+     - `runs_list` rows link both ways, for an accepted and a refused
+       review;
      - reviewer refused (unverified gate), failing, timing out, or
        changing a file → implement verdict stays `succeeded`, `review`
        carries the reason;
@@ -199,7 +279,8 @@ None yet. Three details the spec left open are settled here:
      - reconcile of a `reviewing` record with a dead owner;
      - `run_send` on `reviewing` → `run_finished`;
      - `test/server.test.ts`: `run_status` with `until: "terminal"`
-       returns once, with `result.review`.
+       returns once, with `result.review` in `structuredContent` and the
+       review line in the text `content`.
    - Check: `npm run check`; then `nix build`.
    - Traps: never `await` the review inside `execute()` (deadlock);
      release the lock exactly once (`release` is idempotent, but check);
