@@ -7,6 +7,7 @@ import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { doctor } from "./doctor.ts";
+import { inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
@@ -56,6 +57,7 @@ async function doctorCommand(args: string[]): Promise<number> {
   const config = loadConfig();
   const checks = await doctor({
     config, adapters: backendAdapters(config), stateDir: stateDir(), backend: values.backend, probe: values.probe,
+    cwd: process.cwd(),
   });
   if (values.json) print({ checks });
   else {
@@ -416,7 +418,43 @@ async function worktreeCommand(args: string[]): Promise<number> {
   return 0;
 }
 
+/** `agent-mcp project check [dir]`: why a repository's .agent-mcp.json refuses runs, for the owner's terminal (#38). */
+async function projectCommand(args: string[]): Promise<number> {
+  const { positionals } = parse(args, {}, 2);
+  if (positionals[0] !== "check") throw new UsageError("usage: agent-mcp project check [dir]");
+  const dir = await realpath(positionals[1] ?? process.cwd()).catch(() => {
+    throw new UsageError("the directory does not exist");
+  });
+  const config = loadConfig();
+  const found = await inspectProject(dir, config);
+  const out = (line: string) => process.stdout.write(`${line}\n`);
+  if (!found) {
+    out("not in a git work tree: no project policy applies");
+    return 0;
+  }
+  if (found.state === "absent") {
+    out("no .agent-mcp.json: the owner's policy applies");
+    return 0;
+  }
+  if (found.state === "invalid") {
+    out(".agent-mcp.json is invalid; every run in this repository is refused (project_policy_invalid):");
+    for (const problem of found.problems) out(`  ${problem}`);
+    return 1;
+  }
+  const { policy, backends } = found.effective;
+  const disabled = Object.keys(backends).filter((id) => backends[id]?.enabled === false);
+  out(".agent-mcp.json is valid; in force for runs in this repository:");
+  out(`  max_timeout_s ${policy.max_timeout_s} (default ${policy.default_timeout_s})`);
+  out(`  max_depth ${policy.max_depth}`);
+  out(`  max_concurrent_runs ${found.cap ?? "-"} for this project, ${policy.max_concurrent_runs} overall`);
+  out(`  protected_branches ${policy.protected_branches.join(", ") || "-"}`);
+  out(`  protected_paths ${policy.protected_paths.join(", ") || "-"}`);
+  out(`  disabled backends ${disabled.join(", ") || "-"}`);
+  return 0;
+}
+
 export const commands: Record<string, (args: string[]) => Promise<number>> = {
+  project: projectCommand,
   doctor: doctorCommand, install: installCommand, config: configCommand, run: runCommand, runs: runsCommand,
   worktree: worktreeCommand,
 };
