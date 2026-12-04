@@ -294,6 +294,32 @@ What a `run_start` (or `agent-mcp run`) that leaves something out uses:
 Changes are **safe**: they only choose among backends the config already
 allows.
 
+## `notifications`
+
+A command to run when a run finishes (#40). Off unless `on_finish` is set:
+
+```json
+"notifications": {
+  "on_finish": ["notify-send", "agent-mcp", "{backend} {kind} {state}"],
+  "timeout_s": 10
+}
+```
+
+- `on_finish`: the command and its arguments, 1 to 16 strings, run without a
+  shell. The first is a command name (looked up on `PATH`) or an absolute
+  path; a relative path such as `./hook` is refused. `{run_id}`,
+  `{backend}`, `{kind}` and `{state}` in any argument are replaced with the
+  run's values. The command also gets `AGENT_MCP_RUN_ID`,
+  `AGENT_MCP_BACKEND`, `AGENT_MCP_KIND` and `AGENT_MCP_STATE`, plus only
+  `PATH`, `HOME`, `USER`, `LANG`, `DISPLAY`, `WAYLAND_DISPLAY`,
+  `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` from the server's
+  environment.
+- `timeout_s`: 1 to 60, default `10`. The whole process group is stopped at
+  the deadline, even after the server has exited.
+
+Setting or changing `on_finish` is **loosening** (it runs a program);
+`timeout_s` changes are **safe**.
+
 ## `herdr`
 
 The wrapper is used only when the server runs inside herdr (`HERDR_ENV=1`)

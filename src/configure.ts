@@ -51,6 +51,8 @@ function safeChange(path: string[], before: unknown, after: unknown): boolean {
   if (section === "policy" && path.length === 3 && (key === "max_concurrent_per_backend" || key === "max_concurrent_per_role")) {
     return typeof after === "number" && (before === undefined || (typeof before === "number" && after < before));
   }
+  // How long on_finish may run is not a loosening; what it runs is (#40).
+  if (section === "notifications" && key === "timeout_s" && path.length === 2) return true;
   // Defaults only choose among backends the config already allows.
   if (section === "defaults") return true;
   if (section === "policy" && path.length === 3 && key === "required_guards") {

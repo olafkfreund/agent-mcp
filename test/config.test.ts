@@ -153,3 +153,16 @@ test("defaults and concurrency caps name only configured backends and the four r
   ]) assert.equal(configSchema.safeParse(bad).success, false, JSON.stringify(bad));
 });
 
+test("on_finish starts with a command name or an absolute path, never a relative path (#40)", () => {
+  for (const ok of [["notify-send", "agent-mcp", "{state}"], ["/run/current-system/sw/bin/notify-send"]]) {
+    assert.deepEqual(configSchema.parse({ notifications: { on_finish: ok } }).notifications.on_finish, ok);
+  }
+  assert.equal(configSchema.parse({}).notifications.timeout_s, 10);
+  for (const bad of [["./hook"], ["hooks/finish"], [], [""], Array(17).fill("x")]) {
+    assert.equal(configSchema.safeParse({ notifications: { on_finish: bad } }).success, false, JSON.stringify(bad));
+  }
+  for (const timeout_s of [0, 61, 1.5]) {
+    assert.equal(configSchema.safeParse({ notifications: { timeout_s } }).success, false, String(timeout_s));
+  }
+});
+
