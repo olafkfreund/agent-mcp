@@ -41,6 +41,36 @@ policy: added protected paths and branches, lowered `max_timeout_s`,
 the git top level of the run's `cwd` or a created worktree's source, fresh
 per run) gets its own spec and plan after this merges.
 
+## Plan review
+
+Codex (gpt-6.2-astra) reviewed this draft: NOT READY, 4 findings, all
+confirmed against the code. The rules below are part of the plan and
+override the steps where they differ.
+
+1. **`backend_required` is a recorded refusal.** The default is resolved
+   inside `prepare()`'s existing `try`, so the refusal goes through the
+   normal policy-error path and writes a refusal record. With no backend to
+   name, the record stores `request.backend: ""` (a string, so `Meta` and
+   the `runs_list` schema are unchanged) and nothing from the caller. Test
+   through MCP: `run_start` without `backend` and no defaults, then
+   `runs_list` shows the same refusal id, reason `backend_required`, an
+   empty backend, and no spawn.
+2. **The CLI.** `agent-mcp run` without `--backend` uses the same
+   resolution. The `doctor --probe` hint after `backend_unverified` names
+   `--backend <id>` only when an id that passes the existing pattern is known
+   (given or resolved), never `undefined`; otherwise it prints the hint
+   without `--backend`. `src/cli.ts` help shows `[--backend X]`. Test a
+   default-selected backend failing its version gate. `src/cli.ts` joins the
+   file list.
+3. **Role caps have closed keys.** `max_concurrent_per_role` is a strict
+   object with the four optional role keys (`manager`, `reviewer`,
+   `worker`, `explorer`); an unknown key fails validation. Loosening tests
+   include adding the first cap (safe) and one patch that lowers one cap and
+   removes another (the removal is reported).
+4. **Verification restored.** The live check is on p620. If #36 merges
+   first, a test checks that each `run_batch` member uses its explicit
+   backend and is not affected by the defaults.
+
 ## Steps
 
 1. **Config** (`src/config.ts`, `src/configure.ts`, schema, docs/config.md).
