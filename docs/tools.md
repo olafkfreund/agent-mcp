@@ -76,7 +76,7 @@ Listing entries that aren't plain names are dropped.
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| `backend` | yes | `codex`, `agy` or `claude` |
+| `backend` | no | `codex`, `agy` or `claude`; without it, `defaults` in the config by role, then kind, else `backend_required` |
 | `kind` | yes | `implement`, `review` or `ask` |
 | `prompt` | yes | goes to the child on stdin or in the protocol |
 | `cwd` | yes | absolute path; `implement` needs a linked git worktree, unless `worktree` is set |
@@ -90,7 +90,7 @@ Listing entries that aren't plain names are dropped.
 | `resume_session` | no | the `session_id` of an earlier run |
 | `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
-| `wait_s` | no | 0 to 50, default 20 |
+| `wait_s` | no | 0 to 50, default `defaults.wait_s` (20) |
 | `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
 | `review_by` | no | `implement` only: another backend that reviews the run's diff when it succeeds |
 
@@ -235,7 +235,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
-`review_unsupported`, `review_same_backend`, `review_backend_unavailable`,
+`review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`,
 `role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`.

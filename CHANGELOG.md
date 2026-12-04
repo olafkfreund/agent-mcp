@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `backend` and `wait_s` are optional on `run_start` and `agent-mcp run`: the config's new `defaults` picks a backend by role, then kind (none: `backend_required`, a recorded refusal) and the wait. `policy.max_concurrent_per_backend` and `policy.max_concurrent_per_role` cap active runs per backend and per role under `max_concurrent_runs`; a capped run waits without blocking the runs behind it (#38, part a).
 - The Claude plugin brings `/agent-mcp:runs`, `:status`, `:result` and
   `:cancel`, and a SessionStart hook that lists the runs in this project that
   finished since the last session (fixed fields only). New commands:
