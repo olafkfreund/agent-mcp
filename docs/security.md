@@ -41,8 +41,13 @@ owner-only directory. Treat each answer as advice that needs verification.
 - The run's `cwd` resolves once; the file is read from that path's top
   level, which must contain it. A process that can swap directories under
   the checkout mid-call is out of scope, as for the workspace checks.
-- A chained review keeps its implementer's policy, so the implementer
-  can't drop it by deleting the worktree's copy.
+- A chained review keeps its implementer's project restrictions, applied to
+  the owner's current config, so the implementer can't drop them by deleting
+  the worktree's copy, and a backend the owner disabled meanwhile stays
+  disabled.
+- A `cwd` outside a git work tree (including inside `.git`) has no project
+  policy: the file is a repository's opt-in, not a sandbox. The owner's
+  `protected_paths` remain the boundary.
 
 ### Notifications (#40)
 

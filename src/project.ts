@@ -40,12 +40,18 @@ export function effectiveConfig(config: Config, value: Value, top: string): Conf
   return effective;
 }
 
+/** Repository text made safe for the owner's terminal: control, C1 and bidi characters escaped. */
+export function displayText(text: string): string {
+  return JSON.stringify(text).slice(1, -1)
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,
+      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 // JSON Pointer segments, escaped and bounded for display on a terminal.
 function problem(path: PropertyKey[], rule: string): string {
-  const parts = path.map((key) => JSON.stringify(String(key)).slice(1, -1)
-    .replace(/[\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g,
-      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))
-    .replaceAll("~", "~0").replaceAll("/", "~1").slice(0, 64));
+  // Cut by code points before escaping, so an escape or a surrogate pair is never split.
+  const parts = path.map((key) => displayText([...String(key)].slice(0, 64).join(""))
+    .replaceAll("~", "~0").replaceAll("/", "~1"));
   return `/${parts.join("/")}: ${rule}`;
 }
 
@@ -96,7 +102,7 @@ export async function inspectProject(cwd: string, config: Config) {
       }
       if (offset === bytes.length) return invalid("/: must be at most 65536 bytes");
       try {
-        raw = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, offset)));
+        raw = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes.subarray(0, offset)));
       } catch {
         return invalid("/: must be valid JSON");
       }
@@ -117,13 +123,15 @@ export async function inspectProject(cwd: string, config: Config) {
   }
 }
 
+export type ProjectPolicy = { value: Value; top: string };
+
 export async function loadProjectPolicy(cwd: string, config: Config): Promise<{
-  config: Config; project?: { key: string; cap?: number }; state?: "applied";
+  config: Config; project?: { key: string; cap?: number }; state?: "applied"; policy?: ProjectPolicy;
 }> {
   const result = await inspectProject(cwd, config);
   if (!result) return { config };
   if (result.state === "invalid") throw new PolicyError("project_policy_invalid", "the project policy file is invalid");
   if (result.state === "absent") return { config, project: { key: result.top } };
-  return { config: result.effective, state: "applied",
+  return { config: result.effective, state: "applied", policy: { value: result.value, top: result.top },
     project: { key: result.top, ...(result.cap === undefined ? {} : { cap: result.cap }) } };
 }

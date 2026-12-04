@@ -7,7 +7,7 @@ import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { doctor } from "./doctor.ts";
-import { inspectProject } from "./project.ts";
+import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
@@ -425,6 +425,8 @@ async function projectCommand(args: string[]): Promise<number> {
   const dir = await realpath(positionals[1] ?? process.cwd()).catch(() => {
     throw new UsageError("the directory does not exist");
   });
+  // A file path would make git fail and read as "not in a git work tree".
+  if (!(await stat(dir)).isDirectory()) throw new UsageError("project check takes a directory");
   const config = loadConfig();
   const found = await inspectProject(dir, config);
   const out = (line: string) => process.stdout.write(`${line}\n`);
@@ -447,9 +449,11 @@ async function projectCommand(args: string[]): Promise<number> {
   out(`  max_timeout_s ${policy.max_timeout_s} (default ${policy.default_timeout_s})`);
   out(`  max_depth ${policy.max_depth}`);
   out(`  max_concurrent_runs ${found.cap ?? "-"} for this project, ${policy.max_concurrent_runs} overall`);
-  out(`  protected_branches ${policy.protected_branches.join(", ") || "-"}`);
-  out(`  protected_paths ${policy.protected_paths.join(", ") || "-"}`);
-  out(`  disabled backends ${disabled.join(", ") || "-"}`);
+  // Repository text: escaped before it reaches the terminal.
+  const list = (values: string[]) => values.map(displayText).join(", ") || "-";
+  out(`  protected_branches ${list(policy.protected_branches)}`);
+  out(`  protected_paths ${list(policy.protected_paths)}`);
+  out(`  disabled backends ${list(disabled)}`);
   return 0;
 }
 

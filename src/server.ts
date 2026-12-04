@@ -82,7 +82,7 @@ const batchOutput = z.strictObject({
   ...ignoredInput, batch_id: maybe, state: z.enum(["running", "done", "failed"]), reason: maybe,
   members: z.array(z.strictObject({
     backend: text, run_id: maybe, state: z.union([state, z.literal("pending")]), reason: maybe,
-    result: z.strictObject(fullResult).optional(),
+    project_policy: projectPolicy, result: z.strictObject(fullResult).optional(),
   })).optional(),
 }).meta({ oneOf: [
   { properties: { state: { enum: ["running", "done"] } }, required: ["batch_id", "members"] },

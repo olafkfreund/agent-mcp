@@ -1810,8 +1810,15 @@ test("no project file, or no git work tree, leaves the owner's policy and no mar
 });
 
 test("a project's run cap holds its runs and lets other projects through, even when added mid-run (#38)", async (t) => {
-  const sleepy = () => fakeAdapter({ args: ["--replay", replay, "--sleep", "600"] });
-  const a = await project(t, undefined, sleepy());
+  // Every run holds its slot until released, so the queued state is asserted while the first still runs.
+  const release = deferred<void>();
+  const held = fakeAdapter({ args: ["--replay", replay] });
+  const start = held.start;
+  held.start = async (spec, sink) => {
+    const handle = await start(spec, sink);
+    return { ...handle, done: release.promise.then(() => handle.done) };
+  };
+  const a = await project(t, undefined, held);
   const state = async (id: string) => (await a.manager.get(id, deadline()))?.state;
   // A first A run starts with no file at all; the cap appears while it runs.
   const first = idOf(await a.manager.start(a.request, deadline()));
@@ -1824,6 +1831,7 @@ test("a project's run cap holds its runs and lets other projects through, even w
   const other = idOf(await a.manager.start({ ...a.request, cwd: b }, deadline()));
   await statusIs(a.manager, other, "running");
   assert.equal(await state(second), "queued", "the first A run counts although it had no cap");
+  release.resolve();
   // Writing the file changed the first run's workspace, so it may end failed; only its slot matters here.
   await until(() => state(first), (s) => !!s && !["queued", "running", "cancelling"].includes(s));
   await statusIs(a.manager, second, "succeeded");
@@ -1854,4 +1862,36 @@ test("a review_by backend the project disables is refused at admission (#38)", {
   await writeFile(join(linked, ".agent-mcp.json"), JSON.stringify({ backends: { codex: { enabled: false } } }));
   const refused = await manager.start(input, deadline());
   assert.equal((refused as { reason?: string }).reason, "review_backend_unavailable");
+});
+
+test("an empty project file applies, and batch members carry project_policy (#38)", async (t) => {
+  const { manager, request, adapters } = await project(t, {});
+  const id = idOf(await manager.start({ ...request, wait_s: 5 }, deadline(8000)));
+  assert.equal((await manager.list(deadline())).find((run) => run.run_id === id)?.project_policy, "applied");
+  adapters.set("codex", fakeAdapter({ args: ["--replay", replay] }));
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } },
+    roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
+  }), adapters);
+  const batch = await manager.startBatch({ kind: "ask", prompt: "batch", cwd: request.cwd, backends: ["agy", "codex"], wait_s: 0 }, deadline());
+  assert.ok("members" in batch);
+  assert.equal(batch.members[0]?.project_policy, "applied");
+});
+
+test("a chained review obeys a backend the owner disabled after its parent started (#38)", { skip: !linux }, async (t) => {
+  const { manager, input, adapters, linked, policy } = await chained(t);
+  await writeFile(join(linked, ".agent-mcp.json"), JSON.stringify({ max_timeout_s: 30 }));
+  const implementer = adapters.get("agy")!;
+  const start = implementer.start;
+  implementer.start = async (spec, sink) => {
+    manager.useConfig(configSchema.parse({
+      ...config, backends: { agy: { enabled: true }, codex: { enabled: false } }, policy,
+      roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+    }), adapters);
+    return start(spec, sink);
+  };
+  const id = idOf(await manager.start(input, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const review = (await manager.result(id, deadline()))?.review;
+  assert.deepEqual([review?.state, review?.reason], ["failed", "backend_unavailable"]);
 });

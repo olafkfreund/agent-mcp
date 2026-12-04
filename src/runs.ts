@@ -18,7 +18,7 @@ import {
 } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { createWorktree, type Created } from "./worktrees.ts";
-import { loadProjectPolicy } from "./project.ts";
+import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 
 const name = z.string().min(1);
 const toolName = /^[\w.:@\/-]{1,64}$/;
@@ -69,6 +69,7 @@ export const batchRequestSchema = runRequestSchema.pick({
 });
 type BatchMember = {
   backend: string; run_id?: string; state: RunState | "pending"; reason?: string; result?: ReturnType<typeof resultWire>;
+  project_policy?: "applied" | "invalid";
 };
 type BatchRecord = {
   batch_id: string; created_at: number; admission_deadline: number; kind: "review" | "ask"; members: BatchMember[];
@@ -185,8 +186,8 @@ type Run = {
   reviewing?: boolean;
   /** The run's final record was written: only then is it announced (#40). */
   persisted?: boolean;
-  /** The effective config this run was admitted under; a chained review inherits it (#38). */
-  config: Config;
+  /** The project policy this run was admitted under; a chained review applies it to the owner's current config (#38). */
+  policy?: ProjectPolicy;
   /** The run's git top level and its project cap, counted in drain() (#38). */
   project?: { key: string; cap?: number };
   review?: Run;
@@ -533,6 +534,7 @@ export class RunManager {
         if (!prepared) break;
         if ("reason" in prepared) {
           Object.assign(member, batchFailure(prepared.reason));
+          if ("project_policy" in prepared && prepared.project_policy) member.project_policy = prepared.project_policy;
           if ("run_id" in prepared) {
             member.run_id = prepared.run_id;
             refusals.set(prepared.run_id, this.toResult(prepared, ""));
@@ -540,6 +542,7 @@ export class RunManager {
         } else {
           member.run_id = prepared.meta.run_id;
           member.state = prepared.meta.state;
+          if (prepared.meta.project_policy) member.project_policy = prepared.meta.project_policy;
           runs.set(prepared.meta.run_id, prepared);
         }
       }
@@ -620,13 +623,14 @@ export class RunManager {
 
   private async prepareRun(
     request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean,
-    link?: { review_of: string; exclude: string[]; config: Config; project?: Run["project"]; project_policy?: Meta["project_policy"] },
+    link?: { review_of: string; exclude: string[]; policy?: ProjectPolicy; project?: Run["project"]; project_policy?: Meta["project_policy"] },
   ) {
     const review_of = link?.review_of;
     const { adapters } = this.setup;
     // The owner's config until the project policy has loaded; the effective one after it (#38).
     let config = this.setup.config;
     let project: Run["project"];
+    let policy: ProjectPolicy | undefined;
     let project_policy: Meta["project_policy"];
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
@@ -654,11 +658,16 @@ export class RunManager {
       // same resolved path, so a second resolution can never land in another checkout (#38).
       const resolved = await resolveCwd(request.cwd, config);
       cwd = resolved;
-      if (link) ({ config, project, project_policy } = link);
+      if (link) {
+        // The parent's project restrictions over the owner's current config: a backend the owner disabled meanwhile
+        // stays disabled for the review.
+        ({ policy, project, project_policy } = link);
+        if (policy) config = effectiveConfig(config, policy.value, policy.top);
+      }
       else {
         try {
           const loaded = await loadProjectPolicy(resolved, config);
-          ({ config, project } = loaded);
+          ({ config, project, policy } = loaded);
           project_policy = loaded.state;
         } catch (error) {
           if (error instanceof PolicyError && error.reason === "project_policy_invalid") project_policy = "invalid";
@@ -747,7 +756,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [], config, project,
+        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [], policy, project,
         writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -1011,7 +1020,7 @@ export class RunManager {
         // A stop asked for meanwhile counts as expiry, so the review is never queued.
         const prepared = await this.prepare(request, at, () => this.now() >= at || !!run.reviewStop, {
           review_of: run.meta.run_id, exclude: run.exclude,
-          config: run.config, project: run.project, project_policy: run.meta.project_policy,
+          policy: run.policy, project: run.project, project_policy: run.meta.project_policy,
         });
         if (!prepared && run.reviewStop) review = { backend, state: "cancelled", reason: "cancelled" };
         else if (!prepared || "reason" in prepared) {

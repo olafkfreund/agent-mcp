@@ -7,8 +7,8 @@ fails closed: every run there is refused until it is fixed.
 ## Symptom
 
 `run_start` (or `agent-mcp run`) is refused with
-`reason: project_policy_invalid` and `project_policy: "invalid"`, and the
-text reply ends with:
+`reason: project_policy_invalid` and `project_policy: "invalid"`. Over MCP,
+the text reply ends with:
 
 ```text
 hint: project policy invalid: run `agent-mcp project check` in this repository

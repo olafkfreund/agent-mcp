@@ -370,6 +370,26 @@ agent-mcp input to the previous commit.
   That CLI fix landed in the step 4 commit. In the mid-run cap test, the
   first run may end `failed`: writing the file changes its workspace.
   Only its slot is asserted.
+- **Diff review fixes (Codex, NOT READY, 6 findings, all fixed):**
+  - A chained review keeps the parent's project *value* and applies it to
+    the owner's current config. Before, it inherited the parent's whole
+    effective config, so a backend the owner disabled afterwards stayed
+    usable. This refines decision 1: `Run.policy` replaces `Run.config`.
+  - `project check` escapes repository values (`displayText`) and refuses
+    a file path.
+  - Batch members carry `project_policy`.
+  - The cap test uses a deferred release.
+  - The tests now cover `{}` → `applied`, `doctor` valid, and an owner
+    disabling the reviewer mid-run.
+  - The troubleshooting page qualifies the hint as MCP text.
+- **Step 1 review fixes (Claude, READY, low findings only):**
+  - escape all `\p{Cc}\p{Cf}`;
+  - cut keys by code points before escaping;
+  - accept a UTF-8 BOM;
+  - document that `~` is not expanded and that a cwd inside `.git` has no
+    project policy.
+  - Not taken: more parity fixtures; the FIFO test's cwd-relative import
+    (it runs from the repo root under `npm run check`).
 - **Hint text.** The hint is keyed on `reason: project_policy_invalid`
   (the same signal as `project_policy: "invalid"`), so a batch member, which
   has no `project_policy` field, also gets it.

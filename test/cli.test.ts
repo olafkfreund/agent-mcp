@@ -930,9 +930,14 @@ test("project check explains a broken .agent-mcp.json and prints the limits of a
   assert.ok(!invalid.stdout.includes("\u0007"), "control characters are escaped");
   assert.ok(!invalid.stdout.includes("k".repeat(80)), "long keys are cut");
 
-  await writeFile(policy, JSON.stringify({ max_timeout_s: 60, max_concurrent_runs: 2, backends: { agy: { enabled: false } } }));
+  await writeFile(policy, JSON.stringify({
+    max_timeout_s: 60, max_concurrent_runs: 2, backends: { agy: { enabled: false } }, protected_branches: ["evil\u001b[2Jx"],
+  }));
   const valid = await check();
   assert.equal(valid.code, 0);
+  assert.ok(!valid.stdout.includes("\u001b"), "repository values are escaped");
+  assert.match(valid.stdout, /protected_branches main, master, evil\\u001b\[2Jx/);
+  assert.equal((await check(policy)).code, 2, "a file path is a usage error, not a false success");
   assert.match(valid.stdout, /max_timeout_s 60 \(default 60\)/);
   assert.match(valid.stdout, /max_concurrent_runs 2 for this project/);
   assert.match(valid.stdout, /disabled backends agy/);
@@ -948,6 +953,9 @@ test("doctor shows the project-policy state only inside a git work tree, never t
     .find(({ check }) => check === "project-policy");
   assert.equal(await all(root), undefined);
   assert.deepEqual([(await all(repo))?.status, (await all(repo))?.message], ["ok", "no .agent-mcp.json"]);
+  await writeFile(join(repo, ".agent-mcp.json"), '{"MARKER-c4e1": true}');
+  await writeFile(join(repo, ".agent-mcp.json"), "{}");
+  assert.deepEqual([(await all(repo))?.status, (await all(repo))?.message], ["ok", "valid"]);
   await writeFile(join(repo, ".agent-mcp.json"), '{"MARKER-c4e1": true}');
   const bad = await all(repo);
   assert.equal(bad?.status, "fail");
