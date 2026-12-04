@@ -1492,3 +1492,95 @@ test("a chained review obeys its backend's cap (#38)", { skip: !linux }, async (
   assert.equal((await manager.result(id, deadline()))?.review?.state, "succeeded");
 });
 
+/** A manager that records what it announces (#40). */
+async function announcing(t: TestContext, adapter: Adapter, extra: Record<string, unknown> = {}) {
+  const context = await setup(t, adapter);
+  const heard: { run_id: string; state: string; backend: string; kind: string }[] = [];
+  const manager = new RunManager({
+    config: configSchema.parse({ ...config, ...extra }), adapters: context.adapters, stateDir: context.stateDir,
+    killAfterMs: 250, onFinished: (fields) => heard.push(fields),
+  });
+  t.after(() => manager.shutdown({ deadlineAt: Date.now() + 500 }));
+  const once = async (id: string, state: string) => {
+    await until(() => heard.filter((f) => f.run_id === id).length, (n) => n > 0);
+    await sleep(100);
+    assert.deepEqual(heard.filter((f) => f.run_id === id).map((f) => f.state), [state], id);
+  };
+  return { ...context, manager, heard, once };
+}
+
+test("every finished run is announced once: success, failure, cancel and the run_store_failed fallback (#40)", async (t) => {
+  const ok = await announcing(t, fakeAdapter({ args: ["--replay", replay] }));
+  const done = idOf(await ok.manager.start(ok.request, deadline()));
+  await ok.once(done, "succeeded");
+  assert.deepEqual(ok.heard[0], { run_id: done, backend: "agy", kind: "ask", state: "succeeded" });
+
+  const bad = await announcing(t, fakeAdapter({ args: ["--replay", replay, "--exit", "3"] }));
+  await bad.once(idOf(await bad.manager.start(bad.request, deadline())), "failed");
+
+  const slow = await announcing(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "60000"] }));
+  const cancelled = idOf(await slow.manager.start(slow.request, deadline()));
+  await statusIs(slow.manager, cancelled, "running");
+  await slow.manager.cancel(cancelled, deadline());
+  await slow.once(cancelled, "cancelled");
+
+  // final.md can't be written: finish() throws and dispose() writes the run_store_failed fallback.
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await mkdir(join(spec.runDir, "final.md"));
+    return start(spec, sink);
+  };
+  const broken = await announcing(t, adapter);
+  const failed = idOf(await broken.manager.start(broken.request, deadline()));
+  await broken.once(failed, "failed");
+  assert.equal((await broken.manager.get(failed, deadline()))?.reason, "run_store_failed");
+});
+
+test("a refusal is never announced (#40)", async (t) => {
+  const { manager, request, heard } = await announcing(t, fakeAdapter({ args: ["--replay", replay] }));
+  const refused = await manager.start({ ...request, review_by: "agy" }, deadline());
+  assert.ok("refused" in refused && refused.refused);
+  await sleep(100);
+  assert.deepEqual(heard, []);
+});
+
+test("server exit announces a run it had to abandon, once (#40)", { skip: !linux }, async (t) => {
+  const { manager, request, once } = await announcing(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "60000", "--ignore-term"] }));
+  const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "running");
+  await manager.shutdown({ deadlineAt: Date.now() + 100 });
+  await once(id, "cancelled");
+});
+
+test("a chained review is announced with its implement run only (#40)", { skip: !linux }, async (t) => {
+  const context = await chained(t);
+  const heard: string[] = [];
+  const manager = new RunManager({
+    config: configSchema.parse({
+      ...config, backends: { agy: { enabled: true }, codex: { enabled: true } },
+      roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+    }),
+    adapters: context.adapters, stateDir: context.stateDir, onFinished: (f) => heard.push(f.run_id),
+  });
+  t.after(() => manager.shutdown({ deadlineAt: Date.now() + 500 }));
+  const id = idOf(await manager.start(context.input, deadline()));
+  await statusIs(manager, id, "succeeded");
+  await sleep(100);
+  assert.deepEqual(heard, [id]);
+});
+
+test("on_finish runs the owner's command for a finished run (#40)", { skip: !linux }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-on-finish-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const out = join(root, "seen");
+  const command = join(root, "command");
+  await writeFile(command, `#!/bin/sh\necho "$1 $AGENT_MCP_STATE" > ${out}\n`, { mode: 0o700 });
+  const { manager, request } = await announcing(t, fakeAdapter({ args: ["--replay", replay] }),
+    { notifications: { on_finish: [command, "{backend}"] } });
+  const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "succeeded");
+  await until(() => existsSync(out), Boolean);
+  assert.equal((await readFile(out, "utf8")).trim(), "agy succeeded");
+});
+
