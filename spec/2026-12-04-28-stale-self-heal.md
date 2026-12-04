@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 28
 intent: intent/2026-12-04-28-stale-self-heal.md
 ---
