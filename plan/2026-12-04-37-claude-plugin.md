@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 37
 spec: spec/2026-12-04-37-claude-plugin.md
 # coders: none. Steps 2-4 build on step 1's index and share src/commands.ts and src/cli.ts; step 5 is small text.
