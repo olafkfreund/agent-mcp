@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 37
 author: olafkfreund
 ---
@@ -68,27 +68,18 @@ this as daily friction.
 - **Backward compatible.** The plugin manifest and existing install paths
   keep working.
 
-## Open questions
+## Decisions
 
-Each has a suggested answer; approving the intent as written accepts them.
+Approved by the owner on 2026-12-04 as suggested:
 
-1. **How the slash commands work.** Claude Code commands are prompts; a
-   `!`-line runs a shell command and puts its output in the prompt.
-   *Suggested:* `runs`, `status` and `result` run the CLI (works for runs
-   any server started, short fixed output); `cancel` asks the model to call
-   `run_cancel`, because only the owning server can stop a run.
-2. **What "finished while away" means.** *Suggested:* runs that reached a
-   final state after the previous session's start in the same project
-   (`request.cwd` inside the project directory, including worktrees made
-   from it), newest first, at most 5, with a marker file per project under
-   agent-mcp's state directory. No marker yet: list nothing, only set it.
-3. **The status line.** Plugins can't set Claude Code's status line.
-   *Suggested:* add `agent-mcp runs --active --short` and document a
-   one-line snippet; the owner wires it in.
-4. **Our own hosts.** *Suggested:* the nixos_config deploy PR adds the
-   SessionStart hook and the status-line segment through home-manager,
-   without installing the plugin (its server and skills are already
-   managed there).
-5. **The codelegate "notice line"** (a run you started finished, appended
-   to the next agent-mcp tool reply). *Suggested:* leave it to
-   notifications (#40); this item stays in the plugin and the CLI.
+1. `/agent-mcp:runs`, `:status` and `:result` run the CLI; `:cancel` asks the
+   model to call `run_cancel`, since only the owning server can stop a run.
+2. "Finished while away": runs in this project that reached a final state
+   after the previous session's start, newest first, at most 5, tracked by a
+   marker file per project under agent-mcp's state directory. No marker yet:
+   list nothing, only set it.
+3. Status line: a new `agent-mcp runs --active --short` and a documented
+   snippet; plugins can't set the status line.
+4. Our hosts: the nixos_config deploy PR adds the SessionStart hook and the
+   status-line segment through home-manager, without installing the plugin.
+5. The codelegate notice line is left to notifications (#40).
