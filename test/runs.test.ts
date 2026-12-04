@@ -1079,3 +1079,192 @@ test("review_by is refused before anything starts, and an unknown value is never
   assert.match(JSON.stringify(runs), /"review_by":"codex"/, "a known reviewer is recorded");
   for (const run of runs) assert.ok(!JSON.stringify(await manager.result(run.run_id, deadline())).includes(marker));
 });
+
+type Spec = Parameters<Adapter["start"]>[0];
+/** Answers of a fake run replaced by a fixed text, so implementer and reviewer can be told apart. */
+function answering(adapter: Adapter, text: string, before?: (spec: Spec) => Promise<void>) {
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await before?.(spec);
+    const handle = await start(spec, sink);
+    return { ...handle, done: handle.done.then((outcome) => ({ ...outcome, final_text: text })) };
+  };
+  return adapter;
+}
+
+/** An agy implementer in a linked worktree that writes a file, and a fake codex reviewer (#35). */
+async function chained(t: TestContext, options: { reviewer?: string[]; policy?: Record<string, unknown>; write?: boolean } = {}) {
+  const implementer = answering(fakeAdapter({ args: ["--replay", replay] }), "IMPLEMENTER-ANSWER", async (spec) => {
+    if (options.write !== false) await writeFile(join(spec.cwd, "changed.txt"), "CHANGE-LINE\n");
+  });
+  const context = await setup(t, implementer);
+  const { root, cwd, manager, adapters } = context;
+  const specs: Spec[] = [];
+  const reviewer = answering(fakeAdapter({ args: ["--replay", replay, ...(options.reviewer ?? [])] }), "REVIEW-FINDINGS",
+    async (spec) => { specs.push(spec); });
+  adapters.set("codex", reviewer);
+  const policy = { ...config.policy, ...options.policy };
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, policy,
+    roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+  }), adapters);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
+  const input: RunRequest = { ...context.request, kind: "implement", cwd: linked, review_by: "codex" };
+  return { ...context, linked, lock, reviewer, specs, input, policy };
+}
+
+test("a chained review runs on the diff while the implement run is reviewing, then both are reported", { skip: !linux }, async (t) => {
+  const { manager, input, specs, lock, linked } = await chained(t, { reviewer: ["--sleep", "600"] });
+  const id = idOf(await manager.start(input, deadline()));
+  const reviewing = await statusIs(manager, id, "reviewing");
+  assert.ok(existsSync(lock), "the lock is held while the review reads the tree");
+  assert.equal(await manager.result(id, deadline()), undefined, "no result before the review ends");
+  await sleep(100);
+  const later = await manager.status(id, { ...deadline(), wait_s: 0 });
+  assert.ok(later!.elapsed_s > reviewing!.elapsed_s, "elapsed time keeps counting");
+  await statusIs(manager, id, "succeeded");
+  assert.equal(existsSync(lock), false);
+  const result = await manager.result(id, deadline());
+  assert.equal(result?.final_text, "IMPLEMENTER-ANSWER");
+  assert.equal(result?.verdict?.status, "succeeded");
+  const review = result?.review;
+  assert.deepEqual([review?.backend, review?.state, review?.final_text], ["codex", "succeeded", "REVIEW-FINDINGS"]);
+  const [spec] = specs;
+  assert.equal(specs.length, 1);
+  assert.deepEqual([spec!.kind, spec!.role, spec!.cwd], ["review", "reviewer", linked]);
+  assert.match(spec!.prompt, /CHANGE-LINE/);
+  assert.match(spec!.prompt, /run manager test/, "the reviewer sees the task");
+  assert.ok(!spec!.prompt.includes("IMPLEMENTER-ANSWER"), "never the implementer's answer");
+  const runs = await manager.list(deadline());
+  const child = runs.find((run) => run.run_id === review?.run_id);
+  assert.deepEqual([child?.review_of, runs.find((run) => run.run_id === id)?.review_run], [id, review?.run_id]);
+  // The chained reviewer gets exactly what a direct review run on that backend gets.
+  const direct = idOf(await manager.start({ ...input, backend: "codex", kind: "review", review_by: undefined }, deadline()));
+  await statusIs(manager, direct, "succeeded");
+  assert.deepEqual((await manager.get(review!.run_id!, deadline()))?.caps, (await manager.get(direct, deadline()))?.caps);
+});
+
+test("a chained review finishes with one concurrency slot", { skip: !linux }, async (t) => {
+  const { manager, input } = await chained(t, { policy: { max_concurrent_runs: 1 } });
+  const id = idOf(await manager.start(input, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.equal((await manager.result(id, deadline()))?.review?.state, "succeeded");
+});
+
+test("no review runs after a failed implement", { skip: !linux }, async (t) => {
+  const { manager, input, specs } = await chained(t, { write: false });
+  const id = idOf(await manager.start(input, deadline()));
+  await statusIs(manager, id, "failed");
+  assert.deepEqual((await manager.result(id, deadline()))?.review, { state: "skipped", reason: "implement_not_succeeded" });
+  assert.equal(specs.length, 0);
+  assert.equal((await manager.list(deadline())).length, 1, "no review record");
+});
+
+test("a refused, failing or writing reviewer leaves the implement verdict alone", { skip: !linux }, async (t) => {
+  const refused = await chained(t);
+  refused.reviewer.version = async () => "9.9.9";
+  const id = idOf(await refused.manager.start(refused.input, deadline()));
+  await statusIs(refused.manager, id, "succeeded");
+  const review = (await refused.manager.result(id, deadline()))?.review;
+  assert.deepEqual([review?.state, review?.reason], ["failed", "backend_unverified"]);
+  assert.ok(review?.run_id, "the refusal record is linked");
+  assert.equal((await refused.manager.list(deadline())).find((run) => run.run_id === review?.run_id)?.review_of, id);
+
+  const failing = await chained(t, { reviewer: ["--exit", "3"] });
+  const second = idOf(await failing.manager.start(failing.input, deadline()));
+  await statusIs(failing.manager, second, "succeeded");
+  assert.equal((await failing.manager.result(second, deadline()))?.review?.state, "failed");
+
+  const writing = await chained(t);
+  const start = writing.reviewer.start;
+  writing.reviewer.start = async (spec, sink) => {
+    await writeFile(join(spec.cwd, "reviewer.txt"), "x");
+    return start(spec, sink);
+  };
+  const third = idOf(await writing.manager.start(writing.input, deadline()));
+  await statusIs(writing.manager, third, "succeeded");
+  assert.equal((await writing.manager.result(third, deadline()))?.review?.state, "failed");
+});
+
+test("a cancel while the review is being prepared keeps it from starting", { skip: !linux }, async (t) => {
+  const { manager, input, reviewer, specs } = await chained(t);
+  const gate = deferred<string>();
+  reviewer.version = () => gate.promise;
+  const id = idOf(await manager.start(input, deadline()));
+  await statusIs(manager, id, "reviewing");
+  assert.equal((await manager.cancel(id, deadline(200)))?.state, "reviewing");
+  gate.resolve("0.0.0");
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual((await manager.result(id, deadline()))?.review?.state, "cancelled");
+  assert.equal(specs.length, 0);
+  assert.equal((await manager.list(deadline())).length, 1, "the review was never queued");
+});
+
+test("a cancel while reviewing stops the review; run_send answers run_finished from any server", { skip: !linux }, async (t) => {
+  const { manager, input, stateDir, adapters, lock } = await chained(t, { reviewer: ["--sleep", "60000"] });
+  const id = idOf(await manager.start(input, deadline()));
+  await statusIs(manager, id, "reviewing");
+  await until(() => manager.status(id, { ...deadline(), wait_s: 0 }), (status) => !!status?.review);
+  const other = new RunManager({ config, adapters, stateDir, serverId: "second", reconcileOnStart: false });
+  assert.equal((await other.send(id, "more", "follow_up", deadline()))?.error, "run_finished");
+  assert.equal((await manager.send(id, "more", "follow_up", deadline()))?.error, "run_finished");
+  await manager.cancel(id, deadline());
+  await statusIs(manager, id, "succeeded");
+  const review = (await manager.result(id, deadline()))?.review;
+  assert.equal(review?.state, "cancelled");
+  assert.equal((await manager.get(review!.run_id!, deadline()))?.state, "cancelled");
+  assert.equal(existsSync(lock), false);
+});
+
+test("server exit ends a reviewing run with its own verdict after its review's process is gone", { skip: !linux }, async (t) => {
+  const { manager, input, lock, stateDir } = await chained(t, { reviewer: ["--sleep", "60000", "--ignore-term"] });
+  const id = idOf(await manager.start(input, deadline()));
+  const status = await until(() => manager.status(id, { ...deadline(), wait_s: 0 }), (s) => !!s?.review);
+  const child = status!.review!.run_id;
+  const pgid = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", child, "meta.json"), "utf8")).pgid as number | undefined,
+    (value) => !!value);
+  await manager.shutdown({ deadlineAt: Date.now() + 300 });
+  assert.equal(live(pgid!), false, "the review's process is gone");
+  assert.equal(existsSync(lock), false);
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.deepEqual([meta.state, meta.review.state], ["succeeded", "cancelled"]);
+});
+
+test("reconcile stops an orphaned review before ending its reviewing parent with its verdict", { skip: !linux }, async (t) => {
+  const { runs, plant, manage } = await pruneStore(t);
+  const sleeper = fork(fakeBackend, ["--sleep", "60000"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-sleeper.pid!, "SIGKILL"); } catch { /* gone */ } });
+  await once(sleeper, "spawn");
+  const start_time = await until(() => processIdentity(sleeper.pid!)?.start_time, Boolean);
+  const gone = { pid: 2 ** 22 - 3, start_time: "1" };
+  const verdict = { status: "succeeded", workspace_unverified: false };
+  await plant("parent", {
+    state: "reviewing", verdict, owner: gone, created_at: 1, request: { backend: "agy", kind: "implement", cwd: "/x", review_by: "codex" },
+    review: { run_id: "child", backend: "codex", state: "queued" },
+  });
+  await plant("child", {
+    state: "running", owner: gone, created_at: 2, review_of: "parent", pgid: sleeper.pid, pgid_start_time: start_time,
+    request: { backend: "codex", kind: "review", cwd: "/x" },
+  });
+  await manage().reconcile(deadline(8000));
+  assert.equal(live(sleeper.pid!), false);
+  const read = async (id: string) => JSON.parse(await readFile(join(runs, id, "meta.json"), "utf8"));
+  const [parent, child] = [await read("parent"), await read("child")];
+  assert.deepEqual([parent.state, parent.review.state, parent.review.reason], ["succeeded", "failed", "server_exited"]);
+  assert.deepEqual([child.state, child.reason], ["failed", "server_exited"]);
+});
+
+test("long answers are capped separately for the implementer and its review", { skip: !linux }, async (t) => {
+  const { manager, input } = await chained(t, { policy: { max_result_chars: 5 } });
+  const id = idOf(await manager.start({ ...input, wait_s: 5 }, deadline(8000)));
+  await statusIs(manager, id, "succeeded");
+  const result = await manager.result(id, deadline());
+  assert.deepEqual([result?.final_text, result?.truncated], ["IMPLE", true]);
+  const review = result?.review;
+  assert.deepEqual([review?.final_text, review?.truncated, review?.final], ["REVIE", true, `agent-mcp://runs/${review?.run_id}/final`]);
+  assert.deepEqual(await manager.result(id, deadline()), result);
+});

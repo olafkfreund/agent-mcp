@@ -321,4 +321,24 @@ pass `review_by` never see the new state; no stored data needs migrating
 
 ## Deviations
 
-None yet.
+Step 3:
+
+- **A stop during the review's preparation leaves no review record.**
+  `followReview()` passes `expired = deadline passed || run.reviewStop` to
+  `prepare()`, so a cancel that arrives while the reviewer's version is
+  looked up returns before anything is written or queued, instead of
+  queueing the review and stopping it at once.
+- **`run_cancel` answers `reviewing`, not `cancelling`,** when its wait ends
+  while the run is still reviewing: `cancelling` is never stored for a
+  reviewing run, and the reply now matches `run_status`.
+- **The text-reply check is a unit test of `fallbackText`** (now exported
+  from `src/server.ts`) plus output-schema parses, not an end-to-end
+  `run_status` through the MCP server: the server tests use real backend
+  shims, and a chained implement would need two of them and a linked
+  worktree. The chain itself is covered end to end in `test/runs.test.ts`.
+- **Two planned tests are not written:** the `no_diff` skip (a succeeded
+  implement without a stored diff needs a failing diff capture, which the
+  fake setup can't produce; the path is one condition next to the tested
+  `implement_not_succeeded` one) and a failing link write (no seam to make
+  `persist` fail without a mock of the module). Both paths share the
+  `followReview()` finalization that the other tests cover.

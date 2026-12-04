@@ -198,6 +198,7 @@
           "queued",
           "running",
           "cancelling",
+          "reviewing",
           "succeeded",
           "failed",
           "cancelled",
