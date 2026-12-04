@@ -44,6 +44,8 @@ export const runRequestSchema = z.strictObject({
   timeout_s: z.int().min(1).optional(), // min, not positive: agy rejects exclusiveMinimum (#15)
   // The base to branch a new worktree from ("HEAD" for cwd's); implement only (#34). Checked in prepare.
   worktree: z.string().optional(),
+  // A second backend that reviews the implement run's diff when it succeeds (#35).
+  review_by: name.optional(),
   wait_s: waitSeconds.default(20),
 });
 export type RunRequest = z.input<typeof runRequestSchema>;
@@ -99,7 +101,7 @@ type Meta = RunLabels & Refusal & {
   /** diff.patch holds this run's change (#33). */
   has_diff?: true;
   run_id: string;
-  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string };
+  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
   model: string;
   effort?: string;
   caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
@@ -397,6 +399,8 @@ export class RunManager {
     const { backend, kind, prompt } = request;
     const timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
     const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
+    // Recorded only when it names a known backend: anything else may be caller text, and runs_list is shared.
+    const review_by = request.review_by !== undefined && adapters.has(request.review_by) ? request.review_by : undefined;
     // Recorded only once resolved: a refused raw path is caller input, and runs_list is shared.
     let cwd = "";
     let model: ReturnType<typeof resolveModel> = { model: "" };
@@ -409,6 +413,13 @@ export class RunManager {
     try {
       if (this.closed) return { reason: "server_exiting" };
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
+      if (request.review_by !== undefined) {
+        if (kind !== "implement") throw new PolicyError("review_unsupported", "review_by is only for implement runs");
+        if (request.review_by === backend) throw new PolicyError("review_same_backend", "the reviewer must be another backend");
+        if (!review_by || config.backends[review_by]?.enabled === false) {
+          throw new PolicyError("review_backend_unavailable", "the review backend is unavailable");
+        }
+      }
       const depth = checkDepth(process.env, config);
       await this.ready;
       if (kind === "implement") await this.reconcile({ deadlineAt: at });
@@ -457,7 +468,7 @@ export class RunManager {
       const before = await snapshot(cwd, exclude);
       if (expired()) return;
       const meta: Meta = {
-        run_id, request: { backend, kind, cwd, role, timeout_s }, ...model,
+        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
         tier: request.tier, escalated_from: request.escalated_from, caps, state: "queued",
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
         ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
@@ -503,7 +514,7 @@ export class RunManager {
     const now = this.now();
     try {
       await this.refuse(runDir, {
-        run_id, request: { backend, kind, cwd, role, timeout_s }, model: model.model,
+        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, model: model.model,
         state: "failed", reason, refused: true, gate, created_at: now, finished_at: now,
         owner: this.owner, server_id: this.serverId,
       });

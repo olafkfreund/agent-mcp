@@ -90,7 +90,7 @@ export const outputSchemas = {
     runs: z.array(z.strictObject({
       run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
       tier: maybe, escalated_from: maybe,
-      request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number() }),
+      request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number(), review_by: maybe }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
   }),
@@ -112,6 +112,9 @@ const startInput = z.object({
   // A refine, not a regex: agy compiles a published pattern as Go RE2, which rejects \0 (#10).
   review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
   cwd: z.string().min(1),
+  // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
+  resume_session: z.string().optional(),
+  review_by: z.string().optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
   // Extra keys are kept, but not published: agy rejects `additionalProperties: {}` (#12).
   output_schema: z.looseObject({ type: z.string().optional() }).meta({ additionalProperties: undefined }).optional(),
@@ -371,7 +374,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       backends: [], depth: 0, max_depth: config.policy.max_depth, reason, server: { version, stale: stale(), config_error: error },
     }));
 
-  tool("run_start", "Start a subagent run. Returns the result if it finishes within wait_s.", startInput,
+  tool("run_start", "Start a subagent run; waits up to wait_s for its result.", startInput,
     async (input, at) => ({ ...await manager.start(input, { deadlineAt: at }), ...stale() && { stale_server: true as const } }),
     (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
 

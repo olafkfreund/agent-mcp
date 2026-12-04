@@ -1052,3 +1052,30 @@ test("git commands for the diff never see API keys", { skip: !linux }, async (t)
   assert.equal(await captureDiff(["sh", "-c", "printenv AGENT_MCP_TEST_API_KEY; echo done"], out), true);
   assert.equal(await readFile(out, "utf8"), "done\n");
 });
+
+test("review_by is refused before anything starts, and an unknown value is never recorded", async (t) => {
+  const capture = await mkdtemp(join(tmpdir(), "agent-mcp-capture-"));
+  t.after(() => rm(capture, { recursive: true, force: true }));
+  const { manager, request, adapters } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--capture", capture] }));
+  const marker = "REVIEW-BY-MARKER-7f3a";
+  adapters.set("codex", fakeAdapter({ args: ["--replay", replay, "--capture", capture] }));
+  adapters.set("off", fakeAdapter());
+  manager.useConfig(configSchema.parse({ ...config, backends: { agy: { enabled: true }, off: { enabled: false } } }), adapters);
+  const cases: [Partial<RunRequest>, string][] = [
+    [{ kind: "ask", review_by: "codex" }, "review_unsupported"],
+    [{ kind: "implement", review_by: "agy" }, "review_same_backend"],
+    [{ kind: "implement", review_by: marker }, "review_backend_unavailable"],
+    [{ kind: "implement", review_by: "off" }, "review_backend_unavailable"],
+  ];
+  for (const [input, reason] of cases) {
+    const refused = await manager.start({ ...request, ...input }, deadline());
+    assert.equal("reason" in refused && refused.reason, reason, JSON.stringify(input));
+    assert.ok(!JSON.stringify(refused).includes(marker));
+  }
+  assert.equal(existsSync(join(capture, "spawns")), false, "no backend started");
+  const runs = await manager.list(deadline());
+  assert.equal(runs.length, 4);
+  assert.ok(!JSON.stringify(runs).includes(marker), "runs_list never echoes an unknown review_by");
+  assert.match(JSON.stringify(runs), /"review_by":"codex"/, "a known reviewer is recorded");
+  for (const run of runs) assert.ok(!JSON.stringify(await manager.result(run.run_id, deadline())).includes(marker));
+});
