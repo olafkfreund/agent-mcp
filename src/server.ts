@@ -2,8 +2,9 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
-  acceptedContent, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
+  acceptedContent, type CallToolResult, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
   McpServer, ResourceNotFoundError, ResourceTemplate, type ClientCapabilities, type InputRequiredResult, type ServerContext,
 } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -26,6 +27,8 @@ const TOOL_BUDGET_MS = 45_000;
 // SDK clients kill the server about 4 s after closing stdin; children must be dead before then.
 const SHUTDOWN_BUDGET_MS = 1_500;
 const safeName = /^[\w.:@\/-]+$/;
+// Tested 2026-12-04 (#28): the client starts a new server on the next call. Codex 0.173.0 does not.
+const RESPAWNING_CLIENTS = new Set(["claude-code"]);
 
 const state = z.enum(["queued", "running", "cancelling", "reviewing", "succeeded", "failed", "cancelled", "timed_out"]);
 const text = z.string();
@@ -100,6 +103,7 @@ export const outputSchemas = {
       request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number(), review_by: maybe }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
+    reason: maybe,
   }),
   config_preview: z.strictObject({ ...ignoredInput,
     preview_id: maybe, target: maybe, managed: z.boolean().optional(), config: z.json().optional(),
@@ -221,6 +225,10 @@ type Context = {
   progressMs: number;
   /** True once, and from then on, the launcher no longer resolves to the file it did at startup. */
   stale: () => boolean;
+  /** True once the server has begun to exit: every tool answers server_exiting. */
+  stopping: () => boolean;
+  /** Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). */
+  calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
 };
 
 function within<T>(task: Promise<T>, at: number, fallback: T): Promise<T> {
@@ -250,7 +258,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ source, manager, version, deadlineMs, progressMs, stale }: Context): McpServer {
+function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -296,6 +304,18 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     const config = { description, inputSchema: accepting as z.ZodObject, outputSchema, annotations: annotations[name] };
     const known = Object.keys(inputSchema.shape);
     server.registerTool(name, config, async (raw: Record<string, unknown>, ctx: ServerContext) => {
+      calls.enter(ctx.mcpReq.id);
+      let waiting = false;
+      try {
+        const reply = await answer(raw, ctx);
+        waiting = isInputRequiredResult(reply);
+        return reply;
+      } finally {
+        calls.leave(ctx.mcpReq.id, waiting);
+      }
+    });
+
+    async function answer(raw: Record<string, unknown>, ctx: ServerContext): Promise<CallToolResult | InputRequiredResult> {
       const ignored = Object.keys(raw).some((key) => !known.includes(key));
       // Handlers only ever see the declared keys; the names of the others are never echoed.
       const input = Object.fromEntries(known.filter((key) => Object.hasOwn(raw, key)).map((key) => [key, raw[key]]));
@@ -307,7 +327,8 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
       }
       const snapshot = source.current();
       try {
-        output = await handle(input as z.output<Input>, at, ctx, snapshot);
+        output = stopping() ? failure(input as z.output<Input>, "server_exiting", snapshot)
+          : await handle(input as z.output<Input>, at, ctx, snapshot);
       } catch (error) {
         const reason = error instanceof PolicyError ? error.reason : "internal_error";
         if (reason === "internal_error") {
@@ -326,10 +347,12 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
           && structuredContent.reason === "not_found";
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
-      const text = fallbackText(name, structuredContent, backend) + (ignored ? "\nwarning: unknown input keys were ignored" : "");
+      const respawns = RESPAWNING_CLIENTS.has(server.server.getClientVersion()?.name ?? "");
+      const text = fallbackText(name, structuredContent, backend, respawns)
+        + (ignored ? "\nwarning: unknown input keys were ignored" : "");
       return { content: [{ type: "text", text }], structuredContent,
         ...(isError && { isError: true }) };
-    });
+    }
   }
 
   function progress(ctx: ServerContext, name: string): () => void {
@@ -433,7 +456,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
   tool("runs_list", "List recent runs, newest first.",
     z.object({ state: state.optional(), limit: z.int().min(1).max(200).optional() }),
     async ({ state, limit }, at) => ({ runs: await manager.list({ state, limit, deadlineAt: at }) }),
-    () => ({ runs: [] }));
+    (_input, reason) => ({ runs: [], reason }));
 
   tool("config_preview", "Preview a JSON merge patch or ask for guided configuration.",
     z.object({ patch: text.optional() }),
@@ -501,42 +524,52 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     },
     (_input, reason) => ({ reason }));
 
+  // A resource read is a request in progress too: a stale server must not exit in the middle of one (#28).
+  const counted = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+    const id = Symbol("resource");
+    calls.enter(id);
+    try {
+      return await read(...args);
+    } finally {
+      calls.leave(id, false);
+    }
+  };
   const json = (uri: URL, value: unknown) =>
     ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(value) }] });
   server.registerResource("run", new ResourceTemplate("agent-mcp://runs/{id}", { list: undefined }),
     { description: "A run's metadata and verdict", mimeType: "application/json" },
-    async (uri, { id }) => {
+    counted(async (uri, { id }) => {
       const run = await manager.get(String(id));
       if (!run) throw new ResourceNotFoundError(uri.href);
       return json(uri, run);
-    });
+    }));
   server.registerResource("run-final", new ResourceTemplate("agent-mcp://runs/{id}/final", { list: undefined }),
     { description: "A finished run's full final answer", mimeType: "text/markdown" },
-    async (uri, { id }) => {
+    counted(async (uri, { id }) => {
       const text = await manager.finalText(String(id));
       if (text === undefined) throw new ResourceNotFoundError(uri.href);
       return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
-    });
+    }));
   server.registerResource("run-diff", new ResourceTemplate("agent-mcp://runs/{id}/diff", { list: undefined }),
     { description: "The diff a finished run made in its worktree", mimeType: "text/x-diff" },
-    async (uri, { id }) => {
+    counted(async (uri, { id }) => {
       const text = await manager.diffText(String(id));
       if (text === undefined) throw new ResourceNotFoundError(uri.href);
       return { contents: [{ uri: uri.href, mimeType: "text/x-diff", text }] };
-    });
+    }));
   // Two templates: the SDK matches a query variable only when it is present.
   for (const [name, template] of [
     ["run-events", "agent-mcp://runs/{id}/events"], ["run-events-page", "agent-mcp://runs/{id}/events{?after}"],
   ]) {
     server.registerResource(name, new ResourceTemplate(template, { list: undefined }),
       { description: "A run's event log, paged; pass `next` back as ?after=", mimeType: "application/json" },
-      async (uri, { id, after }) => {
+      counted(async (uri, { id, after }) => {
         const from = Number(after ?? 0);
         const page = Number.isSafeInteger(from) && from >= 0
           ? await manager.events(String(id), from, EVENTS_PER_PAGE) : undefined;
         if (!page) throw new ResourceNotFoundError(uri.href);
         return json(uri, page);
-      });
+      }));
   }
 
   const prompt = (content: string) => ({ messages: [{ role: "user" as const, content: { type: "text" as const, text: content } }] });
@@ -577,7 +610,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
 }
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
-export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
+export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string, respawns = false): string {
   if (name === "config_preview") {
     return [
       output.reason, output.target && `Target: ${output.target}`, output.managed && "Managed configuration",
@@ -591,8 +624,9 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       output.backup && `Backup: ${output.backup}`].filter(Boolean).join("\n");
   }
   if (name === "runs_list") return [`${output.runs.length} runs`, output.reason].filter(Boolean).join(", ");
-  const reconnect = output.stale_server || output.server?.stale
-    ? "\nhint: agent-mcp was upgraded; reconnect this client to use it (Claude Code: /mcp → agent-mcp → Reconnect)" : "";
+  const reconnect = !(output.stale_server || output.server?.stale) ? ""
+    : respawns ? "\nhint: agent-mcp was upgraded; it restarts on the new build once idle (#28)"
+    : "\nhint: agent-mcp was upgraded; reconnect this client to use it (Claude Code: /mcp → agent-mcp → Reconnect)";
   if (name === "agents_list") {
     return [
       `depth ${output.depth} of ${output.max_depth}`, output.reason,
@@ -677,20 +711,55 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     }
     return now;
   };
-  const context: Context = {
-    source, manager, version, stale,
-    deadlineMs: options.deadlineMs ?? TOOL_BUDGET_MS, progressMs: options.progressMs ?? 8_000,
-  };
-  serveStdio(() => createServer(context), { onerror: log });
-
+  const deadlineMs = options.deadlineMs ?? TOOL_BUDGET_MS;
   let stopping = false;
+  let inFlight = 0;
+  /** Calls waiting for the client's input, by request id, until they re-enter or are abandoned. */
+  const held = new Map<unknown, NodeJS.Timeout>();
+  const calls: Context["calls"] = {
+    enter(id) {
+      clearTimeout(held.get(id));
+      held.delete(id);
+      inFlight++;
+    },
+    leave(id, waiting) {
+      inFlight--;
+      // The legacy shim re-enters with the same id within its round timeout (deadlineMs); the margin covers that hop.
+      if (waiting) held.set(id, setTimeout(() => held.delete(id), deadlineMs + 1_000).unref());
+      setImmediate(maybeExit);
+    },
+  };
+  const context: Context = {
+    source, manager, version, stale, stopping: () => stopping, calls,
+    deadlineMs, progressMs: options.progressMs ?? 8_000,
+  };
+  let server: McpServer | undefined;
+  serveStdio(() => (server = createServer(context)), { onerror: log });
+
   // Child agents would otherwise outlive the client, unsupervised.
   const stop = () => {
     if (stopping) return;
     stopping = true;
     const deadlineAt = Date.now() + (options.shutdownMs ?? SHUTDOWN_BUDGET_MS);
-    void manager.shutdown({ deadlineAt }).catch(log).finally(() => process.exit(0));
+    // Replies already started are written before the exit: the calls end with server_exiting or their answer.
+    // After shutdown: a call that arrived meanwhile has answered server_exiting; flush its bytes too.
+    const settle = async () => {
+      const until = Math.max(deadlineAt, Date.now()) + 500;
+      do {
+        while (inFlight > 0 && Date.now() < until) await sleep(10);
+        await within(new Promise((resolve) => process.stdout.write("", resolve)), until, undefined);
+      } while (inFlight > 0 && Date.now() < until);
+    };
+    void manager.shutdown({ deadlineAt }).catch(log).then(settle).finally(() => process.exit(0));
   };
+  /** Exits a stale, idle server whose client starts a new one on the next call (#28). */
+  const maybeExit = () => {
+    if (stopping || inFlight > 0 || held.size > 0 || manager.busy()) return;
+    if (!RESPAWNING_CLIENTS.has(server?.server.getClientVersion()?.name ?? "") || !stale()) return;
+    log("stale and idle; exiting so the client starts the new build");
+    stop();
+  };
+  setInterval(maybeExit, options.staleTtlMs ?? 30_000).unref();
   process.stdin.once("end", stop).once("close", stop);
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
 }

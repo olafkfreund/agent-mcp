@@ -351,6 +351,8 @@ export class RunManager {
   private running = 0;
   private reaping?: Promise<void>;
   private closed = false;
+  /** prepare() calls in progress, including a chained review's (#28). */
+  private preparing = 0;
   private readonly stateDir: string;
   private readonly versions = new WeakMap<Adapter, { until: number; value: Promise<string | undefined> }>();
 
@@ -376,6 +378,11 @@ export class RunManager {
       : mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
     // Inspection reconciles by default. A report counts only already-published terminal records.
     if (options.reconcileOnStart !== false) void this.reconcile().catch(() => {});
+  }
+
+  /** True while a run is active or being prepared: an exit now would interrupt it (#28). */
+  busy(): boolean {
+    return this.active.size > 0 || this.preparing > 0;
   }
 
   useConfig(config: Config, adapters: ReadonlyMap<string, Adapter>): void {
@@ -430,7 +437,16 @@ export class RunManager {
     return { run_id, state, reason, ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
   }
 
-  private async prepare(
+  private async prepare(...args: Parameters<RunManager["prepareRun"]>) {
+    this.preparing++;
+    try {
+      return await this.prepareRun(...args);
+    } finally {
+      this.preparing--;
+    }
+  }
+
+  private async prepareRun(
     request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean,
     link?: { review_of: string; exclude: string[] },
   ) {

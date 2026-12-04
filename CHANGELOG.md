@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A stale server (agent-mcp was upgraded under it) exits by itself once idle
+  when its client is Claude Code, which starts the new build on the next
+  call: no more `/mcp` → Reconnect after a deploy. It waits for tool calls,
+  pending confirmations and runs to finish; once exiting, every tool answers
+  `server_exiting`. Other clients keep the stale server and the reconnect
+  hint (#28).
 - The Claude plugin brings `/agent-mcp:runs`, `:status`, `:result` and
   `:cancel`, and a SessionStart hook that lists the runs in this project that
   finished since the last session (fixed fields only). New commands:

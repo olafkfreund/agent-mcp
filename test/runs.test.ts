@@ -1380,3 +1380,14 @@ test("reconcile sweeps index entries of final and missing runs and keeps live on
   assert.equal(await manage().prune(), 1);
   assert.equal(existsSync(join(active, "old")), false);
 });
+
+test("busy() covers a run still being prepared, before it is accepted (#28)", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay], versionDelayMs: 300 }));
+  assert.equal(manager.busy(), false);
+  const started = manager.start(request, deadline());
+  await sleep(50);
+  assert.deepEqual([manager.busy(), (await manager.list(deadline())).length], [true, 0], "busy while preparing, nothing accepted yet");
+  await statusIs(manager, idOf(await started), "succeeded");
+  await until(() => manager.busy(), (busy) => !busy);
+});
+
