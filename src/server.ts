@@ -37,6 +37,9 @@ const maybe = text.optional();
 const count = z.number().optional();
 const verdict = z.strictObject({ status: state, reason: maybe, workspace_unverified: z.boolean() });
 const refused = z.literal(true).optional();
+/** A repository's .agent-mcp.json was found (#38). */
+const projectPolicy = z.enum(["applied", "invalid"]).optional();
+const PROJECT_HINT = "\nhint: project policy invalid: run `agent-mcp project check` in this repository";
 const gate = z.strictObject({ installed_version: maybe, tested_version: maybe, state: z.enum(["unverified", "failed"]) }).optional();
 /** The review chained to an implement run (#35). */
 const review = z.strictObject({
@@ -60,6 +63,7 @@ const runResult = {
   review,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
+  project_policy: projectPolicy,
 };
 const names = z.array(text);
 const capability = z.boolean();
@@ -104,12 +108,12 @@ export const outputSchemas = {
   }),
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
-    refused, gate, worktree: runResult.worktree, review,
+    refused, gate, worktree: runResult.worktree, review, project_policy: projectPolicy,
   }),
   run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
-    review: z.strictObject({ run_id: text }).optional(),
+    review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy,
     result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
   run_result: z.strictObject({ ...ignoredInput, ...fullResult }),
@@ -120,7 +124,7 @@ export const outputSchemas = {
   runs_list: z.strictObject({ ...ignoredInput,
     runs: z.array(z.strictObject({
       run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
-      tier: maybe, escalated_from: maybe, review_of: maybe, review_run: maybe,
+      tier: maybe, escalated_from: maybe, review_of: maybe, review_run: maybe, project_policy: projectPolicy,
       request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number(), review_by: maybe }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
@@ -673,7 +677,8 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       const answer = m.result?.final_text || JSON.stringify(m.result?.structured_output);
       return answer ? ["## " + m.backend + "\n" + answer] : [];
     });
-    return [output.batch_id, ...states, ...answers].join("\n");
+    return [output.batch_id, ...states, ...answers].join("\n")
+      + (members.some(m => m.reason === "project_policy_invalid") ? PROJECT_HINT : "");
   }
   if (name === "config_preview") {
     return [
@@ -704,7 +709,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const knownId = !["not_found", "deadline_exceeded", "internal_error"].includes(reason);
   const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
-  const hint = reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
+  const hint = reason === "project_policy_invalid" ? PROJECT_HINT : reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
     ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
     : "\nhint: run `agent-mcp doctor --probe` for this backend";
   // A text-only client must see the chained review too, not only the implementer's answer (#35).
