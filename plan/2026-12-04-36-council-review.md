@@ -37,6 +37,52 @@ grouping in the server; `review_target` refused in a batch. Spec: two tools,
 fixed `output_schema` (findings with `file?`, `line?`, `severity`
 `important|nit`, `summary`, plus `not_checked?`).
 
+## Plan review
+
+Codex (gpt-6.2-astra) reviewed this draft: NOT READY, 6 findings, all
+confirmed against the code. The rules below are part of the plan and
+override the steps where they differ.
+
+1. **One deadline for the whole call.** `startBatch` takes the tool's
+   absolute deadline and passes it to every `prepare()`, the record writes,
+   the wait and the result reads. The batch record is written before the
+   first admission (members `pending`) and rewritten atomically after each,
+   so accepted run ids are discoverable even if the call ends early. Once the
+   deadline passes, no further member is admitted: the rest are recorded as
+   `{ state: "failed", reason: "deadline_exceeded" }` and never start. Test:
+   one member accepted, a second whose admission hangs (a slow version
+   lookup), a third pending: the call returns in time, the third never
+   starts, and a second manager's `batchStatus` finds the first's run id.
+2. **Refusals at the boundary.** `run_batch` checks the raw arguments before
+   the unknown-key stripping: a `review_target` key returns
+   `review_target_unsupported` with nothing admitted. `kind` is published as
+   a plain string so that `implement` reaches the handler and returns
+   `batch_kind_unsupported`. Both tested through the MCP client with zero
+   runs started.
+3. **Fresh config.** `run_batch` joins the tools that refresh the config
+   before running (`src/server.ts:305`). Test: disable one backend after
+   the server starts, then a batch refuses that member and runs the others.
+4. **Output shapes.** A member's `result` uses the full `run_result` output
+   shape (`outputSchemas.run_result` without `ignored_input`), so `refused`
+   and `gate` survive. A call that fails as a whole (refused batch, unknown
+   `batch_id`, deadline before admission) returns `{ state: "failed",
+   reason }`, and the output schemas allow both envelopes. Test: each final
+   member's `result` equals `run_result` for its id, including a gate
+   refusal and `structured_output` findings.
+5. **Unknown backends.** A backend that is not a configured adapter is not
+   passed to `prepare()`: its member, at its input position, is
+   `{ backend: "?", state: "failed", reason: "backend_unavailable" }` with
+   no run record. Test with a sentinel name: it appears in no reply, text,
+   batch record or second-manager status. A configured but unverified member
+   keeps its refusal run id and `gate` while its peers finish.
+6. **Carried-over details.** The record holds `batch_id`, `created_at`,
+   `kind` and members. `wait_s` is capped at 50, default 20 (or the
+   configured default once #38 is merged). The text fallback starts with the
+   `batch_id`, for polling. The shared test helper accepts multiline replies
+   for the new tools. Members get #40's notifications like any run. The
+   review skill says results are advice from other agents. After merge, the
+   nixos_config deploy PR updates the `second-opinion` consensus path.
+
 ## Steps
 
 1. **Batches in the run manager** (`src/runs.ts`).
