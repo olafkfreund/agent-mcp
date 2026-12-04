@@ -3,13 +3,14 @@ status: draft
 issue: 58
 spec: spec/2026-12-04-58-showcase-onboarding.md
 coders:
-  2: claude   # independent (no Deps, own new file, own checks) → a Claude worker runs it in parallel with step 3
+  3: claude   # independent once step 2's captures exist (own new file, own checks) → a Claude worker, in parallel with step 4
 tiers:
-  1: light    # one function in src/project.ts plus one test line, with the existing project tests
-  2: standard # 300 lines that must match the code and real output; no automatic check of accuracy
-  3: standard # 400 lines of steps and real-use figures that must match their sources
-  4: light    # README list, changelog line, reference gaps found against the schemas
-  5: light    # run the checks
+  1: standard # new diagnostic logic (raw-input traversal) with a regression check
+  2: standard # capture every example against an identified build; privacy review of each capture
+  3: standard # 300 lines that must match the captures and the code
+  4: standard # 400 lines of steps and real-use figures that must match their sources
+  5: light    # README list, changelog line, reference gaps found against the schemas
+  6: light    # run the checks
 reviewers:
   - codex     # plan review (team policy: a step above light)
   - codex     # diff review: a provider other than the implementers (Claude)
@@ -53,121 +54,203 @@ dependencies: []
 7. **Out of scope:** a published page, translations, screenshots and
    other code changes.
 
+## Plan review (Codex gpt-6.2-astra, NOT READY, 6 findings, all confirmed and folded in)
+
+1. The capture plan couldn't meet "every example ran" → new step 2: the
+   manager captures every example, including the MCP-only ones, against
+   an identified build. The worker reuses those captures.
+2. The `required` wording isn't on `main` → the docs use a typo whose
+   shipped wording is unchanged (`max_depth: -1`). `required` is checked
+   only by step 1's test.
+3. The privacy grep missed untracked files and listed private terms in the
+   plan → step 6 greps the deliverable files directly. The pattern list
+   lives only in the scratchpad, and every captured block is read by hand.
+4. The worker had no acceptance check → it gets the captures as its input
+   and matches every section to a capture. The link check runs after both
+   guides exist.
+5. The section titles dropped detail → the specifics are listed in steps
+   3 and 4.
+6. Step 1 was graded too low → it is now `standard`.
+
 ## Steps
 
-1. **`src/project.ts:58-70` and `test/project.test.ts:100`: the
+1. **`src/project.ts:58-70` and `test/project.test.ts:94-100`: the
    missing-key wording.**
-   - `diagnostics(issue)` becomes `diagnostics(issue, raw)`. Before the
-     rule chain, walk `raw` along `issue.path`. If the parent is a plain
-     object and the key is not its own property, the rule is `required`.
-   - The call at `:113` passes `raw`.
+   - `diagnostics(issue)` becomes `diagnostics(issue, raw)`. The call at
+     `:113` uses an explicit callback,
+     `.flatMap((issue) => diagnostics(issue, raw))`.
+   - The `unrecognized_keys` branch at `:60` stays first.
+   - For any other issue with a non-empty path:
+     - walk `raw` to the parent of the last path segment;
+     - if that parent is a plain object (not an array) and
+       `!Object.hasOwn(parent, last)`, the rule is `required`;
+     - otherwise the existing rule chain applies.
+   - Never put a value into the line.
    - Test: `{"backends":{"agy":{"enable":false}}}` gives exactly
      `/backends/agy/enable: unknown key` and `/backends/agy/enabled:
-     required`. The existing `"/backends/agy/enabled: must be false"`
-     case (a present non-false value) stays.
+     required`. The present-value case (`enabled: true` → `must be false`)
+     stays.
    - Check: `npm run check`.
-   - Traps: never put the value into the line; the path segments go
-     through `problem()` as now.
    - Deps: none.
-2. **`docs/showcase.md` (new): the feature tour.** Spec §1, a Claude
-   worker.
-   - Structure: one paragraph on what agent-mcp is, the architecture
-     diagram, then the 11 sections in the spec's order:
-     1. ask;
-     2. review by another provider;
-     3. implement in a worktree, with its verdict;
-     4. review chains;
-     5. council review;
-     6. watching runs;
-     7. finished-run notices;
-     8. defaults and caps;
-     9. per-project policy;
-     10. guard rails;
-     11. upgrades.
-
-     Each section has "use it when", one example (tool-call JSON or a
-     command), real output, and a reference link.
-   - Diagrams: three in all (architecture, the chained-review sequence,
-     the run lifecycle). States and fields come from `src/server.ts`
-     `outputSchemas` and `src/runs.ts` `RunState`.
-   - To get real output, run on this host from a scratch git repository
-     under the scratchpad:
-     - `agent-mcp run --kind ask` (defaults pick the backend);
-     - `--kind review`;
+2. **Capture the examples (manager).**
+   - **The build.** Record `agent-mcp --version` and the deployed
+     agent-mcp commit (the nixos `flake.lock` rev, ce79764 or later) in the
+     scratchpad capture file. Every capture comes from that build.
+   - **Precondition:** the owner reconnects this session once
+     (`/mcp` → agent-mcp → Reconnect), so its MCP tools are the deployed
+     build, with `run_batch`. If that hasn't happened, MCP-only examples
+     are marked "example shape", not captured replies.
+   - **CLI captures**, from a scratch git repository under the scratchpad:
+     - `agent-mcp doctor`;
+     - `agent-mcp run --kind ask --prompt "…"`, with defaults choosing the
+       backend;
+     - `--kind review --backend codex --prompt "…"`;
      - `agent-mcp runs --follow <id>`;
      - `agent-mcp runs --active --short`;
-     - `agent-mcp project check`;
-     - `agent-mcp doctor`.
-
-     Calls that go through MCP only (`run_batch`, `review_by`) show their
-     JSON shape from `docs/tools.md` and are marked as an example shape,
-     not a captured reply.
-   - Check: the step 5 privacy grep and link script, run on this file.
+     - `agent-mcp runs list`;
+     - `agent-mcp runs report --since …`;
+     - `agent-mcp runs prune --dry-run`;
+     - `agent-mcp worktree clean --dry-run`;
+     - `agent-mcp project check` (absent, a valid file, and a file with
+       `max_depth: -1`).
+   - **MCP captures:**
+     - `run_start` `ask`;
+     - `run_start` `implement` with `worktree: "new"` and `review_by`,
+       ending with a non-empty diff and a review;
+     - `run_batch` with two providers and `findings: true`, then
+       `batch_status`;
+     - a refused `run_start` showing `project_policy`.
+   - **Privacy.** Each capture goes into
+     `<scratchpad>/captures/<name>.txt`. Read each one by hand and replace
+     paths, ids, account or host values with neutral ones (`~/src/app`,
+     `<run-id>`), keeping the shape.
+   - Check: every planned example has a capture file, or a recorded reason
+     why not.
    - Traps:
-     - Never print or paste `auth.json` or anything under
-       `/run/agenix`.
-     - Each `run` spends a subscription turn, so keep it to the six
-       commands above.
-     - Workers do not stage, commit, push or deploy.
-   - Deps: none.
-3. **`docs/onboarding.md` (new): the how-to.** Spec §2, the manager.
-   - Ten steps:
-     1. install;
-     2. `doctor`;
-     3. register;
-     4. first `ask`;
-     5. second-opinion review;
-     6. implement with `review_by`;
-     7. council review;
-     8. make it yours (`defaults`, caps, `on_finish`, config preview and
-        apply);
-     9. protect a repository;
-     10. day-to-day.
-
-     Each step has a goal, a command, the expected output and "if it goes
-     wrong".
-   - "From real use" boxes (`> [!TIP]` and `> [!WARNING]`). Each box is
-     symptom, cause, fix, then a source link. Every figure is copied from
-     the cited issue, PR or plan, read with `gh issue view` and
-     `gh pr view`. The candidates are those in spec §2: #29, #28 (twice),
-     the 587k-token research run, plan and diff review counts from
-     #50–#57, the #57 typo, and the project cap.
-   - The "make it yours" step shows a `defaults` block like the deployed
-     one: reviews and asks to Codex, workers to Claude.
-   - Check: the step 5 grep and link script.
-   - Deps: none (in parallel with step 2).
-4. **`README.md`, `CHANGELOG.md` and reference gaps.** Spec §3 and §4.
-   - `README.md:20-35`: rewrite "What you get" (11 tools and the current
-     features, one line each). Add "Start here", linking
-     `docs/onboarding.md` and `docs/showcase.md`, before "Requirements".
+     - Never read or print `auth.json` or `/run/agenix`.
+     - Each run spends a subscription turn, so capture each example once.
+   - Deps: none (step 1 runs alongside).
+3. **`docs/showcase.md` (new): the feature tour.** A Claude worker
+   (`coders:`), given the step 2 captures as input. Spec §1.
+   - It opens with one paragraph on what agent-mcp is and the architecture
+     diagram.
+   - Then the 11 sections, each with "use it when", one example, its
+     captured output and a reference link:
+     1. **ask.**
+     2. **Review by another provider**, with the reviewer contract.
+     3. **Implement in a worktree**, with `worktree: "new"`. The verdict
+        checks the diff, HEAD, the index and denied actions.
+     4. **Review chains:** `review_by`, the `reviewing` state, and
+        `review` in the result. Includes the sequence diagram.
+     5. **Council review:** `run_batch` with `findings`. How to read it:
+        agreement, disagreement, and what each provider couldn't verify.
+     6. **Watching runs:** `runs --follow`, the status line, the
+        session-start summary and the `/agent-mcp:` commands.
+     7. **Finished-run notices:** the `finished` field and `on_finish`.
+     8. **Defaults and caps**, per backend, role and project.
+     9. **Per-project policy:** `.agent-mcp.json` and `project check`.
+     10. **Guard rails:**
+         - subscription logins only;
+         - environment stripping;
+         - protected paths and branches;
+         - delegation depth;
+         - the version gate;
+         - no echo of input.
+     11. **Upgrades:** a stale server is detected. Claude Code 2.1.336
+         restarts an exited server; Codex 0.173.0 does not. State it as
+         tested, with those versions.
+   - Diagrams: exactly three (architecture, the chained-review sequence,
+     the run lifecycle). States come from `src/runs.ts` `RunState`.
+   - Acceptance: every example and output block matches a step 2 capture,
+     named in a hidden comment such as `<!-- capture: ask-cli -->`. The
+     manager removes those comments when reviewing.
+   - Traps: workers do not stage, commit, push or deploy, and run no
+     provider calls; the captures are their only output source.
+   - Deps: 2.
+4. **`docs/onboarding.md` (new): the how-to (manager).** Spec §2.
+   - Ten steps, each with a goal, a command, the captured output and "if
+     it goes wrong":
+     1. **Install** from source or Nix (link `install.md`), and a
+        subscription login for each CLI, never an API key.
+     2. **Check:** `agent-mcp doctor`, and `doctor --probe --backend <id>`
+        for an untested version.
+     3. **Register** with Claude Code, Codex or agy (link), then reconnect
+        the client.
+     4. **First `ask`:** from the CLI (`agent-mcp run`) and from a session
+        (`run_start`).
+     5. **A second-opinion review of a diff** by another provider.
+     6. **An `implement` handoff** in a `worktree: "new"` with `review_by`.
+        Read the verdict and the review.
+     7. **Council review** with `run_batch`.
+     8. **Make it yours:**
+        - `defaults` (reviews and asks to Codex, workers to Claude);
+        - `max_concurrent_per_backend` and `max_concurrent_per_role`;
+        - `notifications.on_finish` with `notify-send`;
+        - `config_preview` and `config_apply`.
+     9. **Protect a repository:** `.agent-mcp.json`; `project check` in
+        pre-commit; the troubleshooting page.
+     10. **Day-to-day:**
+         - the status line;
+         - `runs --follow`;
+         - `runs report` for usage;
+         - `runs prune`;
+         - `worktree clean`.
+   - **"From real use" boxes** (`> [!TIP]` and `> [!WARNING]`): symptom,
+     cause, fix, then a source link. Figures are copied from the source,
+     read with `gh issue view` and `gh pr view`. The candidates are those
+     in spec §2:
+     - #29 (agy auto-update, `doctor --probe`);
+     - #28 (stale server, self-heal; Codex 0.173.0 doesn't restart a
+       server);
+     - the 587k-token research run, which is dropped if no recorded source
+       is found;
+     - review finding counts from #50–#57;
+     - the #57 typo;
+     - the project cap.
+   - Model names appear with "December 2026".
+   - Deps: 2 (in parallel with step 3).
+5. **`README.md`, `CHANGELOG.md` and reference gaps (manager).** Spec §3
+   and §4.
+   - `README.md:20-35`: rewrite "What you get", one line each:
+     - the 11 tools;
+     - ask, review and implement, with the verdict;
+     - review chains and council review;
+     - defaults and caps;
+     - per-project policy;
+     - finished-run notices and `on_finish`;
+     - follow, the status line and the plugin;
+     - self-heal;
+     - the skills.
+   - Add "Start here", linking `docs/onboarding.md` then
+     `docs/showcase.md`, before "Requirements" (`:37`).
    - `README.md:153-160`: add the showcase, onboarding and
-     `project-policy.md` to the documentation list.
-   - Compare the `outputSchemas` fields and the `configSchema` keys on
-     `main` with `docs/tools.md` and `docs/config.md`, and add only fields
-     they miss.
+     `project-policy.md`.
+   - Compare the `outputSchemas` field names and the `configSchema` keys
+     on `main` with `docs/tools.md` and `docs/config.md`, and add only
+     shipped fields they miss.
    - `CHANGELOG.md`: an Unreleased line for the docs and the wording fix.
-   - Check: step 5.
-   - Deps: 2, 3.
-5. **Verification.**
-   - Privacy grep:
-
-     ```bash
-     git diff main -- README.md docs CHANGELOG.md | grep -nEi 'p620|razer|p510|olafkfreund|/home/|freundcloud|@[a-z0-9-]+\.(com|ai)|session_'
-     ```
-
-     Its only allowed hit is the repository URL in a `$schema` example,
-     checked by hand.
-   - A link and anchor check: a short Python script in the scratchpad
-     that resolves every relative link and `#anchor` in `README.md` and
-     `docs/*.md`. It isn't committed.
+   - Deps: 3, 4.
+6. **Verification (manager).**
+   - **Privacy:** grep the deliverable files themselves (`README.md`,
+     `docs/*.md`, `CHANGELOG.md`, tracked or not) with the pattern list
+     kept in `<scratchpad>/privacy-patterns.txt`, which is never
+     committed. The patterns cover host names, the user name, home paths,
+     email domains, session and artifact URLs, UUIDs and store paths.
+     Every hit is reviewed. The only allowed hit is the repository URL in
+     a `$schema` example.
+   - **Links:** a scratchpad Python script checks every relative link and
+     `#anchor` in `README.md` and `docs/*.md`, run after steps 3–5.
+   - **Accuracy:** spot-check that three commands from the how-to rerun
+     with matching output, and that three real-use figures match their
+     sources.
    - `npm run check`.
    - Mermaid renders, checked in the PR preview.
-   - Deps: 1–4.
+   - Deps: 1–5.
 
 ## Tests
 
 - `npm run check`: all pass, including the new missing-key case.
-- The privacy grep: no hits beyond the reviewed `$schema` URL.
+- The privacy grep over the deliverable files: no hits beyond the reviewed `$schema` URL.
 - The link script: 0 broken links.
 - A manager spot-check: three commands from the how-to rerun with
   matching output, and three real-use figures matched against their
