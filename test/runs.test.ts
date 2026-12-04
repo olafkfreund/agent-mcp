@@ -953,3 +953,72 @@ test("a run prune can't remove is not counted, and a later pass clears the lefto
   assert.equal(await manager.prune(), 0);
   assert.deepEqual(await left(), []);
 });
+
+/** A main checkout on `main` and a manager whose worktree root and state are in the test's directory (#34). */
+async function mainCheckout(t: TestContext, adapter: Adapter, policy: Record<string, unknown> = {}) {
+  const context = await setup(t, adapter);
+  const { root, cwd, manager, adapters } = context;
+  await git(cwd, "init", "-b", "main");
+  await writeFile(join(cwd, "tracked.txt"), "tracked\n");
+  await git(cwd, "add", ".");
+  await git(cwd, "commit", "-m", "base");
+  const trees = join(root, "trees");
+  manager.useConfig(configSchema.parse({ ...config, worktrees: { root: trees }, policy: { ...config.policy, ...policy } }), adapters);
+  const branches = () => git(cwd, "branch", "--list", "agent/*");
+  const records = async () => (await readdir(join(context.stateDir, "worktrees")).catch(() => [])).length;
+  return { ...context, trees, branches, records };
+}
+
+test("implement with worktree creates one from the main checkout and runs there", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await writeFile(join(spec.cwd, "changed.txt"), "work\n");
+    return start(spec, sink);
+  };
+  const { cwd, manager, request, trees } = await mainCheckout(t, adapter);
+  const started = await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline());
+  const id = idOf(started);
+  assert.ok("worktree" in started && started.worktree, "the immediate reply names the worktree");
+  const { path, branch } = started.worktree;
+  assert.equal(branch, `agent/implement-${id.slice(0, 8)}`);
+  assert.ok(path.startsWith(trees));
+  await statusIs(manager, id, "succeeded");
+  const result = await manager.result(id, deadline());
+  assert.deepEqual(result?.worktree, { path, branch });
+  assert.deepEqual(result?.changed_files, [{ status: "A", path: "changed.txt" }]);
+  assert.equal(await git(path, "diff", "--cached", "--name-only"), "");
+  assert.equal(await git(cwd, "status", "--porcelain"), "", "the source checkout is unchanged");
+  assert.equal(await git(cwd, "branch", "--show-current"), "main");
+});
+
+test("the immediate reply names the worktree while the run is still running", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay, "--sleep", "1000"] });
+  const { manager, request } = await mainCheckout(t, adapter);
+  const started = await manager.start({ ...request, kind: "implement", worktree: "HEAD", wait_s: 0 }, deadline());
+  assert.ok("state" in started && ["queued", "running"].includes(started.state), JSON.stringify(started));
+  assert.ok("worktree" in started && started.worktree?.branch.startsWith("agent/implement-"));
+});
+
+test("worktree is refused for ask and review, from a protected checkout, and rolled back after a later refusal", { skip: !linux }, async (t) => {
+  const { root, cwd, manager, request, adapters, branches, records, trees } = await mainCheckout(t, fakeAdapter());
+  for (const kind of ["ask", "review"] as const) {
+    const refused = await manager.start({ ...request, kind, worktree: "HEAD" }, deadline());
+    assert.equal("reason" in refused && refused.reason, "worktree_unsupported", kind);
+  }
+  const guarded = configSchema.parse({ ...config, worktrees: { root: trees }, policy: { ...config.policy, protected_paths: [cwd] } });
+  manager.useConfig(guarded, adapters);
+  const protectedRun = await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline());
+  assert.equal("reason" in protectedRun && protectedRun.reason, "protected_path");
+  manager.useConfig(configSchema.parse({
+    ...config, worktrees: { root: trees },
+    policy: { ...config.policy, required_guards: { agy: [{ path: join(root, "absent"), kind: "file" }] } },
+  }), adapters);
+  const guardRun = await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline());
+  assert.equal("reason" in guardRun && guardRun.reason, "guard_missing");
+  assert.ok(!("worktree" in guardRun));
+  assert.equal(await branches(), "");
+  assert.equal(await records(), 0);
+  assert.deepEqual(await readdir(join(trees, "workspace", "agent")).catch(() => []), []);
+  assert.equal(await git(cwd, "worktree", "list", "--porcelain").then((list) => list.split("\n\n").length), 1);
+});

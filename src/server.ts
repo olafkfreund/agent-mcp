@@ -47,6 +47,7 @@ const runResult = {
   truncated: z.literal(true).optional(),
   final: maybe,
   diff: maybe,
+  worktree: z.strictObject({ path: text, branch: text }).optional(),
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   log: maybe,
 };
@@ -75,7 +76,7 @@ export const outputSchemas = {
   }),
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
-    refused, gate,
+    refused, gate, worktree: runResult.worktree,
   }),
   run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count,
