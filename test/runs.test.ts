@@ -1391,10 +1391,12 @@ test("a run without a backend uses the role default, then the kind default, else
     roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } }, defaults,
   }), adapters);
   const { backend: _given, ...bare } = request;
+  // Read through the list clients see, not the record alone.
+  const listed = async (id: string) => (await manager.list(deadline())).find((run) => run.run_id === id);
   const backendOf = async (input: RunRequest) => {
     const id = idOf(await manager.start(input, deadline()));
-    await until(() => manager.get(id, deadline()), (run) => !!run && !["queued", "running"].includes(run.state));
-    return (await manager.get(id, deadline()))?.request.backend;
+    await until(() => listed(id), (run) => !!run && !["queued", "running"].includes(run.state));
+    return (await listed(id))?.request.backend;
   };
   use({ kinds: { ask: "codex" }, roles: { explorer: "agy" } });
   assert.equal(await backendOf({ ...bare, backend: "codex" }), "codex", "the request wins");
@@ -1406,16 +1408,19 @@ test("a run without a backend uses the role default, then the kind default, else
   const refused = await manager.start(bare, deadline());
   assert.ok("refused" in refused && refused.refused);
   assert.equal(refused.reason, "backend_required");
-  assert.equal((await manager.get(refused.run_id, deadline()))?.request.backend, "", "names no backend");
+  const record = await listed(refused.run_id);
+  assert.deepEqual([record?.request.backend, record?.reason, record?.refused], ["", "backend_required", true], "names no backend");
   assert.equal((await readFile(join(capture, "spawns"), "utf8")).split("\n").filter(Boolean).length, spawned, "nothing started");
 });
 
 test("wait_s defaults to config.defaults.wait_s (#38)", async (t) => {
   const { manager, request, adapters } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "300"] }));
-  manager.useConfig(configSchema.parse({ ...config, defaults: { wait_s: 5 } }), adapters);
+  // A zero default returns at once; the old hard-coded 20 s would have waited for the 300 ms run.
+  manager.useConfig(configSchema.parse({ ...config, defaults: { wait_s: 0 } }), adapters);
   const { wait_s: _w, ...input } = request;
   const started = await manager.start(input, deadline(8000));
-  assert.equal("state" in started && started.state, "succeeded", "it waited for the run");
+  assert.ok("state" in started && ["queued", "running"].includes(started.state), JSON.stringify(started));
+  await statusIs(manager, idOf(started), "succeeded");
 });
 
 test("a run at its backend's or role's cap waits without blocking runs behind it (#38)", async (t) => {
@@ -1454,13 +1459,24 @@ test("a run at its backend's or role's cap waits without blocking runs behind it
 });
 
 test("a chained review obeys its backend's cap (#38)", { skip: !linux }, async (t) => {
-  const { manager, input, cwd } = await chained(t, { reviewer: ["--sleep", "600"], policy: { max_concurrent_per_backend: { codex: 1 } } });
+  const { manager, input, cwd, reviewer } = await chained(t, { policy: { max_concurrent_per_backend: { codex: 1 } } });
+  // The blocker holds its Codex slot until released, so the review is still queued when it is checked.
+  const release = deferred<void>();
+  const start = reviewer.start;
+  let first = true;
+  reviewer.start = async (spec, sink) => {
+    const handle = await start(spec, sink);
+    if (!first) return handle;
+    first = false;
+    return { ...handle, done: release.promise.then(() => handle.done) };
+  };
   // In the main checkout: a review in the worktree the implementer writes to would fail on its changes.
   const blocker = idOf(await manager.start({ ...input, backend: "codex", kind: "review", role: "reviewer", review_by: undefined, cwd }, deadline()));
   await statusIs(manager, blocker, "running");
   const id = idOf(await manager.start(input, deadline()));
   const status = await until(() => manager.status(id, { ...deadline(), wait_s: 0 }), (s) => !!s?.review);
   assert.equal((await manager.get(status!.review!.run_id, deadline()))?.state, "queued");
+  release.resolve();
   await statusIs(manager, blocker, "succeeded");
   await statusIs(manager, id, "succeeded");
   assert.equal((await manager.result(id, deadline()))?.review?.state, "succeeded");

@@ -122,7 +122,8 @@ async function runOnce(args: string[]): Promise<number> {
     tier: values.tier, escalated_from: values["escalated-from"],
     review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
     timeout_s: integer(values["timeout-s"], "timeout-s"),
-    wait_s: Math.min(50, integer(values["wait-s"], "wait-s") ?? 50),
+    // Omitted: the manager uses config.defaults.wait_s, as for an MCP call (#38).
+    wait_s: values["wait-s"] === undefined ? undefined : Math.min(50, integer(values["wait-s"], "wait-s")!),
   };
   const { manager } = manage();
   // Cancels the run, and kills it if it does not stop at once.
