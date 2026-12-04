@@ -79,7 +79,9 @@ a misspelling, unless you are knowingly calling an older server.
 A refused request returns `state: failed` with a `reason`, for example
 `backend_unverified`, `linked_worktree_required`, `protected_branch`,
 `staged_changes`, `worktree_locked` or `max_depth`. Fix the cause; don't
-retry the same request.
+retry the same request. `project_policy_invalid` means the repository's
+`.agent-mcp.json` is broken: tell the owner to run `agent-mcp project check`
+there, and never edit the file for them.
 
 ## 4. Follow the run
 

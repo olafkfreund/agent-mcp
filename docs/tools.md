@@ -285,6 +285,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
 `review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`,
+`project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`.
@@ -311,7 +312,15 @@ A refused `run_start` has `refused: true`, a `reason` and a `run_id`. For
   a version (letters, digits, `.`, `+`, `_` or `-`, at most 64 characters);
 - `state`: `unverified` (not tested, not probed) or `failed` (the probe failed).
 
-The hint names `agent-mcp doctor --probe --backend <id>`. Run
+The hint names `agent-mcp doctor --probe --backend <id>`. For
+`project_policy_invalid` it names `agent-mcp project check`.
+
+A run in a repository with `.agent-mcp.json` carries `project_policy`:
+`applied` when the file was valid (also on refusals it caused, such as
+`protected_branch`), `invalid` when the file refused the run. It appears on
+`run_start`, `run_status`, `run_result`, `runs_list` and batch members.
+
+Run
 `agent-mcp runs show <id>` to see the record.
 
 A refusal keeps a metadata-only run record: `state: failed`, `reason`,

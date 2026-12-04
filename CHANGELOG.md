@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Per-project policy: a repository's `.agent-mcp.json` can add protected
+  paths and branches, lower `max_timeout_s`, `max_depth` and its own
+  `max_concurrent_runs`, and disable backends; it can never loosen. A broken
+  file refuses runs with `project_policy_invalid`; `agent-mcp project check`
+  says why, and `doctor` shows its state (#38).
+
 - `run_batch` sends one review or question to several providers.
   Poll `batch_status` for individual results, including structured findings
   when requested (#36).
