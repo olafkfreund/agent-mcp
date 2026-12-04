@@ -11,6 +11,7 @@ Commands:
   config    Show, preview or apply agent-mcp settings
   run       Run one agent and print a JSON verdict
   runs      List, show, report on or prune runs
+  worktree  Remove worktrees agent-mcp created, once merged or abandoned
 
   doctor  [--backend X] [--json] [--probe]
   install <claude|codex|agy> [--print] [--yes] [--allow-tools]
@@ -23,6 +24,7 @@ Commands:
   runs    [list [--state S] [--limit N]] | show <id>
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
   runs    prune [--dry-run]
+  worktree clean [--dry-run]
 
 Options:
   --help      Show this help
@@ -54,6 +56,7 @@ export function main(argv: string[]): number | Promise<number> {
     case "config":
     case "run":
     case "runs":
+    case "worktree":
       return import("./commands.ts").then(async ({ commands, UsageError }) => {
         try {
           return await commands[command]!(argv.slice(1));

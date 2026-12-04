@@ -1,10 +1,10 @@
-import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { RunKind } from "./backends/types.ts";
 import { worktreeRoot, type Config } from "./config.ts";
-import { checkProtected, git, PolicyError } from "./policy.ts";
+import { acquireLock, checkProtected, git, PolicyError } from "./policy.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
 export type WorktreeRecord = {
@@ -184,4 +184,117 @@ export async function createWorktree(
     throw error instanceof PolicyError ? error : failed();
   }
   return { path, branch, rollback };
+}
+
+export type CleanEntry = {
+  path: string;
+  outcome: "removed" | "would remove" | "kept" | "dropped" | "would drop";
+  why?: string;
+};
+
+const validId = /^[A-Za-z0-9_-]{1,128}$/;
+
+async function readRecord(dir: string, name: string): Promise<WorktreeRecord | undefined> {
+  const id = name.slice(0, -".json".length);
+  if (!name.endsWith(".json") || !validId.test(id)) return;
+  try {
+    if (!(await lstat(join(dir, name))).isFile()) return;
+    const record = JSON.parse(await readFile(join(dir, name), "utf8")) as WorktreeRecord;
+    const text = (value: unknown) => typeof value === "string" && value.length > 0 && !value.includes("\0");
+    if (record?.run_id !== id || ![record.path, record.common_dir].every((path) => text(path) && isAbsolute(path))
+      || !text(record.branch) || !record.branch.startsWith("agent/") || !/^[0-9a-f]{40,64}$/.test(record.base_commit)
+      || (record.base_ref !== undefined && !/^refs\/(heads|remotes)\//.test(record.base_ref))
+      || typeof record.created_at !== "number" || !Number.isFinite(record.created_at)) return;
+    return record;
+  } catch {
+    return;
+  }
+}
+
+const succeeds = (cwd: string, args: string[]) => git(cwd, args).then(() => true, () => false);
+
+/**
+ * Removes worktrees agent-mcp created once they are merged into their base, or old with no commits (#34).
+ * Never one with uncommitted or untracked work, in use by a run, or that no longer matches its record.
+ */
+export async function cleanWorktrees(
+  { stateDir, config, dryRun = false, now = Date.now() }: { stateDir: string; config: Config; dryRun?: boolean; now?: number },
+): Promise<CleanEntry[]> {
+  const dir = recordsDir(stateDir);
+  const names = await readdir(dir).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
+    throw new Error("the worktree records could not be read");
+  });
+  const records = (await Promise.all(names.map((name) => readRecord(dir, name))))
+    .filter((record): record is WorktreeRecord => record !== undefined)
+    .sort((a, b) => a.created_at - b.created_at);
+  const entries: CleanEntry[] = [];
+  for (const record of records) entries.push(await cleanOne(record, join(dir, `${record.run_id}.json`), config, dryRun, now));
+  return entries;
+}
+
+async function cleanOne(record: WorktreeRecord, file: string, config: Config, dryRun: boolean, now: number): Promise<CleanEntry> {
+  const { path, branch, common_dir, base_commit, base_ref } = record;
+  const kept = (why: string): CleanEntry => ({ path, outcome: "kept", why });
+  if (!(await exists(path))) {
+    // Gone: drop the record once git no longer lists the worktree, or the repository itself is gone. The branch stays.
+    const listed = await git(common_dir, ["worktree", "list", "--porcelain", "-z"])
+      .then((list) => list.split("\0").includes(`worktree ${path}`), () => !existsSync(common_dir) ? false : undefined);
+    if (listed !== false) return kept("missing, still known to git");
+    if (dryRun) return { path, outcome: "would drop" };
+    await rm(file, { force: true });
+    return { path, outcome: "dropped" };
+  }
+  let gitDir: string;
+  try {
+    const info = await lstat(path);
+    const [dirOf, common, current] = await Promise.all([
+      git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]),
+      git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((value) => realpath(value)),
+      git(path, ["branch", "--show-current"]),
+    ]);
+    if (!info.isDirectory() || common !== common_dir || current !== branch || dirOf === common) return kept("no longer matches its record");
+    gitDir = dirOf;
+  } catch {
+    return kept("no longer matches its record");
+  }
+  let lock: string | undefined;
+  if (dryRun) {
+    // shortcut: a dry run takes no lock, so any lock file (even a stale one) reads as in use.
+    if (await exists(join(gitDir, "agent-mcp.lock"))) return kept("in use");
+  } else {
+    try {
+      lock = await acquireLock(gitDir);
+    } catch {
+      return kept("in use");
+    }
+  }
+  const release = async () => { if (lock) await rm(lock, { force: true }); };
+  try {
+    if (await git(path, ["status", "--porcelain", "--untracked-files=all"]) !== "") {
+      await release();
+      return kept("uncommitted changes");
+    }
+    const head = `refs/heads/${branch}`;
+    const commits = Number(await git(path, ["rev-list", "--count", `${base_commit}..${head}`]));
+    const merged = commits > 0 && base_ref !== undefined
+      && await succeeds(path, ["rev-parse", "--verify", "--quiet", base_ref])
+      && await succeeds(path, ["merge-base", "--is-ancestor", head, base_ref]);
+    const days = config.worktrees.retain_days;
+    const abandoned = commits === 0 && days > 0 && now - record.created_at > days * 86_400_000;
+    if (!merged && !abandoned) {
+      await release();
+      return kept(commits > 0 ? "unmerged commits" : "recent");
+    }
+    if (dryRun) return { path, outcome: "would remove" };
+    // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
+    await git(common_dir, ["worktree", "remove", "--", path]);
+    lock = undefined; // removed with the worktree's git dir
+    const branchGone = await succeeds(common_dir, ["branch", "-d", "--", branch]);
+    await rm(file, { force: true });
+    return { path, outcome: "removed", ...(!branchGone && { why: "branch kept" }) };
+  } catch {
+    await release();
+    return kept("git error");
+  }
 }

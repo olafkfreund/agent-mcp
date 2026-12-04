@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { configSchema, type Config } from "../src/config.ts";
-import { createWorktree, type WorktreeRecord } from "../src/worktrees.ts";
+import { cleanWorktrees, createWorktree, type WorktreeRecord } from "../src/worktrees.ts";
+import { processIdentity } from "../src/policy.ts";
 
 const exec = promisify(execFile);
 const linux = process.platform === "linux";
@@ -183,4 +184,141 @@ test("rollback keeps a worktree whose branch moved", { skip: !linux }, async (t)
   assert.notEqual(await git(source, "branch", "--list", made.branch), "");
   assert.equal((await records()).length, 1);
   assert.ok((await lstat(made.path)).isDirectory());
+});
+
+const DAY = 86_400_000;
+
+/** A repository with created worktrees, and a clean() that reports outcomes by worktree path. */
+async function cleaning(t: TestContext, worktrees: Record<string, unknown> = {}) {
+  const context = await repo(t, worktrees);
+  const { source, stateDir, config } = context;
+  const clean = async (options: { dryRun?: boolean; days?: number; over?: Config } = {}) =>
+    cleanWorktrees({ stateDir, config: options.over ?? config, dryRun: options.dryRun, now: Date.now() + (options.days ?? 0) * DAY });
+  const outcome = async (path: string, options?: Parameters<typeof clean>[0]) => {
+    const entry = (await clean(options)).find((item) => item.path === path);
+    return entry && `${entry.outcome}${entry.why ? ` (${entry.why})` : ""}`;
+  };
+  const commit = async (path: string, name = "work.txt") => {
+    await writeFile(join(path, name), name);
+    await git(path, "add", name);
+    await git(path, "commit", "-m", name);
+  };
+  const branchExists = async (branch: string) => (await git(source, "branch", "--list", branch)) !== "";
+  return { ...context, clean, outcome, commit, branchExists };
+}
+
+test("clean removes a merged worktree and its branch", { skip: !linux }, async (t) => {
+  const { source, create, commit, outcome, branchExists, records } = await cleaning(t);
+  const made = await create();
+  await commit(made.path);
+  await git(source, "merge", "--no-ff", "-m", "merge", made.branch);
+  assert.equal(await outcome(made.path), "removed");
+  assert.ok(!existsSync(made.path));
+  assert.equal(await branchExists(made.branch), false);
+  assert.deepEqual(await records(), []);
+});
+
+test("clean: a fresh branch falls under the age rule only, and retain_days 0 never removes by age", { skip: !linux }, async (t) => {
+  const { create, outcome, root } = await cleaning(t);
+  const made = await create();
+  assert.equal(await outcome(made.path), "kept (recent)");
+  assert.equal(await outcome(made.path, { days: 8, over: configSchema.parse({ worktrees: { root: join(root, "trees"), retain_days: 0 } }) }), "kept (recent)");
+  assert.equal(await outcome(made.path, { days: 8, dryRun: true }), "would remove");
+  assert.ok(existsSync(made.path));
+  assert.equal(await outcome(made.path, { days: 8 }), "removed");
+  assert.ok(!existsSync(made.path));
+});
+
+test("clean keeps unmerged commits, uncommitted and untracked work, and removes ignored-only leftovers", { skip: !linux }, async (t) => {
+  const { create, commit, outcome } = await cleaning(t);
+  const unmerged = await create();
+  await commit(unmerged.path);
+  assert.equal(await outcome(unmerged.path, { days: 30 }), "kept (unmerged commits)");
+  const modified = await create();
+  await writeFile(join(modified.path, "tracked.txt"), "edited\n");
+  assert.equal(await outcome(modified.path, { days: 30 }), "kept (uncommitted changes)");
+  const untracked = await create();
+  await writeFile(join(untracked.path, "new.txt"), "new");
+  assert.equal(await outcome(untracked.path, { days: 30 }), "kept (uncommitted changes)");
+  const ignored = await create();
+  await mkdir(join(ignored.path, "build"));
+  await writeFile(join(ignored.path, "build", "out.bin"), "x");
+  assert.equal(await outcome(ignored.path, { days: 30 }), "removed");
+});
+
+test("clean keeps a worktree in use, takes a stale lock, and keeps one that no longer matches its record", { skip: !linux }, async (t) => {
+  const { create, outcome, stateDir } = await cleaning(t);
+  const busy = await create();
+  const lockOf = async (path: string) => join(await git(path, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  const live = { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: "live" };
+  await writeFile(await lockOf(busy.path), JSON.stringify(live));
+  assert.equal(await outcome(busy.path, { days: 30 }), "kept (in use)");
+  assert.ok(existsSync(await lockOf(busy.path)), "a live lock is left alone");
+  const stale = await create();
+  await writeFile(await lockOf(stale.path), JSON.stringify({ ...live, start_time: "0" }));
+  assert.equal(await outcome(stale.path, { days: 30 }), "removed");
+
+  const switched = await create();
+  await git(switched.path, "switch", "-c", "elsewhere");
+  assert.equal(await outcome(switched.path, { days: 30 }), "kept (no longer matches its record)");
+  const moved = await create("HEAD", "moved000-1");
+  const file = join(stateDir, "worktrees", "moved000-1.json");
+  await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), common_dir: "/elsewhere/.git" }));
+  assert.equal(await outcome(moved.path, { days: 30 }), "kept (no longer matches its record)");
+  assert.ok(existsSync(moved.path) && existsSync(switched.path));
+});
+
+test("clean drops the record of a deleted worktree, ignores unrecorded worktrees and bad records", { skip: !linux }, async (t) => {
+  const { root, source, stateDir, create, outcome, branchExists, records, clean } = await cleaning(t);
+  const gone = await create();
+  await rm(gone.path, { recursive: true });
+  assert.equal(await outcome(gone.path), "kept (missing, still known to git)");
+  await git(source, "worktree", "prune");
+  assert.equal(await outcome(gone.path, { dryRun: true }), "would drop");
+  assert.equal(await outcome(gone.path), "dropped");
+  assert.equal(await branchExists(gone.branch), true, "the branch stays");
+
+  const manual = join(root, "trees", "myrepo", "agent", "implement-manual00");
+  await git(source, "worktree", "add", "-b", "agent/implement-manual00", manual);
+  const dir = join(stateDir, "worktrees");
+  const victim = await create("HEAD", "victim00-1");
+  const record = JSON.parse(await readFile(join(dir, "victim00-1.json"), "utf8"));
+  // Replace the good record with a symlink to a copy, a record under another name, and a broken file.
+  await writeFile(join(root, "elsewhere.json"), JSON.stringify(record));
+  await rm(join(dir, "victim00-1.json"));
+  await symlink(join(root, "elsewhere.json"), join(dir, "victim00-1.json"));
+  await writeFile(join(dir, "mismatch.json"), JSON.stringify(record));
+  await writeFile(join(dir, "broken.json"), "{ not json");
+  await writeFile(join(dir, "badpath.json"), JSON.stringify({ ...record, run_id: "badpath", path: "relative" }));
+  const entries = await clean({ days: 30 });
+  assert.deepEqual(entries.filter(({ path }) => path === manual || path === victim.path || path === "relative"), []);
+  assert.ok(existsSync(manual) && existsSync(victim.path));
+  assert.deepEqual((await readdir(dir)).sort(), ["badpath.json", "broken.json", "mismatch.json", "victim00-1.json"]);
+});
+
+test("clean removes the worktree but keeps a branch git won't delete", { skip: !linux }, async (t) => {
+  const { source, create, commit, outcome, branchExists } = await cleaning(t);
+  await git(source, "branch", "feature");
+  const made = await create("feature");
+  await commit(made.path);
+  // Merged into its base (feature) but not into the main checkout's HEAD (main): git branch -d refuses.
+  await git(source, "update-ref", "refs/heads/feature", await git(made.path, "rev-parse", "HEAD"));
+  assert.equal(await outcome(made.path), "removed (branch kept)");
+  assert.ok(!existsSync(made.path));
+  assert.equal(await branchExists(made.branch), true);
+});
+
+test("a dry run changes nothing", { skip: !linux }, async (t) => {
+  const { source, stateDir, create, commit, clean } = await cleaning(t);
+  const merged = await create();
+  await commit(merged.path);
+  await git(source, "merge", "--no-ff", "-m", "merge", merged.branch);
+  await create();
+  const state = async () => [
+    await readdir(join(stateDir, "worktrees")), await git(source, "worktree", "list", "--porcelain"), await git(source, "branch", "--list"),
+  ];
+  const before = await state();
+  const entries = await clean({ dryRun: true, days: 30 });
+  assert.deepEqual(entries.map(({ outcome }) => outcome), ["would remove", "would remove"]);
+  assert.deepEqual(await state(), before);
 });
