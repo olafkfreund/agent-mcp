@@ -1100,7 +1100,7 @@ test("run_start without a backend or a default is a recorded refusal that names 
   assert.deepEqual([started.state, started.reason, started.refused], ["failed", "backend_required", true]);
   const { runs } = await call("runs_list");
   const listed = runs.find((run: { run_id: string }) => run.run_id === started.run_id);
-  assert.equal(listed.request.backend, "");
+  assert.deepEqual([listed.request.backend, listed.reason, listed.refused], ["", "backend_required", true]);
   assert.ok(!JSON.stringify(runs).includes("PROMPT-TEXT"));
 });
 

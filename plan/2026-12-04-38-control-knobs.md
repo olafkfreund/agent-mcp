@@ -147,4 +147,14 @@ would fail strict validation on the old build).
 
 ## Deviations
 
-None yet.
+- Step 3 keeps one map, `runningBy`, keyed `backend:<id>` and `role:<role>`,
+  instead of two maps; same counts, one increment and decrement path.
+- `test/cli.test.ts` holds the CLI check of the plan review's rule 2; it was
+  not in the file list.
+- Diff review (Codex gpt-6.2-astra, NOT READY, 5 findings, all confirmed and
+  fixed): `agent-mcp run` without `--wait-s` now leaves it to
+  `defaults.wait_s` instead of 50 s; the wait test uses a zero default that
+  the old hard-coded 20 s would fail; the backend-resolution and MCP refusal
+  tests read through `runs_list` and check the reason; the chained-review
+  cap test holds its blocker with an explicit release instead of a timing
+  margin.
