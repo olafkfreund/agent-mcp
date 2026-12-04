@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 35
 author: olafkfreund
 ---
@@ -63,26 +63,18 @@ roadmap metric is "tool calls per delegated review: 1–2".
   pay for themselves, for example by shortening existing descriptions.
 - **Error text** never echoes caller input (security §10).
 
-## Open questions
+## Decisions
 
-Each has a suggested answer; approving the intent as written accepts them.
+Approved by the owner on 2026-12-04 as suggested:
 
-1. **One reviewer or several?** The issue sketches `review_by: [...]`.
-   *Suggested:* one backend, `review_by: "<backend>"`. Several reviewers
-   with merged findings is the council (#36, B3), which can reuse this.
-2. **Same provider as the implementer?** *Suggested:* refuse it with a
-   fixed reason, because the policy wants a second provider's eyes.
-3. **Rounds.** `max_rounds > 1` would send the findings back to the
-   implementer and review again. *Suggested:* one round only, no automatic
-   fixing. The caller decides what to do with findings and can use
-   `run_send`; automatic fix loops drain quota and need their own design.
-4. **What the reviewer gets besides the diff.** *Suggested:* the
-   `implement` prompt (it names the plan path and the step), the diff, and
-   a fixed reviewer contract built into agent-mcp, asking for findings with
-   file and line. No implementer output.
-5. **The Claude plugin Stop-hook gate** from the issue. *Suggested:* leave
-   it to B4 (#37), which owns the plugin's hooks; this item stays in the
-   server.
-6. **When the review fails or times out.** *Suggested:* the `implement`
-   result still returns, with the review's own state and reason; the
-   `implement` verdict is unchanged.
+1. One reviewer backend, `review_by: "<backend>"`. Several reviewers with
+   merged findings is the council (#36).
+2. A reviewer on the same backend as the implementer is refused with a fixed
+   reason.
+3. One round only, no automatic fixing. The caller acts on findings, for
+   example with `run_send`.
+4. The reviewer gets the `implement` prompt, the stored diff and a fixed
+   reviewer contract built into agent-mcp. No implementer output.
+5. The Claude plugin Stop-hook gate is left to B4 (#37).
+6. A failed or timed-out review leaves the `implement` verdict unchanged;
+   the result carries the review's own state and reason.
