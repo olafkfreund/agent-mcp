@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 35
 spec: spec/2026-12-04-35-review-chains.md
 # coders: none. Steps 1 and 3 both change RunManager in src/runs.ts and step 3 builds on step 1's input; step 2 is
