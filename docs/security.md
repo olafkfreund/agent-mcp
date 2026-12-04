@@ -21,6 +21,22 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
+### Chained reviews (#35)
+
+- `review_by` starts the review through the same checks as any `review`
+  run: version gate, role settings, read-only capabilities (Codex
+  `read-only` sandbox), and a verdict that fails it if a file changed. It
+  runs at the server's own depth, so it adds no delegation level, and it
+  counts against `max_concurrent_runs`.
+- The reviewer sees the `implement` prompt, the changed paths and the diff,
+  marked as material to review. It never sees the implementer's answer,
+  events or session.
+- An unknown `review_by` value is refused and never stored, so `runs_list`
+  can't echo caller text.
+- The worktree lock is held until the review ends. Server exit and the next
+  start's reconcile stop the review's process before the `implement` run's
+  lock is removed.
+
 ### Created worktrees (#34)
 
 - `run_start` with `worktree` checks the planned path against

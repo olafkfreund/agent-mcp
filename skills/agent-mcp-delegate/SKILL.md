@@ -52,6 +52,11 @@ any checkout as `cwd`: agent-mcp creates the worktree and returns its `path`
 and `branch`. Run `agent-mcp worktree clean` after merging.
 Only one `implement` run can use a worktree at a time.
 
+For a diff review by a second provider, add `review_by: "<another backend>"`
+to the `implement` run. The run stays `reviewing` until that review ends, and
+the result's `review` holds its findings. They are advice: check them
+against the diff before acting.
+
 ## 3. Start the run
 
 Call `run_start` with `backend`, `kind`, `prompt` and `cwd` (absolute).
@@ -80,8 +85,8 @@ retry the same request.
 
 Poll with `run_status`, the `run_id` and `until: "terminal"`. It waits up to
 `wait_s` for the run to finish. Stop polling when `state` is `succeeded`,
-`failed`, `cancelled` or `timed_out`. `queued`, `running` and `cancelling` are
-not final.
+`failed`, `cancelled` or `timed_out`. `queued`, `running`, `cancelling` and
+`reviewing` are not final.
 
 `runs_list` finds earlier runs if you lost a `run_id`.
 
