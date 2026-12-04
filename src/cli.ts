@@ -23,6 +23,7 @@ Commands:
           [--timeout-s N] [--wait-s N]
   runs    [list [--state S] [--limit N]] | show <id>
   runs    --active [--short] | result <id> | news --project <dir>
+  runs    --follow [<id>]
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
   runs    prune [--dry-run]
   worktree clean [--dry-run]
@@ -53,7 +54,8 @@ export function main(argv: string[]): number | Promise<number> {
         return 1;
       });
     case "runs":
-      // The status line's path: it must stay light, so it skips the config and the run manager (#37).
+      // Read-only views skip configuration and the run manager.
+      if (argv.includes("--follow")) return import("./active.ts").then(({ followCommand }) => followCommand(argv.slice(1)));
       if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));
     // falls through
     case "doctor":

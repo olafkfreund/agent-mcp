@@ -337,6 +337,7 @@ agent-mcp runs list --state failed --limit 5
 agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
 agent-mcp runs prune --dry-run
 agent-mcp runs --active --short
+agent-mcp runs --follow [<id>]
 agent-mcp runs result <run id>
 agent-mcp runs news --project "$PWD"
 agent-mcp worktree clean --dry-run
@@ -348,6 +349,13 @@ agent-mcp worktree clean --dry-run
   reads only the index of active runs (`$XDG_STATE_HOME/agent-mcp/active/`),
   skips runs whose server is gone, and never loads the configuration,
   reconciles or writes.
+- `agent-mcp runs --follow [<id>]` shows live state changes and event types,
+  with valid tool names and a final summary of elapsed time, recorded tokens
+  and any chained review. It never shows prompts, event text, tool inputs or
+  outputs, or answers. Give an ID to follow a single run or see its summary
+  if it has finished. Omit the ID to follow all live runs, including new
+  runs that appear while the command is running. It exits when no runs are
+  left, or on Ctrl-C. The read-only view works well in a herdr pane.
 - `agent-mcp runs result <id>` prints a finished run's result as one JSON
   object, the same as the `run_result` tool, answer included. An unfinished
   run prints `reason: not_finished`.
