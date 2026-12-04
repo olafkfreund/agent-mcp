@@ -195,6 +195,8 @@ const terminal = (state: RunState): state is Verdict["status"] =>
 const finished = new Set<unknown>(["succeeded", "failed", "cancelled", "timed_out"]);
 const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 const VERSION_TTL_MS = 30_000;
+/** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
+const BATCH_GRACE_MS = 5_000;
 const exec = promisify(execFile);
 
 async function readJson<T>(path: string): Promise<T | undefined> {
@@ -499,11 +501,13 @@ export class RunManager {
     const runs = new Map<string, Run>();
     const refusals = new Map<string, RunResult>();
     // Serialize snapshots even when a slow write outlives this call.
-    let writing: Promise<unknown> = mkdir(dir, { recursive: true, mode: 0o700 });
-    const save = () => {
+    let writing: Promise<unknown> = mkdir(dir, { recursive: true, mode: 0o700 }).then(() => chmod(dir, 0o700));
+    // A failed write stops admission like a missed deadline; the reply is built from memory, so the caller
+    // still gets the batch_id and every admitted run_id.
+    const save = (until = at) => {
       const snapshot = { ...record, members: members.map(m => ({ ...m })) };
-      writing = writing.then(() => atomicMeta(dir, snapshot, batch_id + ".json"));
-      return this.within(writing.then(() => true), at, () => false);
+      writing = writing.catch(() => {}).then(() => atomicMeta(dir, snapshot, batch_id + ".json"));
+      return this.within(writing.then(() => true, () => false), until, () => false);
     };
     let saved = await save();
     for (const member of members) {
@@ -535,7 +539,8 @@ export class RunManager {
     }
     if (members.some(m => m.state === "pending")) {
       for (const m of members) if (m.state === "pending") Object.assign(m, batchFailure("deadline_exceeded"));
-      await save();
+      // Past the deadline by now: a short budget of its own, so other readers see the outcome, not "pending".
+      await save(this.now() + 500);
       if (members.every(m => !m.run_id)) return batchFailure("deadline_exceeded");
     }
     await this.within(Promise.all([...runs.values()].map(run => run.done)), Math.min(at, this.now() + (wait_s ?? this.setup.config.defaults.wait_s) * 1000), () => undefined);
@@ -565,7 +570,8 @@ export class RunManager {
     const members = await Promise.all(record.members.map(async (member): Promise<BatchMember> => {
       const id = member.run_id;
       // A reader can beat the final rename, or the admitting process can exit with pending members.
-      if (!id) return member.state === "pending" && this.now() >= record.admission_deadline
+      // The grace covers an admission accepted just before the deadline whose record write is still queued.
+      if (!id) return member.state === "pending" && this.now() >= record.admission_deadline + BATCH_GRACE_MS
         ? { ...member, ...batchFailure("deadline_exceeded") } : member;
       const run = await this.get(id, options);
       if (!run) return { ...member, ...batchFailure("not_found") };

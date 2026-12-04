@@ -147,3 +147,23 @@ Revert the merge commit; batch records under `batches/` are inert.
 Step 1 persists the admission deadline alongside the planned batch fields so another process can recognize expired pending members before the final rename or after an interrupted admission.
 
 Step 3 also updates `test/package.test.ts`, which owns the skill tool-name check specified in that step.
+
+Steps 1 to 3 were implemented by a Codex worker (agent-mcp run b9aaed22,
+gpt-6.2-astra, heavy); the manager verified and committed them.
+
+Diff review (Claude Opus through agent-mcp run dcb76368, READY, 4 minor
+findings and a nit; the manager fixed three):
+
+- A reader in another process treats a still-`pending` member as expired
+  only 5 s after the admission deadline, so a member accepted just before
+  the deadline, whose record write is still queued, isn't reported
+  `deadline_exceeded` while it runs.
+- A failed record write stops admission like a missed deadline instead of
+  throwing: the reply, built from memory, still carries the `batch_id` and
+  every admitted run id. The write after the deadline that marks the
+  remaining members gets its own 500 ms budget so other readers see it.
+- `batches/` is `chmod 0700` after creation, like `runs/`.
+- Kept as approved: a batch whose members all failed to start before the
+  deadline answers `deadline_exceeded` as a whole (rule 4), and a
+  `batch_status` read that misses its deadline answers `deadline_exceeded`.
+
