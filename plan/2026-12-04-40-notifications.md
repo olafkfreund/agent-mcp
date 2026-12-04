@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 40
 spec: spec/2026-12-04-40-notifications.md
 # coders: none. The manager implements it in order; it changes the run lifecycle (src/runs.ts) that #36 and #38 also touch.
