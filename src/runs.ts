@@ -26,7 +26,8 @@ const validTier = /^[A-Za-z0-9._-]{1,64}$/;
 const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
 const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
 export const runRequestSchema = z.strictObject({
-  backend: name,
+  // Optional: config.defaults supplies it by role, then kind (#38).
+  backend: name.optional(),
   kind: z.enum(["implement", "review", "ask"]),
   prompt: z.string().refine((text) => Boolean(text.trim())),
   cwd: name.refine(isAbsolute),
@@ -46,7 +47,7 @@ export const runRequestSchema = z.strictObject({
   worktree: z.string().optional(),
   // A second backend that reviews the implement run's diff when it succeeds (#35).
   review_by: name.optional(),
-  wait_s: waitSeconds.default(20),
+  wait_s: waitSeconds.optional(), // config.defaults.wait_s when absent (#38)
 });
 export type RunRequest = z.input<typeof runRequestSchema>;
 type RunLabels = Pick<RunRequest, "tier" | "escalated_from">;
@@ -432,7 +433,8 @@ export class RunManager {
     if (!prepared) return { state: "failed" as const, reason: "deadline_exceeded" };
     if ("reason" in prepared) return { state: "failed" as const, ...prepared };
     const run = prepared;
-    await this.within(run.done, Math.min(at, this.now() + request.data.wait_s * 1000), () => undefined);
+    const wait_s = request.data.wait_s ?? this.setup.config.defaults.wait_s;
+    await this.within(run.done, Math.min(at, this.now() + wait_s * 1000), () => undefined);
     const { run_id, state, reason, worktree, review } = run.meta;
     return { run_id, state, reason, ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
   }
@@ -454,7 +456,9 @@ export class RunManager {
     const { config, adapters } = this.setup;
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
-    const { backend, kind, prompt } = request;
+    const { kind, prompt } = request;
+    // Resolved inside the try below, so a missing one is a recorded refusal that names no backend (#38).
+    let backend = "";
     const timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
     const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
     // Recorded only when it names a known backend: anything else may be caller text, and runs_list is shared.
@@ -471,6 +475,8 @@ export class RunManager {
     let accepted = false;
     try {
       if (this.closed) return { reason: "server_exiting" };
+      backend = request.backend ?? config.defaults.roles[role] ?? config.defaults.kinds[kind] ?? "";
+      if (!backend) throw new PolicyError("backend_required", "no backend given and no default configured");
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
       const depth = checkDepth(process.env, config);
       await this.ready;
