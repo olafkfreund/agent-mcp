@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 40
 author: olafkfreund
 ---
@@ -53,21 +53,11 @@ that run agents in the background tell you when one is done.
   (#35) notifies with its `implement` run, not on its own.
 - **Error text** never echoes input or config (security §10).
 
-## Open questions
+## Decisions
 
-Each has a suggested answer; approving the intent as written accepts them.
+Approved by the owner on 2026-12-04 as suggested:
 
-1. **Default.** The issue says `on_finish` defaults to `notify-send`.
-   *Suggested:* off by default (no command), with `notify-send` as the
-   documented example; nixos_config turns it on for our hosts. A default that
-   runs a program surprises other users.
-2. **Which runs.** *Suggested:* every run that started (not refusals), in
-   any final state, fired by the server that finished it. Runs that a later
-   start's reconcile ends (`server_exited`) don't notify: no session is
-   waiting for them, and #37's notice covers them.
-3. **The agent bus.** There is no agent-bus command-line tool on our hosts,
-   only its MCP server. *Suggested:* no built-in bus posting; an owner who
-   wants it points `on_finish` at a script.
-4. **The notice line.** *Suggested:* include it here: appended to the text
-   reply (and a structured `finished` list) of the next tool call to the
-   server that owns the run, once per run, fixed fields only.
+1. **Default** off by default (no command), with `notify-send` as the documented example; nixos_config turns it on for our hosts. A default that runs a program surprises other users.
+2. **Which runs** every run that started (not refusals), in any final state, fired by the server that finished it. Runs that a later start's reconcile ends (`server_exited`) don't notify: no session is waiting for them, and #37's notice covers them.
+3. **The agent bus** no built-in bus posting; an owner who wants it points `on_finish` at a script.
+4. **The notice line** include it here: appended to the text reply (and a structured `finished` list) of the next tool call to the server that owns the run, once per run, fixed fields only.
