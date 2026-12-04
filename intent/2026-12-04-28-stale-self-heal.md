@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 28
 author: olafkfreund
 ---
@@ -43,18 +43,10 @@ types `/mcp` → Reconnect. Today, after every deploy, each open session
 - **No exit on a false alarm:** a launcher that vanished mid-upgrade is not a
   new build (as `staleness()` already treats it).
 
-## Open questions
+## Decisions
 
-Each has a suggested answer; approving the intent as written accepts them.
+Approved by the owner on 2026-12-04 as suggested:
 
-1. **How to verify the precondition.** *Suggested:* the spec's first step is
-   a live test with a tiny stdio server that exits after its first reply,
-   under `claude -p` and `codex exec`. If either client doesn't restart it,
-   step 2 stops there: this issue closes with the hint kept, and the result
-   is recorded.
-2. **Refusing new runs while stale.** The issue suggests it. *Suggested:* no:
-   the old build still works, and a refusal costs a turn. The server only
-   exits when idle.
-3. **Per-client behaviour.** *Suggested:* if only some clients restart the
-   server, exit only when the client is known to (from the MCP
-   `initialize` client name), and keep the hint for the rest.
+1. **How to verify the precondition** the spec's first step is a live test with a tiny stdio server that exits after its first reply, under `claude -p` and `codex exec`. If either client doesn't restart it, step 2 stops there: this issue closes with the hint kept, and the result is recorded.
+2. **Refusing new runs while stale** no: the old build still works, and a refusal costs a turn. The server only exits when idle.
+3. **Per-client behaviour** if only some clients restart the server, exit only when the client is known to (from the MCP `initialize` client name), and keep the hint for the rest.
