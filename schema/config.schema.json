@@ -1023,6 +1023,46 @@
               "type": "string"
             }
           }
+        },
+        "max_concurrent_per_backend": {
+          "default": {},
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "max_concurrent_per_role": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "manager": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "reviewer": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "worker": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "explorer": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -1056,6 +1096,61 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "defaults": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "kinds": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "implement": {
+              "type": "string",
+              "minLength": 1
+            },
+            "review": {
+              "type": "string",
+              "minLength": 1
+            },
+            "ask": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "roles": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "manager": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reviewer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "worker": {
+              "type": "string",
+              "minLength": 1
+            },
+            "explorer": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "wait_s": {
+          "default": 20,
+          "type": "number",
+          "minimum": 0,
+          "maximum": 50
         }
       },
       "additionalProperties": false

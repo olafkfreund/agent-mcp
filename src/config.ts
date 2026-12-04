@@ -63,6 +63,23 @@ const policy = z.strictObject({
   // An empty string would make every error transient.
   transient_errors: z.array(name).default(["connecting to sandbox server"]),
   coder_markers: z.record(name, z.record(name, z.string())).default({}),
+  // Caps under max_concurrent_runs (#38): a run waits for a slot of its backend and of its role.
+  max_concurrent_per_backend: z.record(name, z.int().positive()).default({}),
+  max_concurrent_per_role: z.strictObject({
+    manager: z.int().positive().optional(),
+    reviewer: z.int().positive().optional(),
+    worker: z.int().positive().optional(),
+    explorer: z.int().positive().optional(),
+  }).default({}),
+});
+
+// The backend and wait used when a request leaves them out (#38): the request, then its role, then its kind.
+const defaults = z.strictObject({
+  kinds: z.strictObject({ implement: name.optional(), review: name.optional(), ask: name.optional() }).prefault({}),
+  roles: z.strictObject({
+    manager: name.optional(), reviewer: name.optional(), worker: name.optional(), explorer: name.optional(),
+  }).prefault({}),
+  wait_s: z.number().min(0).max(50).default(20),
 });
 
 // A path inside the checkout: relative, normalized, never above it, never git's own directory, never an option.
@@ -93,6 +110,7 @@ export const configSchema = z
     backends: backends.prefault({}),
     policy: policy.prefault({}),
     worktrees: worktrees.prefault({}),
+    defaults: defaults.prefault({}),
     herdr: z
       .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
       .prefault({}),
@@ -103,10 +121,17 @@ export const configSchema = z
       ctx.addIssue({ code: "custom", path: ["policy", "default_timeout_s"], message: "exceeds max_timeout_s" });
     }
     // A misspelt backend name would silently drop its guards.
-    for (const key of ["required_guards", "guard_probe", "coder_markers"] as const) {
+    for (const key of ["required_guards", "guard_probe", "coder_markers", "max_concurrent_per_backend"] as const) {
       for (const id of Object.keys(policy[key])) {
         if (!Object.hasOwn(config.backends, id)) {
           ctx.addIssue({ code: "custom", path: ["policy", key, id], message: "unknown backend" });
+        }
+      }
+    }
+    for (const group of ["kinds", "roles"] as const) {
+      for (const [key, id] of Object.entries(config.defaults[group])) {
+        if (id !== undefined && !Object.hasOwn(config.backends, id)) {
+          ctx.addIssue({ code: "custom", path: ["defaults", group, key], message: "unknown backend" });
         }
       }
     }

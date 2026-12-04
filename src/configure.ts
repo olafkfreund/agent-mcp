@@ -47,6 +47,12 @@ function safeChange(path: string[], before: unknown, after: unknown): boolean {
       return typeof before === "number" && typeof after === "number" && after < before;
     }
   }
+  // A new cap, or a lower one, only narrows what runs at once; raising or removing one widens it (#38).
+  if (section === "policy" && path.length === 3 && (key === "max_concurrent_per_backend" || key === "max_concurrent_per_role")) {
+    return typeof after === "number" && (before === undefined || (typeof before === "number" && after < before));
+  }
+  // Defaults only choose among backends the config already allows.
+  if (section === "defaults") return true;
   if (section === "policy" && path.length === 3 && key === "required_guards") {
     return includesAll(after, before === undefined ? [] : before, isGuard);
   }
