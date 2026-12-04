@@ -890,3 +890,19 @@ test("worktree clean reports an empty store and refuses an unknown action", { ti
   const unknown = await clean("purge").catch((error: { code: number; stderr: string }) => error);
   assert.equal((unknown as { code: number }).code, 2);
 });
+
+test("run without --backend uses the configured default, and its probe hint names that backend (#38)", { timeout: 30_000 }, async (t) => {
+  const { root, env, script } = await home(t);
+  const binary = await script("agy", '[ "$1" = --version ] && { echo 9.9.9; exit 0; }\nexit 1');
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+    defaults: { kinds: { ask: "agy" } },
+  }));
+  const ran = await exec([cli, "run", "--kind", "ask", "--prompt", "x", "--cwd", root], env, root);
+  assert.equal(ran.code, 1);
+  assert.equal(JSON.parse(ran.stdout).reason, "backend_unverified");
+  assert.match(ran.stderr, /agent-mcp doctor --probe --backend agy/);
+  assert.doesNotMatch(ran.stderr, /undefined/);
+});
+

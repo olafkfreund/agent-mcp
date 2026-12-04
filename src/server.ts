@@ -125,7 +125,7 @@ const startInput = z.object({
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
   // Extra keys are kept, but not published: agy rejects `additionalProperties: {}` (#12).
   output_schema: z.looseObject({ type: z.string().optional() }).meta({ additionalProperties: undefined }).optional(),
-  wait_s: waitSeconds.default(20),
+  wait_s: waitSeconds.optional(),
 });
 
 const local = (readOnly: boolean) => ({

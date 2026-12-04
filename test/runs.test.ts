@@ -1380,3 +1380,41 @@ test("reconcile sweeps index entries of final and missing runs and keeps live on
   assert.equal(await manage().prune(), 1);
   assert.equal(existsSync(join(active, "old")), false);
 });
+
+test("a run without a backend uses the role default, then the kind default, else is refused (#38)", async (t) => {
+  const capture = await mkdtemp(join(tmpdir(), "agent-mcp-capture-"));
+  t.after(() => rm(capture, { recursive: true, force: true }));
+  const { manager, request, adapters } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--capture", capture] }));
+  adapters.set("codex", fakeAdapter({ args: ["--replay", replay] }));
+  const use = (defaults: object) => manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } },
+    roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } }, defaults,
+  }), adapters);
+  const { backend: _given, ...bare } = request;
+  const backendOf = async (input: RunRequest) => {
+    const id = idOf(await manager.start(input, deadline()));
+    await until(() => manager.get(id, deadline()), (run) => !!run && !["queued", "running"].includes(run.state));
+    return (await manager.get(id, deadline()))?.request.backend;
+  };
+  use({ kinds: { ask: "codex" }, roles: { explorer: "agy" } });
+  assert.equal(await backendOf({ ...bare, backend: "codex" }), "codex", "the request wins");
+  assert.equal(await backendOf(bare), "agy", "then the role");
+  use({ kinds: { ask: "codex" } });
+  assert.equal(await backendOf(bare), "codex", "then the kind");
+  use({});
+  const spawned = (await readFile(join(capture, "spawns"), "utf8")).split("\n").filter(Boolean).length;
+  const refused = await manager.start(bare, deadline());
+  assert.ok("refused" in refused && refused.refused);
+  assert.equal(refused.reason, "backend_required");
+  assert.equal((await manager.get(refused.run_id, deadline()))?.request.backend, "", "names no backend");
+  assert.equal((await readFile(join(capture, "spawns"), "utf8")).split("\n").filter(Boolean).length, spawned, "nothing started");
+});
+
+test("wait_s defaults to config.defaults.wait_s (#38)", async (t) => {
+  const { manager, request, adapters } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "300"] }));
+  manager.useConfig(configSchema.parse({ ...config, defaults: { wait_s: 5 } }), adapters);
+  const { wait_s: _w, ...input } = request;
+  const started = await manager.start(input, deadline(8000));
+  assert.equal("state" in started && started.state, "succeeded", "it waited for the run");
+});
+

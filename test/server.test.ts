@@ -984,3 +984,14 @@ test("a text-only client sees a chained review next to the implementer's answer"
   outputSchemas.run_result.parse({ run_id: "i1", state: "reviewing", review });
   outputSchemas.run_status.parse({ run_id: "i1", state: "reviewing", review: { run_id: "r1" } });
 });
+
+test("run_start without a backend or a default is a recorded refusal that names no backend (#38)", async (t) => {
+  const { call, cwd } = await setup(t);
+  const started = await call("run_start", { kind: "ask", prompt: "PROMPT-TEXT", cwd, wait_s: 0 }, undefined, true);
+  assert.deepEqual([started.state, started.reason, started.refused], ["failed", "backend_required", true]);
+  const { runs } = await call("runs_list");
+  const listed = runs.find((run: { run_id: string }) => run.run_id === started.run_id);
+  assert.equal(listed.request.backend, "");
+  assert.ok(!JSON.stringify(runs).includes("PROMPT-TEXT"));
+});
+
