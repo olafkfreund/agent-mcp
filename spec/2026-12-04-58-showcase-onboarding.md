@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 58
 intent: intent/2026-12-04-58-showcase-onboarding.md
 ---
@@ -134,9 +134,11 @@ Model names appear as they did, dated (decision 3). An example: "Codex
 
 ### 5. Out of scope
 
-- Code changes. The `project check` wording for a missing `enabled` (it
-  prints "must be false" where it means "required") is a one-line fix and
-  gets its own issue.
+- Code changes, with one exception added at the owner's request on
+  2026-12-04: the `project check` wording. A missing key (such as
+  `backends.codex.enabled`) now prints `required` instead of `must be
+  false`, with a test. This keeps the how-to's `project check` example
+  true.
 - A published web page (decision 1).
 - Translated docs, videos and screenshots.
 
