@@ -1389,6 +1389,7 @@ test("busy() covers a run still being prepared, before it is accepted (#28)", as
   assert.deepEqual([manager.busy(), (await manager.list(deadline())).length], [true, 0], "busy while preparing, nothing accepted yet");
   await statusIs(manager, idOf(await started), "succeeded");
   await until(() => manager.busy(), (busy) => !busy);
+});
 
 test("a run without a backend uses the role default, then the kind default, else is refused (#38)", async (t) => {
   const capture = await mkdtemp(join(tmpdir(), "agent-mcp-capture-"));

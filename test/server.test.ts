@@ -1093,6 +1093,7 @@ test("a client that restarts the server gets a hint that says so; runs_list says
   assert.doesNotMatch(fallbackText("run_start", stale, undefined, true), /Reconnect/);
   assert.equal(fallbackText("runs_list", { runs: [], reason: "server_exiting" }), "0 runs, server_exiting");
   outputSchemas.runs_list.parse({ runs: [], reason: "server_exiting" });
+});
 
 test("run_start without a backend or a default is a recorded refusal that names no backend (#38)", async (t) => {
   const { call, cwd } = await setup(t);
