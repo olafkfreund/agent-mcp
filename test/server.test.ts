@@ -1187,3 +1187,17 @@ test("batch tools refuse unsupported input before admission, reload config and p
   }
   assert.ok(!seen.join("").includes("SENTINEL-BACKEND"));
 });
+
+test("an invalid project policy adds a fixed hint, also for a batch member (#38)", () => {
+  const hint = /hint: project policy invalid: run `agent-mcp project check` in this repository/;
+  const refused = { run_id: "r1", state: "failed", reason: "project_policy_invalid", refused: true, project_policy: "invalid" };
+  assert.match(fallbackText("run_start", refused), hint);
+  assert.doesNotMatch(fallbackText("run_start", { ...refused, reason: "protected_branch", project_policy: "applied" }), hint);
+  assert.match(fallbackText("run_batch", { batch_id: "b", state: "done", members: [
+    { backend: "codex", state: "failed", reason: "project_policy_invalid" },
+  ] }), hint);
+  for (const shape of [outputSchemas.run_start.shape, outputSchemas.run_status.shape, outputSchemas.run_result.shape,
+    outputSchemas.runs_list.shape.runs.element.shape]) {
+    assert.ok("project_policy" in shape);
+  }
+});

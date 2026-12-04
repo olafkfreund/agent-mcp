@@ -337,6 +337,41 @@ Defaults to `false`. Changes are **loosening**.
 
 Wrapper command. Defaults to `"herdr-run"`. Changes are **loosening**.
 
+## Per-project policy (`.agent-mcp.json`)
+
+A repository may tighten the owner's policy for runs inside it with
+`.agent-mcp.json` at its git top level (#38). It is read fresh for every
+run, from the top level of the run's `cwd` (for `worktree`, the source
+checkout; a chained review keeps its implementer's). Outside a git work
+tree it is ignored.
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/olafkfreund/agent-mcp/main/schema/project.schema.json",
+  "protected_paths": ["secrets", "/srv/shared"],
+  "protected_branches": ["release"],
+  "max_timeout_s": 900,
+  "max_concurrent_runs": 1,
+  "max_depth": 1,
+  "backends": { "agy": { "enabled": false } }
+}
+```
+
+| Key | Effect |
+|---|---|
+| `protected_paths` | Added to the owner's list (up to 64). A relative entry is resolved against the top level; `~` is not expanded. A path that doesn't exist refuses runs with `protected_path_unresolved`, as an owner path does. |
+| `protected_branches` | Added to the owner's list (up to 64). |
+| `max_timeout_s`, `max_depth` | The lower of this and the owner's applies. The owner's `default_timeout_s` is lowered to fit. |
+| `max_concurrent_runs` | At most this many runs of this repository at once, per server, under the owner's global cap. |
+| `backends.<id>.enabled` | Only `false`: that backend is refused here, even as a default. |
+
+Nothing else is read: no commands, models, defaults, environment or
+notifications. A value above the owner's is not an error; the owner's
+applies. Anything the file can't express (an unknown key, a wrong type,
+`enabled: true`, an unknown backend, a symlink, more than 64 KiB) makes the
+file invalid, and every run there is refused with `project_policy_invalid`.
+See [project-policy.md](project-policy.md) to diagnose and fix it.
+
 ## State
 
 Under `$XDG_STATE_HOME/agent-mcp/` (`~/.local/state/agent-mcp/` by default):

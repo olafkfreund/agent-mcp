@@ -738,6 +738,8 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     const failed = await exec([cli, ...ask], env, root);
     assert.equal(failed.code, 1);
     assert.equal(line(failed.stdout).state, "failed");
+    // The cwd now resolves before the timeout is checked (#38), so it must exist.
+    await mkdir(join(root, "relative-is-resolved"));
     const refused = await exec([cli, ...ask.slice(0, -1), "relative-is-resolved", "--timeout-s", "999999"], env, root);
     const refusal = line(refused.stdout);
     assert.ok(refusal.run_id);
@@ -906,3 +908,56 @@ test("run without --backend uses the configured default, and its probe hint name
   assert.doesNotMatch(ran.stderr, /undefined/);
 });
 
+
+test("project check explains a broken .agent-mcp.json and prints the limits of a valid one (#38)", { timeout: 30_000 }, async (t) => {
+  const { root, env } = await home(t);
+  const repo = join(root, "repo");
+  await mkdir(join(repo, "sub"), { recursive: true });
+  await new Promise((resolve, reject) => execFile("git", ["init", "-q", repo], (error) => error ? reject(error) : resolve(undefined)));
+  const policy = join(repo, ".agent-mcp.json");
+  const check = (dir = join(repo, "sub")) => exec([cli, "project", "check", dir], env, root);
+
+  const absent = await check();
+  assert.deepEqual([absent.code, absent.stdout], [0, "no .agent-mcp.json: the owner's policy applies\n"]);
+  assert.equal((await check(root)).code, 0, "outside git");
+  assert.equal((await exec([cli, "project", "nope"], env, root)).code, 2);
+
+  await writeFile(policy, JSON.stringify({ max_depth: -1, ["bad\u0007" + "k".repeat(80)]: 1 }));
+  const invalid = await check();
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.stdout, /project_policy_invalid/);
+  assert.match(invalid.stdout, /\/max_depth: /);
+  assert.ok(!invalid.stdout.includes("\u0007"), "control characters are escaped");
+  assert.ok(!invalid.stdout.includes("k".repeat(80)), "long keys are cut");
+
+  await writeFile(policy, JSON.stringify({
+    max_timeout_s: 60, max_concurrent_runs: 2, backends: { agy: { enabled: false } }, protected_branches: ["evil\u001b[2Jx"],
+  }));
+  const valid = await check();
+  assert.equal(valid.code, 0);
+  assert.ok(!valid.stdout.includes("\u001b"), "repository values are escaped");
+  assert.match(valid.stdout, /protected_branches main, master, evil\\u001b\[2Jx/);
+  assert.equal((await check(policy)).code, 2, "a file path is a usage error, not a false success");
+  assert.match(valid.stdout, /max_timeout_s 60 \(default 60\)/);
+  assert.match(valid.stdout, /max_concurrent_runs 2 for this project/);
+  assert.match(valid.stdout, /disabled backends agy/);
+});
+
+test("doctor shows the project-policy state only inside a git work tree, never the file (#38)", async (t) => {
+  const { root } = await home(t);
+  const config = configSchema.parse({});
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  await new Promise((resolve, reject) => execFile("git", ["init", "-q", repo], (error) => error ? reject(error) : resolve(undefined)));
+  const all = async (cwd: string) => (await doctor({ config, adapters: new Map(), stateDir: join(root, "state"), cwd }))
+    .find(({ check }) => check === "project-policy");
+  assert.equal(await all(root), undefined);
+  assert.deepEqual([(await all(repo))?.status, (await all(repo))?.message], ["ok", "no .agent-mcp.json"]);
+  await writeFile(join(repo, ".agent-mcp.json"), '{"MARKER-c4e1": true}');
+  await writeFile(join(repo, ".agent-mcp.json"), "{}");
+  assert.deepEqual([(await all(repo))?.status, (await all(repo))?.message], ["ok", "valid"]);
+  await writeFile(join(repo, ".agent-mcp.json"), '{"MARKER-c4e1": true}');
+  const bad = await all(repo);
+  assert.equal(bad?.status, "fail");
+  assert.ok(!JSON.stringify(bad).includes("MARKER-c4e1"));
+});

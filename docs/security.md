@@ -26,6 +26,29 @@ owner-only directory. Treat each answer as advice that needs verification.
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
+### Per-project policy (#38)
+
+- `.agent-mcp.json` is repository content, so it can only tighten: it adds
+  protected paths and branches, lowers limits and disables backends.
+  Nothing from it reaches a child's argv, environment or model choice.
+- It is opened without following symlinks and without blocking (a FIFO
+  can't hang the server), checked to be a regular file, and read through
+  the same handle up to 64 KiB.
+- An invalid file refuses the run with the fixed `project_policy_invalid`;
+  no reply, record or `doctor` line quotes the file. Only `agent-mcp project
+  check`, run by the owner, prints its problems, with control characters
+  escaped.
+- The run's `cwd` resolves once; the file is read from that path's top
+  level, which must contain it. A process that can swap directories under
+  the checkout mid-call is out of scope, as for the workspace checks.
+- A chained review keeps its implementer's project restrictions, applied to
+  the owner's current config, so the implementer can't drop them by deleting
+  the worktree's copy, and a backend the owner disabled meanwhile stays
+  disabled.
+- A `cwd` outside a git work tree (including inside `.git`) has no project
+  policy: the file is a repository's opt-in, not a sandbox. The owner's
+  `protected_paths` remain the boundary.
+
 ### Notifications (#40)
 
 - `notifications.on_finish` comes only from the owner's config; changing it

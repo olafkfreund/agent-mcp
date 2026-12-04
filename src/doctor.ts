@@ -1,7 +1,7 @@
 // `agent-mcp doctor`: fixed messages only. No identifiers, paths, environment values or child output.
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, mkdtemp, rm, stat } from "node:fs/promises";
+import { access, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
 import { gateState, readProbes, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
+import { inspectProject } from "./project.ts";
 
 export type Check = { backend: string; check: string; status: "ok" | "warn" | "fail"; message: string };
 
@@ -103,6 +104,8 @@ export interface DoctorOptions {
   probe?: boolean;
   env?: NodeJS.ProcessEnv;
   herdrTimeoutMs?: number;
+  /** Add a project-policy check for the git work tree holding this directory (#38). */
+  cwd?: string;
 }
 
 export async function doctor(options: DoctorOptions): Promise<Check[]> {
@@ -110,7 +113,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
   const checks: Check[] = [];
   const noGuards = !Object.values(config.policy.required_guards).some((guards) => guards.length);
   const chosen = [...adapters].filter(([id]) => !options.backend || id === options.backend);
-  if (!chosen.length) return [{ backend: "-", check: "backend", status: "fail", message: "unknown backend" }];
+  if (!chosen.length && options.backend) return [{ backend: "-", check: "backend", status: "fail", message: "unknown backend" }];
   const record = (backend: string) => readProbes(stateDir)[backend] as BackendProbe | undefined;
 
   // One at a time: a probe spends a model turn, and the output stays in order.
@@ -206,6 +209,15 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (backend === "claude") {
       const tested = version === adapter.testedVersion;
       add("interrupt", tested ? "ok" : "warn", tested ? "interrupt control message supported" : "untested on this version");
+    }
+  }
+  if (options.cwd) {
+    // Only the state: the file is repository content, and its problems are for `agent-mcp project check`.
+    const found = await realpath(options.cwd).then((cwd) => inspectProject(cwd, config)).catch(() => ({ state: "invalid" as const }));
+    if (found?.state === "absent") checks.push({ backend: "-", check: "project-policy", status: "ok", message: "no .agent-mcp.json" });
+    else if (found?.state === "applied") checks.push({ backend: "-", check: "project-policy", status: "ok", message: "valid" });
+    else if (found) {
+      checks.push({ backend: "-", check: "project-policy", status: "fail", message: "invalid; run agent-mcp project check" });
     }
   }
   return checks;
