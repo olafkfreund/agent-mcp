@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 38
 author: olafkfreund
 ---
@@ -50,20 +50,11 @@ backend switched off) can't say so for itself.
 - **Schema budget:** `run_start` is at 990 of the 1000 bytes agy accepts.
 - **Error text** never echoes input (security §10).
 
-## Open questions
+## Decisions
 
-Each has a suggested answer; approving the intent as written accepts them.
+Approved by the owner on 2026-12-04 as suggested:
 
-1. **One item or two.** *Suggested:* two PRs under this issue: (a) defaults
-   and concurrency, (b) per-project policy, each with its own spec and plan.
-   (b) is a trust boundary and deserves its own review.
-2. **Default backend lookup.** *Suggested:* the request, then
-   `defaults.roles.<role>`, then `defaults.kinds.<kind>`; none →
-   `backend_required`.
-3. **Per-project fields.** *Suggested:* `protected_paths` and
-   `protected_branches` (added to the owner's), `max_timeout_s`,
-   `max_concurrent_runs` and `max_depth` (only lower), and
-   `backends.<id>.enabled: false`. Nothing else.
-4. **Where the file is read.** *Suggested:* only at the git top level of the
-   run's `cwd` (for a created worktree, of its source checkout), read fresh
-   for each run, and ignored outside a git work tree.
+1. **One item or two** two PRs under this issue: (a) defaults and concurrency, (b) per-project policy, each with its own spec and plan. (b) is a trust boundary and deserves its own review.
+2. **Default backend lookup** the request, then `defaults.roles.<role>`, then `defaults.kinds.<kind>`; none → `backend_required`.
+3. **Per-project fields** `protected_paths` and `protected_branches` (added to the owner's), `max_timeout_s`, `max_concurrent_runs` and `max_depth` (only lower), and `backends.<id>.enabled: false`. Nothing else.
+4. **Where the file is read** only at the git top level of the run's `cwd` (for a created worktree, of its source checkout), read fresh for each run, and ignored outside a git work tree.
