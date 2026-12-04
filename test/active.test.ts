@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { activeLine, activeRuns, activeStateDir } from "../src/active.ts";
+import { configSchema } from "../src/config.ts";
+import { processIdentity } from "../src/policy.ts";
+import { RunManager } from "../src/runs.ts";
+
+const exec = promisify(execFile);
+const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const live = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? "0" };
+const dead = { pid: 2 ** 22 - 3, start_time: "1" };
+const linux = process.platform === "linux";
+
+async function store(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-active-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state", "agent-mcp");
+  const plant = async (id: string, meta: Record<string, unknown> | undefined, indexed = true) => {
+    if (meta) {
+      await mkdir(join(stateDir, "runs", id), { recursive: true });
+      await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
+        run_id: id, owner: live, request: { backend: "codex", kind: "ask", cwd: "/x", role: "explorer", timeout_s: 60 },
+        model: "m", ...meta,
+      }));
+    }
+    if (indexed) {
+      await mkdir(join(stateDir, "active"), { recursive: true });
+      await writeFile(join(stateDir, "active", id), "");
+    }
+  };
+  const run = (args: string[], env: Record<string, string> = {}) => exec(process.execPath, [cli, ...args], {
+    env: { PATH: process.env.PATH, HOME: join(root, "home"), XDG_STATE_HOME: join(root, "state"), ...env },
+  });
+  return { root, stateDir, plant, run };
+}
+
+test("the status line counts live active runs in a fixed order and skips stale entries", { skip: !linux }, async (t) => {
+  const { stateDir, plant, run } = await store(t);
+  await plant("a", { state: "running", created_at: 1 });
+  await plant("b", { state: "running", created_at: 3 });
+  await plant("c", { state: "reviewing", created_at: 2 });
+  await plant("d", { state: "queued", created_at: 4 });
+  await plant("done", { state: "succeeded", created_at: 5 });
+  await plant("orphan", { state: "running", created_at: 6, owner: dead });
+  await plant("gone", undefined);
+  await plant("bad.name", { state: "running", created_at: 7 });
+  await plant("unlisted", { state: "running", created_at: 8 }, false);
+  assert.deepEqual((await activeRuns(stateDir)).map((meta) => meta.run_id), ["d", "b", "c", "a"]);
+  assert.equal((await run(["runs", "--active", "--short"])).stdout, "agent-mcp: 1 queued, 2 running, 1 reviewing\n");
+  assert.equal(activeLine([]), "");
+  const orphan = join(stateDir, "runs", "orphan", "meta.json");
+  const before = await readFile(orphan, "utf8");
+  await run(["runs", "--active"]);
+  assert.equal(await readFile(orphan, "utf8"), before, "no reconcile");
+});
+
+test("the status line prints nothing without a store, creates nothing and ignores the config", async (t) => {
+  const { root, stateDir, run } = await store(t);
+  await mkdir(join(root, "config", "agent-mcp"), { recursive: true });
+  await writeFile(join(root, "config", "agent-mcp", "config.json"), "{ not json");
+  const { stdout } = await run(["runs", "--active", "--short"], { XDG_CONFIG_HOME: join(root, "config") });
+  assert.equal(stdout, "");
+  assert.equal(existsSync(stateDir), false);
+  await assert.rejects(run(["runs", "--active", "--state", "running"]), (error: { code: number }) => error.code === 2);
+});
+
+test("a relative XDG_STATE_HOME falls back to HOME, as the config module does", () => {
+  assert.equal(activeStateDir({ HOME: "/h", XDG_STATE_HOME: "relative" }), "/h/.local/state/agent-mcp");
+  assert.equal(activeStateDir({ HOME: "/h", XDG_STATE_HOME: "/s" }), "/s/agent-mcp");
+});
+
+test("the JSON lines equal runs list for the same record", { skip: !linux }, async (t) => {
+  const { stateDir, plant, run } = await store(t);
+  await plant("parent", {
+    state: "reviewing", created_at: 2, started_at: 3, tier: "standard", review: { run_id: "child", state: "queued" },
+    request: { backend: "claude", kind: "implement", cwd: "/x", role: "worker", timeout_s: 60, review_by: "codex" },
+  });
+  const manager = new RunManager({ config: configSchema.parse({}), adapters: new Map(), stateDir, reconcileOnStart: false });
+  const listed = await manager.list({ deadlineAt: Date.now() + 4000 });
+  const line = JSON.parse((await run(["runs", "--active"])).stdout);
+  assert.deepEqual(line, JSON.parse(JSON.stringify(listed[0])));
+  assert.equal(line.review_run, "child");
+});
