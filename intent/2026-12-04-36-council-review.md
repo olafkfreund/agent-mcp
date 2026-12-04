@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 36
 author: olafkfreund
 ---
@@ -46,19 +46,11 @@ agreements, and today they get lost in prose.
   which members are still running.
 - **Error text** never echoes input (security §10).
 
-## Open questions
+## Decisions
 
-Each has a suggested answer; approving the intent as written accepts them.
+Approved by the owner on 2026-12-04 as suggested:
 
-1. **Admission.** *Suggested:* each member is admitted on its own; the reply
-   lists accepted members with run ids and refused ones with their reasons.
-2. **`join`.** The issue sketches `all | first`. *Suggested:* `all` only,
-   waiting up to `wait_s` like `run_start`; `first` adds cancelling the rest
-   and doesn't fit a review whose point is several opinions.
-3. **Grouping into agree / disagree / unique.** *Suggested:* not in the
-   server. The tool returns the members' structured findings side by side,
-   and the skill does the matching, where judgment belongs. Matching by
-   file and line in code would call two different bugs on one line
-   "agreement".
-4. **Codex native review (`review_target`).** It drops the prompt and the
-   schema (#32). *Suggested:* refused in a batch with a fixed reason.
+1. **Admission** each member is admitted on its own; the reply lists accepted members with run ids and refused ones with their reasons.
+2. **`join`** `all` only, waiting up to `wait_s` like `run_start`; `first` adds cancelling the rest and doesn't fit a review whose point is several opinions.
+3. **Grouping into agree / disagree / unique** not in the server. The tool returns the members' structured findings side by side, and the skill does the matching, where judgment belongs. Matching by file and line in code would call two different bugs on one line "agreement".
+4. **Codex native review (`review_target`)** refused in a batch with a fixed reason.
