@@ -1085,3 +1085,13 @@ test("a text-only client sees a chained review next to the implementer's answer"
   outputSchemas.run_result.parse({ run_id: "i1", state: "reviewing", review });
   outputSchemas.run_status.parse({ run_id: "i1", state: "reviewing", review: { run_id: "r1" } });
 });
+
+test("a client that restarts the server gets a hint that says so; runs_list says why it is empty while exiting (#28)", () => {
+  const stale = { state: "failed", reason: "x", stale_server: true };
+  assert.match(fallbackText("run_start", stale), /reconnect this client/);
+  assert.match(fallbackText("run_start", stale, undefined, true), /restarts on the new build once idle/);
+  assert.doesNotMatch(fallbackText("run_start", stale, undefined, true), /Reconnect/);
+  assert.equal(fallbackText("runs_list", { runs: [], reason: "server_exiting" }), "0 runs, server_exiting");
+  outputSchemas.runs_list.parse({ runs: [], reason: "server_exiting" });
+});
+

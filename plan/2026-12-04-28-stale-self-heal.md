@@ -127,3 +127,20 @@ ran. The manager verified the branch, HEAD and empty index, reran
 - A client on the 2026-07-28 protocol answers a confirmation with a new
   request id; the server then stays busy until the `deadlineMs + 1 s` hold
   expires: cautious, not wrong. Claude Code uses the legacy flow.
+
+Diff review (Codex gpt-6.2-astra, NOT READY, 5 findings, all confirmed and
+fixed):
+
+- `runs_list` while the server exits returns `{ runs: [], reason:
+  "server_exiting" }` (its output schema gains `reason`), not an empty
+  success.
+- `stop()` flushes stdout only after the run manager has stopped and every
+  in-flight reply is written, and again if a call answered meanwhile
+  (bounded by the exit budget plus 500 ms).
+- Resource reads (`run`, `run-final`, `run-diff`, `run-events`) count as
+  calls in progress, so the server never exits in the middle of one. This
+  extends the approved idle definition (tools and runs) to every request.
+- A test of `RunManager.busy()` during a slow preparation with nothing
+  accepted yet; it fails without the preparation counter.
+- A Claude Code client's stale hint says the server restarts on the new
+  build once idle, instead of asking for `/mcp` → Reconnect.
