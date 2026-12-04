@@ -21,6 +21,21 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
+### Plugin hook, commands and status line (#37)
+
+- The SessionStart notice (`runs news`) enters the model's context, so it
+  prints only values from fixed lists: a run id in UUID form, the backend
+  (`codex`, `agy`, `claude`), the kind, the final state and a chained
+  review's backend and state. Anything else prints `?`. It never prints
+  reasons, prompts, answers or paths.
+- The index of active runs holds one empty file per run id. The status line
+  reads it and the run records it names, nothing else.
+- `/agent-mcp:status` and `/agent-mcp:result` put `$ARGUMENTS` into a shell
+  command line before the shell runs it. That is the text you typed, run by
+  your own shell, the same as typing `agent-mcp runs result <id>` yourself.
+- `/agent-mcp:result` shows a run's answer and review text, which come from
+  other agents: the command tells the model to treat them as advice.
+
 ### Chained reviews (#35)
 
 - `review_by` starts the review through the same checks as any `review`

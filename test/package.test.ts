@@ -74,6 +74,28 @@ test("the plugin and the registry metadata agree with package.json", async () =>
   assert.deepEqual([published.transport.type, published.packageArguments[0].value], ["stdio", "serve"]);
 });
 
+test("the plugin's SessionStart hook and commands are registered exactly (#37)", async () => {
+  assert.deepEqual(await json("plugins/claude/hooks/hooks.json"), { hooks: { SessionStart: [{
+    matcher: "startup|resume",
+    hooks: [{ type: "command", command: "agent-mcp runs news --project \"$CLAUDE_PROJECT_DIR\"", timeout: 10 }],
+  }] } });
+  const expected: Record<string, { tools: string; hint: boolean }> = {
+    runs: { tools: "Bash(agent-mcp runs:*)", hint: false },
+    status: { tools: "Bash(agent-mcp runs:*)", hint: true },
+    result: { tools: "Bash(agent-mcp runs:*)", hint: true },
+    cancel: { tools: "mcp__plugin_agent-mcp_agent-mcp__run_cancel", hint: true },
+  };
+  assert.deepEqual((await readdir(join(root, "plugins/claude/commands"))).sort(), Object.keys(expected).map((name) => `${name}.md`).sort());
+  for (const [name, { tools, hint }] of Object.entries(expected)) {
+    const content = await text(`plugins/claude/commands/${name}.md`);
+    const front = content.match(/^---\n([\s\S]*?)\n---\n/)?.[1] ?? "";
+    const field = (key: string) => front.match(new RegExp(`^${key}: (.+)$`, "m"))?.[1];
+    assert.ok(field("description"), name);
+    assert.equal(field("allowed-tools"), tools, name);
+    assert.equal(field("argument-hint") !== undefined, hint, name);
+  }
+});
+
 const docs = [
   "README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
   ...["install", "tools", "config", "guided-setup", "security", "adapters"].map((name) => `docs/${name}.md`),
@@ -128,6 +150,9 @@ test("the package holds the skills twice, as real files, and the repository keep
     assert.ok(packed.includes(`plugins/claude/skills/${skill}/SKILL.md`));
   }
   assert.ok(packed.includes("plugins/claude/.mcp.json") && packed.includes("plugins/claude/.claude-plugin/plugin.json"));
+  for (const file of ["hooks/hooks.json", ...["runs", "status", "result", "cancel"].map((name) => `commands/${name}.md`)]) {
+    assert.ok(packed.includes(`plugins/claude/${file}`), file);
+  }
   assert.ok((await lstat(link)).isSymbolicLink());
   assert.equal(await readlink(link), "../../skills");
 });

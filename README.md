@@ -26,7 +26,9 @@ flowchart LR
   changed in the workspace.
 - A command line for the same runs: `agent-mcp run` and `agent-mcp runs`.
 - Agent Skills for [delegation](skills/agent-mcp-delegate/SKILL.md) and
-  [review](skills/agent-mcp-review/SKILL.md), and a Claude Code plugin.
+  [review](skills/agent-mcp-review/SKILL.md), and a Claude Code plugin with
+  `/agent-mcp:` commands, a session-start notice of finished runs and a
+  status-line command.
 - Preview and confirm configuration changes through the configure skill or CLI. [Guided setup](docs/guided-setup.md)
 
 ## Requirements

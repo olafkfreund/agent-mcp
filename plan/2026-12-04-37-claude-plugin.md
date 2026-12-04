@@ -288,3 +288,17 @@ Steps 2 to 4:
   `test/cli.test.ts`.
 - `runs result` is checked against `resultWire` (the function the MCP tool
   now calls) for the same records, rather than through a running server.
+
+Step 5:
+
+- The live check (`claude -p --model haiku --plugin-dir plugins/claude` in a
+  scratch project, `agent-mcp` on `PATH` pointing at this branch, a private
+  `XDG_STATE_HOME` with planted records) showed the SessionStart notice in
+  the model's context verbatim, and all four commands working.
+  `/agent-mcp:cancel` reached the plugin server's `run_cancel` (answer
+  `run_not_owned` for a run another process owns), which confirms the
+  permission name `mcp__plugin_agent-mcp_agent-mcp__run_cancel`.
+- In that check `/agent-mcp:status` also tried the `run_status` tool and was
+  denied. `runs`, `status` and `result` now end with "Answer from this
+  output only; don't call any tools.", and a rerun used only the output.
+

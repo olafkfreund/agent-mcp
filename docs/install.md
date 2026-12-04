@@ -275,6 +275,25 @@ claude --plugin-dir plugins/claude
 `install claude --yes` only links the skills. Don't combine it with the
 plugin, or both skills appear twice.
 
+The plugin also brings:
+
+- Commands: `/agent-mcp:runs` (recent runs), `/agent-mcp:status <run id>`,
+  `/agent-mcp:result <run id>` (the answer, its verdict and any chained
+  review) and `/agent-mcp:cancel <run id>` (only for a run this session
+  started).
+- A SessionStart hook: when a session starts or resumes, it lists up to five
+  runs in this project that finished since the previous session started
+  here, by run id, backend, kind and state. The first session only sets the
+  starting point.
+
+Plugins can't set Claude Code's status line. To show active runs in yours,
+add this to your status line script; it prints one line such as
+`agent-mcp: 2 running, 1 reviewing`, or nothing:
+
+```sh
+agent-mcp runs --active --short 2>/dev/null
+```
+
 ## Skills
 
 `--yes` links each skill from the package into the client's skill directory,

@@ -319,8 +319,28 @@ agent-mcp runs
 agent-mcp runs list --state failed --limit 5
 agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
 agent-mcp runs prune --dry-run
+agent-mcp runs --active --short
+agent-mcp runs result <run id>
+agent-mcp runs news --project "$PWD"
 agent-mcp worktree clean --dry-run
 ```
+
+- `agent-mcp runs --active` prints the active runs (queued, running,
+  reviewing, cancelling) as `runs list` does; `--short` prints one line for a
+  status line, such as `agent-mcp: 2 running, 1 reviewing`, or nothing. It
+  reads only the index of active runs (`$XDG_STATE_HOME/agent-mcp/active/`),
+  skips runs whose server is gone, and never loads the configuration,
+  reconciles or writes.
+- `agent-mcp runs result <id>` prints a finished run's result as one JSON
+  object, the same as the `run_result` tool, answer included. An unfinished
+  run prints `reason: not_finished`.
+- `agent-mcp runs news --project <dir>` lists, at most five, the runs in
+  that project (by `cwd`, or a worktree agent-mcp created from it) that
+  finished since the previous call for the same project, with their id,
+  backend, kind, state and any chained review's state. The first call only
+  records the time. It prints only those fixed values and never fails: on any
+  error it prints nothing and exits 0. The Claude plugin's SessionStart hook
+  runs it.
 
 - `agent-mcp worktree clean` removes worktrees agent-mcp created, with
   their branches, once merged into their base (at least one commit), or once
