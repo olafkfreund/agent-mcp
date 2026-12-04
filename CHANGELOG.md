@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `agent-mcp runs --follow [<id>]` shows live states, event types and final
+  summaries for one run or all active runs. It fits in a herdr pane and
+  keeps prompts, event text and answers out of the display (#39).
 - `backend` and `wait_s` are optional on `run_start` and `agent-mcp run`: the config's new `defaults` picks a backend by role, then kind (none: `backend_required`, a recorded refusal) and the wait. `policy.max_concurrent_per_backend` and `policy.max_concurrent_per_role` cap active runs per backend and per role under `max_concurrent_runs`; a capped run waits without blocking the runs behind it (#38, part a).
 - A stale server (agent-mcp was upgraded under it) exits by itself once idle
   when its client is Claude Code, which starts the new build on the next

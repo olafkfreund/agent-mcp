@@ -1,0 +1,267 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { followCommand } from "../src/active.ts";
+import { processIdentity } from "../src/policy.ts";
+
+process.env.TZ = "UTC";
+const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const exec = promisify(execFile);
+const owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
+const created_at = Date.parse("2026-12-04T14:00:00Z");
+const started_at = created_at + 20_000;
+const finished_at = started_at + 118_000;
+const tick = "15:00:00 ";
+const eventTime = created_at + 30_000;
+const timeout = 5_000;
+
+async function store(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-follow-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state", "agent-mcp");
+  const index = join(stateDir, "active");
+  await mkdir(index, { recursive: true });
+  const dir = (id: string) => join(stateDir, "runs", id);
+  const events = (id: string) => join(dir(id), "events.ndjson");
+  const meta = async (id: string, fields: Record<string, unknown>) => {
+    const path = join(dir(id), "meta.json");
+    await writeFile(path + ".tmp", JSON.stringify({
+      run_id: id, owner, created_at, request: { backend: "claude", kind: "implement" }, model: "claude-sonnet", ...fields,
+    }));
+    await rename(path + ".tmp", path);
+  };
+  const plant = async (id: string, fields: Record<string, unknown>, { indexed = true, log = true } = {}) => {
+    await mkdir(dir(id), { recursive: true });
+    if (log) await writeFile(events(id), "");
+    await meta(id, fields);
+    if (indexed) await writeFile(join(index, id), "");
+  };
+  const env = { ...process.env, XDG_STATE_HOME: join(root, "state"), XDG_CONFIG_HOME: join(root, "config") };
+  const run = (args: string[], nodeArgs: string[] = []) => exec(process.execPath, [...nodeArgs, cli, "runs", ...args], { env, timeout });
+  const follow = (...args: string[]) => {
+    const lines: string[] = [];
+    const done = followCommand(["--follow", ...args], {
+      stateDir, tickMs: 20, now: () => Date.parse("2026-12-04T15:00:00Z"), out: (line) => lines.push(line.trimEnd()),
+    });
+    const until = async (line: string) => {
+      const deadline = performance.now() + timeout;
+      while (!lines.includes(line) && performance.now() < deadline) await sleep(5);
+      assert.ok(lines.includes(line), "missing output: " + line + "\n" + lines.join("\n"));
+    };
+    return { lines, done, until };
+  };
+  return { env, index, stateDir, dir, events, meta, plant, run, follow };
+}
+
+const event = (type: string, fields: Record<string, unknown> = {}, t = eventTime) =>
+  JSON.stringify({ t, type, ...fields }) + "\n";
+
+test("follow prints transitions, safe events, and drains the final tick before its summary", { timeout: 2 * timeout }, async (t) => {
+  const { plant, events, meta, follow } = await store(t);
+  const id = "abcdefgh-more";
+  const prefix = tick + "abcdefgh ";
+  const queued = prefix + "queued claude implement (model claude-sonnet)";
+  await plant(id, { state: "queued" });
+  const view = follow(id);
+  await view.until(queued);
+  await meta(id, { state: "running", started_at });
+  await view.until(prefix + "running");
+  await appendFile(events(id), event("tool_call", { name: "Edit" })
+    + event("message_delta", { text: "SECRET-TEXT" }, eventTime + 1000)
+    + event("message_delta", { text: "SECRET-TEXT" }, eventTime + 2000)
+    + event("message_delta", { text: "SECRET-TEXT" }, eventTime + 3000));
+  const message = "14:00:31 abcdefgh message";
+  await view.until(message);
+  await appendFile(events(id), event("tool_result", { name: "Edit", output: "SECRET-TEXT" }, eventTime + 4000));
+  await meta(id, {
+    state: "succeeded", started_at, finished_at, result: { usage: { total_tokens: 114505 } },
+    review: { backend: "codex", state: "succeeded", final_text: "SECRET-TEXT" },
+  });
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, [
+    queued, prefix + "running", "14:00:30 abcdefgh tool_call Edit", message,
+    "14:00:34 abcdefgh tool_result Edit", prefix + "succeeded in 1m58s, 114505 tokens, review codex succeeded",
+  ]);
+});
+
+test("all-active follow discovers a new run and keeps following a run after its marker disappears", { timeout: 2 * timeout }, async (t) => {
+  const { plant, meta, index, follow } = await store(t);
+  await plant("first", { state: "running", started_at });
+  const view = follow();
+  await view.until(tick + "first running");
+  await rm(join(index, "first"));
+  await plant("second", { state: "queued" });
+  const second = tick + "second queued claude implement (model claude-sonnet)";
+  await view.until(second);
+  await rm(join(index, "second"));
+  await meta("first", { state: "reviewing", started_at });
+  await view.until(tick + "first reviewing");
+  await meta("first", { state: "succeeded", started_at, finished_at });
+  await view.until(tick + "first succeeded in 1m58s");
+  await meta("second", { state: "cancelled", finished_at: created_at + 1000 });
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, [
+    tick + "first running", second, tick + "first reviewing", tick + "first succeeded in 1m58s",
+    tick + "second cancelled in 1s (queued)",
+  ]);
+});
+
+test("follow an empty index exits immediately", { timeout }, async (t) => {
+  const { follow } = await store(t);
+  const view = follow();
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, []);
+});
+
+test("follow reports a pruned run once even when its marker remains", { timeout }, async (t) => {
+  const { dir, plant, follow } = await store(t);
+  await plant("pruned", { state: "running" });
+  const view = follow();
+  await view.until(tick + "pruned running");
+  await rm(dir("pruned"), { recursive: true });
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, [tick + "pruned running", tick + "pruned gone"]);
+});
+
+test("follow drops a running record after its owner dies", { timeout, skip: process.platform !== "linux" }, async (t) => {
+  const { plant, follow } = await store(t);
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+  t.after(() => child.kill());
+  const exited = once(child, "close", { signal: AbortSignal.timeout(timeout) });
+  const pid = child.pid!;
+  const identity = processIdentity(pid);
+  assert.ok(identity);
+  await plant("orphan", { state: "running", owner: { pid, start_time: identity.start_time } });
+  const view = follow();
+  await view.until(tick + "orphan running");
+  child.kill();
+  await exited;
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, [tick + "orphan running", tick + "orphan gone"]);
+});
+
+test("follow holds an incomplete event across a split multibyte character without replaying bytes", { timeout }, async (t) => {
+  const { plant, events, meta, follow } = await store(t);
+  const id = "split";
+  await plant(id, { state: "running", started_at });
+  const partial = Buffer.from(event("tool_result", { name: "Edit", output: "café" }, eventTime + 1000));
+  const split = partial.indexOf(Buffer.from("é")) + 1;
+  await appendFile(events(id), Buffer.concat([Buffer.from(event("tool_call", { name: "Edit" })), partial.subarray(0, split)]));
+  const view = follow(id);
+  const first = "14:00:30 split tool_call Edit";
+  await view.until(first);
+  await meta(id, { state: "reviewing", started_at });
+  await view.until(tick + "split reviewing");
+  assert.deepEqual(view.lines, [tick + "split running", first, tick + "split reviewing"]);
+  await appendFile(events(id), Buffer.concat([partial.subarray(split), Buffer.from(event("message", {}, eventTime + 2000))]));
+  await view.until("14:00:32 split message");
+  await meta(id, { state: "failed", started_at, finished_at });
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, [
+    tick + "split running", first, tick + "split reviewing", "14:00:31 split tool_result Edit",
+    "14:00:32 split message", tick + "split failed in 1m58s",
+  ]);
+});
+
+test("follow prints only the summary for a named final run, including a refusal without a log", { timeout }, async (t) => {
+  const { plant, events, follow } = await store(t);
+  await plant("final", {
+    state: "succeeded", started_at, finished_at, result: { usage: { total_tokens: 0 } },
+    review: { state: "skipped" },
+  });
+  await appendFile(events("final"), event("tool_call", { name: "Edit" }));
+  const final = follow("final");
+  assert.equal(await final.done, 0);
+  assert.deepEqual(final.lines, [tick + "final succeeded in 1m58s, 0 tokens, review skipped"]);
+  await plant("refused", {
+    state: "failed", refused: true, finished_at: created_at, result: { usage: { total_tokens: "120" } },
+    review: { backend: "sentinel", state: "sentinel" },
+  }, { indexed: false, log: false });
+  const refused = follow("refused");
+  assert.equal(await refused.done, 0);
+  assert.deepEqual(refused.lines, [tick + "refused failed in 0s (queued), review ? ?"]);
+});
+
+test("follow validates metadata and events, and malformed NDJSON cannot leak input", { timeout }, async (t) => {
+  const { plant, events, run } = await store(t);
+  await plant("guard", {
+    state: "queued", request: { backend: "sentinel", kind: "sentinel" }, model: "sentinel with spaces",
+  });
+  await appendFile(events("guard"), event("tool_call", { name: "sentinel with spaces", text: "SECRET-TEXT" })
+    + event("sentinel\n", { text: "SECRET-TEXT" }, eventTime + 1000) + "{sentinel\n");
+  const { stdout, stderr } = await run(["--follow", "guard"]);
+  assert.doesNotMatch(stdout + stderr, /sentinel|SECRET-TEXT/);
+  assert.equal(stderr, "");
+  assert.deepEqual(stdout.trimEnd().split("\n").map((line) => line.slice(9)), [
+    "guard queued ? ? (model ?)", "guard tool_call", "guard ?", "guard gone",
+  ]);
+});
+
+test("follow reports unknown IDs, invalid arguments, and discovery errors with fixed stderr", { timeout: 2 * timeout }, async (t) => {
+  const { index, run } = await store(t);
+  const failed = (code: number) => (error: { code: number; stdout: string; stderr: string }) => {
+    assert.doesNotMatch(error.stdout + error.stderr, /sentinel/);
+    assert.equal(error.stdout, "");
+    assert.equal(error.stderr, "agent-mcp runs: follow failed\n");
+    assert.equal(error.code, code);
+    return true;
+  };
+  await assert.rejects(run(["--follow", "unknown"]), failed(1));
+  await assert.rejects(run(["--follow", "unknown", "sentinel"]), failed(2));
+  await assert.rejects(run(["--follow", "../sentinel"]), failed(2));
+  await assert.rejects(run(["--active", "--follow"]), failed(2));
+  await rm(index, { recursive: true });
+  await writeFile(index, "sentinel");
+  await assert.rejects(run(["--follow"]), failed(1));
+});
+
+test("the follow CLI skips config and the run manager and leaves all state bytes intact", { timeout, skip: process.platform !== "linux" }, async (t) => {
+  const { stateDir, env, plant, run } = await store(t);
+  const configDir = join(env.XDG_CONFIG_HOME, "agent-mcp");
+  await mkdir(configDir, { recursive: true });
+  await writeFile(join(configDir, "config.json"), "{ invalid JSON");
+  const hook = join(env.XDG_CONFIG_HOME, "preload.mjs");
+  await writeFile(hook, [
+    'import { registerHooks } from "node:module";',
+    'registerHooks({ resolve(specifier, context, next) {',
+    '  const result = next(specifier, context);',
+    '  if (specifier === "zod" || result.url.includes("/node_modules/zod/") || /\\/(config|runs)\\.[jt]s$/.test(result.url)) {',
+    '    throw new Error("unexpected import");',
+    '  }',
+    '  return result;',
+    '} });',
+  ].join("\n"));
+  await plant("orphan", { state: "running", owner: { pid: process.pid, start_time: "0" } });
+  const snapshot = async () => {
+    const entries = await readdir(stateDir, { recursive: true, withFileTypes: true });
+    return Promise.all(entries.sort((a, b) => join(a.parentPath, a.name).localeCompare(join(b.parentPath, b.name)))
+      .map(async (entry) => {
+        const path = join(entry.parentPath, entry.name);
+        return { path, data: entry.isDirectory() ? undefined : await readFile(path) };
+      }));
+  };
+  const before = await snapshot();
+  const { stdout, stderr } = await run(["--follow"], ["--import", hook]);
+  assert.match(stdout, /^\d\d:\d\d:\d\d orphan gone\n$/);
+  assert.equal(stderr, "");
+  assert.deepEqual(await snapshot(), before);
+});
+
+test("Ctrl-C exits the follow CLI with status zero after its first line", { timeout }, async (t) => {
+  const { env, plant } = await store(t);
+  await plant("live", { state: "running", started_at });
+  const child = spawn(process.execPath, [cli, "runs", "--follow"], { env, timeout });
+  t.after(() => child.kill());
+  const closed = once(child, "close", { signal: AbortSignal.timeout(timeout) });
+  const [first] = await once(child.stdout, "data", { signal: AbortSignal.timeout(timeout) });
+  assert.match(String(first), /^\d\d:\d\d:\d\d live running\n$/);
+  assert.equal(child.kill("SIGINT"), true);
+  assert.deepEqual(await closed, [0, null]);
+});
