@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -241,9 +241,9 @@ test("a refused run retains only metadata and is excluded from usage reports", a
   const contents = await readFile(join(dir, "meta.json"), "utf8");
   assert.ok(!contents.includes(request.prompt));
   const meta = JSON.parse(contents);
-  // The gate refuses before cwd is resolved, so the caller's raw path is not recorded.
+  // The cwd resolves first (#38), so the record names the resolved path, never the caller's raw one.
   assert.deepEqual(meta, {
-    run_id, request: { backend: "agy", kind: "ask", cwd: "", role: "explorer", timeout_s: config.policy.default_timeout_s },
+    run_id, request: { backend: "agy", kind: "ask", cwd: await realpath(request.cwd), role: "explorer", timeout_s: config.policy.default_timeout_s },
     model: "", state: "failed", reason: "backend_unverified", refused: true, gate,
     created_at: meta.created_at, finished_at: meta.created_at,
     owner: { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null }, server_id: "first",
@@ -1716,4 +1716,142 @@ test("batch status bounds final result reads by the supplied deadline", { skip: 
     await writeFile(final, "");
     await keepAlive;
   }
+});
+
+/** A git repository at the test's cwd with an optional .agent-mcp.json (#38). */
+async function project(t: TestContext, policy?: unknown, adapter: Adapter = fakeAdapter({ args: ["--replay", replay] })) {
+  const context = await setup(t, adapter);
+  await git(context.cwd, "init", "-b", "work");
+  await git(context.cwd, "commit", "--allow-empty", "-m", "base");
+  const file = join(context.cwd, ".agent-mcp.json");
+  const write = (value: unknown) => writeFile(file, typeof value === "string" ? value : JSON.stringify(value));
+  if (policy !== undefined) await write(policy);
+  return { ...context, file, write };
+}
+
+test("a valid project file tightens the run and is marked applied (#38)", async (t) => {
+  const { manager, request, write, cwd } = await project(t, { max_timeout_s: 30 });
+  const ok = await manager.start({ ...request, wait_s: 5 }, deadline(8000));
+  const id = idOf(ok);
+  assert.equal("project_policy" in ok && ok.project_policy, "applied");
+  const listed = (await manager.list(deadline())).find((run) => run.run_id === id);
+  assert.equal(listed?.project_policy, "applied");
+  assert.equal(listed?.request.timeout_s, 30, "the owner's default is clamped to the project's maximum");
+  assert.equal((await manager.result(id, deadline()))?.project_policy, "applied");
+
+  const over = await manager.start({ ...request, timeout_s: 31 }, deadline());
+  assert.deepEqual(["reason" in over && over.reason, "project_policy" in over && over.project_policy], ["invalid_timeout", "applied"]);
+
+  await write({ max_depth: 0 });
+  assert.equal(((await manager.start(request, deadline())) as { reason?: string }).reason, "max_depth", "read fresh per run");
+
+  await write({ backends: { agy: { enabled: false } } });
+  const disabled = await manager.start({ ...request, backend: undefined }, deadline());
+  assert.equal((disabled as { reason?: string }).reason, "backend_required", "no default configured here");
+  assert.equal(((await manager.start(request, deadline())) as { reason?: string }).reason, "backend_unavailable");
+
+  await mkdir(join(cwd, "secret"));
+  await write({ protected_paths: ["secret"] });
+  const inside = await manager.start({ ...request, cwd: join(cwd, "secret") }, deadline());
+  assert.equal((inside as { reason?: string }).reason, "protected_path", "a relative path resolves against the top level");
+  await write({ protected_paths: ["missing"] });
+  assert.equal(((await manager.start(request, deadline())) as { reason?: string }).reason, "protected_path_unresolved");
+});
+
+test("a disabled default backend is refused, never replaced by another default (#38)", async (t) => {
+  const { manager, request, adapters } = await project(t, { backends: { agy: { enabled: false } } });
+  adapters.set("codex", fakeAdapter({ args: ["--replay", replay] }));
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } },
+    roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
+    defaults: { roles: { explorer: "agy" }, kinds: { ask: "codex" } },
+  }), adapters);
+  const refused = await manager.start({ ...request, backend: undefined }, deadline());
+  assert.equal((refused as { reason?: string }).reason, "backend_unavailable");
+});
+
+test("an added protected branch refuses an implement run (#38)", { skip: !linux }, async (t) => {
+  const { manager, request, root, cwd } = await project(t);
+  const linked = join(root, "linked");
+  await git(cwd, "worktree", "add", "-b", "feature", linked);
+  await writeFile(join(linked, ".agent-mcp.json"), JSON.stringify({ protected_branches: ["feature"] }));
+  const refused = await manager.start({ ...request, kind: "implement", cwd: linked }, deadline());
+  assert.deepEqual([(refused as { reason?: string }).reason, (refused as { project_policy?: string }).project_policy],
+    ["protected_branch", "applied"]);
+  // The owner's own list is untouched for a later run elsewhere.
+  assert.deepEqual(config.policy.protected_branches, ["main", "master"]);
+});
+
+test("an invalid project file refuses every run without quoting it (#38)", async (t) => {
+  const marker = "MARKER-7f3a91";
+  const { manager, request, write, stateDir } = await project(t, `{"${marker}": 1}`);
+  for (const content of [`{"${marker}": 1}`, `{ not json ${marker}`]) {
+    await write(content);
+    const refused = await manager.start(request, deadline());
+    assert.deepEqual([(refused as { reason?: string }).reason, (refused as { project_policy?: string }).project_policy],
+      ["project_policy_invalid", "invalid"]);
+    const id = idOf(refused);
+    assert.equal((await manager.list(deadline())).find((run) => run.run_id === id)?.project_policy, "invalid");
+    const record = await readFile(join(stateDir, "runs", id, "meta.json"), "utf8");
+    for (const text of [JSON.stringify(refused), record, JSON.stringify(await manager.result(id, deadline()))]) {
+      assert.ok(!text.includes(marker), "the file never leaks");
+    }
+  }
+});
+
+test("no project file, or no git work tree, leaves the owner's policy and no marker (#38)", async (t) => {
+  const inRepo = await project(t);
+  const id = idOf(await inRepo.manager.start({ ...inRepo.request, wait_s: 5 }, deadline(8000)));
+  assert.equal((await inRepo.manager.list(deadline())).find((run) => run.run_id === id)?.project_policy, undefined);
+  const plain = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const other = idOf(await plain.manager.start({ ...plain.request, wait_s: 5 }, deadline(8000)));
+  assert.equal((await plain.manager.list(deadline())).find((run) => run.run_id === other)?.request.timeout_s,
+    config.policy.default_timeout_s);
+});
+
+test("a project's run cap holds its runs and lets other projects through, even when added mid-run (#38)", async (t) => {
+  const sleepy = () => fakeAdapter({ args: ["--replay", replay, "--sleep", "600"] });
+  const a = await project(t, undefined, sleepy());
+  const state = async (id: string) => (await a.manager.get(id, deadline()))?.state;
+  // A first A run starts with no file at all; the cap appears while it runs.
+  const first = idOf(await a.manager.start(a.request, deadline()));
+  await statusIs(a.manager, first, "running");
+  await a.write({ max_concurrent_runs: 1 });
+  const second = idOf(await a.manager.start(a.request, deadline()));
+  const b = join(a.root, "b");
+  await mkdir(b);
+  await git(b, "init", "-b", "work");
+  const other = idOf(await a.manager.start({ ...a.request, cwd: b }, deadline()));
+  await statusIs(a.manager, other, "running");
+  assert.equal(await state(second), "queued", "the first A run counts although it had no cap");
+  // Writing the file changed the first run's workspace, so it may end failed; only its slot matters here.
+  await until(() => state(first), (s) => !!s && !["queued", "running", "cancelling"].includes(s));
+  await statusIs(a.manager, second, "succeeded");
+  await statusIs(a.manager, other, "succeeded");
+  const counts = (a.manager as unknown as { runningBy: Map<string, number> }).runningBy;
+  assert.deepEqual([...counts.keys()].filter((key) => key.startsWith("project:")), [], "emptied keys are dropped");
+});
+
+test("a chained review inherits its implementer's project policy (#38)", { skip: !linux }, async (t) => {
+  const { manager, input, linked, adapters } = await chained(t, { policy: { max_concurrent_runs: 1 } });
+  await writeFile(join(linked, ".agent-mcp.json"), JSON.stringify({ max_timeout_s: 30, max_concurrent_runs: 1 }));
+  const implementer = adapters.get("agy")!;
+  const start = implementer.start;
+  implementer.start = async (spec, sink) => {
+    await rm(join(spec.cwd, ".agent-mcp.json"));
+    return start(spec, sink);
+  };
+  const id = idOf(await manager.start(input, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const review = (await manager.result(id, deadline()))?.review;
+  assert.equal(review?.state, "succeeded");
+  const record = (await manager.list(deadline())).find((run) => run.run_id === review?.run_id);
+  assert.deepEqual([record?.request.timeout_s, record?.project_policy], [30, "applied"]);
+});
+
+test("a review_by backend the project disables is refused at admission (#38)", { skip: !linux }, async (t) => {
+  const { manager, input, linked } = await chained(t);
+  await writeFile(join(linked, ".agent-mcp.json"), JSON.stringify({ backends: { codex: { enabled: false } } }));
+  const refused = await manager.start(input, deadline());
+  assert.equal((refused as { reason?: string }).reason, "review_backend_unavailable");
 });

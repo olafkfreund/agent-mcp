@@ -12,12 +12,13 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError, stripSecrets,
+  capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError, stripSecrets,
   processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import { createWorktree, type Created } from "./worktrees.ts";
+import { loadProjectPolicy } from "./project.ts";
 
 const name = z.string().min(1);
 const toolName = /^[\w.:@\/-]{1,64}$/;
@@ -103,6 +104,8 @@ type UsageGroup = {
 };
 type Refusal = {
   refused?: true;
+  /** A repository's .agent-mcp.json was found: "applied" when valid, "invalid" when it refused the run (#38). */
+  project_policy?: "applied" | "invalid";
   gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
 };
 type CreatedWorktree = { path: string; branch: string };
@@ -131,6 +134,7 @@ type Status = {
   events: { t: number; type: string; name?: string }[];
   elapsed_s: number;
   review?: { run_id: string };
+  project_policy?: "applied" | "invalid";
 };
 export type Meta = RunLabels & Refusal & {
   prompt_ignored?: true;
@@ -181,6 +185,10 @@ type Run = {
   reviewing?: boolean;
   /** The run's final record was written: only then is it announced (#40). */
   persisted?: boolean;
+  /** The effective config this run was admitted under; a chained review inherits it (#38). */
+  config: Config;
+  /** The run's git top level and its project cap, counted in drain() (#38). */
+  project?: { key: string; cap?: number };
   review?: Run;
   /** A stop asked for while reviewing, kept until the review is attached. */
   reviewStop?: Stopped;
@@ -347,9 +355,9 @@ function errorCode(error: string, transient: string[]): string {
 }
 
 /** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
-function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused, review_of, review }: Meta) {
+function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused, review_of, review, project_policy }: Meta) {
   return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried,
-    ...(refused && { refused }), ...(review_of && { review_of }), ...(review?.run_id && { review_run: review.run_id }) };
+    ...(refused && { refused }), ...(project_policy && { project_policy }), ...(review_of && { review_of }), ...(review?.run_id && { review_run: review.run_id }) };
 }
 
 /** The run_result wire shape, shared by the MCP tools and `agent-mcp runs result` (#37). */
@@ -475,8 +483,8 @@ export class RunManager {
     const run = prepared;
     const wait_s = request.data.wait_s ?? this.setup.config.defaults.wait_s;
     await this.within(run.done, Math.min(at, this.now() + wait_s * 1000), () => undefined);
-    const { run_id, state, reason, worktree, review } = run.meta;
-    return { run_id, state, reason, ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
+    const { run_id, state, reason, worktree, review, project_policy } = run.meta;
+    return { run_id, state, reason, ...(project_policy && { project_policy }), ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
   }
 
   async startBatch(input: unknown, options: Deadline) {
@@ -612,16 +620,21 @@ export class RunManager {
 
   private async prepareRun(
     request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean,
-    link?: { review_of: string; exclude: string[] },
+    link?: { review_of: string; exclude: string[]; config: Config; project?: Run["project"]; project_policy?: Meta["project_policy"] },
   ) {
     const review_of = link?.review_of;
-    const { config, adapters } = this.setup;
+    const { adapters } = this.setup;
+    // The owner's config until the project policy has loaded; the effective one after it (#38).
+    let config = this.setup.config;
+    let project: Run["project"];
+    let project_policy: Meta["project_policy"];
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
     const { kind, prompt } = request;
     // Resolved inside the try below, so a missing one is a recorded refusal that names no backend (#38).
     let backend = "";
-    const timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
+    // Recomputed once the project policy has loaded: it may lower the default (#38).
+    let timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
     const role = request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
     // Recorded only when it names a known backend: anything else may be caller text, and runs_list is shared.
     const review_by = request.review_by !== undefined && adapters.has(request.review_by) ? request.review_by : undefined;
@@ -637,6 +650,23 @@ export class RunManager {
     let accepted = false;
     try {
       if (this.closed) return { reason: "server_exiting" };
+      // The cwd resolves once, under the owner's policy; the project policy is read from it and checked against the
+      // same resolved path, so a second resolution can never land in another checkout (#38).
+      const resolved = await resolveCwd(request.cwd, config);
+      cwd = resolved;
+      if (link) ({ config, project, project_policy } = link);
+      else {
+        try {
+          const loaded = await loadProjectPolicy(resolved, config);
+          ({ config, project } = loaded);
+          project_policy = loaded.state;
+        } catch (error) {
+          if (error instanceof PolicyError && error.reason === "project_policy_invalid") project_policy = "invalid";
+          throw error;
+        }
+      }
+      if (project_policy === "applied") await checkProtected(resolved, config);
+      timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
       backend = request.backend ?? config.defaults.roles[role] ?? config.defaults.kinds[kind] ?? "";
       if (!backend) throw new PolicyError("backend_required", "no backend given and no default configured");
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
@@ -670,7 +700,6 @@ export class RunManager {
         };
         throw new PolicyError("backend_unverified", "backend version did not pass the gate");
       }
-      cwd = await resolveCwd(request.cwd, config);
       if (request.worktree !== undefined) {
         if (kind !== "implement") throw new PolicyError("worktree_unsupported", "worktree is only for implement runs");
         made = await createWorktree({ source: cwd, runId: run_id, kind, base: request.worktree, config, stateDir: this.stateDir });
@@ -701,7 +730,7 @@ export class RunManager {
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
         ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
         ...(made && { worktree: { path: made.path, branch: made.branch } }), ...(review_of && { review_of }),
-        created_at: this.now(), owner: this.owner, server_id: this.serverId,
+        ...(project_policy && { project_policy }), created_at: this.now(), owner: this.owner, server_id: this.serverId,
         worktree_lock: workspace.workspace_unverified ? undefined : workspace.lock,
       };
       await mkdir(runDir, { mode: 0o700 });
@@ -718,7 +747,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [],
+        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [], config, project,
         writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -747,7 +776,8 @@ export class RunManager {
     try {
       await this.refuse(runDir, {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, model: model.model,
-        state: "failed", reason, refused: true, gate, ...(review_of && { review_of }), created_at: now, finished_at: now,
+        state: "failed", reason, refused: true, gate, ...(review_of && { review_of }), ...(project_policy && { project_policy }),
+        created_at: now, finished_at: now,
         owner: this.owner, server_id: this.serverId,
       });
     } catch {
@@ -757,7 +787,7 @@ export class RunManager {
       await rm(runDir, { recursive: true, force: true });
       return expired() ? undefined : { reason: "server_exiting" };
     }
-    return { run_id, reason, refused: true as const, ...(gate && { gate }) };
+    return { run_id, reason, refused: true as const, ...(gate && { gate }), ...(project_policy && { project_policy }) };
   }
 
   private async refuse(runDir: string, meta: Meta): Promise<void> {
@@ -794,8 +824,10 @@ export class RunManager {
     const free = (run: Run) => {
       const backendCap = policy.max_concurrent_per_backend[run.meta.request.backend];
       const roleCap = policy.max_concurrent_per_role[run.spec.role as keyof typeof policy.max_concurrent_per_role];
+      const projectCap = run.project?.cap;
       return (backendCap === undefined || count(`backend:${run.meta.request.backend}`) < backendCap)
-        && (roleCap === undefined || count(`role:${run.spec.role}`) < roleCap);
+        && (roleCap === undefined || count(`role:${run.spec.role}`) < roleCap)
+        && (projectCap === undefined || count(`project:${run.project!.key}`) < projectCap);
     };
     while (this.running < policy.max_concurrent_runs) {
       for (let i = this.queue.length - 1; i >= 0; i--) if (this.queue[i]!.stop) this.queue.splice(i, 1);
@@ -803,11 +835,16 @@ export class RunManager {
       if (index === -1) return;
       const [run] = this.queue.splice(index, 1) as [Run];
       run.transientErrors = [...policy.transient_errors];
-      const keys = [`backend:${run.meta.request.backend}`, `role:${run.spec.role}`];
+      // Every run in a git work tree counts for its project, capped or not, so a cap added later sees it (#38).
+      const keys = [`backend:${run.meta.request.backend}`, `role:${run.spec.role}`, ...run.project ? [`project:${run.project.key}`] : []];
       for (const key of keys) this.runningBy.set(key, count(key) + 1);
       this.running++;
       void this.execute(run).finally(() => {
-        for (const key of keys) this.runningBy.set(key, count(key) - 1);
+        // Emptied keys go, so a long-lived server doesn't keep every checkout path.
+        for (const key of keys) {
+          if (count(key) <= 1) this.runningBy.delete(key);
+          else this.runningBy.set(key, count(key) - 1);
+        }
         this.running--;
         this.drain();
       }).catch(() => {});
@@ -974,6 +1011,7 @@ export class RunManager {
         // A stop asked for meanwhile counts as expiry, so the review is never queued.
         const prepared = await this.prepare(request, at, () => this.now() >= at || !!run.reviewStop, {
           review_of: run.meta.run_id, exclude: run.exclude,
+          config: run.config, project: run.project, project_policy: run.meta.project_policy,
         });
         if (!prepared && run.reviewStop) review = { backend, state: "cancelled", reason: "cancelled" };
         else if (!prepared || "reason" in prepared) {
@@ -1192,6 +1230,7 @@ export class RunManager {
         run_id: id, state: meta.state, reason: meta.reason, after_event: cursor, events: [],
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
         ...(meta.review?.run_id && { review: { run_id: meta.review.run_id } }),
+        ...(meta.project_policy && { project_policy: meta.project_policy }),
       };
       if (mode === "terminal") update(status);
       if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
@@ -1217,9 +1256,9 @@ export class RunManager {
     } while (true);
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review }:
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy }:
     Pick<Meta, "run_id" | "verdict" | "reason" | "refused" | "gate" | "session_id" | "tier" | "escalated_from" |
-      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review">, full: string): RunResult {
+      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy">, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
@@ -1228,7 +1267,7 @@ export class RunManager {
       ...(cut && { truncated: true as const, final: `agent-mcp://runs/${run_id}/final` }),
       ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
-      ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(prompt_ignored && { prompt_ignored }),
+      ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(prompt_ignored && { prompt_ignored }),
       ...(worktree && { worktree }), ...(review && { review }),
     };
   }
