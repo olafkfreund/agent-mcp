@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { configSchema, type Config } from "../src/config.ts";
 import { cleanWorktrees, createWorktree, type WorktreeRecord } from "../src/worktrees.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity, snapshot } from "../src/policy.ts";
 
 const exec = promisify(execFile);
 const linux = process.platform === "linux";
@@ -53,9 +53,10 @@ test("a created worktree branches from HEAD under the root and is recorded", { s
   assert.equal(await git(made.path, "rev-parse", "HEAD"), head);
   const file = join(stateDir, "worktrees", "1a2b3c4d-rest.json");
   const record = JSON.parse(await readFile(file, "utf8")) as WorktreeRecord;
-  assert.deepEqual({ ...record, created_at: 0 }, {
+  assert.match(record.marker, /^[0-9a-f-]{36}$/);
+  assert.deepEqual({ ...record, created_at: 0, marker: "" }, {
     run_id: "1a2b3c4d-rest", path: made.path, branch: made.branch, common_dir: join(source, ".git"),
-    base_commit: head, base_ref: "refs/heads/main", created_at: 0,
+    base_commit: head, base_ref: "refs/heads/main", created_at: 0, marker: "",
   });
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   assert.equal((await stat(join(stateDir, "worktrees"))).mode & 0o777, 0o700);
@@ -321,4 +322,65 @@ test("a dry run changes nothing", { skip: !linux }, async (t) => {
   const entries = await clean({ dryRun: true, days: 30 });
   assert.deepEqual(entries.map(({ outcome }) => outcome), ["would remove", "would remove"]);
   assert.deepEqual(await state(), before);
+});
+
+test("rollback keeps a worktree with changes at the base tip, or locked by another run", { skip: !linux }, async (t) => {
+  const { source, create, records } = await repo(t);
+  const dirty = await create();
+  await writeFile(join(dirty.path, "tracked.txt"), "edited\n");
+  await dirty.rollback();
+  assert.ok(existsSync(dirty.path));
+  const locked = await create();
+  await writeFile(join(await git(locked.path, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock"), JSON.stringify({ pid: 1, run_id: "other" }));
+  await locked.rollback();
+  assert.ok(existsSync(locked.path));
+  assert.equal((await records()).length, 2);
+  assert.notEqual(await git(source, "branch", "--list", dirty.branch), "");
+});
+
+test("repository hooks don't run during snapshots, rollback or clean either", { skip: !linux }, async (t) => {
+  const { root, source, create, clean } = await cleaning(t);
+  const marker = join(root, "hook-ran");
+  await mkdir(join(source, ".hooks"));
+  for (const hook of ["post-checkout", "post-index-change", "reference-transaction"]) {
+    await writeFile(join(source, ".hooks", hook), `#!/bin/sh\necho ${hook} >> '${marker}'\n`);
+    await chmod(join(source, ".hooks", hook), 0o755);
+  }
+  await git(source, "add", ".hooks");
+  await git(source, "commit", "-m", "hooks");
+  await git(source, "config", "core.hooksPath", ".hooks");
+  await git(source, "config", "core.fsmonitor", join(source, ".hooks", "post-checkout"));
+  const rolled = await create();
+  await writeFile(join(rolled.path, "new.txt"), "x");
+  await snapshot(rolled.path);
+  await rm(join(rolled.path, "new.txt"));
+  await rolled.rollback();
+  assert.ok(!existsSync(rolled.path));
+  const old = await create();
+  assert.equal((await clean({ days: 30 })).find(({ path }) => path === old.path)?.outcome, "removed");
+  assert.ok(!existsSync(marker), existsSync(marker) ? await readFile(marker, "utf8") : "");
+});
+
+test("a symlink below the root, or a FIFO to copy, is refused", { skip: !linux }, async (t) => {
+  const { root, source, create, trees } = await repo(t, { copy: [".env"] });
+  const elsewhere = join(root, "elsewhere");
+  await mkdir(elsewhere);
+  await mkdir(trees, { recursive: true });
+  await symlink(elsewhere, join(trees, "myrepo"));
+  await assert.rejects(create(), refusal("worktree_create_failed"));
+  assert.deepEqual(await readdir(elsewhere), []);
+  await rm(join(trees, "myrepo"));
+  execFileSync("mkfifo", [join(source, ".env")]);
+  const started = Date.now();
+  await assert.rejects(create(), refusal("worktree_create_failed"));
+  assert.ok(Date.now() - started < 3000, "a FIFO must not block creation");
+});
+
+test("clean keeps a worktree re-added at a recorded path", { skip: !linux }, async (t) => {
+  const { source, create, outcome } = await cleaning(t);
+  const made = await create();
+  await git(source, "worktree", "remove", made.path);
+  await git(source, "worktree", "add", made.path, made.branch);
+  assert.equal(await outcome(made.path, { days: 30 }), "kept (no longer matches its record)");
+  assert.ok(existsSync(made.path));
 });

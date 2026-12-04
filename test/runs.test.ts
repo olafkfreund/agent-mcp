@@ -955,7 +955,7 @@ test("a run prune can't remove is not counted, and a later pass clears the lefto
 });
 
 /** A main checkout on `main` and a manager whose worktree root and state are in the test's directory (#34). */
-async function mainCheckout(t: TestContext, adapter: Adapter, policy: Record<string, unknown> = {}) {
+async function mainCheckout(t: TestContext, adapter: Adapter, policy: Record<string, unknown> = {}, worktrees: Record<string, unknown> = {}) {
   const context = await setup(t, adapter);
   const { root, cwd, manager, adapters } = context;
   await git(cwd, "init", "-b", "main");
@@ -963,7 +963,7 @@ async function mainCheckout(t: TestContext, adapter: Adapter, policy: Record<str
   await git(cwd, "add", ".");
   await git(cwd, "commit", "-m", "base");
   const trees = join(root, "trees");
-  manager.useConfig(configSchema.parse({ ...config, worktrees: { root: trees }, policy: { ...config.policy, ...policy } }), adapters);
+  manager.useConfig(configSchema.parse({ ...config, worktrees: { root: trees, ...worktrees }, policy: { ...config.policy, ...policy } }), adapters);
   const branches = () => git(cwd, "branch", "--list", "agent/*");
   const records = async () => (await readdir(join(context.stateDir, "worktrees")).catch(() => [])).length;
   return { ...context, trees, branches, records };
@@ -1021,4 +1021,34 @@ test("worktree is refused for ask and review, from a protected checkout, and rol
   assert.equal(await records(), 0);
   assert.deepEqual(await readdir(join(trees, "workspace", "agent")).catch(() => []), []);
   assert.equal(await git(cwd, "worktree", "list", "--porcelain").then((list) => list.split("\n\n").length), 1);
+});
+
+test("a copied secret stays out of the run's tree and diff, even when the child unignores it", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await writeFile(join(spec.cwd, ".gitignore"), "");
+    await writeFile(join(spec.cwd, "changed.txt"), "work\n");
+    return start(spec, sink);
+  };
+  const { cwd, manager, request } = await mainCheckout(t, adapter, {}, { copy: [".env"] });
+  await writeFile(join(cwd, ".gitignore"), ".env\n");
+  await git(cwd, "add", ".gitignore");
+  await git(cwd, "commit", "-m", "ignore");
+  await writeFile(join(cwd, ".env"), "SECRET-VALUE\n");
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const result = await manager.result(id, deadline());
+  assert.deepEqual(result?.changed_files?.map(({ path }) => path).sort(), [".gitignore", "changed.txt"]);
+  assert.ok(!(await manager.diffText(id) ?? "").includes("SECRET-VALUE"));
+});
+
+test("git commands for the diff never see API keys", { skip: !linux }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-env-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  process.env.AGENT_MCP_TEST_API_KEY = "LEAK";
+  t.after(() => { delete process.env.AGENT_MCP_TEST_API_KEY; });
+  const out = join(root, "env.patch");
+  assert.equal(await captureDiff(["sh", "-c", "printenv AGENT_MCP_TEST_API_KEY; echo done"], out), true);
+  assert.equal(await readFile(out, "utf8"), "done\n");
 });

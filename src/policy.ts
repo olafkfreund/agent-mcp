@@ -132,7 +132,8 @@ export async function git(cwd: string, args: string[], index?: string): Promise<
   env.LC_ALL = "C";
   env.GIT_OPTIONAL_LOCKS = "0";
   if (index !== undefined) env.GIT_INDEX_FILE = index;
-  const { stdout } = await exec("git", ["-C", cwd, ...args], { env });
+  // Hooks and fsmonitor off for every command: a repository can point core.hooksPath at committed files (#34).
+  const { stdout } = await exec("git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { env });
   return stdout.replace(/\n$/, "");
 }
 
@@ -220,7 +221,8 @@ export async function acquireLock(gitDir: string, owner?: LockOwner | (ProcessOw
   return lock;
 }
 
-export async function snapshot(cwd: string): Promise<Snapshot> {
+/** `exclude`: paths agent-mcp copied or linked into a created worktree, never part of the run's tree (#34). */
+export async function snapshot(cwd: string, exclude: string[] = []): Promise<Snapshot> {
   if (!(await insideWorktree(cwd))) return { workspace_unverified: true };
 
   const [branch, head, realIndex, empty] = await Promise.all([
@@ -246,7 +248,12 @@ export async function snapshot(cwd: string): Promise<Snapshot> {
     }
     // The staged state, so a read-only run that stages files is caught even when content is unchanged.
     const indexTree = await git(cwd, ["write-tree"], index);
-    await git(cwd, ["add", "-A"], index);
+    // Only unignored entries need excluding; git add refuses (exit 1) a pathspec naming an ignored path, even an exclusion.
+    const visible = [];
+    for (const path of exclude) {
+      if (!(await git(cwd, ["check-ignore", "-q", "--", path]).then(() => true, () => false))) visible.push(path);
+    }
+    await git(cwd, visible.length ? ["add", "-A", "--", ":/", ...visible.map((path) => `:(top,exclude,literal)${path}`)] : ["add", "-A"], index);
     const tree = await git(cwd, ["write-tree"], index);
     return { workspace_unverified: false, branch: branch || null, head, tree, indexTree, indexEmpty: empty };
   } finally {

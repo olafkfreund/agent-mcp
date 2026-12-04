@@ -14,10 +14,15 @@ export type WorktreeRecord = {
   common_dir: string;
   base_commit: string;
   base_ref?: string;
+  /** Written to the worktree's git dir at creation: a worktree re-added at the same path lacks it. */
+  marker: string;
   created_at: number;
 };
 
-export type Created = { path: string; branch: string; rollback(): Promise<void> };
+/** `placed`: the entries agent-mcp copied or linked in. */
+export type Created = { path: string; branch: string; placed: string[]; rollback(): Promise<void> };
+
+const MARKER = "agent-mcp-created";
 
 const validBase = /^[^\s\0-][^\s\0]*$/;
 const failed = () => new PolicyError("worktree_create_failed", "the worktree could not be created");
@@ -81,7 +86,10 @@ async function writeRecord(stateDir: string, record: WorktreeRecord): Promise<st
   return file;
 }
 
-async function copyInto(top: string, common: string, worktree: string, entry: string, kind: "copy" | "symlink", config: Config) {
+/** Copies or links one configured entry, adding it to `placed` before it writes anything there. */
+async function copyInto(
+  top: string, common: string, worktree: string, entry: string, kind: "copy" | "symlink", config: Config, placed: string[],
+): Promise<void> {
   let source: string;
   try {
     source = await realpath(join(top, entry));
@@ -89,24 +97,28 @@ async function copyInto(top: string, common: string, worktree: string, entry: st
     if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
     throw error;
   }
+  const allowed = (path: string) => inside(top, path) && path !== common && !inside(common, path);
   // A committed symlink must not make agent-mcp read or link anything outside the checkout.
-  if (!inside(top, source) || source === common || inside(common, source)) throw failed();
+  if (!allowed(source)) throw failed();
   const dest = join(worktree, entry);
   const parts = entry.split("/");
   await mkdirs(worktree, parts.slice(0, -1));
   if (await exists(dest)) return; // a tracked file wins
   if (kind === "symlink") {
     await checkProtected(source, config);
+    placed.push(entry);
     await symlink(source, dest);
     return;
   }
   // Bind the checks to the opened file: no symlink, a regular file.
-  const input = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // O_NONBLOCK: a FIFO must be refused, not wait for a writer.
+  const input = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await input.stat();
     if (!info.isFile()) throw failed();
     // A directory swapped for a symlink after the realpath check shows up here.
-    if (process.platform === "linux" && !inside(top, await realpath(`/proc/self/fd/${input.fd}`))) throw failed();
+    if (process.platform === "linux" && !allowed(await realpath(`/proc/self/fd/${input.fd}`))) throw failed();
+    placed.push(entry);
     const output = await open(dest, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, info.mode & 0o777);
     try {
       await output.writeFile(await input.readFile());
@@ -118,6 +130,15 @@ async function copyInto(top: string, common: string, worktree: string, entry: st
   }
   // An unignored copy would be staged by the run's snapshot, writing the secret into the shared object store.
   if ((await git(worktree, ["check-ignore", "-q", "--", entry]).then(() => true, () => false)) !== true) throw failed();
+}
+
+/** The lock's owner run, "" when there is no lock, undefined when it can't be read. */
+async function lockOwner(gitDir: string): Promise<string | null | undefined> {
+  try {
+    return (JSON.parse(await readFile(join(gitDir, "agent-mcp.lock"), "utf8")) as { run_id?: string | null }).run_id ?? null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "" : undefined;
+  }
 }
 
 export async function createWorktree(
@@ -141,49 +162,56 @@ export async function createWorktree(
   const repo = ["", ".", ".."].includes(repoName) ? "repo" : repoName;
   const leaf = `${kind}-${runId.slice(0, 8)}`;
   const branch = `agent/${leaf}`;
-  const planned = join(config.worktrees.root ?? worktreeRoot(), repo, "agent", leaf);
-  const { base: existing, missing } = await place(planned, config);
-  if (missing.length === 0) throw failed(); // the path exists already
+  // The root is checked before it is created; below it, every directory must be a real one, never a symlink.
+  const root = config.worktrees.root ?? worktreeRoot();
+  const planned = await place(root, config);
+  await mkdirs(planned.base, planned.missing, 0o700);
+  const rootReal = await realpath(root);
+  await checkProtected(rootReal, config);
+  await mkdirs(rootReal, [repo, "agent"], 0o700);
+  const target = join(rootReal, repo, "agent", leaf);
+  await checkProtected(target, config);
+  if (await exists(target)) throw failed();
   if (await rev(source, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]) !== undefined) throw failed();
-  await mkdirs(existing, missing.slice(0, -1), 0o700);
-  const target = join(existing, ...missing);
+  // A failed add made nothing this attempt can prove is its own: leave whatever is there.
+  await git(top, ["worktree", "add", "-b", branch, "--", target, base_commit]).catch(() => { throw failed(); });
 
   let record: string | undefined;
   let path = target;
+  const placed: string[] = [];
+  const keep = (why: string) => { process.stderr.write(`agent-mcp: a created worktree was kept (${why})\n`); };
   const rollback = async () => {
     try {
-      // Undo only what this attempt made, and only while the branch still sits at the base.
-      const tip = await rev(source, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
-      if (tip !== undefined && tip !== base_commit) {
-        process.stderr.write("agent-mcp: a created worktree was kept because its branch moved\n");
-        return;
-      }
-      if (await exists(path)) await git(top, ["worktree", "remove", "--force", "--", path]);
-      if (tip !== undefined) await git(top, ["branch", "-D", "--", branch]);
+      // Undo only an untouched worktree of this run: branch at the base, no lock of another run,
+      // and nothing in the tree but what agent-mcp placed there.
+      if (await rev(top, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]) !== base_commit) return keep("branch moved");
+      const gitDir = await rev(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+      const owner = gitDir && await lockOwner(gitDir);
+      if (!gitDir || (owner !== "" && owner !== runId)) return keep("in use");
+      const status = (await git(path, ["status", "--porcelain", "-z", "--untracked-files=all"])).split("\0").filter(Boolean);
+      if (!status.every((line) => placed.some((entry) => line === `?? ${entry}`))) return keep("changed");
+      await git(top, ["worktree", "remove", "--force", "--", path]);
+      await git(top, ["branch", "-D", "--", branch]);
       if (record) await rm(record, { force: true });
     } catch {
-      process.stderr.write("agent-mcp: a created worktree could not be removed\n");
+      keep("git error");
     }
   };
   try {
-    await git(top, ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-      "worktree", "add", "-b", branch, "--", target, base_commit]);
-  } catch {
-    await rollback();
-    throw failed();
-  }
-  try {
     path = await realpath(target);
+    const marker = randomUUID();
+    const gitDir = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+    await writeFile(join(gitDir, MARKER), marker, { mode: 0o600, flag: "wx" });
     record = await writeRecord(stateDir, {
-      run_id: runId, path, branch, common_dir: common, base_commit, ...(base_ref && { base_ref }), created_at: Date.now(),
+      run_id: runId, path, branch, common_dir: common, base_commit, ...(base_ref && { base_ref }), marker, created_at: Date.now(),
     });
-    for (const entry of config.worktrees.copy) await copyInto(top, common, path, entry, "copy", config);
-    for (const entry of config.worktrees.symlink) await copyInto(top, common, path, entry, "symlink", config);
+    for (const entry of config.worktrees.copy) await copyInto(top, common, path, entry, "copy", config, placed);
+    for (const entry of config.worktrees.symlink) await copyInto(top, common, path, entry, "symlink", config, placed);
   } catch (error) {
     await rollback();
     throw error instanceof PolicyError ? error : failed();
   }
-  return { path, branch, rollback };
+  return { path, branch, placed, rollback };
 }
 
 export type CleanEntry = {
@@ -204,6 +232,7 @@ async function readRecord(dir: string, name: string): Promise<WorktreeRecord | u
     if (record?.run_id !== id || ![record.path, record.common_dir].every((path) => text(path) && isAbsolute(path))
       || !text(record.branch) || !record.branch.startsWith("agent/") || !/^[0-9a-f]{40,64}$/.test(record.base_commit)
       || (record.base_ref !== undefined && !/^refs\/(heads|remotes)\//.test(record.base_ref))
+      || typeof record.marker !== "string" || !/^[0-9a-f-]{36}$/.test(record.marker)
       || typeof record.created_at !== "number" || !Number.isFinite(record.created_at)) return;
     return record;
   } catch {
@@ -247,14 +276,7 @@ async function cleanOne(record: WorktreeRecord, file: string, config: Config, dr
   }
   let gitDir: string;
   try {
-    const info = await lstat(path);
-    const [dirOf, common, current] = await Promise.all([
-      git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]),
-      git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((value) => realpath(value)),
-      git(path, ["branch", "--show-current"]),
-    ]);
-    if (!info.isDirectory() || common !== common_dir || current !== branch || dirOf === common) return kept("no longer matches its record");
-    gitDir = dirOf;
+    gitDir = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
   } catch {
     return kept("no longer matches its record");
   }
@@ -271,6 +293,18 @@ async function cleanOne(record: WorktreeRecord, file: string, config: Config, dr
   }
   const release = async () => { if (lock) await rm(lock, { force: true }); };
   try {
+    // Identity under the lock: same repository, branch and creation marker, so a worktree re-added at this path
+    // or switched to another branch is never removed.
+    const [info, common, current, marker] = await Promise.all([
+      lstat(path),
+      git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((value) => realpath(value)),
+      git(path, ["branch", "--show-current"]),
+      readFile(join(gitDir, MARKER), "utf8").catch(() => undefined),
+    ]);
+    if (!info.isDirectory() || common !== common_dir || current !== branch || gitDir === common || marker !== record.marker) {
+      await release();
+      return kept("no longer matches its record");
+    }
     if (await git(path, ["status", "--porcelain", "--untracked-files=all"]) !== "") {
       await release();
       return kept("uncommitted changes");

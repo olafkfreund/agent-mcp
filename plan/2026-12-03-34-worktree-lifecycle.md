@@ -330,4 +330,30 @@ worktrees; remove them with `git worktree remove` and delete
 
 ## Deviations
 
-None yet.
+From the Codex diff review (7 findings, 6 fixed, 1 partly refuted):
+
+- **Hooks and fsmonitor are off for every git command** agent-mcp runs, in
+  the shared `git()` helper (`src/policy.ts`), not only for
+  `worktree add`. This also tightens existing implement snapshots:
+  `git add -A` could run `post-index-change`, `branch -d` could run
+  `reference-transaction`.
+- **Snapshots leave copied and linked paths out** (`snapshot(cwd, exclude)`,
+  a `:(top,exclude,literal)` pathspec for entries that aren't ignored at
+  that moment), so a child unignoring `.env` can't put it in the object
+  store or `diff.patch`. `Run` keeps the list as `exclude`.
+- **Rollback** now also requires that no other run holds the lock and that
+  `git status` shows only the placed entries; a failed `git worktree add`
+  rolls back nothing. Entries are recorded as placed before anything is
+  written.
+- **Placement:** the root is checked, created, resolved and checked again;
+  every directory below it must be a real directory (an existing symlink
+  below the root was followed before).
+- **The record gains `marker`**, a UUID also written to
+  `<worktree git dir>/agent-mcp-created`; `clean` checks it, the common dir
+  and the branch **after** taking the lock.
+- Copy opens its source with `O_NONBLOCK` (a FIFO hung creation), and the
+  descriptor check also excludes the common dir.
+- `gitEnv()` in `src/runs.ts` (diff capture, changed files) strips API keys.
+- Not fixed: a same-user process racing a parent directory between check and
+  write during copy. It could read the source file directly, so the race
+  grants nothing; documented in `docs/security.md`.

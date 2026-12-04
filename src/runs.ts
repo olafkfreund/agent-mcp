@@ -11,7 +11,7 @@ import { UnsupportedError } from "./backends/types.ts";
 import { roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError,
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError, stripSecrets,
   processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
@@ -124,6 +124,8 @@ type Run = {
   transientErrors: string[];
   spec: RunSpec;
   before: Snapshot;
+  /** Paths agent-mcp put into a created worktree; left out of both snapshots (#34). */
+  exclude: string[];
   /** The backend version that passed the gate. */
   version?: string;
   release?: () => Promise<void>;
@@ -212,7 +214,8 @@ async function stopGroup(pgid: number | undefined, startTime: string | undefined
   while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
 }
 
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+const gitEnv = (): NodeJS.ProcessEnv => stripSecrets(Object.fromEntries(Object.entries(process.env)
+  .filter((entry): entry is [string, string] => !entry[0].startsWith("GIT_") && entry[1] !== undefined)));
 const DIFF_CAP = 1_048_576;
 
 /**
@@ -450,7 +453,8 @@ export class RunManager {
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
       await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
-      const before = await snapshot(cwd);
+      const exclude = made?.placed ?? [];
+      const before = await snapshot(cwd, exclude);
       if (expired()) return;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s }, ...model,
@@ -472,7 +476,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, release, version: installed, transientErrors: [],
+        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [],
         writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -637,7 +641,7 @@ export class RunManager {
 
   private async finish(run: Run, outcome: BackendOutcome): Promise<void> {
     await run.stopping;
-    const after = await snapshot(run.spec.cwd).catch((): Snapshot => ({ workspace_unverified: true }));
+    const after = await snapshot(run.spec.cwd, run.exclude).catch((): Snapshot => ({ workspace_unverified: true }));
     const files = await changedFiles(run.spec.cwd, run.before, after).catch(() => []);
     run.finishing = true;
     await run.stopping;
