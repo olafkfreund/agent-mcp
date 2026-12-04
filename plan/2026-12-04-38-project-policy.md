@@ -356,4 +356,20 @@ agent-mcp input to the previous commit.
 
 ## Deviations
 
-None yet.
+- **Step 1 exports (Codex).** The zod schema stays private. `projectSchema`
+  is not exported; the CLI and `doctor` use `inspectProject`, as decided.
+- **Step 4 `doctor`.** The "unknown backend" early return now fires only
+  when `--backend` names one, so the `project-policy` line also shows with
+  no adapters. `doctor` passes `realpath(process.cwd())`, because the
+  parser requires the top level to contain the cwd.
+- **Step 2 tests.** The order change (decision 6) updated two existing
+  tests:
+  - a refused record now has the resolved `cwd`;
+  - the CLI timeout refusal creates its relative `cwd` first.
+
+  That CLI fix landed in the step 4 commit. In the mid-run cap test, the
+  first run may end `failed`: writing the file changes its workspace.
+  Only its slot is asserted.
+- **Hint text.** The hint is keyed on `reason: project_policy_invalid`
+  (the same signal as `project_policy: "invalid"`), so a batch member, which
+  has no `project_policy` field, also gets it.
