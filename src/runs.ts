@@ -408,7 +408,11 @@ export class RunManager {
     return { run_id, state, reason, ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
   }
 
-  private async prepare(request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean, review_of?: string) {
+  private async prepare(
+    request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean,
+    link?: { review_of: string; exclude: string[] },
+  ) {
+    const review_of = link?.review_of;
     const { config, adapters } = this.setup;
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
@@ -429,13 +433,6 @@ export class RunManager {
     try {
       if (this.closed) return { reason: "server_exiting" };
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
-      if (request.review_by !== undefined) {
-        if (kind !== "implement") throw new PolicyError("review_unsupported", "review_by is only for implement runs");
-        if (request.review_by === backend) throw new PolicyError("review_same_backend", "the reviewer must be another backend");
-        if (!review_by || config.backends[review_by]?.enabled === false) {
-          throw new PolicyError("review_backend_unavailable", "the review backend is unavailable");
-        }
-      }
       const depth = checkDepth(process.env, config);
       await this.ready;
       if (kind === "implement") await this.reconcile({ deadlineAt: at });
@@ -443,6 +440,13 @@ export class RunManager {
       const adapter = adapters.get(backend);
       if (!adapter || config.backends[backend]?.enabled === false) {
         throw new PolicyError("backend_unavailable", "backend is unavailable");
+      }
+      if (request.review_by !== undefined) {
+        if (kind !== "implement") throw new PolicyError("review_unsupported", "review_by is only for implement runs");
+        if (request.review_by === backend) throw new PolicyError("review_same_backend", "the reviewer must be another backend");
+        if (!review_by || config.backends[review_by]?.enabled === false) {
+          throw new PolicyError("review_backend_unavailable", "the review backend is unavailable");
+        }
       }
       // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
       // A run that writes always asks the binary again; the read-only kinds may use the cache.
@@ -480,7 +484,8 @@ export class RunManager {
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
       await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
-      const exclude = made?.placed ?? [];
+      // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
+      const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
       const before = await snapshot(cwd, exclude);
       if (expired()) return;
       const meta: Meta = {
@@ -645,8 +650,8 @@ export class RunManager {
   }
 
   private requestStop(run: Run, status: Stopped): void {
-    if (run.meta.state === "reviewing") {
-      // The implementer is done: stop its review; followReview() ends the run with its own verdict.
+    if (run.meta.state === "reviewing" || (run.finishing && !terminal(run.meta.state))) {
+      // The implementer is done (or finishing): stop a review it may chain; followReview() ends the run (#35).
       run.reviewStop ??= status;
       if (run.review) this.requestStop(run.review, status);
       return;
@@ -738,7 +743,9 @@ export class RunManager {
           backend, kind: "review", role: "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0,
         });
         // A stop asked for meanwhile counts as expiry, so the review is never queued.
-        const prepared = await this.prepare(request, at, () => this.now() >= at || !!run.reviewStop, run.meta.run_id);
+        const prepared = await this.prepare(request, at, () => this.now() >= at || !!run.reviewStop, {
+          review_of: run.meta.run_id, exclude: run.exclude,
+        });
         if (!prepared && run.reviewStop) review = { backend, state: "cancelled", reason: "cancelled" };
         else if (!prepared || "reason" in prepared) {
           const run_id = prepared && "run_id" in prepared ? prepared.run_id : undefined;
@@ -768,12 +775,12 @@ export class RunManager {
     try {
       await run.writes.catch(() => {});
       const text = await readFile(join(run.spec.runDir, "final.md"), "utf8").catch(() => "");
-      const meta: Meta = { ...run.meta, state: run.meta.verdict!.status, finished_at: this.now(), review };
-      await atomicMeta(run.spec.runDir, meta);
-      run.meta = meta;
-      run.result = this.toResult(meta, text);
+      // In memory first: if the write fails, dispose() must not turn the implement verdict into run_store_failed.
+      Object.assign(run.meta, { state: run.meta.verdict!.status, finished_at: this.now(), review });
+      run.result = this.toResult(run.meta, text);
+      await atomicMeta(run.spec.runDir, { ...run.meta });
     } finally {
-      await run.release?.();
+      await run.release?.().catch(() => {});
       await this.dispose(run);
     }
   }
@@ -866,7 +873,12 @@ export class RunManager {
     if (terminal(run.meta.state)) return;
     if (run.meta.state === "reviewing") {
       // The implementer is done: end with its own verdict once the review's process is gone.
-      if (run.review) await this.abandon(run.review);
+      if (run.review) {
+        await this.abandon(run.review);
+        // abandon() sends KILL without waiting; give the review's process a moment to be gone before the lock goes.
+        const gone = run.review.handle?.done.then(() => undefined, () => undefined) ?? Promise.resolve();
+        await this.within(gone, this.now() + 500, () => undefined);
+      }
       await run.release?.();
       Object.assign(run.meta, {
         state: run.meta.verdict!.status, finished_at: this.now(),
@@ -1174,6 +1186,11 @@ export class RunManager {
     const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
     // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
     if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
+    if (meta.state === "reviewing") {
+      // A review may have started after the first listing: look again now that the owner is known to be gone (#35).
+      const reviews = (await this.records()).filter((other) => other.review_of === run_id && !terminal(other.state));
+      await Promise.all(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other)));
+    }
     if (worktree_lock) removeStaleLock(worktree_lock, run_id);
     // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
     await rm(join(this.dir(run_id), "mcp.json"), { force: true });

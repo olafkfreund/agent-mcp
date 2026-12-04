@@ -342,3 +342,31 @@ Step 3:
   `implement_not_succeeded` one) and a failing link write (no seam to make
   `persist` fail without a mock of the module). Both paths share the
   `followReview()` finalization that the other tests cover.
+
+Diff review (Codex gpt-6.2-astra, NOT READY, 8 findings; 7 confirmed and
+fixed, 1 confirmed as a gap every run already has):
+
+- The review's snapshots leave out the parent's copied and linked files
+  (`prepare` takes `link: { review_of, exclude }`), so a chained reviewer in a
+  created worktree can't write a copied secret into the object store. A test
+  fails without the fix.
+- The review checks run after `backend_unavailable`, so an unknown `backend`
+  that is also `review_by` is refused as before and never stored.
+- A stop that arrives while `finish()` is still writing the verdict (before
+  `reviewing` is stored) is kept for the review.
+- `followReview()` sets the final state in memory before writing it, so a
+  failed write can't turn the verdict into `run_store_failed`, and a failed
+  lock release still disposes the run.
+- Reconcile looks a reviewing parent's reviews up again by `review_of` once
+  its owner is known to be gone, so a review that started after the first
+  listing is stopped before the parent's lock goes.
+- Server exit waits up to 0.5 s for the review's process after killing it
+  before the parent's lock goes. A review whose process group wasn't
+  recorded yet when the server is killed is not covered: every run has that
+  gap today (documented in `docs/security.md`).
+- The docs now say the reviewer's isolation is a prompt guarantee; its file
+  access is a direct review's. `run_cancel` documents the `reviewing` reply.
+- New tests: reviewer timeout, the copied secret, the unknown backend, a
+  planted lock in the reconcile test, and `run_start`'s inline result against
+  `run_result`. Not added: a test for a stop during `finish()` (no seam to
+  pause inside it).

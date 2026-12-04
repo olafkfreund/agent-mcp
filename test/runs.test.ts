@@ -1242,9 +1242,12 @@ test("reconcile stops an orphaned review before ending its reviewing parent with
   const start_time = await until(() => processIdentity(sleeper.pid!)?.start_time, Boolean);
   const gone = { pid: 2 ** 22 - 3, start_time: "1" };
   const verdict = { status: "succeeded", workspace_unverified: false };
+  const lock = join(runs, "..", "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ ...gone, run_id: "parent" }));
+  // The parent doesn't name its review yet: reconcile must find it by review_of.
   await plant("parent", {
-    state: "reviewing", verdict, owner: gone, created_at: 1, request: { backend: "agy", kind: "implement", cwd: "/x", review_by: "codex" },
-    review: { run_id: "child", backend: "codex", state: "queued" },
+    state: "reviewing", verdict, owner: gone, created_at: 1, worktree_lock: lock,
+    request: { backend: "agy", kind: "implement", cwd: "/x", review_by: "codex" },
   });
   await plant("child", {
     state: "running", owner: gone, created_at: 2, review_of: "parent", pgid: sleeper.pid, pgid_start_time: start_time,
@@ -1252,6 +1255,7 @@ test("reconcile stops an orphaned review before ending its reviewing parent with
   });
   await manage().reconcile(deadline(8000));
   assert.equal(live(sleeper.pid!), false);
+  assert.equal(existsSync(lock), false);
   const read = async (id: string) => JSON.parse(await readFile(join(runs, id, "meta.json"), "utf8"));
   const [parent, child] = [await read("parent"), await read("child")];
   assert.deepEqual([parent.state, parent.review.state, parent.review.reason], ["succeeded", "failed", "server_exited"]);
@@ -1260,11 +1264,50 @@ test("reconcile stops an orphaned review before ending its reviewing parent with
 
 test("long answers are capped separately for the implementer and its review", { skip: !linux }, async (t) => {
   const { manager, input } = await chained(t, { policy: { max_result_chars: 5 } });
-  const id = idOf(await manager.start({ ...input, wait_s: 5 }, deadline(8000)));
+  const started = await manager.start({ ...input, wait_s: 5 }, deadline(8000));
+  const id = idOf(started);
   await statusIs(manager, id, "succeeded");
   const result = await manager.result(id, deadline());
+  const wire = (value: unknown) => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(wire("result" in started && started.result), wire(result), "run_start's inline result matches run_result");
   assert.deepEqual([result?.final_text, result?.truncated], ["IMPLE", true]);
   const review = result?.review;
   assert.deepEqual([review?.final_text, review?.truncated, review?.final], ["REVIE", true, `agent-mcp://runs/${review?.run_id}/final`]);
   assert.deepEqual(await manager.result(id, deadline()), result);
+});
+
+test("a chained reviewer that times out leaves the implement verdict alone", { skip: !linux }, async (t) => {
+  const { manager, input } = await chained(t, { reviewer: ["--sleep", "60000"], policy: { default_timeout_s: 1 } });
+  const id = idOf(await manager.start(input, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.equal((await manager.result(id, deadline()))?.review?.state, "timed_out");
+});
+
+test("an unknown backend that is also its review_by is refused as unavailable and never recorded", async (t) => {
+  const { manager, request } = await chained(t);
+  const marker = "SAME-UNKNOWN-9c1e";
+  const refused = await manager.start({ ...request, kind: "implement", backend: marker, review_by: marker }, deadline());
+  assert.equal("reason" in refused && refused.reason, "backend_unavailable");
+});
+
+test("a chained review keeps a created worktree's copied secret out of the object store", { skip: !linux }, async (t) => {
+  const implementer = answering(fakeAdapter({ args: ["--replay", replay] }), "IMPLEMENTER-ANSWER", async (spec) => {
+    await writeFile(join(spec.cwd, ".gitignore"), "");
+    await writeFile(join(spec.cwd, "changed.txt"), "work\n");
+  });
+  const { cwd, manager, request, adapters, trees } = await mainCheckout(t, implementer, {}, { copy: [".env"] });
+  adapters.set("codex", answering(fakeAdapter({ args: ["--replay", replay] }), "REVIEW-FINDINGS"));
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, worktrees: { root: trees, copy: [".env"] },
+    roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+  }), adapters);
+  await writeFile(join(cwd, ".gitignore"), ".env\n");
+  await git(cwd, "add", ".gitignore");
+  await git(cwd, "commit", "-m", "ignore");
+  await writeFile(join(cwd, ".env"), "SECRET-VALUE-35\n");
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD", review_by: "codex" }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.equal((await manager.result(id, deadline()))?.review?.state, "succeeded");
+  const blob = (await exec("sh", ["-c", "printf 'SECRET-VALUE-35\\n' | git hash-object --stdin"], { cwd })).stdout.trim();
+  await assert.rejects(exec("git", ["-C", cwd, "cat-file", "-e", blob]), "the secret's blob was never written");
 });

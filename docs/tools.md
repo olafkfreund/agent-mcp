@@ -125,7 +125,7 @@ run succeeds with a diff, it stays `reviewing` while agent-mcp starts a
 `review` run as `reviewer` on that backend, in the same `cwd`, with the
 policy's default timeout. The reviewer gets fixed review instructions, the
 `implement` prompt, the changed files and the diff (at most 120 KiB in all,
-cut with a note), never the implementer's answer. The review goes through
+cut with a note); its prompt never holds the implementer's answer. The review goes through
 the usual version gate and queue, and adds no delegation level. The
 worktree lock is held until it ends. Then the run ends with its own verdict,
 which the review never changes, and the result has `review`: `run_id?`,
@@ -184,8 +184,8 @@ as the next turn. Codex in exec mode supports neither.
 
 ### run_cancel
 
-Input: `run_id`. Output: `run_id`, `state` (final, or `cancelling`),
-`reason?`. `run_not_owned` means another server process started the run.
+Input: `run_id`. Output: `run_id`, `state` (final, `cancelling`, or
+`reviewing` while a chained review is still stopping), `reason?`. `run_not_owned` means another server process started the run.
 On a `reviewing` run it cancels the review; the run then ends with its own
 verdict and `review.state: "cancelled"`. `run_send` on a `reviewing` run
 answers `run_finished`.
