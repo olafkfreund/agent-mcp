@@ -67,8 +67,13 @@ Self-contained summary of the approved spec
 
    A limit above the owner's is accepted, and the owner's value applies.
 3. **Reading the file:**
-   - `open` with `O_RDONLY | O_NOFOLLOW`, then `fstat` on the handle: a
-     regular file only, at most 65536 bytes.
+   - `open` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, so a FIFO can't
+     hang the call. This is the same pattern as `src/policy.ts:63`.
+   - `fstat` on that handle accepts a regular file only.
+   - The file is read through the same handle, at most 65,537 bytes; a
+     65,537th byte means "too large". The handle is closed on every exit.
+     The read itself is the size limit, so a file that grows after the
+     `fstat` is still caught.
    - `ENOENT` means no project policy.
    - Every other failure is `project_policy_invalid`: `ELOOP`, a
      non-regular file, too large, not JSON, not a plain object, an unknown
@@ -86,15 +91,35 @@ Self-contained summary of the approved spec
 5. **The record:** `project_policy` is `"applied"` (a valid file was found)
    or `"invalid"`, on the run record and on the refusal. It is absent when
    there is no file.
-6. **The order of checks:** `resolveCwd` with the owner's config runs
-   first, then the file is loaded, then `resolveCwd` runs again with the
-   effective config, then the existing checks follow in their current
-   order.
-7. **Concurrency:** a run carries `project: { key: <top level>, cap }`
-   when the file sets `max_concurrent_runs`. `drain()`'s `free()` checks
-   `project:<key>` in `runningBy`. The rule matches the backend and role
-   caps: a capped run keeps its place in the queue, and others start ahead
-   of it.
+6. **The order of checks:**
+   1. The `server_exiting` fast path, as today.
+   2. `resolveCwd` with the owner's config.
+   3. The file is loaded from the **resolved** cwd. Git's top level is
+      passed through `realpath` and must be the cwd or an ancestor of it;
+      otherwise the run is refused with `project_policy_invalid`.
+   4. `checkProtected(resolvedCwd, effective)` runs on the same resolved
+      path. `request.cwd` is never resolved twice, so a second resolution
+      can't land on a different checkout.
+   5. The existing checks follow in their current order.
+
+   A race that replaces directories mid-call is the same race the
+   workspace checks already accept: whoever can do that can already write
+   to the checkout. It is out of scope and documented in `docs/security.md`.
+7. **Concurrency:**
+   - Every run in a git work tree carries `project: { key: <real top
+     level>, cap?: number }`, whether or not the file exists and whether
+     or not it sets a cap. Otherwise a cap added while a run is going would
+     count zero for that run.
+   - `drain()` counts `project:<key>` for every such run, using the keys
+     captured at start for both the increment and the release.
+   - `free()` applies the queued run's own cap.
+   - A count that reaches zero is deleted from `runningBy`, so a
+     long-lived server doesn't keep every checkout path.
+   - Spec §4 attached the key only to runs with a cap. This clarifies it;
+     the rule a caller sees is unchanged.
+   - As with the backend and role caps, the count is per server: two
+     sessions each running their own agent-mcp don't share it. This is
+     documented.
 8. **Diagnosis:**
    - `agent-mcp project check [dir]` exits 0 when the file is valid or
      absent and 1 when it is invalid.
@@ -114,6 +139,30 @@ Self-contained summary of the approved spec
    - `agents_list`;
    - `config_preview` and `config_apply`.
 
+## Plan review (Codex gpt-6.2-astra, NOT READY, 9 findings)
+
+All nine were verified against the code. Every one except #2 is confirmed
+and folded in above; #2 is confirmed in part:
+
+1. A FIFO could hang the open → decision 3 (`O_NONBLOCK`, the read through
+   the handle is the limit).
+2. The checkout could change between the checks → decision 6 (the resolved
+   cwd is used once, and the top level must be an ancestor). A full
+   defence against directory replacement is out of scope, as for the
+   existing workspace checks.
+3. `project_policy` would not reach callers → the projections are listed
+   in step 2.
+4. A cap added mid-run undercounted → decision 7 (every git run has a key;
+   zero counts are deleted). This clarifies spec §4.
+5. The chained-review test was too weak → it now asserts the clamped
+   timeout and `"applied"`, plus the extra cases.
+6. The parser interfaces didn't fit → one `inspectProject` path, a
+   structural published schema, and `Object.hasOwn`.
+7. The trust-boundary tests were missing → marker tests on every output,
+   merge survival, an unresolved path, and the 64-character limit.
+8. `timeout_s` is computed before the `try` → step 2 recomputes it.
+9. The live command lacked `--prompt` → fixed.
+
 ## Steps
 
 1. **`src/project.ts` (new) and `test/project.test.ts` (new): the
@@ -121,15 +170,22 @@ Self-contained summary of the approved spec
    - Export:
      - `projectSchema(config)`: a zod strict object, with the backend
        keys checked against `config.backends`;
-     - `readProjectFile(top)`: returns `undefined | { ok: true, value } |
-       { ok: false, problems: string[] }`; the problems are for the CLI
-       only;
-     - `loadProjectPolicy(cwd, config)`: returns `{ config, project?:
-       { key, cap? }, state?: "applied" | "invalid" }`; it throws
-       `PolicyError("project_policy_invalid", "the project policy file is
-       invalid")` on invalid;
+     - `inspectProject(cwd, config)`: the one validation path for runs,
+       `project check` and `doctor`. From any subdirectory, it finds the
+       top level, reads the file (decision 3), validates it structurally,
+       then checks the backend ids against
+       `Object.hasOwn(config.backends, id)`. That means `toString` or
+       `__proto__` is never a configured backend. It returns
+       `{ top, state: "absent" } | { top, state: "applied", value,
+       effective } | { top, state: "invalid", problems }`. `problems` are
+       JSON paths with fixed rules, for the CLI only;
+     - `loadProjectPolicy(cwd, config)`: wraps `inspectProject` for
+       `prepareRun`. It throws `PolicyError("project_policy_invalid",
+       "the project policy file is invalid")` and drops the problems;
      - `effectiveConfig(config, value, top)`;
-     - `renderProjectSchema()`.
+     - `renderProjectSchema()`: the static, structural schema only. It
+       has `backends` as a map of any `name` to `{ enabled: false }`,
+       because the configured ids are local to each owner.
    - Find the top level with `git(cwd, ["rev-parse", "--show-toplevel"])`
      from `src/policy.ts:129`. A failure means no project.
    - `src/schema.ts:6`: also write `schema/project.schema.json`.
@@ -137,7 +193,19 @@ Self-contained summary of the approved spec
      - every row of decision 2's table;
      - every invalid case of decision 3, including a symlink to a readable
        file, a FIFO, 65537 bytes and `enabled: true`;
-     - no thrown message contains a byte of the fixture;
+     - no reply contains the file: fixtures carry a unique marker inside
+       malformed JSON and as an unknown key. The test asserts the exact
+       fixed reason, and that the marker appears nowhere in the MCP text,
+       the structured reply, the persisted refusal or the doctor output
+       (step 3 and step 4 tests);
+     - the owner's paths, branches and backend settings survive the merge
+       and are unchanged for a later run in another project;
+     - an added path that doesn't exist gives `protected_path_unresolved`;
+     - an inherited name: `backends.toString` is refused;
+     - parity: `test/fixtures/project/` holds structural fixtures, run
+       through both the zod parser (with the backends `codex`, `claude`
+       and `agy`) and the JSON schema; owner-dependent membership is
+       tested separately;
      - a missing file, and a directory outside git;
      - the effective-config merge, including the default-timeout clamp and
        relative path resolution;
@@ -152,16 +220,27 @@ Self-contained summary of the approved spec
    - Deps: none.
 2. **`src/runs.ts`: enforcement.**
    - `prepareRun` (`:613-760`), decision 6:
-     - Move `cwd = await resolveCwd(request.cwd, config)` to the top of the
-       `try`, before the backend default.
+     - `timeout_s` is computed before the `try` today (`:624`). Make it a
+       `let`, set to `request.timeout_s ?? owner default`, so an early
+       refusal records the owner default as now. Recompute it with the
+       effective `default_timeout_s` once the policy has loaded.
+     - Keep the `server_exiting` check (`:639`) first, then move
+       `cwd = await resolveCwd(request.cwd, config)` ahead of the backend
+       default.
      - Then call `loadProjectPolicy`.
      - Rebind a local `config` to the effective one for every later read:
        timeout, `checkDepth`, the `enabled` checks for `backend` and
        `review_by`, `createWorktree`, `checkWorkspace`, `resolveModel`,
        `childEnv` and `checkGuards`.
      - Call `resolveCwd` again with the effective config.
-   - Set `project_policy` on `Meta` (the type at `:100-145`) and on the
+   - Set `project_policy` on `Meta` (the type at `:135-162`) and on the
      refusal record and return (`:740-760`).
+   - Carry it through every projection that leaves the store:
+     - `summary()` (`:350`, for `runs_list` and `runs --active`);
+     - the accepted `start` reply (`:478`);
+     - live `poll` status (`:1191`);
+     - `toResult` (`:1220`, for `run_result` and a completed `run_start`);
+     - batch member entries (`:513-521`).
      - Catch `project_policy_invalid` like any `PolicyError`, so it is a
        recorded refusal with `project_policy: "invalid"` and the resolved
        cwd.
@@ -183,7 +262,20 @@ Self-contained summary of the approved spec
        default is clamped;
      - a disabled default backend gets `backend_unavailable`;
      - `project_policy` is `"applied"`, `"invalid"` or absent;
-     - a chained review runs after the implementer deletes the file;
+     - a chained review inherits the parent's policy: the project sets
+       `max_timeout_s` below the owner's default, and the implementer
+       deletes the worktree's copy of the file. The review's recorded
+       `timeout_s` is the clamped value and its `project_policy` is
+       `"applied"`. A valid empty `{}` file still gives `"applied"`;
+     - a `review_by` backend that the project disables gets
+       `review_backend_unavailable` at the parent's admission;
+     - a chained review completes under a project cap of 1 (the parent has
+       released its slot);
+     - a cap added mid-run: start an A run with no cap, write a cap of 1,
+       and a second A run waits until the first is released (deferred
+       release);
+     - `runningBy` has no `project:` entry after all runs finish;
+     - each batch member reads the file fresh;
      - project A capped at 1 lets project B start;
      - editing the file between two runs changes the second.
    - Update any test that asserts the old order of refusals (decision 6).
@@ -220,6 +312,8 @@ Self-contained summary of the approved spec
      - one line per problem;
      - an escaped control-character key;
      - the effective limits;
+     - unknown keys cut to 64 characters;
+     - a run from a subdirectory finds the top-level file;
      - the doctor line present inside a repository and absent outside one.
    - Check: `npm run check`.
    - Deps: 1.
@@ -245,13 +339,14 @@ Self-contained summary of the approved spec
 - Live after the deploy, on p620:
   1. A scratch git repository with `.agent-mcp.json` set to
      `{"backends":{"codex":{"enabled":false}}}`.
-     - `agent-mcp run --backend codex --kind ask` in it is refused with
+     - `agent-mcp run --backend codex --kind ask --prompt ping --cwd
+       <scratch>` is refused with
        `backend_unavailable` and `project_policy: "applied"`.
   2. Change the key to `"enable"`.
      - The run is refused with `project_policy_invalid`.
      - `agent-mcp project check` names `/backends/codex/enable` and exits 1.
   3. Delete the file.
-     - The same ask succeeds with no restart.
+     - The same command succeeds with no restart.
 
 ## Rollback
 
