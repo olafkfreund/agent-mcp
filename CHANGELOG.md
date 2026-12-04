@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `agent-mcp runs --follow [<id>]` shows live states, event types and final
+  summaries for one run or all active runs. It fits in a herdr pane and
+  keeps prompts, event text and answers out of the display (#39).
 - The Claude plugin brings `/agent-mcp:runs`, `:status`, `:result` and
   `:cancel`, and a SessionStart hook that lists the runs in this project that
   finished since the last session (fixed fields only). New commands:

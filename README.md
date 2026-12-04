@@ -25,6 +25,9 @@ flowchart LR
 - A verdict on every run, based on the exit status and on what actually
   changed in the workspace.
 - A command line for the same runs: `agent-mcp run` and `agent-mcp runs`.
+  Keep `agent-mcp runs --follow [<id>]` open in a herdr pane to see live
+  states, event types and final summaries. Prompts, event text and answers
+  stay out of the display.
 - Agent Skills for [delegation](skills/agent-mcp-delegate/SKILL.md) and
   [review](skills/agent-mcp-review/SKILL.md), and a Claude Code plugin with
   `/agent-mcp:` commands, a session-start notice of finished runs and a
