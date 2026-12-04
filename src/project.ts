@@ -1,0 +1,129 @@
+import { constants } from "node:fs";
+import { open, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { z } from "zod";
+import type { Config } from "./config.ts";
+import { git, PolicyError } from "./policy.ts";
+
+const name = z.string().min(1);
+const positive = z.int().positive();
+const schema = z.strictObject({
+  $schema: z.string().optional(),
+  protected_paths: z.array(z.string()).max(64).optional(),
+  protected_branches: z.array(name).max(64).optional(),
+  max_timeout_s: positive.optional(),
+  max_concurrent_runs: positive.optional(),
+  max_depth: z.int().nonnegative().optional(),
+  backends: z.record(name, z.strictObject({ enabled: z.literal(false) })).optional(),
+});
+type Value = z.infer<typeof schema>;
+
+export function renderProjectSchema(): string {
+  return `${JSON.stringify(z.toJSONSchema(schema, { io: "input" }), null, 2)}\n`;
+}
+
+export function effectiveConfig(config: Config, value: Value, top: string): Config {
+  const effective = structuredClone(config);
+  const policy = effective.policy;
+  for (const path of value.protected_paths ?? []) {
+    policy.protected_paths.push(isAbsolute(path) ? path : resolve(top, path));
+  }
+  policy.protected_branches.push(...(value.protected_branches ?? []));
+  policy.max_depth = Math.min(policy.max_depth, value.max_depth ?? policy.max_depth);
+  policy.max_timeout_s = Math.min(policy.max_timeout_s, value.max_timeout_s ?? policy.max_timeout_s);
+  policy.default_timeout_s = Math.min(policy.default_timeout_s, policy.max_timeout_s);
+  if (value.backends) {
+    for (const [id, backend] of Object.entries(effective.backends)) {
+      if (Object.hasOwn(value.backends, id)) backend.enabled = false;
+    }
+  }
+  return effective;
+}
+
+// JSON Pointer segments, escaped and bounded for display on a terminal.
+function problem(path: PropertyKey[], rule: string): string {
+  const parts = path.map((key) => JSON.stringify(String(key)).slice(1, -1)
+    .replace(/[\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g,
+      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))
+    .replaceAll("~", "~0").replaceAll("/", "~1").slice(0, 64));
+  return `/${parts.join("/")}: ${rule}`;
+}
+
+function diagnostics(issue: z.core.$ZodIssue): string[] {
+  const path = issue.path;
+  if (issue.code === "unrecognized_keys") return issue.keys.map((key) => problem([...path, key], "unknown key"));
+  let rule: string;
+  if (path[0] === "max_timeout_s" || path[0] === "max_concurrent_runs") rule = "must be a positive integer";
+  else if (path[0] === "max_depth") rule = "must be a nonnegative integer";
+  else if (issue.code === "too_big") rule = "must have at most 64 entries";
+  else if (issue.code === "too_small" || issue.code === "invalid_key") rule = "must be a nonempty string";
+  else if (issue.code === "invalid_value") rule = "must be false";
+  else if (issue.code === "invalid_type") rule = `must be ${issue.expected === "array" || issue.expected === "object" ? "an" : "a"} ${issue.expected}`;
+  else rule = "invalid field";
+  return [problem(path, rule)];
+}
+
+export async function inspectProject(cwd: string, config: Config) {
+  let top: string;
+  try {
+    top = await git(cwd, ["rev-parse", "--show-toplevel"]);
+  } catch {
+    return undefined;
+  }
+  const invalid = (...problems: string[]) => ({ top, state: "invalid" as const, problems });
+  try {
+    top = await realpath(top);
+    const fromTop = relative(top, cwd);
+    if (fromTop === ".." || fromTop.startsWith(`..${sep}`) || isAbsolute(fromTop)) {
+      return invalid("/: git top level must contain cwd");
+    }
+    let handle;
+    try {
+      handle = await open(join(top, ".agent-mcp.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { top, state: "absent" as const };
+      throw error;
+    }
+    let raw;
+    try {
+      if (!(await handle.stat()).isFile()) return invalid("/: must be a regular file");
+      const bytes = Buffer.alloc(65537);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset === bytes.length) return invalid("/: must be at most 65536 bytes");
+      try {
+        raw = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, offset)));
+      } catch {
+        return invalid("/: must be valid JSON");
+      }
+    } finally {
+      await handle.close();
+    }
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success) return invalid(...parsed.error.issues.flatMap(diagnostics));
+    // Zod drops __proto__ from record output. Check the input keys after structural validation.
+    const problems = Object.keys(raw.backends ?? {}).filter((id) => !Object.hasOwn(config.backends, id))
+      .map((id) => problem(["backends", id], "unknown backend"));
+    if (problems.length) return invalid(...problems);
+    const value = parsed.data;
+    return { top, state: "applied" as const, value, effective: effectiveConfig(config, value, top),
+      ...(value.max_concurrent_runs === undefined ? {} : { cap: value.max_concurrent_runs }) };
+  } catch {
+    return invalid("/: could not read project policy");
+  }
+}
+
+export async function loadProjectPolicy(cwd: string, config: Config): Promise<{
+  config: Config; project?: { key: string; cap?: number }; state?: "applied";
+}> {
+  const result = await inspectProject(cwd, config);
+  if (!result) return { config };
+  if (result.state === "invalid") throw new PolicyError("project_policy_invalid", "the project policy file is invalid");
+  if (result.state === "absent") return { config, project: { key: result.top } };
+  return { config: result.effective, state: "applied",
+    project: { key: result.top, ...(result.cap === undefined ? {} : { cap: result.cap }) } };
+}

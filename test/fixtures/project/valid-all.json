@@ -1,0 +1,9 @@
+{
+  "$schema": "project.schema.json",
+  "protected_paths": ["private", "/srv/../srv/private"],
+  "protected_branches": ["release"],
+  "max_timeout_s": 10,
+  "max_concurrent_runs": 2,
+  "max_depth": 0,
+  "backends": {"codex": {"enabled": false}, "claude": {"enabled": false}, "agy": {"enabled": false}}
+}
