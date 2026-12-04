@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 37
 intent: intent/2026-12-04-37-claude-plugin.md
 ---
