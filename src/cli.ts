@@ -22,6 +22,7 @@ Commands:
           [--review-target T] [--resume-session S] [--output-schema F]
           [--timeout-s N] [--wait-s N]
   runs    [list [--state S] [--limit N]] | show <id>
+  runs    --active [--short] | result <id> | news --project <dir>
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
   runs    prune [--dry-run]
   worktree clean [--dry-run]
@@ -51,11 +52,14 @@ export function main(argv: string[]): number | Promise<number> {
         process.stderr.write(`agent-mcp serve: ${printable(error)}\n`);
         return 1;
       });
+    case "runs":
+      // The status line's path: it must stay light, so it skips the config and the run manager (#37).
+      if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));
+    // falls through
     case "doctor":
     case "install":
     case "config":
     case "run":
-    case "runs":
     case "worktree":
       return import("./commands.ts").then(async ({ commands, UsageError }) => {
         try {

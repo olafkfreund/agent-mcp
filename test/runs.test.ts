@@ -1311,3 +1311,72 @@ test("a chained review keeps a created worktree's copied secret out of the objec
   const blob = (await exec("sh", ["-c", "printf 'SECRET-VALUE-35\\n' | git hash-object --stdin"], { cwd })).stdout.trim();
   await assert.rejects(exec("git", ["-C", cwd, "cat-file", "-e", blob]), "the secret's blob was never written");
 });
+
+const indexed = (stateDir: string, id: string) => existsSync(join(stateDir, "active", id));
+
+test("an accepted run is in the active index until it ends; a refusal never is", async (t) => {
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "400"] }));
+  const id = idOf(await manager.start(request, deadline()));
+  assert.ok(indexed(stateDir, id), "listed while it runs");
+  assert.equal((await stat(join(stateDir, "active", id))).mode & 0o777, 0o600);
+  assert.equal((await stat(join(stateDir, "active"))).mode & 0o777, 0o700);
+  await statusIs(manager, id, "succeeded");
+  await until(() => indexed(stateDir, id), (listed) => !listed);
+
+  const refused = await manager.start({ ...request, review_by: "agy" }, deadline());
+  assert.ok("refused" in refused && refused.refused);
+  assert.deepEqual(await readdir(join(stateDir, "active")), []);
+});
+
+test("cancel and server exit take a run out of the active index", async (t) => {
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "60000"] }));
+  const cancelled = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, cancelled, "running");
+  await manager.cancel(cancelled, deadline());
+  await until(() => indexed(stateDir, cancelled), (listed) => !listed);
+  const exiting = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, exiting, "running");
+  await manager.shutdown({ deadlineAt: Date.now() + 300 });
+  assert.equal(indexed(stateDir, exiting), false);
+});
+
+test("a chained review and its implement run are both indexed until they end", { skip: !linux }, async (t) => {
+  const { manager, input, stateDir } = await chained(t, { reviewer: ["--sleep", "600"] });
+  const id = idOf(await manager.start(input, deadline()));
+  const status = await until(() => manager.status(id, { ...deadline(), wait_s: 0 }), (s) => !!s?.review);
+  const child = status!.review!.run_id;
+  assert.ok(indexed(stateDir, id) && indexed(stateDir, child));
+  await statusIs(manager, id, "succeeded");
+  await until(() => readdir(join(stateDir, "active")), (names) => names.length === 0);
+});
+
+test("a run whose index entry can't be written is not accepted and leaves nothing behind", async (t) => {
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, "active"), "not a directory");
+  const started = await manager.start(request, deadline());
+  assert.deepEqual(started, { state: "failed", reason: "preflight_failed" });
+  assert.deepEqual(await manager.list(deadline()), []);
+  assert.deepEqual(await readdir(join(stateDir, "runs")), []);
+});
+
+test("reconcile sweeps index entries of final and missing runs and keeps live ones; prune clears a pruned run's", async (t) => {
+  const { runs, at, plant, manage } = await pruneStore(t);
+  const active = join(runs, "..", "active");
+  await mkdir(active, { mode: 0o700 });
+  const live = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? "0" };
+  await plant("finished", { state: "succeeded", created_at: at(2), finished_at: at(1), owner: live });
+  await plant("running", { state: "running", created_at: at(1), owner: live });
+  await plant("old", { state: "failed", created_at: at(60), finished_at: at(40), owner: live });
+  await plant("odd", { state: "something-new", created_at: at(1), owner: live });
+  for (const id of ["finished", "running", "missing", "odd"]) await writeFile(join(active, id), "");
+  await manage().reconcile(deadline());
+  // Kept: a live run, and an unknown state, which is no proof the run ended.
+  assert.deepEqual((await readdir(active)).sort(), linux ? ["odd", "running"] : ["finished", "missing", "odd", "running"]);
+
+  await writeFile(join(active, "old"), "");
+  assert.equal(await manage().prune({ dryRun: true }), 1);
+  assert.ok(existsSync(join(active, "old")), "a dry run keeps the entry");
+  assert.equal(await manage().prune(), 1);
+  assert.equal(existsSync(join(active, "old")), false);
+});

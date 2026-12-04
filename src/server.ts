@@ -16,7 +16,7 @@ import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
-import { RunManager, runRequestSchema, type RunState } from "./runs.ts";
+import { RunManager, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { staleness } from "./staleness.ts";
 
 const EVENTS_PER_PAGE = 100;
@@ -386,14 +386,6 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale 
     (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
 
   /** The run_result wire shape, shared by run_result and a terminal run_status. */
-  const wire = (run: { state: RunState; reason?: string }, run_id: string, result: Awaited<ReturnType<typeof manager.result>> & {}) => {
-    const { verdict, reason, ...fields } = result;
-    return {
-      run_id, state: verdict?.status ?? run.state, verdict,
-      reason: verdict ? verdict.reason : reason ?? run.reason, ...fields,
-    };
-  };
-
   tool("run_status",
     "Poll a run. Waits up to wait_s for new events or a state change; until \"terminal\" waits for the end and a finished run carries its result.",
     z.object({

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The Claude plugin brings `/agent-mcp:runs`, `:status`, `:result` and
+  `:cancel`, and a SessionStart hook that lists the runs in this project that
+  finished since the last session (fixed fields only). New commands:
+  `agent-mcp runs --active [--short]` for a status line (reads only a new
+  index of active runs), `agent-mcp runs result <id>` and
+  `agent-mcp runs news --project <dir>` (#37).
 - An `implement` run can be reviewed by another backend: with
   `review_by: "<backend>"`, a succeeded run stays `reviewing` while a
   read-only review of its diff runs, then ends with its own verdict and a

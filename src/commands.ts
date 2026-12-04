@@ -1,14 +1,14 @@
 // The argument handling of `doctor`, `install`, `config`, `run`, `runs` and `worktree`.
-import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { doctor } from "./doctor.ts";
 import { clients, install, type Client } from "./install.ts";
-import { RunManager, type RunState } from "./runs.ts";
+import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
 import { cleanWorktrees } from "./worktrees.ts";
 
@@ -161,6 +161,113 @@ async function runOnce(args: string[]): Promise<number> {
   }
 }
 
+// Only values from these sets reach the SessionStart notice, which enters a model's context (#37).
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const BACKENDS = ["codex", "agy", "claude"];
+const KINDS = ["implement", "review", "ask"];
+const FINAL = ["succeeded", "failed", "cancelled", "timed_out"];
+const pick = (value: unknown, set: string[]) => typeof value === "string" && set.includes(value) ? value : "?";
+
+function age(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+function newsLine(meta: Meta, now: number): string {
+  const review = meta.review
+    ? `, review ${meta.review.backend === undefined ? "" : `${pick(meta.review.backend, BACKENDS)} `}${pick(meta.review.state, [...FINAL, "skipped"])}`
+    : "";
+  return `- ${UUID.test(meta.run_id) ? meta.run_id : "?"} ${pick(meta.request?.backend, BACKENDS)} ${pick(meta.request?.kind, KINDS)}`
+    + ` ${pick(meta.state, FINAL)}${review}, ${age(now - meta.finished_at!)} ago`;
+}
+
+/** `runs news --project <dir>`: what finished in this project since the last session started here (#37). */
+async function news(args: string[]): Promise<number> {
+  const { values } = parse(args, { project: { type: "string" } });
+  if (!values.project || !isAbsolute(values.project)) return 0;
+  const project = await realpath(values.project);
+  if (!(await stat(project)).isDirectory()) return 0;
+  const dir = join(stateDir(), "sessions");
+  const marker = join(dir, `${createHash("sha256").update(project).digest("hex")}.json`);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  // One session at a time per project: a second one starting at the same moment prints nothing.
+  const lock = `${marker}.lock`;
+  try {
+    await mkdir(lock, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    // shortcut: a lock older than 60 s is taken as left by a killed session; a scan running longer could race.
+    if (Date.now() - (await stat(lock)).mtimeMs <= 60_000) return 0;
+    await rmdir(lock);
+    await mkdir(lock, { mode: 0o700 });
+  }
+  try {
+    // Missing or malformed: a first use. Any other read error: stop, and leave the marker for the next start.
+    const saved = await readFile(marker, "utf8").then((text) => {
+      try {
+        return JSON.parse(text) as { since?: unknown; seen?: unknown };
+      } catch {
+        return undefined;
+      }
+    }, (error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    });
+    const since = Number.isFinite(saved?.since) ? saved!.since as number : undefined;
+    const seen = new Set(Array.isArray(saved?.seen) ? saved!.seen.filter((id) => typeof id === "string") : []);
+    const now = Date.now();
+    const { manager } = manage({ reconcileOnStart: false, createStore: false });
+    const records = await manager.newsRecords(since ?? now);
+    const inside = (path: unknown) => {
+      if (typeof path !== "string" || !isAbsolute(path)) return false;
+      const rel = relative(project, resolve(path));
+      return rel === "" || (rel.split(sep)[0] !== ".." && !isAbsolute(rel));
+    };
+    const madeHere = async (meta: Meta) => {
+      if (!meta.worktree || !/^[A-Za-z0-9_-]{1,128}$/.test(meta.run_id)) return false;
+      const text = await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "{}";
+        throw error;
+      });
+      return JSON.parse(text).common_dir === join(project, ".git");
+    };
+    const here = async (list: Meta[]) => {
+      const kept: Meta[] = [];
+      for (const meta of list) if (inside(meta.request?.cwd) || await madeHere(meta)) kept.push(meta);
+      return kept;
+    };
+    const done = await here(records.finished);
+    const pending = await here(records.pending);
+    const shown = since === undefined ? [] : done.filter((meta) => !seen.has(meta.run_id));
+    // A run still going may publish a finished_at earlier than now; the next window starts before it, and
+    // `seen` keeps what this one already reported from being reported again.
+    const next = Math.min(now, ...pending.map((meta) => meta.created_at - 1));
+    const state = { since: next, seen: done.filter((meta) => meta.finished_at! > next).map((meta) => meta.run_id) };
+    const temp = join(dir, `.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temp, JSON.stringify(state), { mode: 0o600 });
+      await rename(temp, marker);
+    } catch (error) {
+      await unlink(temp).catch(() => {});
+      throw error;
+    }
+    // Printed only once the marker has moved, so a failed write never shows a notice twice.
+    if (shown.length) {
+      process.stdout.write([
+        `agent-mcp: ${shown.length} runs finished since your last session in this project:`,
+        ...shown.slice(0, 5).map((meta) => newsLine(meta, now)),
+        ...(shown.length > 5 ? [`… and ${shown.length - 5} more`] : []),
+        "Use /agent-mcp:result <id> (or agent-mcp runs result <id>) to read one.",
+      ].join("\n") + "\n");
+    }
+    return 0;
+  } finally {
+    await rmdir(lock).catch(() => {});
+  }
+}
+
 async function runsCommand(args: string[]): Promise<number> {
   const [action = "list", ...rest] = args[0]?.startsWith("-") ? ["list", ...args] : args;
   if (action === "list") {
@@ -198,9 +305,30 @@ async function runsCommand(args: string[]): Promise<number> {
       return 1;
     }
   }
-  if (action !== "show") throw new UsageError("runs takes list, show, report or prune");
+  if (action === "news") {
+    // A SessionStart hook must never break a session: any failure prints nothing.
+    return news(rest).catch(() => 0);
+  }
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, news, report or prune");
   const [id] = parse(rest, {}, 1).positionals;
-  if (!id) throw new UsageError("runs show needs a run id");
+  if (!id) throw new UsageError(`runs ${action} needs a run id`);
+  if (action === "result") {
+    // The answer text, on request: show leaves it out (#37). Same shape as the run_result tool.
+    const { manager } = manage({ reconcileOnStart: false });
+    const run = await manager.get(id);
+    if (!run) {
+      process.stderr.write("agent-mcp runs: no such run\n");
+      return 1;
+    }
+    const result = await manager.result(id);
+    if (result) {
+      print(resultWire(run, id, result));
+      return 0;
+    }
+    const unfinished = ["queued", "running", "cancelling", "reviewing"].includes(run.state);
+    print({ run_id: id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" });
+    return unfinished ? 0 : 1;
+  }
   const { manager } = manage();
   const run = await manager.get(id);
   if (!run) {
