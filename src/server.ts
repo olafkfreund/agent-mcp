@@ -733,6 +733,9 @@ export const backendAdapters = (config: Config) => new Map<string, Adapter>([
 ]);
 
 export async function serve(options: ServeOptions = {}): Promise<void> {
+  // A reader that went away (EPIPE) loses the log lines, never the server: an unhandled stream error would end the
+  // process mid-call (#63).
+  process.stderr.on("error", () => {});
   const readMtimes = () => configFiles().map((path) => {
     try {
       return statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;

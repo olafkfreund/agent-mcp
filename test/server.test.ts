@@ -117,7 +117,10 @@ async function setup(
     return JSON.parse((contents[0] as { text: string }).text);
   }
   return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
-    text: () => latest, stderr: () => stderr, exit, exited: () => exited, pid: () => transport.pid };
+    text: () => latest, stderr: () => stderr, exit, exited: () => exited, pid: () => transport.pid,
+    /** Closes the read end of the server's stderr, so its next write fails (EPIPE). */
+    // The transport hands out a PassThrough copy; the child's own pipe is the one to close.
+    closeStderr: () => (transport as unknown as { _process: { stderr: { destroy(): void } } })._process.stderr.destroy() };
 }
 
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
@@ -1240,8 +1243,22 @@ test("agents_list carries waiting_on on its failure reply too (#63)", { timeout:
   await sleep(200);
   const reply = await server.call("agents_list");
   assert.equal(reply.reason, "server_exiting", JSON.stringify(reply));
-  assert.equal(reply.server.waiting_on.calls, 1);
-  assert.deepEqual(Object.keys(reply.server.waiting_on).sort(), ["calls", "held", "preparing", "runs"]);
+  // The run is still being cancelled, so it still counts: the failure reply reads the live counts.
+  assert.deepEqual(reply.server.waiting_on, { calls: 1, held: 0, runs: 1, preparing: 0 });
+});
+
+test("a stale server whose stderr reader is gone keeps serving (#63)", { timeout: 20_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  // Not a respawning client, so the stale server stays up and keeps logging what it waits on.
+  const server = await setup(t, { env, serve, fakes: [fake("claude", { describeDelayMs: 1_500 })] });
+  await upgrade();
+  await sleep(300);
+  server.closeStderr();
+  const listing = server.call("agents_list"); // the counts change while it runs, so the server writes to stderr
+  await sleep(600);
+  assert.equal((await listing).server.stale, true);
+  assert.equal(server.exited(), false, "the server is still running");
+  assert.equal((await server.call("agents_list")).server.stale, true);
 });
 
 test("a stale server waiting on a confirmation counts it as held (#63)", { timeout: 15_000 }, async (t) => {
