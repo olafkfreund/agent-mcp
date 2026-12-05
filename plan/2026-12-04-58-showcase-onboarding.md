@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 58
 spec: spec/2026-12-04-58-showcase-onboarding.md
 coders:
