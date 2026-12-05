@@ -11,7 +11,7 @@ import type { Adapter } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
-import { gateState, probeFor, readProbes, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
+import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
 
@@ -140,7 +140,14 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
   const noGuards = !Object.values(config.policy.required_guards).some((guards) => guards.length);
   const chosen = [...adapters].filter(([id]) => !options.backend || id === options.backend);
   if (!chosen.length && options.backend) return [{ backend: "-", check: "backend", status: "fail", message: "unknown backend" }];
-  const record = (backend: string) => readProbes(stateDir)[backend] as BackendProbe | undefined;
+  const record = (backend: string) => readProbesOrEmpty(stateDir)[backend] as BackendProbe | undefined;
+  // Named once; every check then reads the file as empty, and doctor --probe rewrites it (#62).
+  try {
+    readProbes(stateDir);
+  } catch (error) {
+    if (!(error instanceof ProbesError)) throw error;
+    checks.push({ backend: "-", check: "probes-file", status: "warn", message: "unreadable; doctor --probe rewrites it" });
+  }
 
   // One at a time: a probe spends a model turn, and the output stays in order.
   for (const [backend, adapter] of chosen) {

@@ -28,13 +28,47 @@ export class ProbesError extends Error {
 export function readProbes(stateDir: string): Probes {
   try {
     const value: unknown = JSON.parse(readFileSync(join(stateDir, "probes.json"), "utf8"));
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("not an object");
-    return value as Probes;
+    if (!isRecord(value)) throw new Error("not an object");
+    return clean(value);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     // A parser's message would quote the file.
     throw new ProbesError("the probes file is invalid or unreadable");
   }
+}
+
+/** The file, or nothing when it is unreadable: a corrupt file verifies nothing and blocks nothing (#62). */
+export function readProbesOrEmpty(stateDir: string): Probes {
+  try {
+    return readProbes(stateDir);
+  } catch (error) {
+    if (error instanceof ProbesError) return {};
+    throw error;
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+/** Drops malformed entries, so a hand-edited or damaged record is read as absent rather than throwing later (#62). */
+function clean(value: Record<string, unknown>): Probes {
+  const probes: Probes = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isRecord(entry)) continue;
+    if (key === "herdr") {
+      if (typeof entry.wrapper === "string" && isRecord(entry.labels)) probes.herdr = entry as HerdrProbe;
+      continue;
+    }
+    const record = { ...entry } as BackendProbe;
+    if (record.versions !== undefined) {
+      record.versions = isRecord(record.versions)
+        ? Object.fromEntries(Object.entries(record.versions).filter(([, item]) => isRecord(item))) as BackendProbe["versions"]
+        : undefined;
+      if (!record.versions) delete record.versions;
+    }
+    probes[key] = record;
+  }
+  return probes;
 }
 
 /** What was recorded for exactly this version: its own entry, or the top level of a file without one. */
@@ -97,7 +131,8 @@ async function locked<T>(stateDir: string, task: () => Promise<T>): Promise<T> {
 /** Reads, changes and atomically replaces the file while holding the lock. */
 function update(stateDir: string, change: (probes: Probes) => void): Promise<void> {
   return locked(stateDir, async () => {
-    const probes = readProbes(stateDir);
+    // A corrupt file holds nothing worth keeping: replace it (#62). The lock above still fails loudly.
+    const probes = readProbesOrEmpty(stateDir);
     change(probes);
     const temp = join(stateDir, `${randomUUID()}.tmp`);
     await writeFile(temp, `${JSON.stringify(probes, null, 2)}\n`, { mode: 0o600, flag: "wx" });

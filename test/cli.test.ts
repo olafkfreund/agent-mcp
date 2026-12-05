@@ -327,6 +327,33 @@ test("doctor's probe stays within the owner's policy, and a policy refusal recor
   assert.equal(after?.versions, undefined);
 });
 
+test("doctor names a corrupt probes file, and doctor --probe rewrites it with the probe's result (#62)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, "probes.json"), "{ not json");
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  const quiet = await doctor({ config, adapters: new Map([["agy", { ...fakeAdapter(), testedVersion: "1.0.0" }]]), stateDir, env });
+  assert.deepEqual(quiet.find(({ check }) => check === "probes-file"),
+    { backend: "-", check: "probes-file", status: "warn", message: "unreadable; doctor --probe rewrites it" });
+  assert.ok(quiet.some(({ backend, check }) => backend === "agy" && check === "version-gate"), "every backend is still reported");
+
+  const args: string[] = [];
+  const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
+    const fixture = join(root, "rewrite.ndjson");
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: `${nonce}\n` } }));
+    args.splice(0, args.length, "--replay", fixture);
+    return start(spec, sink);
+  };
+  const probed = await doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probe: true, env });
+  assert.equal(probed.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(probed));
+  const { version } = await adapter.probe();
+  const rewritten = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8"));
+  assert.deepEqual([rewritten.agy.version, rewritten.agy.ok], [version, true]);
+});
+
 test("doctor clears a version only when every other check passed, in a single attempt", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir, script } = await home(t);
   const failing = join(root, "failing.ndjson");

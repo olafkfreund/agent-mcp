@@ -2237,3 +2237,19 @@ test("prune deletes only agent-mcp previews, and never through a symlinked direc
   assert.deepEqual(await manage(0).prune(), { runs: 0, batches: 0, previews: 0 });
   assert.deepEqual(await readdir(previews), ["other.json"], "a file that is not a preview is kept");
 });
+
+test("a corrupt probes file blocks no tested version and leaves untested ones unverified, not preflight_failed (#62)", async (t) => {
+  const corrupt = async (version: string) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    adapter.version = async () => version;
+    const context = await setup(t, adapter);
+    await mkdir(context.stateDir, { recursive: true });
+    await writeFile(join(context.stateDir, "probes.json"), "{ not json");
+    return context;
+  };
+  const tested = await corrupt("0.0.0");
+  assert.equal((await tested.manager.start({ ...tested.request, wait_s: 3 }, deadline())).state, "succeeded");
+  const untested = await corrupt("9.9.9");
+  const refused = await untested.manager.start(untested.request, deadline());
+  assert.deepEqual([refused.state, refused.reason], ["failed", "backend_unverified"]);
+});
