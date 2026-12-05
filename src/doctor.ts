@@ -71,7 +71,7 @@ async function login(binary: () => string, backend: string, env: Record<string, 
  */
 async function modelProbe(
   config: Config, backend: string, adapter: Adapter, stateDir: string, version: string,
-): Promise<{ passed: boolean; reason?: string; read: boolean }> {
+): Promise<{ passed: boolean; reason?: string; read: boolean; refused?: boolean }> {
   // The turn runs on the very file whose version is recorded (#59): bind it, and refuse if it changes meanwhile.
   let path: string;
   try {
@@ -95,9 +95,15 @@ async function modelProbe(
   const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir });
   try {
     const started = await manager.start(
-      { backend, kind: "ask", prompt: "Reply with only the contents of the file probe.txt.", cwd, timeout_s: 180, wait_s: 50 },
+      {
+        backend, kind: "ask", prompt: "Reply with only the contents of the file probe.txt.", cwd, wait_s: 50,
+        // Within the owner's policy, so the probe isn't refused for asking more than it allows (#62).
+        timeout_s: Math.min(180, config.policy.max_timeout_s),
+      },
       { deadlineAt: Date.now() + 50_000 },
     );
+    // A policy refusal is persisted with a run_id and `refused`: it says nothing about the version (#62).
+    if ("refused" in started && started.refused) return { passed: false, refused: true, reason: started.reason, read: false };
     if (!("run_id" in started)) return { passed: false, reason: started.reason, read: false };
     let { state, reason } = started;
     while (state === "queued" || state === "running" || state === "cancelling" || state === "reviewing") {
@@ -219,6 +225,9 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         // A binary that changed under the probe says nothing about this version: record nothing.
         if (result.reason === "binary_changed") {
           add("version-gate", "warn", "not probed: the backend binary changed during the probe; run doctor --probe again");
+        } else if (result.refused) {
+          const reason = result.reason && /^[a-z_]{1,40}$/.test(result.reason) ? result.reason : "refused";
+          add("version-gate", "warn", `not probed: refused by policy (${reason})`);
         } else {
           await recordProbe(stateDir, backend, version, { ok: result.passed });
           add("version-gate", result.passed ? "ok" : "fail",
