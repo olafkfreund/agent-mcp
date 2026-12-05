@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 59
 author: olafkfreund
 ---
@@ -132,3 +132,17 @@ Capturing real examples for #58 hit three bugs. A deep code review on
 4. **Redaction (item 4).** Redact the prompt only in free text (final text
    and string values in structured output), only when it is at least 32
    characters, and never in paths or session ids. Suggested: yes.
+
+## Decisions
+
+Approved by the owner on 2026-12-05 as suggested:
+
+1. Codex trust: (a) an owner setting `backends.codex.trust_cwd`, off by
+   default, plus detection (`tool_calls` in results; a doctor probe that
+   reads a file).
+2. A Codex review with an output schema runs as an ordinary read-only turn
+   under the reviewer contract.
+3. Probe records per version, and re-resolve a backend binary when its PATH
+   lookup changes.
+4. Redact the prompt only in free text, only when it is at least 32
+   characters, never in paths or session ids.
