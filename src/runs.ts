@@ -17,7 +17,7 @@ import {
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
-import { gateState, probeFor, readProbes, type BackendProbe } from "./probes.ts";
+import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
 import { createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 
@@ -718,7 +718,7 @@ export class RunManager {
         : kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
-      const probes = readProbes(this.stateDir)[backend] as BackendProbe | undefined;
+      const probes = readProbesOrEmpty(this.stateDir)[backend] as BackendProbe | undefined;
       const state = gateState(installed, adapter.testedVersion, probes);
       if (state !== "verified" && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
         gate = {

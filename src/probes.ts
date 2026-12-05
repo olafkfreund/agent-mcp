@@ -23,24 +23,78 @@ const KEPT_VERSIONS = 8;
 
 export class ProbesError extends Error {
   override name = "ProbesError";
+  /** The content is damaged (not JSON, not an object), as opposed to a read that failed (#62). */
+  readonly corrupt: boolean;
+  constructor(message: string, corrupt = false) {
+    super(message);
+    this.corrupt = corrupt;
+  }
 }
 
 export function readProbes(stateDir: string): Probes {
+  let text: string;
   try {
-    const value: unknown = JSON.parse(readFileSync(join(stateDir, "probes.json"), "utf8"));
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("not an object");
-    return value as Probes;
+    text = readFileSync(join(stateDir, "probes.json"), "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    // A parser's message would quote the file.
     throw new ProbesError("the probes file is invalid or unreadable");
   }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // A parser's message would quote the file.
+    throw new ProbesError("the probes file is invalid or unreadable", true);
+  }
+  if (!isRecord(value)) throw new ProbesError("the probes file is invalid or unreadable", true);
+  return clean(value);
+}
+
+/** The file, or nothing when it is unreadable: a corrupt file verifies nothing and blocks nothing (#62). */
+export function readProbesOrEmpty(stateDir: string): Probes {
+  try {
+    return readProbes(stateDir);
+  } catch (error) {
+    if (error instanceof ProbesError) return {};
+    throw error;
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+/** Drops malformed entries, so a hand-edited or damaged record is read as absent rather than throwing later (#62). */
+function clean(value: Record<string, unknown>): Probes {
+  // No prototype, and no "__proto__" key: a file's keys never become inherited records (#62).
+  const probes = Object.create(null) as Probes;
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isRecord(entry) || key === "__proto__") continue;
+    if (key === "herdr") {
+      if (typeof entry.wrapper === "string" && isRecord(entry.labels)) probes.herdr = entry as HerdrProbe;
+      continue;
+    }
+    const record = { ...entry } as BackendProbe;
+    if (record.versions !== undefined) {
+      // A damaged map stays a map, so a lost entry reads as unverified rather than falling back to the top level.
+      const versions = Object.create(null) as NonNullable<BackendProbe["versions"]>;
+      if (isRecord(record.versions)) {
+        for (const [version, item] of Object.entries(record.versions)) {
+          if (isRecord(item) && version !== "__proto__") versions[version] = item as NonNullable<BackendProbe["versions"]>[string];
+        }
+      }
+      record.versions = versions;
+    }
+    probes[key] = record;
+  }
+  return probes;
 }
 
 /** What was recorded for exactly this version: its own entry, or the top level of a file without one. */
 export function probeFor(record: BackendProbe | undefined, version: string | undefined): BackendProbe | undefined {
   if (version === undefined || !record) return;
-  if (record.versions && Object.hasOwn(record.versions, version)) {
+  // Only a file from before per-version entries falls back to its top level (#62).
+  if (record.versions) {
+    if (!Object.hasOwn(record.versions, version)) return;
     const { ok, at, guard } = record.versions[version]!;
     return { version, ok, at, guard: guard && { version, passed: guard.passed } };
   }
@@ -97,12 +151,25 @@ async function locked<T>(stateDir: string, task: () => Promise<T>): Promise<T> {
 /** Reads, changes and atomically replaces the file while holding the lock. */
 function update(stateDir: string, change: (probes: Probes) => void): Promise<void> {
   return locked(stateDir, async () => {
-    const probes = readProbes(stateDir);
+    // Damaged content holds nothing worth keeping: replace it (#62). A read that failed (EACCES and the like) and
+    // the lock above still fail loudly, so valid records are never overwritten blind.
+    let probes: Probes;
+    try {
+      probes = readProbes(stateDir);
+    } catch (error) {
+      if (!(error instanceof ProbesError && error.corrupt)) throw error;
+      probes = {};
+    }
     change(probes);
     const temp = join(stateDir, `${randomUUID()}.tmp`);
     await writeFile(temp, `${JSON.stringify(probes, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     await rename(temp, join(stateDir, "probes.json"));
   });
+}
+
+/** Rewrites damaged content as an empty file, so `doctor --probe` repairs it even when nothing needs probing (#62). */
+export function repairProbes(stateDir: string): Promise<void> {
+  return update(stateDir, () => {});
 }
 
 export function recordProbe(

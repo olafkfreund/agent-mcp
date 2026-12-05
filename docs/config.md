@@ -135,8 +135,10 @@ from `true` to `false` is **safe**. Other changes are **loosening**.
 
 ### `binary`
 
-An absolute path or a name looked up on `PATH`, resolved once to a real
-file. Defaults to the backend's name. Changes are **loosening**.
+An absolute path is resolved once to a real file; a bare name is looked up
+on `PATH` again at most every 5 seconds, and each run uses the file whose
+version passed the gate. Defaults to the backend's name. Changes are
+**loosening**.
 
 ### `extra_env`
 
@@ -154,18 +156,6 @@ Lets `review` and `ask` run on an unverified backend version. Defaults to
 
 Codex only. Defaults to `"app-server"` and can be set to `"exec"`.
 Changes are **loosening**.
-
-### `trust_cwd`
-
-Codex only. Defaults to `false`. When `true`, Codex runs and their MCP
-server discovery pass `projects."<cwd>".trust_level="trusted"`, so Codex
-can use its tools in a directory it has not been told to trust.
-
-**Warning:** a trusted directory's `.codex/config.toml` is loaded, so the
-repository a run works in can change Codex's settings. A cwd containing
-`"`, `\` or a control character is never trusted, because Codex does not
-match such a key. Switching from `true` to `false` is **safe**. Other
-changes are **loosening**.
 
 ## `policy`
 

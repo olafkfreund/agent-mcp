@@ -268,9 +268,12 @@ rules as not applying. This is an instruction, not an enforcement.
 
 ## Version gate
 
-A backend binary is resolved once to a real file. Runs are refused on a version
-that is neither the tested one nor probed. `implement` checks the version again
-right before each start and retry. `allow_unverified` opens `review` and `ask`
+Each run is bound to the real file whose version passed the gate: an absolute
+`binary` is resolved to one file, and a bare name is looked up on `PATH` again
+at most every 5 seconds. Runs are refused on a version that is neither the
+tested one nor probed. Every run checks that the same file (path and file
+identity) is still in place right before it starts; `implement` also checks the
+version again before each start and retry (#59). `allow_unverified` opens `review` and `ask`
 only.
 
 ## Reloads and upgrades

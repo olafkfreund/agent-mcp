@@ -220,8 +220,8 @@ was cut at `policy.max_result_chars`; `final` is the resource with all of it),
 of the worktree agent-mcp created), `review?` (the chained review), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`), `tool_calls?` (how many tool calls the backend reported; `0` means
-the child used none, for example a Codex `ask` in a directory Codex does not
-trust, see `backends.codex.trust_cwd` in [config](config.md)) and `log` (the
+the child used none: a run that had to read files and reports `0` didn't
+look, so rerun it or use a higher effort) and `log` (the
 events resource). The prompt is redacted from `structured_output` when it is
 at least 32 characters; paths and `session_id` are never redacted. A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
@@ -444,8 +444,9 @@ agent-mcp worktree clean --dry-run
   run it.
 
 - `agent-mcp runs prune` removes finished runs older than
-  `policy.retain_days` and prints `pruned <n> runs`; `--dry-run` only counts
-  (`would prune <n> runs`) and changes nothing. A running server also prunes
+  `policy.retain_days`, with old batch records and expired config previews, and
+  prints `pruned <n> runs, <m> batches, <k> previews`; `--dry-run` only counts
+  (`would prune …`) and changes nothing. A running server also prunes
   at start and once a day.
 
 - `agent-mcp runs show <id>` prints one run as a JSON line, without the answer

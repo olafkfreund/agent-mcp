@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { stateDir, type Config } from "./config.ts";
 import { stripSecrets } from "./policy.ts";
-import { readProbes } from "./probes.ts";
+import { readProbesOrEmpty } from "./probes.ts";
 
 const warned = new Set<string>();
 // What herdr-run reads to find its pane; the child environment allow-list drops them.
@@ -24,7 +24,7 @@ export function herdrWrap(config: Config, label: string, env: NodeJS.ProcessEnv 
   const { enabled, wrapper } = config.herdr;
   if (!enabled) return;
   if (env.HERDR_ENV !== "1") return herdrWarn(label, "not running inside herdr");
-  const probe = readProbes(stateDir(env)).herdr;
+  const probe = readProbesOrEmpty(stateDir(env)).herdr;
   if (probe?.wrapper !== wrapper || probe.labels[label] !== true) {
     return herdrWarn(label, "the stdio probe has not passed (agent-mcp doctor)");
   }

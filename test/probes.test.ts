@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { configSchema } from "../src/config.ts";
+import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
+import { herdrWrap } from "../src/herdr.ts";
 import { checkGuards } from "../src/policy.ts";
-import { gateState, probeFor, readProbes, recordProbe, type BackendProbe } from "../src/probes.ts";
+import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, type BackendProbe } from "../src/probes.ts";
 
 async function stateDir(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "agent-mcp-probes-"));
@@ -66,4 +67,56 @@ test("a top-level-only file gates as before", async (t) => {
   const config = configSchema.parse({ policy: { guard_probe: { agy: ["/bin/true"] } } });
   await assert.rejects(checkGuards("agy", "implement", config, { version: "2.0.0", guard: probeFor(record, "2.0.0")?.guard }),
     { reason: "guard_unprobed" });
+});
+
+test("a corrupt probes file is replaced by the next record, and malformed entries read as absent (#62)", async (t) => {
+  const dir = await stateDir(t);
+  await writeFile(join(dir, "probes.json"), "{ not json");
+  assert.throws(() => readProbes(dir), /invalid or unreadable/);
+  assert.deepEqual(readProbesOrEmpty(dir), {});
+  await recordProbe(dir, "agy", "2.0.0", { ok: true });
+  assert.equal(gateState("2.0.0", "0.0.0", read(dir)), "verified");
+
+  // Valid JSON with damaged entries: a null version entry, a herdr record without labels, a non-object backend.
+  await writeFile(join(dir, "probes.json"), JSON.stringify({
+    agy: { version: "2.0.0", ok: true, at: 1, versions: { "2.0.0": null, "1.0.0": { ok: true, at: 1 } } },
+    herdr: { wrapper: "w", at: 1 }, codex: "broken",
+  }));
+  const probes = readProbes(dir);
+  assert.equal(probes.herdr, undefined);
+  assert.equal(probes.codex, undefined);
+  assert.equal(gateState("1.0.0", "0.0.0", probes.agy as BackendProbe), "verified");
+  // The damaged entry is lost, and the top level's ok: true must not stand in for it.
+  assert.equal(gateState("2.0.0", "0.0.0", probes.agy as BackendProbe), "unverified");
+
+  // A "__proto__" key never becomes an inherited record for another backend.
+  await writeFile(join(dir, "probes.json"), '{"__proto__":{"version":"3.0.0","ok":true,"at":1,"guard":{"version":"3.0.0","passed":true}}}');
+  const poisoned = readProbes(dir);
+  assert.equal(poisoned.codex, undefined);
+  assert.equal(gateState("3.0.0", "0.0.0", poisoned.codex as BackendProbe | undefined), "unverified");
+  assert.equal(Object.getPrototypeOf(poisoned), null);
+});
+
+test("a probes file that can't be read is never overwritten blind (#62)", { skip: process.getuid?.() === 0 }, async (t) => {
+  const dir = await stateDir(t);
+  const file = join(dir, "probes.json");
+  await writeFile(file, JSON.stringify({ agy: { version: "1.0.0", ok: true, at: 1 } }));
+  await chmod(file, 0o000);
+  t.after(() => chmod(file, 0o600).catch(() => {}));
+  assert.deepEqual(readProbesOrEmpty(dir), {}, "the run path tolerates it");
+  await assert.rejects(recordProbe(dir, "agy", "2.0.0", { ok: true }), (error) => error instanceof ProbesError && !error.corrupt);
+  await chmod(file, 0o600);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).agy.version, "1.0.0", "the valid record survived");
+});
+
+test("herdr falls back to a direct spawn when the probes file is corrupt (#62)", async (t) => {
+  const home = await stateDir(t);
+  const env = { HERDR_ENV: "1", XDG_STATE_HOME: home };
+  const dir = stateDirOf(env);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "probes.json"), "{ not json");
+  const warnings = t.mock.method(process.stderr, "write", () => true);
+  const config = configSchema.parse({ herdr: { enabled: true, wrapper: "herdr-run" } });
+  assert.equal(herdrWrap(config, "probe-62", env), undefined);
+  assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes("probe has not passed")));
 });

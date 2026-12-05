@@ -58,7 +58,7 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
   if (section === "policy" && path.length === 3 && key === "required_guards") {
     return includesAll(after, before === undefined ? [] : before, isGuard);
   }
-  if (section === "backends" && path.length === 3 && (field === "enabled" || field === "allow_unverified" || field === "trust_cwd")) {
+  if (section === "backends" && path.length === 3 && (field === "enabled" || field === "allow_unverified")) {
     return before === true && after === false;
   }
   if (section === "roles" && Object.hasOwn(roleShape, key)) {

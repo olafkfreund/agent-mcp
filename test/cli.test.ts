@@ -249,7 +249,7 @@ test("doctor adds a tools line after a model probe: ok only when the reply carri
     assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
     const tools = checks.find(({ check }) => check === "tools");
     assert.equal(tools?.status, status, JSON.stringify(checks));
-    if (!carry) assert.equal(tools?.message, "could not read files in an untrusted directory");
+    if (!carry) assert.equal(tools?.message, "did not read the probe file: its model may skip tools at this effort; check tool_calls on its runs");
     await rm(join(stateDir, "probes.json"));
   }
   // Without --probe no turn runs, so there is no tools line.
@@ -285,6 +285,88 @@ test("doctor's probe compares the whole reply and records nothing when the binar
   assert.deepEqual([gate?.status, gate?.message],
     ["warn", "not probed: the backend binary changed during the probe; run doctor --probe again"], JSON.stringify(after));
   await assert.rejects(readFile(join(stateDir, "probes.json")), "nothing was recorded");
+});
+
+test("doctor's probe stays within the owner's policy, and a policy refusal records nothing (#62)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const probing = () => {
+    const args: string[] = [];
+    const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
+    const start = adapter.start;
+    adapter.start = async (spec, sink) => {
+      const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
+      const fixture = join(root, "probe-reply.ndjson");
+      await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: `${nonce}\n` } }));
+      args.splice(0, args.length, "--replay", fixture);
+      return start(spec, sink);
+    };
+    return adapter;
+  };
+  const config = (policy: object) => configSchema.parse({
+    backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } }, policy,
+  });
+  const recorded = async () => JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8").catch(() => "{}")).agy;
+
+  // A maximum below the probe's 180 s: the probe asks for what the owner allows.
+  const tight = await doctor({ config: config({ max_timeout_s: 60, default_timeout_s: 60 }), adapters: new Map([["agy", probing()]]),
+    stateDir, probe: true, env });
+  assert.equal(tight.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(tight));
+  assert.equal((await recorded())?.ok, true);
+  await rm(join(stateDir, "probes.json"));
+
+  // Doctor run from a delegated session deeper than max_depth: refused, and that verifies or fails nothing.
+  const saved = process.env.AGENT_MCP_DEPTH;
+  t.after(() => { if (saved === undefined) delete process.env.AGENT_MCP_DEPTH; else process.env.AGENT_MCP_DEPTH = saved; });
+  process.env.AGENT_MCP_DEPTH = "5";
+  const deep = await doctor({ config: config({ max_depth: 1 }), adapters: new Map([["agy", probing()]]), stateDir, probe: true, env });
+  const gate = deep.find(({ check }) => check === "version-gate");
+  assert.deepEqual([gate?.status, gate?.message], ["warn", "not probed: refused by policy (max_depth)"], JSON.stringify(deep));
+  assert.equal(deep.some(({ check }) => check === "tools"), false);
+  const after = await recorded();
+  assert.equal(after?.ok, undefined, "no model-probe result was recorded");
+  assert.equal(after?.versions, undefined);
+
+  // A probe that never starts (a preflight failure) spends no turn and records nothing either.
+  delete process.env.AGENT_MCP_DEPTH;
+  const broken = probing();
+  broken.capabilities = () => { throw new Error("adapter broke"); };
+  const failed = await doctor({ config: config({}), adapters: new Map([["agy", broken]]), stateDir, probe: true, env });
+  const line = failed.find(({ check }) => check === "version-gate");
+  assert.deepEqual([line?.status, line?.message], ["warn", "not probed: the probe did not start (preflight_failed)"], JSON.stringify(failed));
+  assert.equal((await recorded())?.ok, undefined);
+});
+
+test("doctor names a corrupt probes file, and doctor --probe rewrites it with the probe's result (#62)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, "probes.json"), "{ not json");
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  const quiet = await doctor({ config, adapters: new Map([["agy", { ...fakeAdapter(), testedVersion: "1.0.0" }]]), stateDir, env });
+  assert.deepEqual(quiet.find(({ check }) => check === "probes-file"),
+    { backend: "-", check: "probes-file", status: "warn", message: "damaged; doctor --probe rewrites it" });
+
+  // Only a tested version: no probe turn runs, and --probe still repairs the file.
+  const tested = await doctor({ config, adapters: new Map([["agy", fakeAdapter()]]), stateDir, probe: true, env });
+  assert.equal(tested.find(({ check }) => check === "probes-file")?.message, "was damaged; rewritten empty");
+  assert.deepEqual(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")), {});
+  await writeFile(join(stateDir, "probes.json"), "{ not json");
+  assert.ok(quiet.some(({ backend, check }) => backend === "agy" && check === "version-gate"), "every backend is still reported");
+
+  const args: string[] = [];
+  const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
+    const fixture = join(root, "rewrite.ndjson");
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: `${nonce}\n` } }));
+    args.splice(0, args.length, "--replay", fixture);
+    return start(spec, sink);
+  };
+  const probed = await doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probe: true, env });
+  assert.equal(probed.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(probed));
+  const { version } = await adapter.probe();
+  const rewritten = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8"));
+  assert.deepEqual([rewritten.agy.version, rewritten.agy.ok], [version, true]);
 });
 
 test("doctor clears a version only when every other check passed, in a single attempt", { timeout: 30_000 }, async (t) => {

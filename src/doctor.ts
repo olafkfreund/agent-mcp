@@ -11,7 +11,7 @@ import type { Adapter } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
-import { gateState, probeFor, readProbes, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
+import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
 
@@ -67,11 +67,11 @@ async function login(binary: () => string, backend: string, env: Record<string, 
 
 /**
  * One read-only turn through the normal adapter and policy; it spends a model turn. `read`: the reply carried the
- * nonce from a file in the untrusted temp directory, so the backend could use its file tools there (#59).
+ * nonce from a file in the temp directory, so the backend used its file tools there (#59, #62).
  */
 async function modelProbe(
   config: Config, backend: string, adapter: Adapter, stateDir: string, version: string,
-): Promise<{ passed: boolean; reason?: string; read: boolean }> {
+): Promise<{ passed: boolean; reason?: string; read: boolean; refused?: boolean; unstarted?: boolean }> {
   // The turn runs on the very file whose version is recorded (#59): bind it, and refuse if it changes meanwhile.
   let path: string;
   try {
@@ -95,10 +95,17 @@ async function modelProbe(
   const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir });
   try {
     const started = await manager.start(
-      { backend, kind: "ask", prompt: "Reply with only the contents of the file probe.txt.", cwd, timeout_s: 180, wait_s: 50 },
+      {
+        backend, kind: "ask", prompt: "Reply with only the contents of the file probe.txt.", cwd, wait_s: 50,
+        // Within the owner's policy, so the probe isn't refused for asking more than it allows (#62).
+        timeout_s: Math.min(180, config.policy.max_timeout_s),
+      },
       { deadlineAt: Date.now() + 50_000 },
     );
-    if (!("run_id" in started)) return { passed: false, reason: started.reason, read: false };
+    // A policy refusal is persisted with a run_id and `refused`: it says nothing about the version (#62).
+    if ("refused" in started && started.refused) return { passed: false, refused: true, reason: started.reason, read: false };
+    // No run started (a deadline or preflight failure): no model turn was spent, so there is no result to record.
+    if (!("run_id" in started)) return { passed: false, unstarted: true, reason: started.reason, read: false };
     let { state, reason } = started;
     while (state === "queued" || state === "running" || state === "cancelling" || state === "reviewing") {
       const status = await manager.status(started.run_id, { deadlineAt: Date.now() + 50_000, wait_s: 5 });
@@ -134,7 +141,21 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
   const noGuards = !Object.values(config.policy.required_guards).some((guards) => guards.length);
   const chosen = [...adapters].filter(([id]) => !options.backend || id === options.backend);
   if (!chosen.length && options.backend) return [{ backend: "-", check: "backend", status: "fail", message: "unknown backend" }];
-  const record = (backend: string) => readProbes(stateDir)[backend] as BackendProbe | undefined;
+  const record = (backend: string) => readProbesOrEmpty(stateDir)[backend] as BackendProbe | undefined;
+  // Named once; every check then reads the file as empty, and doctor --probe rewrites it (#62).
+  try {
+    readProbes(stateDir);
+  } catch (error) {
+    if (!(error instanceof ProbesError)) throw error;
+    if (!error.corrupt) {
+      checks.push({ backend: "-", check: "probes-file", status: "fail", message: "cannot be read; check its permissions" });
+    } else if (options.probe) {
+      await repairProbes(stateDir);
+      checks.push({ backend: "-", check: "probes-file", status: "warn", message: "was damaged; rewritten empty" });
+    } else {
+      checks.push({ backend: "-", check: "probes-file", status: "warn", message: "damaged; doctor --probe rewrites it" });
+    }
+  }
 
   // One at a time: a probe spends a model turn, and the output stays in order.
   for (const [backend, adapter] of chosen) {
@@ -219,12 +240,16 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         // A binary that changed under the probe says nothing about this version: record nothing.
         if (result.reason === "binary_changed") {
           add("version-gate", "warn", "not probed: the backend binary changed during the probe; run doctor --probe again");
+        } else if (result.refused || result.unstarted) {
+          const reason = result.reason && /^[a-z_]{1,40}$/.test(result.reason) ? result.reason : "unknown";
+          add("version-gate", "warn", result.refused ? `not probed: refused by policy (${reason})`
+            : `not probed: the probe did not start (${reason})`);
         } else {
           await recordProbe(stateDir, backend, version, { ok: result.passed });
           add("version-gate", result.passed ? "ok" : "fail",
             result.passed ? "probe passed for this version" : `probe failed: ${result.reason ?? "no result"}`);
-          add("tools", result.read ? "ok" : "warn", result.read ? "read a file in an untrusted directory"
-            : `could not read files in an untrusted directory${backend === "codex" ? "; set backends.codex.trust_cwd (docs/config.md)" : ""}`);
+          add("tools", result.read ? "ok" : "warn", result.read ? "read the probe file"
+            : "did not read the probe file: its model may skip tools at this effort; check tool_calls on its runs");
         }
       }
     } else if (state === "failed") {
