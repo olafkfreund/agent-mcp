@@ -135,8 +135,10 @@ from `true` to `false` is **safe**. Other changes are **loosening**.
 
 ### `binary`
 
-An absolute path or a name looked up on `PATH`, resolved once to a real
-file. Defaults to the backend's name. Changes are **loosening**.
+An absolute path is resolved once to a real file; a bare name is looked up
+on `PATH` again at most every 5 seconds, and each run uses the file whose
+version passed the gate. Defaults to the backend's name. Changes are
+**loosening**.
 
 ### `extra_env`
 

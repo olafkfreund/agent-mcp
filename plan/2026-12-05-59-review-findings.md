@@ -554,3 +554,10 @@ set.
   - **Untested fixes.** Two fixes have no test, because the failure can't
     be produced in a test: a common-dir failure after `--show-toplevel`
     succeeds, and an exception inside `stopGroup`.
+- **Correction (#62, 2026-12-05).** The trust hypothesis (decision 1) and
+  deviation C rested on one run each. They are refuted by a measurement on
+  codex-cli 0.174.0 (`codex exec`, read-only, `gpt-6-luna` low, same prompt,
+  6 runs each): untrusted 4/6 used the shell, trusted 1/6. Medium effort
+  used it 6/6. Tool-less asks are flaky tool use by a low-effort model.
+  #62 removed `backends.codex.trust_cwd` and its doctor hint, and kept
+  `tool_calls`.

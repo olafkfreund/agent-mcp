@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Corrections and small fixes (#62):
+  - `backends.codex.trust_cwd` is removed. Codex project trust did not cause
+    tool-less asks: measured on codex-cli 0.174.0, `gpt-6-luna` low used the
+    shell in 4 of 6 untrusted runs and 1 of 6 trusted ones (medium effort:
+    6 of 6). **Delete the key from your config or overlay if you set it**;
+    a config that sets it no longer loads. The doctor `tools` warning now
+    names the cause, and `tool_calls` shows a run that didn't look.
+  - `doctor --probe` asks within `policy.max_timeout_s`, and a probe the
+    policy refuses (depth, timeout, protected path) is reported and never
+    recorded as a failure.
+  - A corrupt or malformed `probes.json` no longer fails every run as
+    `preflight_failed`: it reads as empty, `doctor` names it, and the next
+    probe rewrites it.
+  - A Codex exec review with an output schema can resume a session.
+
 - Fixes from a review of the code (#59):
   - Council review with `findings` now works with Codex: a Codex review
     with an output schema runs as an ordinary read-only turn.
@@ -9,9 +24,8 @@
     kept per version, so `doctor` probing a new backend version no longer
     refuses runs of the old one, and a server picks up a new binary without
     a reconnect.
-  - `backends.codex.trust_cwd` (off by default, loosening to enable) lets
-    Codex runs use tools in directories its own config doesn't trust.
-    Results carry `tool_calls`, and `doctor --probe` adds a `tools` line.
+  - Results carry `tool_calls`, and `doctor --probe` adds a `tools` line.
+    (#59 also added `backends.codex.trust_cwd`; #62 removed it.)
   - The prompt is no longer redacted from file paths and session ids, and
     only from structured output when it is at least 32 characters.
   - A child's leftover processes are stopped when its run ends (best

@@ -444,8 +444,9 @@ agent-mcp worktree clean --dry-run
   run it.
 
 - `agent-mcp runs prune` removes finished runs older than
-  `policy.retain_days` and prints `pruned <n> runs`; `--dry-run` only counts
-  (`would prune <n> runs`) and changes nothing. A running server also prunes
+  `policy.retain_days`, with old batch records and expired config previews, and
+  prints `pruned <n> runs, <m> batches, <k> previews`; `--dry-run` only counts
+  (`would prune …`) and changes nothing. A running server also prunes
   at start and once a day.
 
 - `agent-mcp runs show <id>` prints one run as a JSON line, without the answer
