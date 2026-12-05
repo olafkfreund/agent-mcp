@@ -3,12 +3,12 @@ status: draft
 issue: 59
 spec: spec/2026-12-05-59-review-findings.md
 coders:
-  1: claude   # independent (own files: codex.ts, config.ts, configure.ts) → a Claude worker in its own created worktree, parallel with 2 and 3
-  2: claude   # independent (probes.ts, binary.ts, doctor.ts, one runs.ts region) → a Claude worker, parallel
-  3: claude   # independent (runs.ts lifecycle and result fields, server.ts schema) → a Claude worker, parallel
+  1: claude   # independent (codex.ts, config.ts, configure.ts, config docs) → a Claude worker in its own created worktree, parallel with 3
+  2: claude   # heavy and long (adapter API across all three adapters, probes, doctor) → a Claude worker, after step 1 lands
+  3: claude   # independent (runs.ts lifecycle and result fields, server.ts, commands.ts) → a Claude worker, parallel with 1
 tiers:
   1: heavy    # a security trust boundary (trust_cwd, config_apply loosening) and a provider protocol change
-  2: heavy    # the version gate is a trust gate; the probe file is shared across processes
+  2: heavy    # the version gate is a trust gate; the probe file is shared across processes; an adapter API change
   3: heavy    # process-group killing, redaction and run-store writes; concurrency in execute()
   4: standard # small local logic (project key, nonce markers) with regression tests
   5: light    # docs and changelog
@@ -19,6 +19,9 @@ reviewers:
 files:
   - plan/2026-12-05-59-review-findings.md
   - src/backends/codex.ts
+  - src/backends/claude.ts
+  - src/backends/agy.ts
+  - src/backends/types.ts
   - src/config.ts
   - src/configure.ts
   - src/probes.ts
@@ -32,6 +35,8 @@ files:
   - src/policy.ts
   - schema/config.schema.json
   - test/*.test.ts
+  - test/fake-adapter.ts
+  - test/fake-backend.ts
   - docs/tools.md
   - docs/config.md
   - docs/security.md
@@ -47,9 +52,10 @@ dependencies: []
    - `backends.codex.trust_cwd` is off by default. When it is `true`,
      Codex runs pass `projects."<cwd>".trust_level="trusted"`.
    - `config_apply` treats `false → true` as loosening.
-   - Results gain `tool_calls`. Doctor gains a `tools` line, which is a
-     warning, not a gate failure (the spec narrows intent decision 1; the
-     owner approved the spec).
+   - Results gain `tool_calls`.
+   - Doctor gains a `tools` line, which is a warning, not a gate failure.
+     The spec narrows intent decision 1 here, and the owner approved the
+     spec.
 2. **Codex reviews with a schema.** A Codex `review` with an
    `output_schema` and no `review_target` runs as an ordinary read-only
    turn. `review_target` together with a schema stays refused.
@@ -58,236 +64,387 @@ dependencies: []
      top-level fields stay, for older readers.
    - A bare backend binary name is looked up on PATH again at most every
      5 s.
-   - The version cache is keyed by the resolved path.
+   - The version that is checked is the program that runs.
 4. **Redaction.** The prompt is redacted only when it is at least 32
    characters, only in `structured_output`, and never in paths or
    `session_id`.
 5. **Leftover processes.** After a normal exit the process group is
-   stopped, with a 2 000 ms grace, before the final snapshot.
+   stopped before the final snapshot.
 6. **The project cap key** is the real path of `git rev-parse
    --git-common-dir`.
 7. **Store and limits.**
    - A failed event write is ignored, but meta writes still fail loudly.
-   - `list()` signals a deadline, and `runs_list` replies `reason:
-     "deadline_exceeded"`.
-   - `seconds` and every `timeout_s` input are at most 2 147 483.
+   - `runs_list` replies `reason: "deadline_exceeded"` on deadline.
+   - Timeouts are at most 2 147 483 s.
 8. **Security hardening.**
-   - A role `model` outside its `allowed_models` counts as loosening.
-   - The review prompt markers carry a random 16-hex nonce.
-   - `changedFiles` and `captureDiff` take `policy.ts`'s hook overrides.
-9. **Docs and pruning.**
-   - `docs/security.md:272` is fixed.
-   - `docs/tools.md` and `docs/config.md` document the new fields.
-   - `prune` also removes old `batches/` and `sessions/` files and expired
-     `config-previews/`.
+   - A role `model` change is safe only when the new model is in that
+     role's resulting `allowed_models`.
+   - The review prompt markers carry a random nonce.
+   - `changedFiles` and `captureDiff` take the hook overrides.
+9. **Docs and pruning:** security.md is fixed, the new fields are
+   documented, and `prune` removes stale side files.
 10. **Constraints.**
     - Nothing loosens by default.
     - Subscription logins only.
     - No error text echoes input.
-    - Every fix has a test that fails on `main` first.
+    - Every changed behaviour has a test that fails on `main` first.
+      Unchanged behaviour keeps a compatibility assertion.
     - The efficiency and simplification work is #60.
 
-## How the parallel steps run
+## Plan review (Codex gpt-6.2-astra, NOT READY, 12 findings, all confirmed and folded in)
 
-- Steps 1–3 each go to a Claude worker through agent-mcp `handoff`, with
-  `worktree: "new"` from this branch's tip, so each has its own linked
-  worktree.
-- The manager reviews each worktree's diff, reruns `npm run check` there,
-  commits it, and cherry-picks it onto `fix/59-review-findings` in the
-  order 1, 2, 3, then step 4.
-- Steps 2 and 3 both touch `src/runs.ts`, in separate regions. Step 2
-  touches only `versions` and `version()` (`:404`, `:815-825`) and the gate
-  read (`:700-703`). The manager resolves any conflict.
-- **Precondition:** this session's agent-mcp server must run the current
-  Claude version (bug 2). The owner reconnects (`/mcp` → agent-mcp →
-  Reconnect) before step 1 is dispatched, and the manager checks
-  `agents_list` for `claude` `verified`.
+1. **Gate and launch could use different binaries.** Each run is now bound
+   to the executable whose version passed the gate (`spec.binary`), and
+   every adapter launches that path (step 2).
+2. **Codex discovery ignored the trust setting.** The trust override is
+   also passed to `codex mcp list`. Before handoff, a manager spike
+   checks the real Codex parser with a quoted path (step 1).
+3. **A deadline fallback that throws could kill the server.** `list` uses
+   `bounded()`, which already turns a deadline into a
+   `PolicyError("deadline_exceeded")` (step 3).
+4. **Process-group cleanup was promised beyond what `stopGroup` can do.**
+   It is now best effort, with the limits stated (deviation A). It is
+   placed after `clearTimeout` (`:916`). Codex's `done` waits for
+   `close`, so a descendant holding stdio still ends at the timeout.
+5. **The event `.catch` could swallow a meta failure.** Only the append
+   inside the continuation is caught (step 3).
+6. **`tool_calls` would read 0 in Codex exec mode.** Exec mode now emits
+   `tool_call` and `tool_result` events for command items (step 1). Step 3
+   counts them.
+7. **The first upgraded probe write lost the legacy version.** The legacy
+   top-level record is seeded into `versions` before it is replaced.
+   `ok` and `guard` are preserved separately. The guard readers at
+   `src/runs.ts:730` and `src/doctor.ts:165-175` move to the per-version
+   entry (step 2).
+8. **Parallel steps couldn't pass their checks.**
+   - Step 1 owns `src/config.ts`, the generated schema and the
+     `docs/config.md` text for the keys it adds (the timeout limit moves
+     to step 1).
+   - Step 2 runs after step 1.
+   - The manager regenerates and checks the schema after each
+     cherry-pick.
+9. **Prune ignored live references and a missing field.** `sessions/` is
+   not pruned (deviation B).
+   - Batches are pruned only when every member run is gone or finished,
+     and the batch is older than `retain_days`.
+   - Previews older than their one-hour limit (`created_at`,
+     `src/configure.ts:160-172`) are pruned even when `retain_days` is 0.
+10. **An absent `allowed_models` was treated as safe.** That exception is
+    removed, as the spec says: with no list, a model change is loosening.
+11. **Weak tests.**
+    - Red cases are now specific: 31/32-code-point prompts, long prompts
+      in paths, renames and session ids;
+    - the batch and single timeout schemas;
+    - the project cap with a free global slot;
+    - nonce uniqueness;
+    - both hook overrides on both git calls.
+    - Already-working behaviour stays as compatibility assertions.
+12. **Doctor and live checks had no pass condition.** The `tools` line
+    appears only when the model probe runs, and both outcomes are tested
+    through a fake adapter. The step 6 checks have explicit conditions,
+    and step 5 documents the daemon notice and the idle exit.
+
+### Deviations from the approved spec
+
+- **A. Process-group cleanup after a normal exit is best effort (spec
+  §5).**
+  - On Linux it runs only when the leader's start time was captured, so a
+    reused pgid is never signalled.
+  - Elsewhere it is skipped, as `stopGroup` already does.
+  - Waiting is bounded at 2 000 ms after SIGTERM plus the existing SIGKILL
+    grace.
+  - A group that can't be verified is left alone and recorded in the
+    events (`type: "error"`, text `cleanup_unverified`). The verdict is
+    unchanged.
+- **B. `sessions/` files are not pruned (spec §9).** They are
+  notification cursors for `runs news`. Deleting one replays or hides
+  notices, and they are a few bytes each.
+
+## How the steps run
+
+```
+step 1 (worker) ─┐
+                 ├─> manager cherry-picks 1, 3 ─> step 2 (worker) ─> step 4 ─> step 5 ─> step 6
+step 3 (worker) ─┘
+```
+
+- Workers go through agent-mcp `handoff` with `worktree: "new"` from the
+  current tip of `fix/59-review-findings`.
+- The manager reviews each worktree's diff and reruns `npm run check`
+  there. It reruns each red case against the base commit, commits, and
+  cherry-picks.
+- After each cherry-pick: `npm run check`, and the schema regenerated and
+  compared.
+- **Precondition:** this session's server runs the current Claude version
+  (bug 2). The owner reconnects (`/mcp` → agent-mcp → Reconnect), and the
+  manager checks `agents_list` for `claude` `verified` before dispatch.
 
 ## Steps
 
-1. **Codex: reviews with a schema, and `trust_cwd`** (`src/backends/codex.ts`,
-   `src/config.ts`, `src/configure.ts`, `test/codex.test.ts`,
-   `test/configure.test.ts`, `test/config.test.ts`,
-   `schema/config.schema.json`).
-   - **`codex.ts:590`.** Throw `UnsupportedError` only for
-     `spec.review_target && spec.output_schema`.
-   - **`codex.ts:372` (app-server).** `startTurn(spec.prompt, spec.kind
-     === "review" && !spec.output_schema)`. The `outputSchema` is already
-     in `TurnStartParams` (`:347-350`).
-   - **`codex.ts:437` (exec).** Push `review` only when `spec.kind ===
-     "review" && !spec.output_schema`. `--output-schema` is already pushed
-     at `:439`.
-   - **`trust_cwd`.**
+1. **Codex: reviews with a schema, trust, exec tool events, timeout limit**
+   (`src/backends/codex.ts`, `src/config.ts`, `src/configure.ts`,
+   `schema/config.schema.json`, `docs/config.md` (only the keys added
+   here), `test/codex.test.ts`, `test/configure.test.ts`,
+   `test/config.test.ts`, `test/fake-backend.ts` if exec events need it).
+   - **Spike (manager, before handoff).** Run one real `codex exec` (a
+     subscription login, keys stripped, `forced_login_method=chatgpt`) in
+     a scratch git repository whose path contains `.` and `"`, with `-c
+     projects.<JSON.stringify(path)>.trust_level="trusted"`. Run the
+     same `codex mcp list --json` with the override. Pass: the file is
+     read and `mcp list` exits 0. Record the result in Deviations. If it
+     fails, stop and return to the owner.
+   - **Dispatch.**
+     - `codex.ts:590`: throw `UnsupportedError` only for
+       `spec.review_target && spec.output_schema`.
+     - `:373`: `startTurn(spec.prompt, spec.kind === "review" &&
+       !spec.output_schema)`.
+     - `:436`: push `review` only under the same condition.
+       `--output-schema` stays.
+   - **Trust.**
      - Add `trust_cwd: z.boolean().default(false)` to the Codex backend
-       settings in `src/config.ts`, and regenerate
-       `schema/config.schema.json` the way `test/package.test.ts` expects.
-     - In `codex.ts` at `:594`, when `settings.trust_cwd`, push `"-c",
-       \`projects.${JSON.stringify(spec.cwd)}.trust_level="trusted"\`` to
-       `overrides`. Both modes take these at launch (`:163`, `:429`).
-   - **`configure.ts` `safeChange` (`:55-75`).**
+       settings (`src/config.ts:43` area).
+     - In `codex.ts`, build `trust = settings.trust_cwd ? ["-c",
+       \`projects.${JSON.stringify(spec.cwd)}.trust_level="trusted"\`] :
+       []`.
+     - Put it in the `mcp list` argv (`:506`) and in the launch overrides
+       (`:594`), so discovery and execution see the same config.
+   - **Exec tool events (`:455`).** For `item.started` and
+     `item.completed` with `item.type === "command_execution"`, emit `{
+     type: "tool_call" | "tool_result", name: "commandExecution" }`. Use
+     the same names and shape as the app-server events (`:309`).
+   - **Timeout limit.** `seconds` (`src/config.ts:48`) gets
+     `.max(2_147_483)`. Regenerate `schema/config.schema.json`.
+   - **`configure.ts` `safeChange`.**
      - `backends.<id>.trust_cwd` is safe only for `true → false`.
-     - A role's `model` leaf is safe only when the new value is in that
-       role's `allowed_models` in the after-config, or that role has no
-       `allowed_models`.
-   - **Tests (red first):**
-     - a review with a schema sends `turn/start` with `outputSchema` and
-       no `review/start` (fake app-server);
-     - the exec argv has no `review` and has `--output-schema`;
-     - `review_target` plus a schema is still `unsupported`;
-     - the argv carries the trust override only with `trust_cwd: true`;
-     - a cwd containing `"` and `.` is quoted (`JSON.stringify`) and
-       parses as one TOML key;
-     - `config_apply` reports `trust_cwd: true` and a model outside
-       `allowed_models` as loosening.
+     - A role `model` leaf is safe only when the new value is in that
+       role's resulting `allowed_models`. With no list it is not safe.
+       Check where `configChange` compares raw and effective config
+       (`:40`, `:230`), and apply the rule to the effective after-config.
+   - **`docs/config.md`.** Document `trust_cwd`, with the warning that it
+     loads the repository's `.codex/config.toml`, and the timeout limit,
+     so `test/package.test.ts:130` passes.
+   - **Tests.**
+     - Red:
+       - a review with a schema sends `turn/start` with `outputSchema` and
+         no `review/start`;
+       - the exec argv has no `review`;
+       - the trust override is on both the `mcp list` and launch argv
+         only with `trust_cwd: true`;
+       - a cwd containing `.`, `"` and `\` is quoted as `JSON.stringify`
+         gives;
+       - exec emits `tool_call` for a command item;
+       - `config_apply` reports `trust_cwd: true` as loosening;
+       - for models: an absent list, an empty list, an included model, an
+         excluded model, and a patch that changes the list and the model
+         together;
+       - `seconds` 2 147 484 is refused and 2 147 483 accepted, for both
+         timeout fields.
+     - Compatibility: `review_target` plus a schema is still
+       `unsupported`.
    - **Check:** `npm run check`.
    - **Traps:**
      - never pass an API key;
-     - `forced_login_method` stays in `login`;
+     - `login` keeps `forced_login_method`;
      - error text never quotes the cwd.
    - **Deps:** none.
-2. **Probes per version, fresh binary lookup, doctor `tools`**
-   (`src/probes.ts`, `src/binary.ts`, `src/doctor.ts`, `src/runs.ts:404,
-   700-703, 815-825`, `test/binary.test.ts`, `test/runs.test.ts`, a new
-   `test/probes.test.ts` if none covers `recordProbe`).
-   - **`probes.ts`.**
-     - Add `versions?: Record<string, { ok?: boolean; at: number;
-       guard?: … }>` to `BackendProbe`.
-     - `recordProbe` keeps the top level as today, merges
-       `versions[version]`, and keeps the 8 newest entries by `at`.
-     - `gateState` reads `record.versions?.[version]` first, then the top
-       level when the versions match.
-     - Every guard read (`grep -n "guard" src/*.ts`) does the same.
+2. **Bind runs to the checked binary, probes per version, doctor `tools`**
+   (`src/backends/types.ts`, `claude.ts`, `agy.ts`, `codex.ts` (binary
+   lines only), `src/binary.ts`, `src/probes.ts`, `src/doctor.ts`,
+   `src/runs.ts` (`:404`, `:697-711`, `:730`, `:815-825`, `:880-885`),
+   `test/binary.test.ts`, `test/runs.test.ts`, `test/doctor` coverage in
+   `test/cli.test.ts` or a new `test/probes.test.ts`, `test/fake-adapter.ts`).
+   - **The adapter API (`types.ts:12`).**
+     - Add `binary(): string`, which returns the current resolution.
+     - `version(binary?: string)`.
+     - `RunSpec.binary?: string`.
+     - Every adapter launches, discovers and versions with `spec.binary
+       ?? binary()`. Codex `mcp list` is at `:506` and launch at `:596`.
+   - **`runs.ts` admission.**
+     - `const path = adapter.binary()`.
+     - `installed = version(adapter, path)`, with the cache keyed by
+       adapter and path.
+     - `spec.binary = path`.
+     - The implement recheck in `execute()` (`:883`) checks
+       `version(spec.binary)`.
    - **`binary.ts` `pinnedBinary`.** For a bare name, re-run
-     `resolveOnPath` when 5 s have passed since the last lookup. Return
-     the new real path when it changed. An absolute path behaves as now.
-     The time source is injectable for the test.
-   - **`runs.ts`.** The version cache is keyed per adapter and per
-     resolved path: `adapter.binaryPath?()`, added to the adapter type, or
-     the version string cache invalidated when the path changes. Pick the
-     smaller change and record it as a deviation if it differs.
-   - **`doctor.ts:81`, the `tools` line.**
-     - The probe writes `probe.txt` with a random hex nonce in its temp
-       cwd and asks: "Reply with only the contents of the file probe.txt."
-     - The run still passes on `succeeded`.
-     - A separate `tools` check is `ok` when `final_text` contains the
-       nonce. Otherwise it warns "could not read files in an untrusted
-       directory", plus "set backends.codex.trust_cwd (docs/config.md)"
-       for codex.
-     - Never print the reply.
-   - **Tests (red first):**
-     - recording 2.1.337 keeps 2.1.336 verified;
-     - an old file with only top-level fields still gates;
-     - `pinnedBinary` switches after a PATH change and the 5 s step;
-     - a `RunManager` sees the new version without waiting
-       `VERSION_TTL_MS`;
-     - the doctor `tools` line is ok with the nonce and warns without it.
+     `resolveOnPath` once 5 s have passed since the last lookup, using
+     an injectable clock. An absolute path behaves as now.
+   - **`probes.ts`.**
+     - `versions?: Record<string, { ok?: boolean; at: number; guard?:
+       { passed: boolean } }>`.
+     - `recordProbe` first seeds `versions[previous.version]` from a
+       legacy top level that has no `versions`.
+     - It then merges the change into `versions[version]`. A guard-only
+       update keeps `ok`, and an `ok` update keeps `guard`.
+     - It writes the top level for the newest version.
+     - It evicts beyond 8 by oldest `at`.
+     - Add `probeFor(record, version)`. `gateState` and every guard reader
+       use it: `runs.ts:730` and `doctor.ts:165-175`.
+   - **Doctor `tools`.**
+     - `modelProbe` (`doctor.ts:70-95`) writes `probe.txt` with a random
+       hex nonce in its temp cwd, and prompts "Reply with only the
+       contents of the file probe.txt."
+     - It returns `{ passed, reason, read: boolean }`, where `read` means
+       the run result's `final_text` contains the nonce. The text is read
+       through `manager.result`, never printed.
+     - The `tools` line is added only when the model probe ran, which
+       needs `--probe` on an untested version: `ok`, or `warn` "could not
+       read files in an untrusted directory". For codex it adds "set
+       backends.codex.trust_cwd (docs/config.md)".
+   - **Tests.**
+     - Red:
+       - a PATH switch after admission and before launch: the old binary
+         is still present and the new one unverified, and the run
+         launches the admitted path;
+       - legacy A → failed B → guard-only update for A: A is still
+         verified, the guard is kept, and the top level shows B for old
+         readers;
+       - nine versions evict the oldest;
+       - `pinnedBinary` switches after a PATH change and the 5 s step;
+       - the doctor `tools` line is ok when the fake reply carries the
+         nonce and warns when it doesn't.
+     - Compatibility: a top-level-only file gates as before.
    - **Check:** `npm run check`.
    - **Traps:**
-     - `probes.json` is shared across processes; keep the `locked` update;
-     - nothing identifying goes into it.
-   - **Deps:** none.
-3. **Run lifecycle and result fields** (`src/runs.ts` except step 2's
-   regions, `src/server.ts` `outputSchemas`, `src/commands.ts` `runs
-   list`, `src/policy.ts` export, `test/runs.test.ts`,
+     - keep the `locked` update in `probes.ts`;
+     - nothing identifying goes into the probe file;
+     - `herdr` wrapping still receives the bound binary.
+   - **Deps:** 1, which must be on the branch because both touch
+     `codex.ts`.
+3. **Run lifecycle and result fields** (`src/runs.ts`, except step 2's
+   regions, `src/server.ts` `outputSchemas`, `src/commands.ts`,
+   `src/policy.ts` (one export), `test/runs.test.ts`,
    `test/server.test.ts`, `test/cli.test.ts`).
-   - **Redaction.** `redactPrompt` (`:373`) is used only when
-     `prompt.length >= 32`. Remove the `replaceAll(prompt…)` on paths
-     (`:985`) and on `session_id` (`:992`).
-   - **Leftover processes.** In `execute()`, after the `outcome` loop and
-     before `finish()` (`:912`), when the run did not stop and has a
-     `pgid`, `await stopGroup(run.meta.pgid, run.meta.pgid_start_time,
-     2_000)`.
-   - **Event writes.** In `record()` (`:877`), use `run.writes =
-     run.writes.then(() => appendFile(…)).catch(() => {})`. `persist`
-     stays loud.
+   - **Redaction.**
+     - `redactPrompt` (`:373`) applies only when
+       `[...prompt].length >= 32`, counting Unicode code points.
+     - Remove the redaction of `changed_files` paths and `from`
+       (`:985`), and of `session_id` (`:992`).
+     - The existing test's 30-character sentinel (`test/runs.test.ts:659`)
+       becomes 32 or more.
+   - **Leftover processes.** After `clearTimeout(timer)` at `:916`, and
+     before `finish()`:
+     - when `!run.stop && run.meta.pgid`, on Linux with
+       `pgid_start_time` set, `await stopGroup(pgid, start, 2_000)`;
+     - when it can't be verified, `record({ type: "error", text:
+       "cleanup_unverified" })` (deviation A).
+   - **Event writes (`:877`).** `run.writes = run.writes.then(() =>
+     appendFile(…).catch(() => {}))`, catching only the append. A rejected
+     meta write still rejects the chain.
    - **`tool_calls`.**
-     - `record()` counts `event.type === "tool_call"` into
-       `run.toolCalls`.
-     - `finish()` adds `tool_calls` to `ResultFields`.
-     - Add `tool_calls: z.int().nonnegative().optional()` to
-       `outputSchemas` `runResult` in `server.ts`, and anywhere the result
-       shape is mirrored (`grep -n "changed_files" src/server.ts`).
-   - **`list()` deadline (`:1351`).** The fallback throws a deadline
-     error. The `runs_list` tool's existing fallback (`server.ts:518`)
-     gives `reason: "deadline_exceeded"`. The CLI `runs list`
-     (`commands.ts`) writes the reason to stderr and exits 1.
-   - **Timeouts.** `seconds` in `config.ts:48` gets `.max(2_147_483)`, and
-     so does the `timeout_s` input in `runRequestSchema` and the batch
-     input. This is step 3's only `config.ts` line; it does not conflict
-     with step 1's Codex settings.
-   - **git overrides.** Export the hook-disabling `-c` list from
-     `policy.ts`, and use it in `changedFiles` (`:332`) and in
-     `captureDiff`'s callers' argv.
-   - **`prune` (`:1426`).** Also remove `batches/*.json` and
-     `sessions/*.json` whose mtime is older than `retain_days`, and
-     `config-previews/*.json` past their expiry (read the preview's
-     expiry field). `--dry-run` counts them, and the CLI line becomes
-     `would prune N runs, M other files`.
-   - **Tests (red first):**
-     - the prompt `test` keeps `test/runs.test.ts` and the session id;
-     - a 40-character prompt in `structured_output` is redacted;
-     - a background `sleep` left by a fake child is gone after the run;
-     - a failing event append still finishes `succeeded`;
-     - `tool_calls` counts;
-     - `list` returns `deadline_exceeded`;
-     - `timeout_s: 2147484` is refused;
-     - the `changedFiles` argv carries `core.hooksPath`;
-     - prune removes old batch and session files and an expired preview.
+     - `record()` counts `tool_call` events into `run.toolCalls`.
+     - `finish()` puts `tool_calls` in `ResultFields`.
+     - `outputSchemas` `runResult` gains `tool_calls:
+       z.int().nonnegative().optional()`, and so does each mirror of the
+       result shape (`grep -n "changed_files" src/server.ts`).
+   - **`list` deadline (`:1351`).** Use `bounded()` (`:1207`) instead of
+     `within(…, () => [])`. The CLI `runs list` writes the reason to
+     stderr and exits 1.
+   - **Timeouts.** `runRequestSchema`'s `timeout_s` (`runs.ts:47`; batch
+     inherits it at `:63`) gets `.max(2_147_483)`.
+   - **git overrides.** Export the hook-disabling options from
+     `policy.ts:130-140`, and use them in `changedFiles` (`:332`) and in
+     the git argv given to `captureDiff` (`:970`).
+   - **`prune` (`:1426`).**
+     - Remove `batches/<id>.json` older than `retain_days` whose member
+       runs are all finished or gone.
+     - Remove `config-previews/*.json` whose `created_at` is older than
+       one hour, even when `retain_days` is 0.
+     - Don't touch `sessions/` (deviation B).
+     - The dry-run and CLI line reads `would prune N runs, M batches, K
+       previews`.
+   - **Tests.**
+     - Red:
+       - 31 and 32 code-point prompts in structured keys and nested
+         values;
+       - a 40-character prompt that also appears in a changed path, a
+         rename source and the session id is kept in all three;
+       - a real child that leaves a background process: the group is gone
+         after the run, and a file it writes after exit is not in the
+         final snapshot;
+       - a failing append still finishes `succeeded`, and a failing meta
+         write followed by an event still surfaces `run_store_failed`;
+       - `tool_calls` counts, including a genuine 0;
+       - a `list` read that starts in time and then stalls gives the
+         exact `runs_list` reply, the next request on the same server
+         succeeds, and the CLI prints to stderr and exits 1;
+       - `timeout_s` 2 147 484 is refused in single and batch input,
+         with the exact public reasons, and 2 147 483 is accepted;
+       - `core.hooksPath` and `core.fsmonitor` are on both git argvs;
+       - prune removes an old finished batch and an expired preview,
+         keeps an active batch and a fresh preview, and counts them in
+         dry-run;
+       - a preview expires when `retain_days` is 0.
+     - Compatibility: abandon and stop paths are unchanged.
    - **Check:** `npm run check`.
    - **Traps:**
-     - `stopGroup` checks the group's identity; never signal a pgid
-       without it;
+     - never signal a pgid without `stopGroup`'s identity check;
      - keep the abandon path unchanged.
    - **Deps:** none.
 4. **Project key and review markers (manager)** (`src/project.ts`,
-   `src/roles.ts`, `test/project.test.ts`, `test/roles.test.ts`, a cap
-   test in `test/runs.test.ts`).
-   - **`inspectProject`** also runs `git rev-parse --git-common-dir`
-     (relative to cwd, so resolve it against cwd, then `realpath`).
-     `loadProjectPolicy` returns `project.key` as that path. The policy
-     file is still read at `top`.
-   - **`reviewPrompt`** builds the `block` markers as `----- BEGIN NAME
-     <nonce> -----` with `randomBytes(8).toString("hex")`. The head line
-     says that only lines carrying that nonce end a block. The byte
-     budget accounts for the longer markers.
-   - **Tests (red first):**
-     - with `max_concurrent_runs: 1`, a run in a linked worktree waits
-       while a run in the main checkout is running;
-     - a diff containing `----- END DIFF -----` stays inside the block.
+   `src/roles.ts`, `test/project.test.ts`, `test/roles.test.ts`,
+   `test/runs.test.ts`).
+   - **`inspectProject`** also runs `git rev-parse --git-common-dir`,
+     resolves it against cwd and takes its `realpath`. `project.key` is
+     that path. The policy file is still read at `top`.
+   - **`reviewPrompt` markers** are `----- BEGIN NAME <nonce> -----`,
+     with `randomBytes(8).toString("hex")` drawn once per render. The head
+     line names the nonce. The byte budget counts the longer markers.
+   - **Tests.**
+     - Red:
+       - with global `max_concurrent_runs: 4` and project
+         `max_concurrent_runs: 1`, a run in a linked worktree waits while
+         the main checkout's run is running, and a run in another
+         repository starts;
+       - a forged `----- END DIFF -----` doesn't close the block, only the
+         nonce line does;
+       - the head names the nonce;
+       - two renders use different nonces.
    - **Check:** `npm run check`.
-   - **Deps:** after steps 1–3 are on the branch, because `runs.test.ts`
-     is shared.
-5. **Docs (manager)**:
-   - `docs/security.md:272`;
-   - `docs/tools.md`: `tool_calls`, findings for Codex reviews, the
-     `runs_list` reason;
-   - `docs/config.md`: `trust_cwd` with its warning, and the `seconds`
-     limit;
-   - the doctor `tools` line where doctor is documented;
-   - `CHANGELOG.md`, under Unreleased.
-   - **Check:** the link script from #58 and a grep that every new field
-     name appears in the docs.
+   - **Deps:** 1–3 on the branch.
+5. **Docs (manager).**
+   - **`docs/security.md:272`:** the idle exit under Claude Code.
+   - **`docs/tools.md`:**
+     - `tool_calls`;
+     - findings for Codex reviews;
+     - the `runs_list` reason;
+     - the binding of a run to its checked binary.
+   - **The doctor `tools` line**, where doctor is documented.
+   - **Daemons:** a notice that leftover processes are stopped after a
+     normal exit (best effort, Linux; deviation A).
+   - **`docs/config.md`:** the preview and batch pruning.
+   - **`CHANGELOG.md`:** an entry under Unreleased.
+   - **Check:** the link script, then a read-through of each changed
+     section against the code by the manager.
    - **Deps:** 1–4.
-6. **Verify (manager)**:
-   - `npm run check`, and `nix build` in the nixos worktree after the bump;
-   - the Codex diff review (reviewer contract, this plan and `git diff
-     origin/main`);
-   - PR, CI and merge, then the deploy to p620, razer and p510 with the
-     bus announcements;
-   - **live checks (spec §Verification):**
-     - a three-provider `run_batch` with findings;
-     - a Codex ask in an untrusted repository with `tool_calls: 0`;
-     - the same ask with `trust_cwd`, after the owner consents to it
-       through `config_apply`, then reverting it;
-     - the doctor `tools` line;
-     - a new Claude version probed without a reconnect, if one is
-       available, else via a PATH-shadow test binary.
+6. **Verify (manager).**
+   - `npm run check`, and `nix build` of the three hosts after the bump.
+   - The Codex diff review: the reviewer contract, this plan, and `git
+     diff origin/main`.
+   - PR, CI and merge, then the deploy to p620, razer and p510, with the
+     bus announcements.
+   - **Live checks, each with its pass condition:**
+     - **Batch:** `run_batch` (Codex, agy and Claude, `kind: review`,
+       `findings: true`) gives every member `succeeded` with a
+       `structured_output.findings` array.
+     - **Untrusted ask:** a Codex `ask` in an untrusted scratch
+       repository gives `tool_calls: 0`.
+     - **Trusted ask:** after the owner consents to `trust_cwd: true`
+       through `config_apply`, the same ask returns the file's line and
+       `tool_calls ≥ 1`. Then revert the setting.
+     - **Doctor:** `doctor --probe --backend codex`, on an untested
+       version if one exists, shows a `tools` line. Otherwise this is
+       covered by the step 2 test only, and the PR says so.
+     - **Binary switch:** a server that is already running uses a newly
+       probed executable without a reconnect. Shadow the PATH with a
+       wrapper script whose version is probed. If that can't be done
+       live, the step 2 test is the evidence, and the PR says so.
    - **Deps:** 1–5.
 
 ## Tests
 
-- `npm run check`: all pass. Every new test failed on `main` first; the
-  manager reruns each red case before committing.
+- `npm run check`: all pass. Every red case failed against the base
+  commit; the manager reruns each one before committing.
 - `nix build` of the three hosts.
 - The live checks in step 6.
 
