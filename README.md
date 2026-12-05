@@ -114,7 +114,8 @@ The verdict detects problems after the fact; it is not a sandbox. Read
 
 On any other version `run_start` answers `backend_unverified` until
 `agent-mcp doctor --probe` has passed for that exact version. The probe
-spends one model turn.
+spends one model turn. A running server picks up a newly probed version
+without a reconnect.
 
 ## Vendor terms
 

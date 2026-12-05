@@ -323,6 +323,12 @@ A refused `run_start` has `refused: true`, a `reason` and a `run_id`. For
 The hint names `agent-mcp doctor --probe --backend <id>`. For
 `project_policy_invalid` it names `agent-mcp project check`.
 
+Each run is bound to the backend executable whose version passed the gate,
+so the program that runs is the one that was checked. A bare `binary` name
+is looked up on the server's `PATH` again at most every 5 seconds, so after a
+backend updates itself a running server uses the new executable once its
+version is probed, without a reconnect (#59).
+
 A run in a repository with `.agent-mcp.json` carries `project_policy`:
 `applied` when the file was valid (also on refusals it caused, such as
 `protected_branch`), `invalid` when the file refused the run. It appears on
