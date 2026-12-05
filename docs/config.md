@@ -87,7 +87,9 @@ Bindings are unset by default. Creating or removing a binding is
 
 #### `model`
 
-Required model name. Changing it in an existing binding is **safe**.
+Required model name. Changing it in an existing binding is **safe** only
+when the new model is in the role's resulting `allowed_models`, overlay
+included. Without that list, and for other changes, it is **loosening**.
 
 #### `effort`
 
@@ -153,6 +155,18 @@ Lets `review` and `ask` run on an unverified backend version. Defaults to
 Codex only. Defaults to `"app-server"` and can be set to `"exec"`.
 Changes are **loosening**.
 
+### `trust_cwd`
+
+Codex only. Defaults to `false`. When `true`, Codex runs and their MCP
+server discovery pass `projects."<cwd>".trust_level="trusted"`, so Codex
+can use its tools in a directory it has not been told to trust.
+
+**Warning:** a trusted directory's `.codex/config.toml` is loaded, so the
+repository a run works in can change Codex's settings. A cwd containing
+`"`, `\` or a control character is never trusted, because Codex does not
+match such a key. Switching from `true` to `false` is **safe**. Other
+changes are **loosening**.
+
 ## `policy`
 
 ### `protected_paths`
@@ -178,11 +192,12 @@ Lowering an existing numeric value is **safe**. Other changes are
 ### `default_timeout_s`
 
 Default run timeout in seconds. Defaults to `1200` and must be at most
-`max_timeout_s`. Changes are **loosening**.
+`max_timeout_s` and at most `2147483`. Changes are **loosening**.
 
 ### `max_timeout_s`
 
-Maximum run timeout in seconds. Defaults to `3600`. Lowering an existing
+Maximum run timeout in seconds. Defaults to `3600` and must be at most
+`2147483`, the longest timer Node.js can hold. Lowering an existing
 numeric value is **safe**. Other changes are **loosening**.
 
 ### `max_concurrent_runs`

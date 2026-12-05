@@ -473,3 +473,15 @@ set.
   --backend claude --kind implement --role worker --tier heavy`). The CLI
   resolves the probed 2.1.337. Each worker gets a linked worktree the
   manager created with `git worktree add`, instead of `worktree: "new"`.
+- **Step 1 (Claude worker, opus, heavy; run 0831ab7f).**
+  - The quoting test follows deviation C:
+    - a path with `.` gets the override;
+    - paths with `"`, `\` or a tab get none.
+  - Removing a role `model` (a value replaced by nothing) is now
+    loosening, per the model rule. Real configs require `model`.
+  - The `docs/config.md` sentence that called a binding's model change
+    "safe" is corrected.
+  - The `config_preview` loosening test runs in-process through
+    `previewConfig`, which is the path `config_apply` shares.
+  - Manager check: 10 new tests fail on 04a0079 and pass here; `npm run
+    check` gives 318/318.

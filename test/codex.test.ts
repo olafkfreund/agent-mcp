@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -32,11 +32,12 @@ const schema = { type: "object", properties: { answer: { type: "string" } }, req
 async function harness(
   t: TestContext,
   records: RecordLine[] = [],
-  { mode = "app-server", approvalTimeoutMs, fakeFlags = [], execEvents }: {
+  { mode = "app-server", approvalTimeoutMs, fakeFlags = [], execEvents, settings = {} }: {
     mode?: "app-server" | "exec";
     approvalTimeoutMs?: number;
     fakeFlags?: string[];
     execEvents?: object[];
+    settings?: Record<string, unknown>;
   } = {},
 ) {
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
@@ -52,7 +53,7 @@ async function harness(
   const args = ["--codex", "--capture", cwd, execEvents ? "--replay" : "--jsonrpc", trace, ...fakeFlags];
   await writeFile(binary, `#!/bin/sh\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
     { mode: 0o700 });
-  const config = configSchema.parse({ backends: { codex: { binary, profile_mode: mode } } });
+  const config = configSchema.parse({ backends: { codex: { ...settings, binary, profile_mode: mode } } });
   const adapter = codexAdapter(config, { approvalTimeoutMs });
   const spec: RunSpec = {
     kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "gpt-6-luna", effort: "low",
@@ -120,7 +121,7 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.ok(launched[1].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
 });
 
-test("Codex runs native review and refuses its schema before spawning", { timeout: 20_000 }, async (t) => {
+test("Codex runs native review and refuses a review target with a schema before spawning", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [...setup, ...recorded.slice(review)]);
   const spec = { kind: "review", review_target: "uncommitted", role: "reviewer", instructions: "Review only." } as const;
   await assert.rejects(fake.start({ ...spec, output_schema: schema }), UnsupportedError);
@@ -136,6 +137,17 @@ test("Codex runs native review and refuses its schema before spawning", { timeou
   });
   assert.ok(fake.events.some((event) => event.type === "tool_call"));
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.ok));
+});
+
+test("A Codex review with a schema and no target runs as an ordinary read-only turn", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...first]);
+  const result = await (await fake.start({ kind: "review", role: "reviewer", output_schema: schema })).done;
+  assert.equal(result.status, "succeeded");
+  assert.deepEqual(result.structured_output, { answer: "ok" });
+  const messages = await fake.messages();
+  assert.ok(!messages.some(({ method }) => method === "review/start"));
+  assert.deepEqual(messages.find(({ method }) => method === "turn/start")?.params?.outputSchema, schema);
+  assert.equal(messages.find(({ method }) => method === "thread/start")?.params?.sandbox, "read-only");
 });
 
 test("Codex review ignores the other turn id in turn/started, whatever arrives first", { timeout: 20_000 }, async (t) => {
@@ -300,6 +312,71 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
     assert.ok(!argv.includes("--output-schema"));
     assert.ok(!argv.includes("app-server"));
   }
+});
+
+test("A Codex exec review with a schema runs as a plain exec turn", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [], { mode: "exec", execEvents: [
+    { type: "item.completed", item: { type: "agent_message", text: '{"answer":"ok"}' } },
+    ...execEvents.slice(-1),
+  ] });
+  const outcome = await (await fake.start({ kind: "review", role: "reviewer", output_schema: schema })).done;
+  assert.deepEqual(outcome.structured_output, { answer: "ok" });
+  const [, args] = await fake.argv();
+  assert.ok(!args.includes("review"));
+  assert.equal(args[args.indexOf("--output-schema") + 1], join(fake.cwd, "schema.json"));
+  assert.equal(args.at(-1), "-");
+  assert.equal(await fake.read("stdin.ndjson"), "Test prompt\n");
+});
+
+test("Codex exec reports command items as tool events", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [], { mode: "exec", execEvents: [
+    { type: "item.started", item: { id: "item_1", type: "command_execution", command: "cat f", status: "in_progress" } },
+    { type: "item.completed", item: { id: "item_1", type: "command_execution", command: "cat f", status: "completed" } },
+    { type: "item.started", item: { id: "item_2", type: "command_execution", command: "false", status: "in_progress" } },
+    { type: "item.completed", item: { id: "item_2", type: "command_execution", command: "false", status: "failed" } },
+    { type: "item.completed", item: { id: "item_3", type: "reasoning", text: "thinking" } },
+    ...execEvents,
+  ] });
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  const tools = fake.events.filter((event) => event.type === "tool_call" || event.type === "tool_result")
+    .map(({ t: _t, ...event }) => event);
+  assert.deepEqual(tools, [
+    { type: "tool_call", name: "commandExecution", id: "item_1" },
+    { type: "tool_result", name: "commandExecution", id: "item_1", ok: true },
+    { type: "tool_call", name: "commandExecution", id: "item_2" },
+    { type: "tool_result", name: "commandExecution", id: "item_2", ok: false },
+  ]);
+});
+
+test("Codex trusts the cwd on discovery and launch only with trust_cwd, and only for a quotable path", { timeout: 20_000 }, async (t) => {
+  const isList = (args: string[]) => args.includes("mcp") && args.includes("list");
+  const trusted = (cwd: string) => `projects.${JSON.stringify(cwd)}.trust_level="trusted"`;
+  for (const mode of ["app-server", "exec"] as const) {
+    const records = mode === "exec" ? undefined : [...setup, ...first];
+    const off = await harness(t, records, { mode, execEvents: mode === "exec" ? execEvents : undefined });
+    assert.equal((await (await off.start()).done).status, "succeeded");
+    assert.ok(!(await off.argv()).flat().some((arg) => arg.includes("trust_level")), mode);
+
+    const on = await harness(t, records, { mode, execEvents: mode === "exec" ? execEvents : undefined, settings: { trust_cwd: true } });
+    const dotted = join(on.cwd, "repo.v2");
+    await mkdir(dotted);
+    assert.equal((await (await on.start({ cwd: dotted })).done).status, "succeeded");
+    const calls = await on.argv();
+    assert.equal(calls.length, 2, mode);
+    for (const argv of calls) {
+      const at = argv.indexOf(trusted(dotted));
+      assert.ok(at > 0 && argv[at - 1] === "-c", `${mode}: ${isList(argv) ? "discovery" : "launch"}`);
+    }
+    assert.equal(trusted(dotted), `projects."${dotted}".trust_level="trusted"`);
+  }
+  // Codex does not match a key with escapes (deviation C), so such a cwd stays untrusted.
+  const fake = await harness(t, [], { mode: "exec", execEvents, settings: { trust_cwd: true } });
+  for (const name of ['a"b', "a\\b", "a\tb"]) {
+    const cwd = join(fake.cwd, name);
+    await mkdir(cwd);
+    assert.equal((await (await fake.start({ cwd })).done).status, "succeeded", name);
+  }
+  assert.ok(!(await fake.argv()).flat().some((arg) => arg.includes("trust_level")));
 });
 
 test("A Codex profile selects exec and can pass a schema file", { timeout: 20_000 }, async (t) => {

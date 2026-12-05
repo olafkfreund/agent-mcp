@@ -37,7 +37,7 @@ const isGuard = (value: unknown) => isObject(value) && Object.keys(value).length
 const defaults = configSchema.parse({}).policy;
 const roleShape = configSchema.shape.roles.unwrap().shape;
 
-function safeChange(path: string[], before: unknown, after: unknown): boolean {
+function safeChange(path: string[], before: unknown, after: unknown, resulting: unknown): boolean {
   const [section, key, field, leaf] = path;
   if (section === "policy" && path.length === 2) {
     if (key === "protected_paths" || key === "protected_branches") {
@@ -58,7 +58,7 @@ function safeChange(path: string[], before: unknown, after: unknown): boolean {
   if (section === "policy" && path.length === 3 && key === "required_guards") {
     return includesAll(after, before === undefined ? [] : before, isGuard);
   }
-  if (section === "backends" && path.length === 3 && (field === "enabled" || field === "allow_unverified")) {
+  if (section === "backends" && path.length === 3 && (field === "enabled" || field === "allow_unverified" || field === "trust_cwd")) {
     return before === true && after === false;
   }
   if (section === "roles" && Object.hasOwn(roleShape, key)) {
@@ -67,16 +67,24 @@ function safeChange(path: string[], before: unknown, after: unknown): boolean {
       if (field === "child_mcp" || field === "allowed_models") return includesAll(before, after, isString);
     }
     if (path.length === 4 && !["allow_delegate", "allowed_models", "child_mcp"].includes(field)) {
-      if (leaf === "model" || leaf === "effort") return after === undefined || isString(after);
+      if (leaf === "effort") return after === undefined || isString(after);
+      // A model is safe only when the role's resulting list admits it; no list admits nothing.
+      if (leaf === "model") {
+        const roles = isObject(resulting) ? own(resulting, "roles") : undefined;
+        const role = isObject(roles) ? own(roles, key) : undefined;
+        const allowed = isObject(role) ? own(role, "allowed_models") : undefined;
+        return isString(after) && Array.isArray(allowed) && allowed.includes(after);
+      }
     }
   }
   return false;
 }
 
-export function loosening(before: unknown, after: unknown): string[] {
+/** `resulting` is the effective config after the change, whose role lists decide model changes. */
+export function loosening(before: unknown, after: unknown, resulting: unknown = after): string[] {
   const changed: string[] = [];
   function visit(path: string[], previous: unknown, next: unknown): void {
-    if (isDeepStrictEqual(previous, next) || safeChange(path, previous, next)) return;
+    if (isDeepStrictEqual(previous, next) || safeChange(path, previous, next, resulting)) return;
     // Report a new role or binding as a whole before considering model and effort.
     const binding = path[0] === "roles" && (path.length === 2 || path.length === 3);
     if (isObject(next) && (isObject(previous) || (previous === undefined && !binding))) {
@@ -227,7 +235,7 @@ function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, over
   return {
     raw, before: before.data, after: after.data, overlay_overrides,
     diff: unifiedDiff(target, settingsJson(redact(base.raw)), settingsJson(redact(raw))),
-    loosening: [...new Set([...loosening(base.raw, raw), ...loosening(before.data, after.data)])],
+    loosening: [...new Set([...loosening(base.raw, raw, after.data), ...loosening(before.data, after.data)])],
   };
 }
 

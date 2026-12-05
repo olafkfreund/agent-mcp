@@ -166,3 +166,18 @@ test("on_finish starts with a command name or an absolute path, never a relative
   }
 });
 
+
+test("both policy timeouts fit a Node timer: 2 147 483 s is accepted and 2 147 484 s refused", () => {
+  const max = 2_147_483;
+  const policy = configSchema.parse({ policy: { default_timeout_s: max, max_timeout_s: max } }).policy;
+  assert.deepEqual([policy.default_timeout_s, policy.max_timeout_s], [max, max]);
+  assert.equal(configSchema.safeParse({ policy: { max_timeout_s: max + 1 } }).success, false);
+  assert.equal(configSchema.safeParse({ policy: { default_timeout_s: max + 1, max_timeout_s: max } }).success, false);
+  const issues = configSchema.safeParse({ policy: { default_timeout_s: max + 1, max_timeout_s: max + 1 } }).error?.issues ?? [];
+  assert.deepEqual(issues.map(({ path }) => path.join(".")).sort(), ["policy.default_timeout_s", "policy.max_timeout_s"]);
+});
+
+test("Codex trust_cwd is off by default", () => {
+  assert.equal(configSchema.parse({}).backends.codex.trust_cwd, false);
+  assert.equal(configSchema.parse({ backends: { codex: { trust_cwd: true } } }).backends.codex.trust_cwd, true);
+});
