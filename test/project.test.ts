@@ -100,6 +100,10 @@ test("structural and backend membership errors have fixed diagnostic lines", asy
     "/" + key.slice(0, 64) + ": unknown key", "/a\\nb: unknown key",
     "/max_timeout_s: must be a positive integer", "/backends/agy/enabled: must be false",
   ].sort());
+  await writeFile(file, JSON.stringify({ backends: { agy: { enable: false } } }));
+  const misspelt = await inspectProject(top, owner);
+  assert.ok(misspelt?.state === "invalid");
+  assert.deepEqual(misspelt.problems.sort(), ["/backends/agy/enable: unknown key", "/backends/agy/enabled: required"].sort());
 });
 
 test("run refusal never contains repository text", async (t) => {
