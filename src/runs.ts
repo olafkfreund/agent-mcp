@@ -12,11 +12,12 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, ownerGone, PolicyError, stripSecrets,
+  capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError, stripSecrets,
   processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
-import { gateState, readProbes, type BackendProbe } from "./probes.ts";
+import { fileIdentity } from "./binary.ts";
+import { gateState, probeFor, readProbes, type BackendProbe } from "./probes.ts";
 import { createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 
@@ -44,20 +45,25 @@ export const runRequestSchema = z.strictObject({
   resume_session: name.optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
-  timeout_s: z.int().min(1).optional(), // min, not positive: agy rejects exclusiveMinimum (#15)
+  // min, not positive: agy rejects exclusiveMinimum (#15). The max keeps timeout_s * 1000 a valid setTimeout delay.
+  timeout_s: z.int().min(1).max(2_147_483).optional(),
   // The base to branch a new worktree from ("HEAD" for cwd's); implement only (#34). Checked in prepare.
   worktree: z.string().optional(),
   // A second backend that reviews the implement run's diff when it succeeds (#35).
   review_by: name.optional(),
   wait_s: waitSeconds.optional(), // config.defaults.wait_s when absent (#38)
 });
+// Strict-mode compatible (#59): Codex sends schemas with strict: true, which needs every property required and no
+// additional properties, so the optional fields are nullable instead.
 export const FINDINGS_SCHEMA = {
-  type: "object", required: ["findings"], properties: {
-    findings: { type: "array", items: { type: "object", required: ["severity", "summary"], properties: {
-      file: { type: "string" }, line: { type: "integer" },
-      severity: { type: "string", enum: ["important", "nit"] }, summary: { type: "string" },
-    } } },
-    not_checked: { type: "string" },
+  type: "object", additionalProperties: false, required: ["findings", "not_checked"], properties: {
+    findings: { type: "array", items: {
+      type: "object", additionalProperties: false, required: ["file", "line", "severity", "summary"], properties: {
+        file: { type: ["string", "null"] }, line: { type: ["integer", "null"] },
+        severity: { type: "string", enum: ["important", "nit"] }, summary: { type: "string" },
+      },
+    } },
+    not_checked: { type: ["string", "null"] },
   },
 };
 export const batchRequestSchema = runRequestSchema.pick({
@@ -91,6 +97,8 @@ type ResultFields = {
   structured_output?: unknown;
   usage?: Usage;
   changed_files: { status: string; path: string; from?: string }[];
+  /** tool_call events the backend reported (#59). */
+  tool_calls?: number;
   error?: string;
 };
 type TokenTotal = { sum: number | null; observed_runs: number };
@@ -169,12 +177,15 @@ type Run = {
   meta: Meta;
   adapter: Adapter;
   transientErrors: string[];
+  toolCalls: number;
   spec: RunSpec;
   before: Snapshot;
   /** Paths agent-mcp put into a created worktree; left out of both snapshots (#34). */
   exclude: string[];
   /** The backend version that passed the gate. */
   version?: string;
+  /** The identity of the gated binary file (#59). */
+  binaryIdentity?: string;
   release?: () => Promise<void>;
   handle?: RunHandle;
   stop?: Stopped;
@@ -333,7 +344,7 @@ async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Pro
   if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
   const env = gitEnv();
   const { stdout } = await exec("git", [
-    "-C", cwd, "diff", "--name-status", "-z", "--no-ext-diff", "-M", before.tree, after.tree, "--",
+    "-C", cwd, ...GIT_SAFE, "diff", "--name-status", "-z", "--no-ext-diff", "-M", before.tree, after.tree, "--",
   ], { env });
   const fields = stdout.split("\0");
   const files: ResultFields["changed_files"] = [];
@@ -401,7 +412,7 @@ export class RunManager {
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
   private readonly stateDir: string;
-  private readonly versions = new WeakMap<Adapter, { until: number; value: Promise<string | undefined> }>();
+  private readonly versions = new WeakMap<Adapter, { key?: string; until: number; value: Promise<string | undefined> }>();
 
   constructor(options: {
     config: Config;
@@ -696,7 +707,15 @@ export class RunManager {
       }
       // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
       // A run that writes always asks the binary again; the read-only kinds may use the cache.
-      const lookup = kind === "implement" ? adapter.version().catch(() => undefined) : this.version(adapter);
+      // The run is bound to this path, so the checked version is the one that runs (#59).
+      let path: string | undefined;
+      try {
+        path = adapter.binary();
+      } catch {}
+      const binaryIdentity = path === undefined ? undefined : fileIdentity(path);
+      // No binary found: nothing was checked, so nothing may run on a lookup made later.
+      const lookup = path === undefined ? Promise.resolve(undefined)
+        : kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
       const probes = readProbes(this.stateDir)[backend] as BackendProbe | undefined;
@@ -724,10 +743,10 @@ export class RunManager {
         kind, prompt, cwd, role, instructions: roleContract(role, kind, request.output_schema !== undefined), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
-        depth: depth + 1, runDir,
+        depth: depth + 1, runDir, binary: path,
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
-      await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
+      await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
       // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
       const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
@@ -756,7 +775,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [], policy, project,
+        meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, transientErrors: [], toolCalls: 0, policy, project,
         writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -811,10 +830,12 @@ export class RunManager {
   }
 
   /** The installed version, cached for a short time so that each run does not spawn the CLI for it. */
-  private version(adapter: Adapter): Promise<string | undefined> {
+  private version(adapter: Adapter, path: string | undefined): Promise<string | undefined> {
     let cached = this.versions.get(adapter);
-    if (!cached || this.now() >= cached.until) {
-      const entry = { until: this.now() + VERSION_TTL_MS, value: adapter.version().catch(() => undefined) };
+    // A new path, or another file at the same path, is another program: its version is asked at once (#59).
+    const key = path === undefined ? undefined : `${path}\0${fileIdentity(path)}`;
+    if (!cached || cached.key !== key || this.now() >= cached.until) {
+      const entry = { key, until: this.now() + VERSION_TTL_MS, value: adapter.version(path).catch(() => undefined) };
       this.versions.set(adapter, entry);
       // A failed lookup is asked again.
       void entry.value.then((found) => { if (!found) this.versions.delete(adapter); });
@@ -874,14 +895,18 @@ export class RunManager {
       let outcome = emptyOutcome("failed");
       const record = (event: RunEvent) => {
         if (run.finishing) return;
-        run.writes = run.writes.then(() => appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`));
+        if (event.type === "tool_call") run.toolCalls++;
+        // A lost event line is not worth the run; a failed meta write before it still rejects the chain.
+        run.writes = run.writes.then(() =>
+          appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`).catch(() => {}));
         void run.writes.catch(() => {});
       };
       while (!run.stop) {
         try {
-          // The binary may have changed while the run was queued, or before a retry.
-          if (run.spec.kind === "implement"
-            && await run.adapter.version().catch(() => undefined) !== run.version) {
+          // The binary may have changed while the run was queued, or before a retry: a file replaced at the same path
+          // is another program (#59).
+          if ((run.spec.binary && fileIdentity(run.spec.binary) !== run.binaryIdentity) || (run.spec.kind === "implement"
+            && await run.adapter.version(run.spec.binary).catch(() => undefined) !== run.version)) {
             outcome = emptyOutcome("failed", "backend_unverified");
             break;
           }
@@ -914,6 +939,13 @@ export class RunManager {
         await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });
       }
       clearTimeout(timer);
+      // Processes the run left behind are stopped before the final snapshot (#59). Best effort: only a group whose
+      // leader's start time was recorded can be told apart from a reused pgid.
+      if (!run.stop && run.meta.pgid) {
+        const stopped = process.platform === "linux" && run.meta.pgid_start_time
+          ? await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 2_000).then(() => true, () => false) : false;
+        if (!stopped) record({ t: this.now(), type: "error", text: "cleanup_unverified" });
+      }
       await this.finish(run, outcome);
     } finally {
       clearTimeout(timer);
@@ -967,7 +999,7 @@ export class RunManager {
     await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
     const before = run.before;
     const has_diff = files.length > 0 && !before.workspace_unverified && !after.workspace_unverified
-      && await captureDiff(["git", "-C", run.spec.cwd, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
+      && await captureDiff(["git", "-C", run.spec.cwd, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
         before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
     const review_by = run.meta.request.review_by;
     const chained = review_by !== undefined && decision.status === "succeeded" && has_diff;
@@ -975,21 +1007,21 @@ export class RunManager {
     if (!chained) await run.release?.();
     const result: ResultFields = {
       ...(outcome.error && { error: errorCode(outcome.error, run.transientErrors) }),
-      structured_output: redactPrompt(outcome.structured_output, prompt),
+      // A short prompt is common text: redacting it would mangle answers that merely contain it (#59).
+      structured_output: [...prompt].length >= 32 ? redactPrompt(outcome.structured_output, prompt) : outcome.structured_output,
       usage: outcome.usage && Object.fromEntries(
         tokenFields
           .filter((key) => Number.isFinite(outcome.usage?.[key]))
           .map((key) => [key, outcome.usage?.[key]]),
       ),
-      changed_files: files.map(({ status, path, from }) => ({
-        status, path: path.replaceAll(prompt, "[redacted]"), ...(from && { from: from.replaceAll(prompt, "[redacted]") }),
-      })),
+      changed_files: files,
+      tool_calls: run.toolCalls,
     };
     const meta: Meta = {
       ...run.meta,
       state: chained ? "reviewing" : decision.status, reason: decision.reason, verdict: decision,
       ...(!chained && { finished_at: this.now() }),
-      session_id: session?.replaceAll(prompt, "[redacted]"), result, ...(has_diff && { has_diff: true as const }),
+      session_id: session, result, ...(has_diff && { has_diff: true as const }),
       ...(review_by !== undefined && !chained && {
         review: { state: "skipped" as const, reason: decision.status === "succeeded" ? "no_diff" : "implement_not_succeeded" },
       }),
@@ -1348,7 +1380,7 @@ export class RunManager {
         .slice(0, Math.max(0, options.limit ?? 50))
         .map(summary);
     };
-    return this.within(read(), this.deadline(options), () => []);
+    return this.bounded(read(), options);
   }
 
   async report(options: Partial<Deadline> & { since: number; until: number }) {
@@ -1420,15 +1452,66 @@ export class RunManager {
   }
 
   /**
-   * Removes finished runs older than policy.retain_days and returns how many this call removed (#33).
+   * Removes finished runs and batches older than policy.retain_days, and config previews past their one hour, and
+   * returns how many of each this call removed (#33, #59).
    * Keeps anything it can't prove is an old, finished run of this store: symlinks, bad names, odd metadata.
    */
-  async prune(options: Partial<Deadline> & { dryRun?: boolean } = {}): Promise<number> {
+  async prune(options: Partial<Deadline> & { dryRun?: boolean } = {}): Promise<{ runs: number; batches: number; previews: number }> {
     await this.ready;
-    const days = this.setup.config.policy.retain_days;
-    if (!days) return 0;
-    const cutoff = this.now() - days * 86_400_000;
     const at = this.deadline(options);
+    // A preview is refused after an hour whatever retain_days says, so it goes even when that is 0.
+    // Only files that are agent-mcp previews, by the preview reader's own schema. Imported here: configure.ts
+    // reaches doctor.ts, which imports this module.
+    const { previewSchema } = await import("./configure.ts");
+    const previews = await this.pruneFiles("config-previews", at, options.dryRun, async (record) => {
+      const preview = previewSchema.safeParse(record);
+      return preview.success && this.now() - Date.parse(preview.data.created_at) > 3_600_000;
+    });
+    const days = this.setup.config.policy.retain_days;
+    if (!days) return { runs: 0, batches: 0, previews };
+    const cutoff = this.now() - days * 86_400_000;
+    const runs = await this.pruneRuns(cutoff, at, options.dryRun);
+    // After the runs: a batch goes once it is old and none of its members is still unfinished.
+    const batches = await this.pruneFiles("batches", at, options.dryRun, async (record, id) => {
+      if (record.batch_id !== id || typeof record.created_at !== "number" || record.created_at >= cutoff
+        || !Array.isArray(record.members)) return false;
+      for (const member of record.members as { run_id?: unknown }[]) {
+        if (member?.run_id === undefined) continue;
+        if (typeof member.run_id !== "string" || !validId.test(member.run_id)) return false;
+        const meta = await this.meta(member.run_id);
+        if (meta && !finished.has(meta.state)) return false;
+      }
+      return true;
+    });
+    return { runs, batches, previews };
+  }
+
+  /** Removes the `<id>.json` regular files of a state subdirectory whose JSON passes `expired`; counts them. */
+  private async pruneFiles(
+    name: string, at: number, dryRun: boolean | undefined,
+    expired: (record: Record<string, unknown>, id: string) => Promise<boolean>,
+  ): Promise<number> {
+    const dir = join(this.stateDir, name);
+    // Never follow a symlinked directory out of the store (#59).
+    const found = await lstat(dir).catch(() => undefined);
+    if (!found?.isDirectory()) return 0;
+    const entries = await readdir(dir, { withFileTypes: true }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw new Error("the run store could not be read");
+    });
+    let count = 0;
+    for (const entry of entries) {
+      if (this.now() >= at) break;
+      const id = entry.name.slice(0, -".json".length);
+      if (!entry.isFile() || !entry.name.endsWith(".json") || !validId.test(id)) continue;
+      const record = await readJson<Record<string, unknown>>(join(dir, entry.name)).catch(() => undefined);
+      if (!record || typeof record !== "object" || !(await expired(record, id).catch(() => false))) continue;
+      if (dryRun || await unlink(join(dir, entry.name)).then(() => true, () => false)) count++;
+    }
+    return count;
+  }
+
+  private async pruneRuns(cutoff: number, at: number, dryRun: boolean | undefined): Promise<number> {
     const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw new Error("the run store could not be read");
@@ -1439,14 +1522,14 @@ export class RunManager {
       if (!entry.isDirectory()) continue;
       // A claim a crashed or failed pass left behind: finish removing it. It is never counted.
       if (/^\.pruning-[A-Za-z0-9_-]{1,128}-[0-9a-f-]{36}$/.test(entry.name)) {
-        if (!options.dryRun) await rm(join(this.directory, entry.name), { recursive: true, force: true }).catch(() => {});
+        if (!dryRun) await rm(join(this.directory, entry.name), { recursive: true, force: true }).catch(() => {});
         continue;
       }
       if (!validId.test(entry.name)) continue;
       const dir = join(this.directory, entry.name);
       const seen = await this.expired(dir, entry.name, cutoff);
       if (!seen) continue;
-      if (options.dryRun) {
+      if (dryRun) {
         count++;
         continue;
       }

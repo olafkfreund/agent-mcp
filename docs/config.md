@@ -87,7 +87,9 @@ Bindings are unset by default. Creating or removing a binding is
 
 #### `model`
 
-Required model name. Changing it in an existing binding is **safe**.
+Required model name. Changing it in an existing binding is **safe** only
+when the new model is in the role's resulting `allowed_models`, overlay
+included. Without that list, and for other changes, it is **loosening**.
 
 #### `effort`
 
@@ -153,6 +155,18 @@ Lets `review` and `ask` run on an unverified backend version. Defaults to
 Codex only. Defaults to `"app-server"` and can be set to `"exec"`.
 Changes are **loosening**.
 
+### `trust_cwd`
+
+Codex only. Defaults to `false`. When `true`, Codex runs and their MCP
+server discovery pass `projects."<cwd>".trust_level="trusted"`, so Codex
+can use its tools in a directory it has not been told to trust.
+
+**Warning:** a trusted directory's `.codex/config.toml` is loaded, so the
+repository a run works in can change Codex's settings. A cwd containing
+`"`, `\` or a control character is never trusted, because Codex does not
+match such a key. Switching from `true` to `false` is **safe**. Other
+changes are **loosening**.
+
 ## `policy`
 
 ### `protected_paths`
@@ -178,11 +192,12 @@ Lowering an existing numeric value is **safe**. Other changes are
 ### `default_timeout_s`
 
 Default run timeout in seconds. Defaults to `1200` and must be at most
-`max_timeout_s`. Changes are **loosening**.
+`max_timeout_s` and at most `2147483`. Changes are **loosening**.
 
 ### `max_timeout_s`
 
-Maximum run timeout in seconds. Defaults to `3600`. Lowering an existing
+Maximum run timeout in seconds. Defaults to `3600` and must be at most
+`2147483`, the longest timer Node.js can hold. Lowering an existing
 numeric value is **safe**. Other changes are **loosening**.
 
 ### `max_concurrent_runs`
@@ -203,7 +218,10 @@ or removing one is **loosening**.
 
 Days a finished run's directory is kept before it is pruned. Pruning runs
 at server start, once a day, and on `agent-mcp runs prune`. Only finished
-runs are removed. Defaults to `30`; `0` keeps every run. Changes are
+runs are removed. Batch records older than this are removed once all their
+member runs have finished or are gone. Config previews are removed an hour
+after they were made, even with `0`. Notification cursors (`sessions/`) are
+never pruned. Defaults to `30`; `0` keeps every run. Changes are
 **loosening**.
 
 ### `max_result_chars`
@@ -362,7 +380,7 @@ tree it is ignored.
 | `protected_paths` | Added to the owner's list (up to 64). A relative entry is resolved against the top level; `~` is not expanded. A path that doesn't exist refuses runs with `protected_path_unresolved`, as an owner path does. |
 | `protected_branches` | Added to the owner's list (up to 64). |
 | `max_timeout_s`, `max_depth` | The lower of this and the owner's applies. The owner's `default_timeout_s` is lowered to fit. |
-| `max_concurrent_runs` | At most this many runs of this repository at once, per server, under the owner's global cap. |
+| `max_concurrent_runs` | At most this many runs of this repository at once, per server, under the owner's global cap. Every linked worktree of the repository counts toward it (#59). |
 | `backends.<id>.enabled` | Only `false`: that backend is refused here, even as a default. |
 
 Nothing else is read: no commands, models, defaults, environment or

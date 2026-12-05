@@ -14,9 +14,11 @@ import { configSchema } from "../src/config.ts";
 import { doctor } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
+import { PolicyError } from "../src/policy.ts";
 import { readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
+import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
-import { fakeBackend } from "./fake-adapter.ts";
+import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const cli = file("../src/cli.ts");
@@ -226,6 +228,63 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   });
   assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
   assert.equal(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy.ok, true);
+});
+
+test("doctor adds a tools line after a model probe: ok only when the reply carries the file's nonce (#59)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  for (const [carry, status] of [[true, "ok"], [false, "warn"]] as const) {
+    const args: string[] = [];
+    // An untested version, so --probe spends the model turn.
+    const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
+    const start = adapter.start;
+    adapter.start = async (spec, sink) => {
+      const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
+      const fixture = join(root, `reply-${status}.ndjson`);
+      await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: carry ? `${nonce}\n` : "no file\n" } }));
+      args.splice(0, args.length, "--replay", fixture);
+      return start(spec, sink);
+    };
+    const checks = await doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probe: true, env });
+    assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
+    const tools = checks.find(({ check }) => check === "tools");
+    assert.equal(tools?.status, status, JSON.stringify(checks));
+    if (!carry) assert.equal(tools?.message, "could not read files in an untrusted directory");
+    await rm(join(stateDir, "probes.json"));
+  }
+  // Without --probe no turn runs, so there is no tools line.
+  const quiet = await doctor({ config, adapters: new Map([["agy", { ...fakeAdapter(), testedVersion: "1.0.0" }]]), stateDir, env });
+  assert.equal(quiet.some(({ check }) => check === "tools"), false);
+});
+
+test("doctor's probe compares the whole reply and records nothing when the binary changes under it (#59)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  // A result limit shorter than the nonce must not hide a correct reply.
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } },
+    policy: { max_result_chars: 8 } });
+  const args: string[] = [];
+  const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
+    const fixture = join(root, "reply.ndjson");
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: `${nonce}\n` } }));
+    args.splice(0, args.length, "--replay", fixture);
+    return start(spec, sink);
+  };
+  const checks = await doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probe: true, env });
+  assert.equal(checks.find(({ check }) => check === "tools")?.status, "ok", JSON.stringify(checks));
+  await rm(join(stateDir, "probes.json"));
+
+  // The file at the backend's path now reports another version than the one doctor read.
+  const changed = { ...fakeAdapter(), testedVersion: "1.0.0" };
+  const probed = await changed.probe();
+  changed.version = async () => `${probed.version}-other`;
+  const after = await doctor({ config, adapters: new Map([["agy", changed]]), stateDir, probe: true, env });
+  const gate = after.find(({ check }) => check === "version-gate");
+  assert.deepEqual([gate?.status, gate?.message],
+    ["warn", "not probed: the backend binary changed during the probe; run doctor --probe again"], JSON.stringify(after));
+  await assert.rejects(readFile(join(stateDir, "probes.json")), "nothing was recorded");
 });
 
 test("doctor clears a version only when every other check passed, in a single attempt", { timeout: 30_000 }, async (t) => {
@@ -789,9 +848,9 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
 test("runs prune counts, deletes, and a dry run never touches an orphaned record", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
-  assert.equal((await prune("--dry-run")).stdout, "would prune 0 runs\n");
+  assert.equal((await prune("--dry-run")).stdout, "would prune 0 runs, 0 batches, 0 previews\n");
   assert.ok(!existsSync(join(stateDir, "runs")), "a dry run must not create the store");
-  assert.equal((await prune()).stdout, "pruned 0 runs\n");
+  assert.equal((await prune()).stdout, "pruned 0 runs, 0 batches, 0 previews\n");
   const old = Date.now() - 60 * 86_400_000;
   const plant = async (id: string, meta: object) => {
     await mkdir(join(stateDir, "runs", id), { recursive: true });
@@ -800,9 +859,9 @@ test("runs prune counts, deletes, and a dry run never touches an orphaned record
   await plant("orphan", { state: "running", owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead" });
   await plant("done", { state: "succeeded", finished_at: old });
   const orphan = await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8");
-  assert.equal((await prune("--dry-run")).stdout, "would prune 1 runs\n");
+  assert.equal((await prune("--dry-run")).stdout, "would prune 1 runs, 0 batches, 0 previews\n");
   assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
-  assert.equal((await prune()).stdout, "pruned 1 runs\n");
+  assert.equal((await prune()).stdout, "pruned 1 runs, 0 batches, 0 previews\n");
   assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
   assert.equal((await exec([cli, "runs", "nope"], env, root)).code, 2);
 });
@@ -960,4 +1019,28 @@ test("doctor shows the project-policy state only inside a git work tree, never t
   const bad = await all(repo);
   assert.equal(bad?.status, "fail");
   assert.ok(!JSON.stringify(bad).includes("MARKER-c4e1"));
+});
+
+test("runs list reports a read past its deadline on stderr and exits 1 (#59)", async (t) => {
+  const { env } = await home(t);
+  const names = ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "AGENT_MCP_CONFIG"] as const;
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  delete process.env.AGENT_MCP_CONFIG;
+  Object.assign(process.env, { HOME: env.HOME, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME, XDG_STATE_HOME: env.XDG_STATE_HOME });
+  // The stall itself is covered through the server (test/server.test.ts); this is the CLI's answer to it.
+  t.mock.method(RunManager.prototype, "list", async () => { throw new PolicyError("deadline_exceeded", "the deadline passed"); });
+  const out = t.mock.method(process.stdout, "write", () => true);
+  const err = t.mock.method(process.stderr, "write", () => true);
+  const code = await main(["runs", "list"]);
+  const written = [out.mock.calls.map((call) => String(call.arguments[0])), err.mock.calls.map((call) => String(call.arguments[0]))];
+  out.mock.restore();
+  err.mock.restore();
+  assert.equal(code, 1);
+  assert.deepEqual(written, [[], ["agent-mcp runs list: deadline_exceeded\n"]]);
 });

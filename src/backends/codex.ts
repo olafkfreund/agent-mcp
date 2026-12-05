@@ -304,10 +304,11 @@ async function startAppServer(
           outcome.final_text = item.text;
           sink({ t, type: "message", text: item.text });
         }
-        if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall") {
+        if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall"
+          || item.type === "webSearch") {
           const name = item.type === "mcpToolCall" ? `${item.server}/${item.tool}` : item.type;
           if (method === "item/started") sink({ t, type: "tool_call", name, id: item.id });
-          else sink({ t, type: "tool_result", name, id: item.id, ok: item.status === "completed" });
+          else sink({ t, type: "tool_result", name, id: item.id, ok: !("status" in item) || item.status === "completed" });
         }
         break;
       }
@@ -370,7 +371,8 @@ async function startAppServer(
     const { thread } = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
       : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
     sessionId = thread.id;
-    startTurn(spec.prompt, spec.kind === "review");
+    // A review with a schema runs as an ordinary read-only turn: review/start takes no output schema.
+    startTurn(spec.prompt, spec.kind === "review" && !spec.output_schema);
   })().catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
 
   const done = rpc.closed.then((exit): BackendOutcome => {
@@ -411,7 +413,7 @@ async function startAppServer(
 
 type ExecEvent =
   | { type: "thread.started"; thread_id: string }
-  | { type: "item.completed"; item: { type: string; text?: string } }
+  | { type: "item.started" | "item.completed"; item: { id?: string; type: string; text?: string; status?: string; server?: unknown; tool?: unknown } }
   | { type: "turn.completed"; usage: BackendOutcome["usage"] }
   | { type: "turn.failed"; error: { message: string } }
   | { type: "error"; message: string };
@@ -433,12 +435,12 @@ async function startExec(
   argv.push("exec");
   if (spec.profile) argv.push("-p", spec.profile);
   argv.push("-C", spec.cwd);
-  if (spec.kind === "review") argv.push("review");
+  if (spec.kind === "review" && !spec.output_schema) argv.push("review");
   else if (spec.resume_session) argv.push("resume", spec.resume_session);
   argv.push("--json", "-m", spec.model, "-o", last);
   if (spec.output_schema) argv.push("--output-schema", schema);
   if (!inGit) argv.push("--skip-git-repo-check");
-  const target = spec.kind === "review" ? reviewTarget(spec) : undefined;
+  const target = spec.kind === "review" && !spec.output_schema ? reviewTarget(spec) : undefined;
   if (target?.type === "uncommittedChanges") argv.push("--uncommitted");
   else if (target?.type === "baseBranch") argv.push("--base", target.branch);
   else if (target?.type === "commit") argv.push("--commit", target.sha);
@@ -454,12 +456,25 @@ async function startExec(
     const t = Date.now();
     switch (event.type) {
       case "thread.started": sessionId = event.thread_id; break;
-      case "item.completed":
-        if (event.item?.type === "agent_message" && typeof event.item.text === "string") {
+      case "item.started":
+      case "item.completed": {
+        if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
           finalText = event.item.text;
           sink({ t, type: "message", text: finalText });
         }
+        // The same names as the app-server's tool events, for every kind of tool item (#59).
+        const name = event.item?.type === "command_execution" ? "commandExecution"
+          : event.item?.type === "file_change" ? "fileChange"
+          : event.item?.type === "web_search" ? "webSearch"
+          : event.item?.type === "mcp_tool_call" ? (typeof event.item.server === "string" && typeof event.item.tool === "string"
+            ? `${event.item.server}/${event.item.tool}` : "mcpToolCall")
+          : undefined;
+        if (name) {
+          if (event.type === "item.started") sink({ t, type: "tool_call", name, id: event.item.id });
+          else sink({ t, type: "tool_result", name, id: event.item.id, ok: event.item.status === undefined || event.item.status === "completed" });
+        }
         break;
+      }
       case "turn.completed":
         completed = true;
         usage = event.usage;
@@ -499,11 +514,14 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   const settings = config.backends.codex;
   const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
+  // Codex matches no project key holding an escape, and splits -c at its first "=" (deviation C): such a cwd stays untrusted.
+  const trust = (cwd: string) => settings.trust_cwd && !/["\\=\x00-\x1f\x7f]/.test(cwd)
+    ? ["-c", `projects.${JSON.stringify(cwd)}.trust_level="trusted"`] : [];
 
   async function mcpOverrides(spec: RunSpec) {
     // Fresh on every launch: a server added since the last run must be disabled too (A1).
     const profile = spec.profile ? ["-p", spec.profile] : [];
-    const servers = exec(binary(), [...login, ...profile, "mcp", "list", "--json"], {
+    const servers = exec(spec.binary ?? binary(), [...login, ...trust(spec.cwd), ...profile, "mcp", "list", "--json"], {
         cwd: spec.cwd, env: spec.env, timeout: 5_000,
       }).then(({ stdout }) => {
         const entries = JSON.parse(stdout) as McpServer[];
@@ -544,14 +562,15 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     }
   }
 
-  async function version() {
-    return Promise.resolve().then(() => exec(binary(), ["--version"], { env: probeEnv(), timeout: 5_000 }))
+  async function version(path?: string) {
+    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env: probeEnv(), timeout: 5_000 }))
       .then(({ stdout }) => /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1], () => undefined);
   }
 
   return {
     id: "codex",
     testedVersion: codexTestedVersion,
+    binary,
     version,
     capabilities(spec) {
       const app = !useExec(spec);
@@ -587,14 +606,16 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       });
     },
     async start(spec, sink) {
-      if (spec.kind === "review" && spec.output_schema) throw new UnsupportedError("Codex review does not support an output schema");
+      if (spec.review_target && spec.output_schema) throw new UnsupportedError("Codex review does not support an output schema with a review target");
       if (useExec(spec) && spec.kind === "review" && spec.resume_session) {
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
-      const overrides = await mcpOverrides(spec);
+      // Discovery and the run see the same config.
+      const overrides = [...trust(spec.cwd), ...await mcpOverrides(spec)];
       const herdr = { config, label: "codex" };
-      return useExec(spec) ? startExec(binary(), overrides, spec, sink, herdr)
-        : startAppServer(binary(), overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr);
+      const path = spec.binary ?? binary();
+      return useExec(spec) ? startExec(path, overrides, spec, sink, herdr)
+        : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr);
     },
   };
 }

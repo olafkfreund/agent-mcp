@@ -40,12 +40,17 @@ const backend = z.strictObject({
 const backends = z
   .object({
     claude: backend.prefault({}),
-    codex: backend.extend({ profile_mode: z.enum(["app-server", "exec"]).default("app-server") }).prefault({}),
+    codex: backend.extend({
+      profile_mode: z.enum(["app-server", "exec"]).default("app-server"),
+      // Trusting the cwd loads its .codex/config.toml; off unless the owner opts in.
+      trust_cwd: z.boolean().default(false),
+    }).prefault({}),
     agy: backend.prefault({}),
   })
   .catchall(backend);
 
-const seconds = z.int().positive();
+// A Node timer holds at most 2^31 - 1 ms.
+const seconds = z.int().positive().max(2_147_483);
 
 const policy = z.strictObject({
   protected_paths: z.array(absolutePath).default([]),

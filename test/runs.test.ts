@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile, fork } from "node:child_process";
+import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -283,6 +283,44 @@ test("a read past its deadline is not reported as an unknown run", async (t) => 
   }
   assert.equal(await manager.get("missing", deadline()), undefined);
   assert.equal(await manager.cancel("missing", deadline()), undefined);
+});
+
+test("a run is bound to the binary that passed the gate, and the version cache follows the path (#59)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  // A: the admitted binary, still present; B: a newer one on PATH, unverified.
+  const [A, B] = ["/opt/agent/a", "/opt/agent/b"];
+  let current = A;
+  let flipOnLookup = false;
+  adapter.binary = () => current;
+  adapter.version = async (binary = current) => {
+    const found = binary === A ? "0.0.0" : "9.9.9";
+    if (flipOnLookup) { flipOnLookup = false; current = B; }
+    return found;
+  };
+  const launched: (string | undefined)[] = [];
+  const start = adapter.start;
+  adapter.start = (spec, sink) => { launched.push(spec.binary); return start(spec, sink); };
+  const { root, cwd, manager, request } = await setup(t, adapter);
+
+  // The cached answer for A says nothing about B.
+  assert.equal((await manager.start({ ...request, wait_s: 3 }, deadline())).state, "succeeded");
+  current = B;
+  const refused = await manager.start(request, deadline());
+  assert.deepEqual([refused.reason, (refused as { gate?: { installed_version?: string } }).gate?.installed_version],
+    ["backend_unverified", "9.9.9"]);
+
+  // PATH switches after admission: the implement run still launches the admitted path.
+  current = A;
+  flipOnLookup = true;
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const response = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
+  assert.equal(current, B);
+  // It ran to its verdict (a run that changes nothing is empty_diff), not backend_unverified.
+  assert.equal(response.reason, "empty_diff", JSON.stringify(response));
+  assert.deepEqual(launched, [A, A]);
 });
 
 test("an implement run is refused when the version changes before its first start or a retry", { skip: !linux }, async (t) => {
@@ -656,7 +694,7 @@ test("an inline result persists privately without leaking the prompt to metadata
   const adapter = fakeAdapter({ args });
   const start = t.mock.method(adapter, "start");
   const { root, manager, request, stateDir, adapters } = await setup(t, adapter);
-  const prompt = "SENTINEL_PROMPT_DO_NOT_PERSIST";
+  const prompt = "SENTINEL_PROMPT_DO_NOT_PERSIST_32+";
   const labels = { tier: `cheap.v2_test-${"t".repeat(50)}`, escalated_from: `missing-parent_${"r".repeat(113)}` };
   const fixture = join(root, "fixture.ndjson");
   await writeFile(fixture, [
@@ -841,30 +879,30 @@ test("prune removes only old runs in a persisted terminal state", async (t) => {
   await symlink(join(outside, "meta.json"), join(runs, "linked-meta", "meta.json"));
 
   const manager = manage();
-  assert.equal(await manager.prune({ dryRun: true }), 5);
+  assert.equal((await manager.prune({ dryRun: true })).runs, 5);
   assert.equal((await left()).length, 17);
-  assert.equal(await manager.prune(), 5);
+  assert.equal((await manager.prune()).runs, 5);
   assert.deepEqual(await left(), [
     "bad.name", "linked-dir", "linked-meta", "no-meta", "old-no-state", "old-no-time", "old-null-finish", "old-odd-state",
     "old-running", "old-text-time", "other-id", "recent",
   ]);
   assert.ok((await readdir(outside)).includes("meta.json"));
   assert.ok((await readdir(outsideDir)).includes("meta.json"));
-  assert.equal(await manage(0).prune(), 0);
+  assert.equal((await manage(0).prune()).runs, 0);
 });
 
 test("prune follows a reloaded retain_days, and two pruners count one run once", async (t) => {
   const { at, plant, manage, left } = await pruneStore(t);
   await plant("ten-days", { state: "succeeded", created_at: at(11), finished_at: at(10) });
   const manager = manage(30);
-  assert.equal(await manager.prune(), 0);
+  assert.equal((await manager.prune()).runs, 0);
   manager.useConfig({ ...config, policy: { ...config.policy, retain_days: 7 } }, new Map());
-  assert.equal(await manager.prune(), 1);
+  assert.equal((await manager.prune()).runs, 1);
   assert.deepEqual(await left(), []);
 
   for (let i = 0; i < 20; i++) await plant(`race-${i}`, { state: "failed", created_at: at(40), finished_at: at(40) });
   const counts = await Promise.all([manage(30, "a").prune(), manage(30, "b").prune()]);
-  assert.equal(counts[0] + counts[1], 20);
+  assert.equal(counts[0].runs + counts[1].runs, 20);
   assert.deepEqual(await left(), []);
 });
 
@@ -874,7 +912,7 @@ test("a dry run leaves an orphaned running record untouched", async (t) => {
     state: "running", created_at: at(60), owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead",
   });
   const before = await readFile(join(runs, "orphan", "meta.json"), "utf8");
-  assert.equal(await manage().prune({ dryRun: true }), 0);
+  assert.equal((await manage().prune({ dryRun: true })).runs, 0);
   assert.equal(await readFile(join(runs, "orphan", "meta.json"), "utf8"), before);
 });
 
@@ -944,13 +982,13 @@ test("a run prune can't remove is not counted, and a later pass clears the lefto
   await writeFile(join(locked, "file"), "x");
   await chmod(locked, 0o500);
   const manager = manage();
-  assert.equal(await manager.prune(), 0);
+  assert.equal((await manager.prune()).runs, 0);
   const [claim] = await left();
   assert.match(claim ?? "", /^\.pruning-stuck-/);
   await chmod(join(runs, claim!, "locked"), 0o700);
-  assert.equal(await manager.prune({ dryRun: true }), 0);
+  assert.equal((await manager.prune({ dryRun: true })).runs, 0);
   assert.equal((await left()).length, 1, "a dry run leaves the claim alone");
-  assert.equal(await manager.prune(), 0);
+  assert.equal((await manager.prune()).runs, 0);
   assert.deepEqual(await left(), []);
 });
 
@@ -1375,9 +1413,9 @@ test("reconcile sweeps index entries of final and missing runs and keeps live on
   assert.deepEqual((await readdir(active)).sort(), linux ? ["odd", "running"] : ["finished", "missing", "odd", "running"]);
 
   await writeFile(join(active, "old"), "");
-  assert.equal(await manage().prune({ dryRun: true }), 1);
+  assert.equal((await manage().prune({ dryRun: true })).runs, 1);
   assert.ok(existsSync(join(active, "old")), "a dry run keeps the entry");
-  assert.equal(await manage().prune(), 1);
+  assert.equal((await manage().prune()).runs, 1);
   assert.equal(existsSync(join(active, "old")), false);
 });
 
@@ -1809,6 +1847,35 @@ test("no project file, or no git work tree, leaves the owner's policy and no mar
     config.policy.default_timeout_s);
 });
 
+test("a project's run cap counts every linked worktree of one repository (#59)", async (t) => {
+  const release = deferred<void>();
+  const held = fakeAdapter({ args: ["--replay", replay] });
+  const start = held.start;
+  held.start = async (spec, sink) => {
+    const handle = await start(spec, sink);
+    return { ...handle, done: release.promise.then(() => handle.done) };
+  };
+  const a = await project(t, { max_concurrent_runs: 1 }, held);
+  a.manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 4 } }, a.adapters);
+  await git(a.cwd, "add", ".agent-mcp.json");
+  await git(a.cwd, "commit", "-m", "policy");
+  const linked = join(a.root, "linked");
+  await git(a.cwd, "worktree", "add", "-b", "feature", linked);
+  const state = async (id: string) => (await a.manager.get(id, deadline()))?.state;
+  const first = idOf(await a.manager.start(a.request, deadline()));
+  await statusIs(a.manager, first, "running");
+  const second = idOf(await a.manager.start({ ...a.request, cwd: linked }, deadline()));
+  const b = join(a.root, "b");
+  await mkdir(b);
+  await git(b, "init", "-b", "work");
+  const other = idOf(await a.manager.start({ ...a.request, cwd: b }, deadline()));
+  await statusIs(a.manager, other, "running");
+  assert.equal(await state(second), "queued", "a linked worktree shares its repository's cap");
+  release.resolve();
+  await statusIs(a.manager, first, "succeeded");
+  await statusIs(a.manager, second, "succeeded");
+});
+
 test("a project's run cap holds its runs and lets other projects through, even when added mid-run (#38)", async (t) => {
   // Every run holds its slot until released, so the queued state is asserted while the first still runs.
   const release = deferred<void>();
@@ -1894,4 +1961,279 @@ test("a chained review obeys a backend the owner disabled after its parent start
   await statusIs(manager, id, "succeeded");
   const review = (await manager.result(id, deadline()))?.review;
   assert.deepEqual([review?.state, review?.reason], ["failed", "backend_unavailable"]);
+});
+
+/** A linked worktree of `cwd` on a branch from its first commit, for implement runs. */
+async function linkedWorktree(root: string, cwd: string): Promise<string> {
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "add", ".");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  const linked = join(root, "linked");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  return linked;
+}
+
+test("the prompt is redacted from structured output only at 32 code points or more (#59)", async (t) => {
+  const args: string[] = [];
+  const { root, manager, request } = await setup(t, fakeAdapter({ args }));
+  const fixture = join(root, "structured.ndjson");
+  args.push("--replay", fixture);
+  // One astral character: 31 code points are 32 UTF-16 units, so a .length check would redact the first.
+  for (const [prompt, redacted] of [[`😀${"s".repeat(30)}`, false], [`😀${"s".repeat(31)}`, true]] as const) {
+    await writeFile(fixture, JSON.stringify({ event: "result", result: {
+      status: "SUCCESS", response: "ok", structured_output: { [prompt]: { nested: [prompt, `x ${prompt} y`] } },
+    } }));
+    const started = await manager.start({ ...request, prompt, wait_s: 3 }, deadline());
+    assert.ok("result" in started && started.result, JSON.stringify(started));
+    const shown = redacted ? "[redacted]" : prompt;
+    assert.deepEqual(started.result.structured_output, { [shown]: { nested: [shown, `x ${shown} y`] } });
+  }
+});
+
+test("a long prompt in a changed path, a rename source or the session id is kept (#59)", { skip: !linux }, async (t) => {
+  const prompt = `PROMPT_IN_PATH_${"p".repeat(25)}`;
+  const args: string[] = [];
+  const adapter = fakeAdapter({ args });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await rename(join(spec.cwd, `${prompt}.txt`), join(spec.cwd, `moved-${prompt}.txt`));
+    await writeFile(join(spec.cwd, `new-${prompt}.txt`), "new\n");
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request } = await setup(t, adapter);
+  const fixture = join(root, "session.ndjson");
+  await writeFile(fixture, [
+    { event: "init", conversation_id: `session-${prompt}` }, { event: "result", result: { status: "SUCCESS", response: "done" } },
+  ].map((line) => JSON.stringify(line)).join("\n"));
+  args.push("--replay", fixture);
+  await writeFile(join(cwd, `${prompt}.txt`), "the same content, so git sees a rename\n");
+  const linked = await linkedWorktree(root, cwd);
+  const started = await manager.start({ ...request, prompt, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
+  assert.ok("result" in started && started.result, JSON.stringify(started));
+  assert.equal(started.result.session_id, `session-${prompt}`);
+  assert.deepEqual([...started.result.changed_files].sort((a, b) => a.path < b.path ? -1 : 1), [
+    { status: "R100", from: `${prompt}.txt`, path: `moved-${prompt}.txt` },
+    { status: "A", path: `new-${prompt}.txt` },
+  ]);
+});
+
+test("after a normal exit the run's leftover processes are stopped before the final snapshot (#59)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter();
+  const { root, cwd, manager, request } = await setup(t, adapter);
+  const pidFile = join(root, "leftover.pid");
+  adapter.start = async (spec) => {
+    // The leader writes a file, leaves a process in its group and exits; the leftover writes a file later.
+    const leftover = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`
+      + ` setTimeout(() => fs.writeFileSync("late.txt", "late\\n"), 1000); setInterval(() => {}, 1000);`;
+    const leader = `require("node:fs").writeFileSync("early.txt", "early\\n");`
+      + ` require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(leftover)}], { stdio: "ignore" }).unref();`
+      + " setTimeout(() => {}, 500);";
+    const child = spawn(process.execPath, ["-e", leader], { cwd: spec.cwd, env: spec.env, detached: true, stdio: "ignore" });
+    await once(child, "spawn");
+    const done = once(child, "exit").then(([code, signal]) => ({
+      status: "succeeded" as const, exit_code: code as number | null, signal: signal as string | null,
+      final_text: "done", denied_actions: [],
+    }));
+    return { pid: child.pid, sessionId: () => undefined, done, send: async () => {}, cancel: async () => { child.kill(); await done; } };
+  };
+  const linked = await linkedWorktree(root, cwd);
+  const started = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 6 }, deadline(8000));
+  const pid = Number(await readFile(pidFile, "utf8"));
+  t.after(() => { if (live(pid)) process.kill(pid, "SIGKILL"); });
+  assert.equal(started.state, "succeeded", JSON.stringify(started));
+  assert.equal(live(pid), false, "the leftover process is gone when the run ends");
+  assert.ok("result" in started && started.result);
+  assert.deepEqual(started.result.changed_files, [{ status: "A", path: "early.txt" }]);
+  await sleep(1200);
+  assert.equal(existsSync(join(linked, "late.txt")), false);
+});
+
+test("a failed event write is ignored, but a failed meta write still ends the run as run_store_failed (#59)",
+  { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    let breakMeta = false;
+    let runDir = "";
+    adapter.start = async (spec, sink) => {
+      runDir = spec.runDir;
+      if (!breakMeta) {
+        // Every append fails: the event log is a directory.
+        await rm(join(spec.runDir, "events.ndjson"));
+        await mkdir(join(spec.runDir, "events.ndjson"));
+        return start(spec, sink);
+      }
+      const handle = await start(spec, sink);
+      // The pgid record can't be written; the error event recorded after it must not hide that.
+      await chmod(spec.runDir, 0o500);
+      return handle;
+    };
+    const { manager, request } = await setup(t, adapter);
+    const ok = await manager.start({ ...request, wait_s: 3 }, deadline());
+    assert.equal(ok.state, "succeeded", JSON.stringify(ok));
+    assert.equal("result" in ok && ok.result?.final_text, "ok\n");
+
+    breakMeta = true;
+    const broken = await manager.start({ ...request, wait_s: 3 }, deadline());
+    await chmod(runDir, 0o700);
+    assert.deepEqual([broken.state, broken.reason], ["failed", "run_store_failed"]);
+  });
+
+test("a result counts the run's tool calls, including none (#59)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let calls = 0;
+  adapter.start = async (spec, sink) => {
+    for (let i = 0; i < calls; i++) {
+      sink({ t: Date.now(), type: "tool_call", name: "commandExecution" });
+      sink({ t: Date.now(), type: "tool_result", name: "commandExecution", ok: true });
+    }
+    return start(spec, sink);
+  };
+  const { manager, request } = await setup(t, adapter);
+  for (const count of [0, 2]) {
+    calls = count;
+    const started = await manager.start({ ...request, wait_s: 3 }, deadline());
+    assert.ok("result" in started && started.result, JSON.stringify(started));
+    assert.equal(started.result.tool_calls, count);
+    assert.equal((await manager.result(idOf(started), deadline()))?.tool_calls, count);
+  }
+});
+
+test("timeout_s above 2 147 483 s is refused in single and batch input (#59)", async (t) => {
+  const { manager, adapters, request, cwd } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  adapters.set("codex", adapters.get("agy")!);
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, policy: { ...config.policy, max_timeout_s: 2_147_483 },
+    roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
+  }), adapters);
+  assert.deepEqual(await manager.start({ ...request, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.equal((await manager.start({ ...request, timeout_s: 2_147_483, wait_s: 3 }, deadline())).state, "succeeded");
+  const batch = { kind: "ask", prompt: "batch timeout", cwd, backends: ["agy", "codex"], wait_s: 3 };
+  assert.deepEqual(await manager.startBatch({ ...batch, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
+  const accepted = await manager.startBatch({ ...batch, timeout_s: 2_147_483 }, deadline());
+  assert.ok("members" in accepted, JSON.stringify(accepted));
+  assert.deepEqual(accepted.members.map((m) => m.state), ["succeeded", "succeeded"]);
+});
+
+test("the run's git diff commands disable hooks and fsmonitor (#59)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await writeFile(join(spec.cwd, "changed.txt"), "change\n");
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request } = await setup(t, adapter);
+  const linked = await linkedWorktree(root, cwd);
+  const real = (await exec("sh", ["-c", "command -v git"])).stdout.trim();
+  const bin = join(root, "bin");
+  const log = join(root, "git.log");
+  await mkdir(bin);
+  await writeFile(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o700 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  t.after(() => { process.env.PATH = path; });
+  const started = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
+  assert.equal(started.state, "succeeded", JSON.stringify(started));
+  const lines = (await readFile(log, "utf8")).split("\n");
+  const safe = /^-C \S+ -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false diff /;
+  for (const command of ["diff --name-status", "diff --no-ext-diff --no-textconv"]) {
+    const found = lines.filter((line) => line.includes(command));
+    assert.equal(found.length, 1, command);
+    assert.match(found[0]!, safe);
+  }
+});
+
+test("prune removes old finished batches and expired previews and keeps the rest; previews expire at retain_days 0 (#59)", async (t) => {
+  const { root, at, plant, manage } = await pruneStore(t);
+  const batches = join(root, "state", "batches");
+  const previews = join(root, "state", "config-previews");
+  await mkdir(batches);
+  await mkdir(previews);
+  await plant("member-done", { state: "succeeded", created_at: at(60), finished_at: at(40) });
+  await plant("member-running", { state: "running", created_at: at(60) });
+  const batch = (id: string, created_at: number, members: object[]) => writeFile(join(batches, `${id}.json`),
+    JSON.stringify({ batch_id: id, created_at, admission_deadline: created_at, kind: "ask", members }));
+  await batch("old-done", at(40), [
+    { backend: "agy", run_id: "member-done", state: "succeeded" }, { backend: "codex", run_id: "member-gone", state: "succeeded" },
+    { backend: "?", state: "failed", reason: "backend_unavailable" },
+  ]);
+  await batch("old-active", at(40), [{ backend: "agy", run_id: "member-running", state: "running" }]);
+  await batch("recent", at(5), [{ backend: "agy", run_id: "member-gone", state: "succeeded" }]);
+  const preview = (id: string, minutes: number) => writeFile(join(previews, `${id}.json`), JSON.stringify({
+    patch: {}, sha256_of_base_bytes: "0".repeat(64), loosening: [], created_at: new Date(at(0) - minutes * 60_000).toISOString(),
+  }));
+  await preview("expired", 61);
+  await preview("fresh", 30);
+  const left = async () => [(await readdir(batches)).sort(), (await readdir(previews)).sort()];
+  const all = await left();
+  assert.deepEqual(await manage().prune({ dryRun: true }), { runs: 1, batches: 1, previews: 1 });
+  assert.deepEqual(await left(), all);
+  assert.deepEqual(await manage().prune(), { runs: 1, batches: 1, previews: 1 });
+  assert.deepEqual(await left(), [["old-active.json", "recent.json"], ["fresh.json"]]);
+
+  await preview("expired-again", 61);
+  await batch("old-gone", at(40), [{ backend: "agy", run_id: "member-gone", state: "succeeded" }]);
+  assert.deepEqual(await manage(0).prune(), { runs: 0, batches: 0, previews: 1 });
+  assert.deepEqual(await left(), [["old-active.json", "old-gone.json", "recent.json"], ["fresh.json"]]);
+});
+
+test("the findings schema meets strict structured output: every object closed, every property required (#59)", () => {
+  const check = (node: unknown, path: string): void => {
+    if (!node || typeof node !== "object") return;
+    const schema = node as { type?: unknown; properties?: Record<string, unknown>; required?: string[]; additionalProperties?: unknown; items?: unknown };
+    if (schema.type === "object") {
+      assert.equal(schema.additionalProperties, false, `${path}: additionalProperties`);
+      assert.deepEqual([...schema.required ?? []].sort(), Object.keys(schema.properties ?? {}).sort(), `${path}: required`);
+    }
+    for (const [key, child] of Object.entries(schema.properties ?? {})) check(child, `${path}/${key}`);
+    check(schema.items, `${path}/items`);
+  };
+  check(FINDINGS_SCHEMA, "");
+});
+
+test("a binary replaced at the same path after admission is refused at launch, read-only runs included (#59)", { skip: !linux }, async (t) => {
+  const release = deferred<void>();
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let launches = 0;
+  adapter.start = async (spec, sink) => {
+    launches++;
+    const handle = await start(spec, sink);
+    return launches === 1 ? { ...handle, done: release.promise.then(() => handle.done) } : handle;
+  };
+  const { root, manager, request } = await setup(t, adapter);
+  const file = join(root, "backend");
+  await writeFile(file, "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
+  adapter.binary = () => file;
+  adapter.version = async () => "0.0.0";
+  manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 1 } }, new Map([["agy", adapter]]));
+  const first = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, first, "running");
+  const queued = idOf(await manager.start(request, deadline()));
+  // An in-place update: same path, another file.
+  await writeFile(file, "#!/bin/sh\necho 0.0.0 # a different build\n", { mode: 0o755 });
+  release.resolve();
+  await statusIs(manager, first, "succeeded");
+  const result = await until(() => manager.get(queued, deadline()), (run) => !!run && !["queued", "running"].includes(run.state));
+  assert.deepEqual([result?.state, result?.reason], ["failed", "backend_unverified"]);
+  assert.equal(launches, 1, "the replaced binary never ran");
+});
+
+test("prune deletes only agent-mcp previews, and never through a symlinked directory (#59)", async (t) => {
+  const { root, at, manage } = await pruneStore(t);
+  const old = new Date(at(0) - 61 * 60_000).toISOString();
+  const preview = JSON.stringify({ patch: {}, sha256_of_base_bytes: "0".repeat(64), loosening: [], created_at: old });
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "victim.json"), preview);
+  await symlink(outside, join(root, "state", "config-previews"));
+  assert.deepEqual(await manage(0).prune(), { runs: 0, batches: 0, previews: 0 });
+  assert.deepEqual(await readdir(outside), ["victim.json"], "a symlinked directory is not followed");
+
+  await rm(join(root, "state", "config-previews"));
+  const previews = join(root, "state", "config-previews");
+  await mkdir(previews);
+  await writeFile(join(previews, "other.json"), JSON.stringify({ created_at: old, note: "not a preview" }));
+  assert.deepEqual(await manage(0).prune(), { runs: 0, batches: 0, previews: 0 });
+  assert.deepEqual(await readdir(previews), ["other.json"], "a file that is not a preview is kept");
 });

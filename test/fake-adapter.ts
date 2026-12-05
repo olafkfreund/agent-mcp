@@ -36,6 +36,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
   return {
     id: options.id ?? "fake",
     testedVersion: "0.0.0",
+    binary: () => process.execPath,
     async version() {
       if (options.versionDelayMs) await sleep(options.versionDelayMs, undefined, { ref: false });
       return "0.0.0";

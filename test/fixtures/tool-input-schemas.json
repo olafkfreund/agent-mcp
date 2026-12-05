@@ -79,7 +79,7 @@
       "timeout_s": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 9007199254740991
+        "maximum": 2147483
       },
       "worktree": {
         "type": "string"
@@ -125,7 +125,7 @@
       "timeout_s": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 9007199254740991
+        "maximum": 2147483
       },
       "wait_s": {
         "type": "number",

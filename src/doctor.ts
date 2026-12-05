@@ -1,16 +1,17 @@
 // `agent-mcp doctor`: fixed messages only. No identifiers, paths, environment values or child output.
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { pinnedBinary } from "./binary.ts";
+import { fileIdentity, pinnedBinary } from "./binary.ts";
 import type { Adapter } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
-import { gateState, readProbes, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
+import { gateState, probeFor, readProbes, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
 
@@ -64,31 +65,50 @@ async function login(binary: () => string, backend: string, env: Record<string, 
   return ["warn", "login method unknown"];
 }
 
-/** One read-only turn through the normal adapter and policy; it spends a model turn. */
+/**
+ * One read-only turn through the normal adapter and policy; it spends a model turn. `read`: the reply carried the
+ * nonce from a file in the untrusted temp directory, so the backend could use its file tools there (#59).
+ */
 async function modelProbe(
-  config: Config, backend: string, adapter: Adapter, stateDir: string,
-): Promise<{ passed: boolean; reason?: string }> {
+  config: Config, backend: string, adapter: Adapter, stateDir: string, version: string,
+): Promise<{ passed: boolean; reason?: string; read: boolean }> {
+  // The turn runs on the very file whose version is recorded (#59): bind it, and refuse if it changes meanwhile.
+  let path: string;
+  try {
+    path = adapter.binary();
+  } catch {
+    return { passed: false, reason: "backend_unavailable", read: false };
+  }
+  const identity = fileIdentity(path);
+  if (await adapter.version(path).catch(() => undefined) !== version) return { passed: false, reason: "binary_changed", read: false };
+  const bound: Adapter = { ...adapter, binary: () => path };
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  const nonce = randomBytes(8).toString("hex");
+  await writeFile(join(cwd, "probe.txt"), `${nonce}\n`, { mode: 0o600 });
   // The one run that may use a version nothing has verified yet, and it gets a single attempt.
   const lenient = {
     ...config,
     backends: { ...config.backends, [backend]: { ...config.backends[backend]!, allow_unverified: true } },
-    policy: { ...config.policy, transient_errors: [] },
+    // The whole reply, so the nonce is never cut off by max_result_chars.
+    policy: { ...config.policy, transient_errors: [], max_result_chars: Number.MAX_SAFE_INTEGER },
   };
-  const manager = new RunManager({ config: lenient, adapters: new Map([[backend, adapter]]), stateDir });
+  const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir });
   try {
     const started = await manager.start(
-      { backend, kind: "ask", prompt: "Reply with the single word ok.", cwd, timeout_s: 180, wait_s: 50 },
+      { backend, kind: "ask", prompt: "Reply with only the contents of the file probe.txt.", cwd, timeout_s: 180, wait_s: 50 },
       { deadlineAt: Date.now() + 50_000 },
     );
-    if (!("run_id" in started)) return { passed: false, reason: started.reason };
+    if (!("run_id" in started)) return { passed: false, reason: started.reason, read: false };
     let { state, reason } = started;
     while (state === "queued" || state === "running" || state === "cancelling" || state === "reviewing") {
       const status = await manager.status(started.run_id, { deadlineAt: Date.now() + 50_000, wait_s: 5 });
       if (!status) break;
       ({ state, reason } = status);
     }
-    return { passed: state === "succeeded", reason };
+    // Only compared, never printed: the reply is child output.
+    const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
+    if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
+    return { passed: state === "succeeded", reason, read: result?.final_text.includes(nonce) === true };
   } finally {
     await manager.shutdown({ deadlineAt: Date.now() + 1_500 });
     await rm(cwd, { recursive: true, force: true });
@@ -167,7 +187,9 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       await recordProbe(stateDir, backend, version, { guard: { version, passed } });
       add("guard-probe", passed ? "ok" : "fail", passed ? "passed" : "failed");
     } else if (command && version) {
-      const cached = record(backend)?.guard;
+      const found = record(backend);
+      // This version's guard result, else the newest one recorded, which is then reported as stale.
+      const cached = probeFor(found, version)?.guard ?? found?.guard;
       if (!cached) add("guard-probe", "warn", "missing: run doctor --probe");
       else if (cached.version !== version) add("guard-probe", "warn", "stale: recorded for another version; run doctor --probe");
       else add("guard-probe", cached.passed ? "ok" : "fail", `present: ${cached.passed ? "passed" : "failed"} (recorded)`);
@@ -193,10 +215,17 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       if (checks.some((check) => check.backend === backend && check.status === "fail" && check.check !== "guard" && check.check !== "guard-probe")) {
         add("version-gate", "warn", "not probed: fix the failed checks first");
       } else {
-        const result = await modelProbe(config, backend, adapter, stateDir);
-        await recordProbe(stateDir, backend, version, { ok: result.passed });
-        add("version-gate", result.passed ? "ok" : "fail",
-          result.passed ? "probe passed for this version" : `probe failed: ${result.reason ?? "no result"}`);
+        const result = await modelProbe(config, backend, adapter, stateDir, version);
+        // A binary that changed under the probe says nothing about this version: record nothing.
+        if (result.reason === "binary_changed") {
+          add("version-gate", "warn", "not probed: the backend binary changed during the probe; run doctor --probe again");
+        } else {
+          await recordProbe(stateDir, backend, version, { ok: result.passed });
+          add("version-gate", result.passed ? "ok" : "fail",
+            result.passed ? "probe passed for this version" : `probe failed: ${result.reason ?? "no result"}`);
+          add("tools", result.read ? "ok" : "warn", result.read ? "read a file in an untrusted directory"
+            : `could not read files in an untrusted directory${backend === "codex" ? "; set backends.codex.trust_cwd (docs/config.md)" : ""}`);
+        }
       }
     } else if (state === "failed") {
       add("version-gate", "fail", "the probe failed for this version; run doctor --probe");

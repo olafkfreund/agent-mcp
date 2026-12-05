@@ -186,10 +186,14 @@ unsupported kind gives `batch_kind_unsupported`. Supplying `review_target`
 gives `review_target_unsupported`.
 
 With `findings: true`, each provider receives an output schema requiring a
-`findings` array. Each finding requires `severity` (`important` or `nit`)
-and a string `summary`, with optional `file` (string) and `line` (integer).
-An optional top-level `not_checked` string records gaps. Compare the
-providers' `result.structured_output` values to identify agreement.
+`findings` array and a `not_checked` field (a string recording gaps, or
+`null`). Each finding has `severity` (`important` or `nit`), a string
+`summary`, `file` (a string or `null`) and `line` (an integer or `null`).
+Every field is required and no other field is allowed, because Codex
+enforces structured output strictly (#59). Compare the
+providers' `result.structured_output` values to identify agreement. A Codex
+member runs such a review as an ordinary read-only turn under the reviewer
+contract, because Codex's native review takes no output schema (#59).
 
 ### run_status
 
@@ -215,7 +219,11 @@ was cut at `policy.max_result_chars`; `final` is the resource with all of it),
 `diff?` (the resource with the run's diff), `worktree?` (`path` and `branch`
 of the worktree agent-mcp created), `review?` (the chained review), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
-`from?`) and `log` (the events resource). A run that hasn't finished gives
+`from?`), `tool_calls?` (how many tool calls the backend reported; `0` means
+the child used none, for example a Codex `ask` in a directory Codex does not
+trust, see `backends.codex.trust_cwd` in [config](config.md)) and `log` (the
+events resource). The prompt is redacted from `structured_output` when it is
+at least 32 characters; paths and `session_id` are never redacted. A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
 a verdict, `reason` is the stored reason, so a run that failed before it
 started still says why.
@@ -247,7 +255,9 @@ first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 `review_of?` (on a chained review: its `implement` run), `review_run?` (on an
 `implement` run: its review), `tier?`,
 `escalated_from?` and `retried?`. The retry flag refers to an internal
-backend retry. A refusal is listed with `refused: true`.
+backend retry. A refusal is listed with `refused: true`. A read that runs past
+the tool deadline replies `runs: []` with `reason: "deadline_exceeded"`
+rather than an empty list that looks like no runs.
 
 ### config_preview
 
@@ -314,6 +324,12 @@ A refused `run_start` has `refused: true`, a `reason` and a `run_id`. For
 
 The hint names `agent-mcp doctor --probe --backend <id>`. For
 `project_policy_invalid` it names `agent-mcp project check`.
+
+Each run is bound to the backend executable whose version passed the gate,
+so the program that runs is the one that was checked. A bare `binary` name
+is looked up on the server's `PATH` again at most every 5 seconds, so after a
+backend updates itself a running server uses the new executable once its
+version is probed, without a reconnect (#59).
 
 A run in a repository with `.agent-mcp.json` carries `project_policy`:
 `applied` when the file was valid (also on refusals it caused, such as

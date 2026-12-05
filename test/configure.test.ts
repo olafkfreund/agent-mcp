@@ -49,7 +49,7 @@ test("the loosening table covers every config schema path", () => {
     for (const backend of ["claude", "codex", "agy", "*"]) {
       const binding = `${prefix}.${backend}`;
       add(binding, undefined, { model: "a" });
-      add(`${binding}.model`, "a", "b", true);
+      add(`${binding}.model`, "a", "b");
       add(`${binding}.effort`, "low", "high", true);
       add(`${binding}.mode`, "a", "b");
       add(`${binding}.sandbox`, undefined, backend === "agy" ? false : "danger-full-access");
@@ -68,6 +68,7 @@ test("the loosening table covers every config schema path", () => {
     add(`${prefix}.allow_unverified`, true, false, true);
   }
   add("backends.codex.profile_mode", "app-server", "exec");
+  add("backends.codex.trust_cwd", true, false, true);
   add("policy", { protected_paths: ["/safe"] }, undefined);
   add("policy.protected_paths", ["/safe"], ["/more", "/safe"], true);
   add("policy.protected_branches", ["main"], ["main", "release"], true);
@@ -162,18 +163,62 @@ test("loosening compares only the safe lists by set and refuses removals and inh
     ["roles.worker.child_mcp", "inherit", ["a"], true],
     ["policy.required_guards.custom", undefined, [{ path: "/a", kind: "file" }], false],
     ["policy.required_guards.custom", [{ path: "/a", kind: "file" }], [], true],
-    ["roles.worker.unfamiliar.model", "a", "b", false],
-    ["roles.worker.unfamiliar.model", "a", undefined, false],
+    ["roles.worker.unfamiliar.model", "a", "b", true],
+    ["roles.worker.unfamiliar.model", "a", undefined, true],
     ["roles.worker.unfamiliar.other", "a", "b", true],
+    ["backends.codex.trust_cwd", false, true, true],
+    ["backends.codex.trust_cwd", undefined, true, true],
+    ["backends.codex.trust_cwd", true, false, false],
   ] as const;
   for (const [path, before, after, unsafe] of cases) {
     assert.deepEqual(loosening(atPath(path, before), atPath(path, after)), unsafe ? [path] : [], path);
   }
-  const existing = { roles: { worker: { codex: { model: "a" } } } };
+  const existing = { roles: { worker: { allowed_models: ["a", "b"], codex: { model: "a" } } } };
   const patch = { roles: { worker: { codex: { effort: "high" }, custom: { model: "b", effort: "high" } } } };
   assert.deepEqual(loosening(existing, mergePatch(existing, patch)), ["roles.worker.custom"]);
   assert.deepEqual(loosening({}, mergePatch({}, patch)), ["roles.worker"]);
   assert.deepEqual(loosening({}, { "policy.protected_paths": ["/a"] }), ["policy.protected_paths"]);
+});
+
+test("a role model change is safe only when the new model is in the role's resulting allowed_models", () => {
+  const worker = (fields: object) => ({ roles: { worker: { codex: { model: "a" }, ...fields } } });
+  const model = (from: object, to: object) => loosening(worker(from), mergePatch(worker(from), to));
+  const to = (name: string) => ({ roles: { worker: { codex: { model: name } } } });
+  assert.deepEqual(model({}, to("b")), ["roles.worker.codex.model"], "absent list");
+  assert.deepEqual(model({ allowed_models: [] }, to("b")), ["roles.worker.codex.model"], "empty list");
+  assert.deepEqual(model({ allowed_models: ["a", "b"] }, to("b")), [], "included");
+  assert.deepEqual(model({ allowed_models: ["a"] }, to("b")), ["roles.worker.codex.model"], "excluded");
+  assert.deepEqual(model({ allowed_models: ["a", "b", "c"] }, { roles: { worker: { allowed_models: ["c"], codex: { model: "c" } } } }), [],
+    "a narrowed list that holds the new model");
+  assert.deepEqual(model({ allowed_models: ["a", "b"] }, { roles: { worker: { allowed_models: ["a"], codex: { model: "b" } } } }),
+    ["roles.worker.codex.model"], "a narrowed list that drops the new model");
+  assert.deepEqual(model({ allowed_models: ["a"] }, { roles: { worker: { allowed_models: ["a", "b"], codex: { model: "b" } } } }),
+    ["roles.worker.allowed_models"], "a widened list that admits the new model");
+  // The list that decides is the effective one, so an overlay's list counts.
+  assert.deepEqual(loosening(worker({}), mergePatch(worker({}), to("b")), worker({ allowed_models: ["b"] })), []);
+  assert.deepEqual(loosening(worker({}), mergePatch(worker({}), to("c")), worker({ allowed_models: ["b"] })),
+    ["roles.worker.codex.model"]);
+});
+
+test("config_preview reports trust_cwd: true as loosening, and an overlay's allowed_models decides a model change", async (t) => {
+  const { root, env, target } = await setup(t);
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  });
+  const overlay = join(root, "overlay.json");
+  Object.assign(process.env, env, { AGENT_MCP_CONFIG: overlay });
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, JSON.stringify({ roles: { worker: { codex: { model: "a" } } } }));
+  await writeFile(overlay, JSON.stringify({ roles: { worker: { allowed_models: ["a", "b"] } } }));
+  const { previewConfig } = await import("../src/configure.ts");
+  const loose = async (patch: unknown) => ((await previewConfig(patch)) as { loosening?: string[] }).loosening;
+  assert.deepEqual(await loose({ backends: { codex: { trust_cwd: true } } }), ["backends.codex.trust_cwd"]);
+  assert.deepEqual(await loose({ roles: { worker: { codex: { model: "b" } } } }), []);
+  assert.deepEqual(await loose({ roles: { worker: { codex: { model: "c" } } } }), ["roles.worker.codex.model"]);
+  await writeFile(target, JSON.stringify({ backends: { codex: { trust_cwd: true } } }));
+  assert.deepEqual(await loose({ backends: { codex: { trust_cwd: false } } }), []);
 });
 
 async function setup(t: TestContext) {

@@ -132,7 +132,7 @@ export function claudeAdapter(config: Config): Adapter {
     try {
       if (servers) await writeJson(mcpPath, { mcpServers: servers });
       const options = { cwd: spec.cwd, env: spec.env, herdr: { config, label: "claude" } };
-      child = await launch<ClaudeEvent>(binary(), argv, options, sink, receive, onStderr);
+      child = await launch<ClaudeEvent>(spec.binary ?? binary(), argv, options, sink, receive, onStderr);
     } catch (error) {
       await removeMcp().catch(() => {
         throw new Error("cleanup_failed");
@@ -262,15 +262,16 @@ export function claudeAdapter(config: Config): Adapter {
     };
   }
 
-  async function version() {
+  async function version(path?: string) {
     const env = childEnv(process.env, "claude", config, 0);
-    return Promise.resolve().then(() => exec(binary(), ["--version"], { env, timeout: 30_000 }))
+    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env, timeout: 30_000 }))
       .then(({ stdout }) => /^(\d+\.\d+\.\d+\S*) \(Claude Code\)/.exec(stdout.trim())?.[1], () => undefined);
   }
 
   return {
     id: "claude",
     testedVersion: claudeTestedVersion,
+    binary,
     version,
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,

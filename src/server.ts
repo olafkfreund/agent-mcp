@@ -62,6 +62,7 @@ const runResult = {
   worktree: z.strictObject({ path: text, branch: text }).optional(),
   review,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
+  tool_calls: z.int().nonnegative().optional(),
   log: maybe,
   project_policy: projectPolicy,
 };

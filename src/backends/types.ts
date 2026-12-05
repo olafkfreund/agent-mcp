@@ -8,8 +8,10 @@ export interface Adapter {
   readonly id: string;
   /** The exact backend version this adapter was tested on; others need a passed probe. */
   readonly testedVersion: string;
-  /** The installed version, without any handshake; undefined when it cannot be read. */
-  version(): Promise<string | undefined>;
+  /** The binary's current real path; throws when it is not found. */
+  binary(): string;
+  /** The version of `binary` (default: the current one), without any handshake; undefined when it cannot be read. */
+  version(binary?: string): Promise<string | undefined>;
   /** Binary, version and login, for doctor and version gating. */
   probe(): Promise<ProbeResult>;
   /** What a caller may ask for. */
@@ -61,6 +63,8 @@ export interface RunSpec {
   depth: number;
   /** Private directory for generated files (settings, MCP config, schema). */
   runDir: string;
+  /** The executable whose version passed the gate; the adapter launches this one. */
+  binary?: string;
 }
 
 export interface Capabilities {

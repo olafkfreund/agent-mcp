@@ -37,3 +37,22 @@ test("a pinned binary that is gone everywhere throws", (t) => {
   assert.throws(() => gone(), /backend binary not found/);
   assert.throws(() => resolve(), /backend binary not found/);
 });
+
+test("a bare name follows a PATH change after the 5 s step (#59)", (t) => {
+  const first = dirWith(t, "agent-test-binary");
+  const second = dirWith(t, "agent-test-binary");
+  const env = { PATH: first.dir };
+  let now = 1_000_000;
+  const resolve = pinnedBinary("agent-test-binary", env, () => now);
+  assert.equal(resolve(), realpathSync(first.file));
+  env.PATH = second.dir;
+  now += 4_999;
+  assert.equal(resolve(), realpathSync(first.file), "no lookup within 5 s");
+  now += 1;
+  assert.equal(resolve(), realpathSync(second.file));
+  // An absolute path is pinned as before.
+  const absolute = pinnedBinary(first.file, env, () => now);
+  assert.equal(absolute(), realpathSync(first.file));
+  now += 10_000;
+  assert.equal(absolute(), realpathSync(first.file));
+});

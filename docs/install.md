@@ -51,8 +51,13 @@ guards, herdr when enabled, the skill directory and the version gate.
   `backends.<name>.enabled: false`.
 - `agent-mcp doctor --probe` also runs your configured `guard_probe` commands
   and, for an untested version, one read-only model turn. It records the
-  results in `probes.json`. The model turn only runs when no other check for
-  that backend failed.
+  results in `probes.json`, one entry per version, so probing a new version
+  keeps an older one that a running server still uses verified (#59). The
+  model turn only runs when no other check for that backend failed.
+- After that model turn, a `tools` line says whether the backend could read a
+  file in the probe's temporary directory. A warning means its runs there had
+  no working tools. For Codex this is a directory its own config doesn't
+  trust: see `backends.codex.trust_cwd` in [config](config.md).
 
 ## Register with a client
 

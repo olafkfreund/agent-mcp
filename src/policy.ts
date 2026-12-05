@@ -125,6 +125,9 @@ export async function checkProtected(cwd: string, config: Config): Promise<void>
 
 const exec = promisify(execFile);
 
+/** Hooks and fsmonitor off for every git command: a repository can point core.hooksPath at committed files (#34). */
+export const GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+
 /** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */
 export async function git(cwd: string, args: string[], index?: string): Promise<string> {
   const env: NodeJS.ProcessEnv = stripSecrets(Object.fromEntries(Object.entries(process.env)
@@ -132,8 +135,7 @@ export async function git(cwd: string, args: string[], index?: string): Promise<
   env.LC_ALL = "C";
   env.GIT_OPTIONAL_LOCKS = "0";
   if (index !== undefined) env.GIT_INDEX_FILE = index;
-  // Hooks and fsmonitor off for every command: a repository can point core.hooksPath at committed files (#34).
-  const { stdout } = await exec("git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { env });
+  const { stdout } = await exec("git", ["-C", cwd, ...GIT_SAFE, ...args], { env });
   return stdout.replace(/\n$/, "");
 }
 
