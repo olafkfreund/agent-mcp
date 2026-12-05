@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 59
 spec: spec/2026-12-05-59-review-findings.md
 coders:
