@@ -13,6 +13,16 @@ function executable(path: string): string | undefined {
   }
 }
 
+/** Which file is at `path` now: a file replaced at the same path (an in-place update) is another program (#59). */
+export function fileIdentity(path: string): string | undefined {
+  try {
+    const { dev, ino, size, mtimeMs } = statSync(path);
+    return `${dev}:${ino}:${size}:${mtimeMs}`;
+  } catch {
+    return;
+  }
+}
+
 /** A bare name looked up on `env.PATH`, as its real path. */
 export function resolveOnPath(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   let found: string | undefined;

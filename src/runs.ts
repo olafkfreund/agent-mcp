@@ -16,6 +16,7 @@ import {
   processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
+import { fileIdentity } from "./binary.ts";
 import { gateState, probeFor, readProbes, type BackendProbe } from "./probes.ts";
 import { createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
@@ -52,13 +53,17 @@ export const runRequestSchema = z.strictObject({
   review_by: name.optional(),
   wait_s: waitSeconds.optional(), // config.defaults.wait_s when absent (#38)
 });
+// Strict-mode compatible (#59): Codex sends schemas with strict: true, which needs every property required and no
+// additional properties, so the optional fields are nullable instead.
 export const FINDINGS_SCHEMA = {
-  type: "object", required: ["findings"], properties: {
-    findings: { type: "array", items: { type: "object", required: ["severity", "summary"], properties: {
-      file: { type: "string" }, line: { type: "integer" },
-      severity: { type: "string", enum: ["important", "nit"] }, summary: { type: "string" },
-    } } },
-    not_checked: { type: "string" },
+  type: "object", additionalProperties: false, required: ["findings", "not_checked"], properties: {
+    findings: { type: "array", items: {
+      type: "object", additionalProperties: false, required: ["file", "line", "severity", "summary"], properties: {
+        file: { type: ["string", "null"] }, line: { type: ["integer", "null"] },
+        severity: { type: "string", enum: ["important", "nit"] }, summary: { type: "string" },
+      },
+    } },
+    not_checked: { type: ["string", "null"] },
   },
 };
 export const batchRequestSchema = runRequestSchema.pick({
@@ -179,6 +184,8 @@ type Run = {
   exclude: string[];
   /** The backend version that passed the gate. */
   version?: string;
+  /** The identity of the gated binary file (#59). */
+  binaryIdentity?: string;
   release?: () => Promise<void>;
   handle?: RunHandle;
   stop?: Stopped;
@@ -405,7 +412,7 @@ export class RunManager {
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
   private readonly stateDir: string;
-  private readonly versions = new WeakMap<Adapter, { path?: string; until: number; value: Promise<string | undefined> }>();
+  private readonly versions = new WeakMap<Adapter, { key?: string; until: number; value: Promise<string | undefined> }>();
 
   constructor(options: {
     config: Config;
@@ -705,7 +712,10 @@ export class RunManager {
       try {
         path = adapter.binary();
       } catch {}
-      const lookup = kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
+      const binaryIdentity = path === undefined ? undefined : fileIdentity(path);
+      // No binary found: nothing was checked, so nothing may run on a lookup made later.
+      const lookup = path === undefined ? Promise.resolve(undefined)
+        : kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
       const probes = readProbes(this.stateDir)[backend] as BackendProbe | undefined;
@@ -765,7 +775,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, exclude, release, version: installed, transientErrors: [], toolCalls: 0, policy, project,
+        meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, transientErrors: [], toolCalls: 0, policy, project,
         writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -822,9 +832,10 @@ export class RunManager {
   /** The installed version, cached for a short time so that each run does not spawn the CLI for it. */
   private version(adapter: Adapter, path: string | undefined): Promise<string | undefined> {
     let cached = this.versions.get(adapter);
-    // A new path is another program: its version is asked at once (#59).
-    if (!cached || cached.path !== path || this.now() >= cached.until) {
-      const entry = { path, until: this.now() + VERSION_TTL_MS, value: adapter.version(path).catch(() => undefined) };
+    // A new path, or another file at the same path, is another program: its version is asked at once (#59).
+    const key = path === undefined ? undefined : `${path}\0${fileIdentity(path)}`;
+    if (!cached || cached.key !== key || this.now() >= cached.until) {
+      const entry = { key, until: this.now() + VERSION_TTL_MS, value: adapter.version(path).catch(() => undefined) };
       this.versions.set(adapter, entry);
       // A failed lookup is asked again.
       void entry.value.then((found) => { if (!found) this.versions.delete(adapter); });
@@ -892,9 +903,10 @@ export class RunManager {
       };
       while (!run.stop) {
         try {
-          // The binary may have changed while the run was queued, or before a retry.
-          if (run.spec.kind === "implement"
-            && await run.adapter.version(run.spec.binary).catch(() => undefined) !== run.version) {
+          // The binary may have changed while the run was queued, or before a retry: a file replaced at the same path
+          // is another program (#59).
+          if ((run.spec.binary && fileIdentity(run.spec.binary) !== run.binaryIdentity) || (run.spec.kind === "implement"
+            && await run.adapter.version(run.spec.binary).catch(() => undefined) !== run.version)) {
             outcome = emptyOutcome("failed", "backend_unverified");
             break;
           }
@@ -930,11 +942,9 @@ export class RunManager {
       // Processes the run left behind are stopped before the final snapshot (#59). Best effort: only a group whose
       // leader's start time was recorded can be told apart from a reused pgid.
       if (!run.stop && run.meta.pgid) {
-        if (process.platform === "linux" && run.meta.pgid_start_time) {
-          await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 2_000);
-        } else {
-          record({ t: this.now(), type: "error", text: "cleanup_unverified" });
-        }
+        const stopped = process.platform === "linux" && run.meta.pgid_start_time
+          ? await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 2_000).then(() => true, () => false) : false;
+        if (!stopped) record({ t: this.now(), type: "error", text: "cleanup_unverified" });
       }
       await this.finish(run, outcome);
     } finally {
@@ -1450,8 +1460,13 @@ export class RunManager {
     await this.ready;
     const at = this.deadline(options);
     // A preview is refused after an hour whatever retain_days says, so it goes even when that is 0.
-    const previews = await this.pruneFiles("config-previews", at, options.dryRun, async (record) =>
-      typeof record.created_at === "string" && this.now() - Date.parse(record.created_at) > 3_600_000);
+    // Only files that are agent-mcp previews, by the preview reader's own schema. Imported here: configure.ts
+    // reaches doctor.ts, which imports this module.
+    const { previewSchema } = await import("./configure.ts");
+    const previews = await this.pruneFiles("config-previews", at, options.dryRun, async (record) => {
+      const preview = previewSchema.safeParse(record);
+      return preview.success && this.now() - Date.parse(preview.data.created_at) > 3_600_000;
+    });
     const days = this.setup.config.policy.retain_days;
     if (!days) return { runs: 0, batches: 0, previews };
     const cutoff = this.now() - days * 86_400_000;
@@ -1477,6 +1492,9 @@ export class RunManager {
     expired: (record: Record<string, unknown>, id: string) => Promise<boolean>,
   ): Promise<number> {
     const dir = join(this.stateDir, name);
+    // Never follow a symlinked directory out of the store (#59).
+    const found = await lstat(dir).catch(() => undefined);
+    if (!found?.isDirectory()) return 0;
     const entries = await readdir(dir, { withFileTypes: true }).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw new Error("the run store could not be read");

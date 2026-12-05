@@ -304,10 +304,11 @@ async function startAppServer(
           outcome.final_text = item.text;
           sink({ t, type: "message", text: item.text });
         }
-        if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall") {
+        if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall"
+          || item.type === "webSearch") {
           const name = item.type === "mcpToolCall" ? `${item.server}/${item.tool}` : item.type;
           if (method === "item/started") sink({ t, type: "tool_call", name, id: item.id });
-          else sink({ t, type: "tool_result", name, id: item.id, ok: item.status === "completed" });
+          else sink({ t, type: "tool_result", name, id: item.id, ok: !("status" in item) || item.status === "completed" });
         }
         break;
       }
@@ -412,7 +413,7 @@ async function startAppServer(
 
 type ExecEvent =
   | { type: "thread.started"; thread_id: string }
-  | { type: "item.started" | "item.completed"; item: { id?: string; type: string; text?: string; status?: string } }
+  | { type: "item.started" | "item.completed"; item: { id?: string; type: string; text?: string; status?: string; server?: unknown; tool?: unknown } }
   | { type: "turn.completed"; usage: BackendOutcome["usage"] }
   | { type: "turn.failed"; error: { message: string } }
   | { type: "error"; message: string };
@@ -456,18 +457,24 @@ async function startExec(
     switch (event.type) {
       case "thread.started": sessionId = event.thread_id; break;
       case "item.started":
-      case "item.completed":
+      case "item.completed": {
         if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
           finalText = event.item.text;
           sink({ t, type: "message", text: finalText });
         }
-        // The same names as the app-server's tool events.
-        if (event.item?.type === "command_execution") {
-          const name = "commandExecution";
+        // The same names as the app-server's tool events, for every kind of tool item (#59).
+        const name = event.item?.type === "command_execution" ? "commandExecution"
+          : event.item?.type === "file_change" ? "fileChange"
+          : event.item?.type === "web_search" ? "webSearch"
+          : event.item?.type === "mcp_tool_call" ? (typeof event.item.server === "string" && typeof event.item.tool === "string"
+            ? `${event.item.server}/${event.item.tool}` : "mcpToolCall")
+          : undefined;
+        if (name) {
           if (event.type === "item.started") sink({ t, type: "tool_call", name, id: event.item.id });
-          else sink({ t, type: "tool_result", name, id: event.item.id, ok: event.item.status === "completed" });
+          else sink({ t, type: "tool_result", name, id: event.item.id, ok: event.item.status === undefined || event.item.status === "completed" });
         }
         break;
+      }
       case "turn.completed":
         completed = true;
         usage = event.usage;
@@ -507,8 +514,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   const settings = config.backends.codex;
   const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
-  // Codex matches no project key holding an escape (deviation C), so such a cwd stays untrusted.
-  const trust = (cwd: string) => settings.trust_cwd && !/["\\\x00-\x1f\x7f]/.test(cwd)
+  // Codex matches no project key holding an escape, and splits -c at its first "=" (deviation C): such a cwd stays untrusted.
+  const trust = (cwd: string) => settings.trust_cwd && !/["\\=\x00-\x1f\x7f]/.test(cwd)
     ? ["-c", `projects.${JSON.stringify(cwd)}.trust_level="trusted"`] : [];
 
   async function mcpOverrides(spec: RunSpec) {

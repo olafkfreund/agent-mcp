@@ -146,7 +146,7 @@ export async function isManaged(target: string, config: Config, env = process.en
 }
 
 const json = z.json();
-const previewSchema = z.strictObject({
+export const previewSchema = z.strictObject({
   // Keep the exact JSON patch, including keys Zod strips when parsing a record.
   patch: z.unknown().refine((value) => json.safeParse(value).success, "expected a JSON value"),
   sha256_of_base_bytes: z.string().regex(/^[0-9a-f]{64}$/),

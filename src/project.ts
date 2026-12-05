@@ -77,13 +77,13 @@ export async function inspectProject(cwd: string, config: Config) {
     return undefined;
   }
   // Every linked worktree of one repository shares its common git directory: the key of the project cap (#59).
-  let key: string;
+  let key: string | undefined;
   try {
     key = await realpath(resolve(cwd, await git(cwd, ["rev-parse", "--git-common-dir"])));
-  } catch {
-    return undefined;
-  }
-  const invalid = (...problems: string[]) => ({ top, key, state: "invalid" as const, problems });
+  } catch {}
+  const invalid = (...problems: string[]) => ({ top, key: key ?? top, state: "invalid" as const, problems });
+  // Git already found a work tree: failing to name its repository must not drop the project's policy (#59).
+  if (key === undefined) return invalid("/: could not identify the repository");
   try {
     top = await realpath(top);
     const fromTop = relative(top, cwd);
@@ -94,7 +94,7 @@ export async function inspectProject(cwd: string, config: Config) {
     try {
       handle = await open(join(top, ".agent-mcp.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { top, key, state: "absent" as const };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { top, key: key!, state: "absent" as const };
       throw error;
     }
     let raw;

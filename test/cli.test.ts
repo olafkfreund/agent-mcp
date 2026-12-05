@@ -257,6 +257,36 @@ test("doctor adds a tools line after a model probe: ok only when the reply carri
   assert.equal(quiet.some(({ check }) => check === "tools"), false);
 });
 
+test("doctor's probe compares the whole reply and records nothing when the binary changes under it (#59)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  // A result limit shorter than the nonce must not hide a correct reply.
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } },
+    policy: { max_result_chars: 8 } });
+  const args: string[] = [];
+  const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
+    const fixture = join(root, "reply.ndjson");
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: `${nonce}\n` } }));
+    args.splice(0, args.length, "--replay", fixture);
+    return start(spec, sink);
+  };
+  const checks = await doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probe: true, env });
+  assert.equal(checks.find(({ check }) => check === "tools")?.status, "ok", JSON.stringify(checks));
+  await rm(join(stateDir, "probes.json"));
+
+  // The file at the backend's path now reports another version than the one doctor read.
+  const changed = { ...fakeAdapter(), testedVersion: "1.0.0" };
+  const probed = await changed.probe();
+  changed.version = async () => `${probed.version}-other`;
+  const after = await doctor({ config, adapters: new Map([["agy", changed]]), stateDir, probe: true, env });
+  const gate = after.find(({ check }) => check === "version-gate");
+  assert.deepEqual([gate?.status, gate?.message],
+    ["warn", "not probed: the backend binary changed during the probe; run doctor --probe again"], JSON.stringify(after));
+  await assert.rejects(readFile(join(stateDir, "probes.json")), "nothing was recorded");
+});
+
 test("doctor clears a version only when every other check passed, in a single attempt", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir, script } = await home(t);
   const failing = join(root, "failing.ndjson");

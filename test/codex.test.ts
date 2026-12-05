@@ -335,6 +335,9 @@ test("Codex exec reports command items as tool events", { timeout: 20_000 }, asy
     { type: "item.started", item: { id: "item_2", type: "command_execution", command: "false", status: "in_progress" } },
     { type: "item.completed", item: { id: "item_2", type: "command_execution", command: "false", status: "failed" } },
     { type: "item.completed", item: { id: "item_3", type: "reasoning", text: "thinking" } },
+    { type: "item.started", item: { id: "item_4", type: "mcp_tool_call", server: "docs", tool: "search", status: "in_progress" } },
+    { type: "item.completed", item: { id: "item_4", type: "mcp_tool_call", server: "docs", tool: "search", status: "completed" } },
+    { type: "item.completed", item: { id: "item_5", type: "web_search", query: "x" } },
     ...execEvents,
   ] });
   assert.equal((await (await fake.start()).done).status, "succeeded");
@@ -345,6 +348,9 @@ test("Codex exec reports command items as tool events", { timeout: 20_000 }, asy
     { type: "tool_result", name: "commandExecution", id: "item_1", ok: true },
     { type: "tool_call", name: "commandExecution", id: "item_2" },
     { type: "tool_result", name: "commandExecution", id: "item_2", ok: false },
+    { type: "tool_call", name: "docs/search", id: "item_4" },
+    { type: "tool_result", name: "docs/search", id: "item_4", ok: true },
+    { type: "tool_result", name: "webSearch", id: "item_5", ok: true },
   ]);
 });
 
@@ -371,7 +377,7 @@ test("Codex trusts the cwd on discovery and launch only with trust_cwd, and only
   }
   // Codex does not match a key with escapes (deviation C), so such a cwd stays untrusted.
   const fake = await harness(t, [], { mode: "exec", execEvents, settings: { trust_cwd: true } });
-  for (const name of ['a"b', "a\\b", "a\tb"]) {
+  for (const name of ['a"b', "a\\b", "a\tb", "a=b"]) {
     const cwd = join(fake.cwd, name);
     await mkdir(cwd);
     assert.equal((await (await fake.start({ cwd })).done).status, "succeeded", name);

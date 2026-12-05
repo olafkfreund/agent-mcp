@@ -228,13 +228,21 @@ process group: a graceful stop, then SIGTERM, then SIGKILL after 10 s.
 
 Tool results carry fixed codes instead of backend error text, and never
 environment values, raw config, stderr or transcripts. Transcripts are only in
-the events resource. The prompt is not stored in run metadata. A refusal
+the events resource. The prompt is not stored in run metadata as a field. A
+child's structured output that repeats a prompt of 32 characters or more has
+it replaced with `[redacted]`; a shorter prompt, and any prompt text that
+happens to appear in a changed file's path or a session id, is kept as is
+(#59). A refusal
 record holds metadata only: no prompt, environment or config. A validated tool
 name is the only child-supplied value in status events. The `final` and `diff`
 resources, like the events resource, hold child and worktree content: the diff
 is stored with mode 0600 in the private run directory and is never put in a
 tool reply. Pruning deletes only run directories it can prove are old,
 finished runs of the store: never a symlink, an unknown name or a running run.
+It also deletes batch records whose member runs have all finished or are
+gone, and config previews more than an hour old. It reads those only from
+real directories in the store, and deletes only files that parse as its own
+records (#59).
 
 ## Amendments from review
 
@@ -282,7 +290,8 @@ only.
   the process group's leader start time was recorded, so a reused process
   group id is never signalled. Elsewhere, or when the group can't be
   verified, the run records a `cleanup_unverified` event and the verdict is
-  unchanged. A run can't leave a daemon behind on purpose.
+  unchanged. Only the run's process group is stopped: a child that starts
+  a new session (`setsid`, a double fork into another group) escapes it.
 
 ## What is not protected
 

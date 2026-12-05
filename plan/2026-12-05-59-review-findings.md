@@ -522,3 +522,35 @@ set.
   - Doctor's `login` check still resolves its own binary.
   - Manager check: 4 `#59` tests fail on 9350fdb, and `probes.test.ts`
     fails there at import (`probeFor`); `npm run check` gives 334/334.
+- **Diff review (Codex gpt-6.2-astra, NOT READY, 10 findings; fixed by the
+  manager).**
+  1. **Strict schema (confirmed live).** `FINDINGS_SCHEMA` is now
+     strict-mode compatible: closed objects, every property required, and
+     the optional fields nullable. Codex had rejected the old one with
+     `invalid_json_schema` (run db916412).
+  2. **Doctor binding.** Doctor binds its probe to the file whose version
+     it read, and records nothing when that file changes (`binary_changed`).
+  3. **File identity.** Runs are bound to file identity (dev, ino, size,
+     mtime), not only the path. A file replaced in place is refused at
+     launch for every kind, and an admission without a binary path checks
+     no version.
+  4. **Prune boundaries.** Prune reads only real directories and deletes
+     only previews that parse with the preview schema.
+  5. **Cleanup errors.** An error in the cleanup becomes
+     `cleanup_unverified` and the verdict is kept. The identity concern is
+     refuted: Linux never reuses a pid that is still a live group or
+     session id. The security doc no longer claims that no daemon can
+     survive.
+  6. **Project key failure.** Failing to name a repository that git found
+     is `project_policy_invalid` (fail closed).
+  7. **All tool items.** Exec and app-server count MCP, file-change and
+     web-search items as tool calls.
+  8. **Whole reply.** The doctor probe compares the whole reply.
+  9. **`=` in a cwd.** A cwd containing `=` is not trusted (Codex splits
+     `-c` at the first `=`).
+  10. **Docs.** `docs/security.md` covers redaction and pruning.
+  - **Files outside `files:`.** `docs/install.md` and `README.md` are
+    step 5 docs edits.
+  - **Untested fixes.** Two fixes have no test, because the failure can't
+    be produced in a test: a common-dir failure after `--show-toplevel`
+    succeeds, and an exception inside `stopGroup`.

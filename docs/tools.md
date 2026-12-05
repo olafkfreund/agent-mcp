@@ -186,9 +186,11 @@ unsupported kind gives `batch_kind_unsupported`. Supplying `review_target`
 gives `review_target_unsupported`.
 
 With `findings: true`, each provider receives an output schema requiring a
-`findings` array. Each finding requires `severity` (`important` or `nit`)
-and a string `summary`, with optional `file` (string) and `line` (integer).
-An optional top-level `not_checked` string records gaps. Compare the
+`findings` array and a `not_checked` field (a string recording gaps, or
+`null`). Each finding has `severity` (`important` or `nit`), a string
+`summary`, `file` (a string or `null`) and `line` (an integer or `null`).
+Every field is required and no other field is allowed, because Codex
+enforces structured output strictly (#59). Compare the
 providers' `result.structured_output` values to identify agreement. A Codex
 member runs such a review as an ordinary read-only turn under the reviewer
 contract, because Codex's native review takes no output schema (#59).

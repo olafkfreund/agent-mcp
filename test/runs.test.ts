@@ -2176,3 +2176,64 @@ test("prune removes old finished batches and expired previews and keeps the rest
   assert.deepEqual(await manage(0).prune(), { runs: 0, batches: 0, previews: 1 });
   assert.deepEqual(await left(), [["old-active.json", "old-gone.json", "recent.json"], ["fresh.json"]]);
 });
+
+test("the findings schema meets strict structured output: every object closed, every property required (#59)", () => {
+  const check = (node: unknown, path: string): void => {
+    if (!node || typeof node !== "object") return;
+    const schema = node as { type?: unknown; properties?: Record<string, unknown>; required?: string[]; additionalProperties?: unknown; items?: unknown };
+    if (schema.type === "object") {
+      assert.equal(schema.additionalProperties, false, `${path}: additionalProperties`);
+      assert.deepEqual([...schema.required ?? []].sort(), Object.keys(schema.properties ?? {}).sort(), `${path}: required`);
+    }
+    for (const [key, child] of Object.entries(schema.properties ?? {})) check(child, `${path}/${key}`);
+    check(schema.items, `${path}/items`);
+  };
+  check(FINDINGS_SCHEMA, "");
+});
+
+test("a binary replaced at the same path after admission is refused at launch, read-only runs included (#59)", { skip: !linux }, async (t) => {
+  const release = deferred<void>();
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let launches = 0;
+  adapter.start = async (spec, sink) => {
+    launches++;
+    const handle = await start(spec, sink);
+    return launches === 1 ? { ...handle, done: release.promise.then(() => handle.done) } : handle;
+  };
+  const { root, manager, request } = await setup(t, adapter);
+  const file = join(root, "backend");
+  await writeFile(file, "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
+  adapter.binary = () => file;
+  adapter.version = async () => "0.0.0";
+  manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 1 } }, new Map([["agy", adapter]]));
+  const first = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, first, "running");
+  const queued = idOf(await manager.start(request, deadline()));
+  // An in-place update: same path, another file.
+  await writeFile(file, "#!/bin/sh\necho 0.0.0 # a different build\n", { mode: 0o755 });
+  release.resolve();
+  await statusIs(manager, first, "succeeded");
+  const result = await until(() => manager.get(queued, deadline()), (run) => !!run && !["queued", "running"].includes(run.state));
+  assert.deepEqual([result?.state, result?.reason], ["failed", "backend_unverified"]);
+  assert.equal(launches, 1, "the replaced binary never ran");
+});
+
+test("prune deletes only agent-mcp previews, and never through a symlinked directory (#59)", async (t) => {
+  const { root, at, manage } = await pruneStore(t);
+  const old = new Date(at(0) - 61 * 60_000).toISOString();
+  const preview = JSON.stringify({ patch: {}, sha256_of_base_bytes: "0".repeat(64), loosening: [], created_at: old });
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "victim.json"), preview);
+  await symlink(outside, join(root, "state", "config-previews"));
+  assert.deepEqual(await manage(0).prune(), { runs: 0, batches: 0, previews: 0 });
+  assert.deepEqual(await readdir(outside), ["victim.json"], "a symlinked directory is not followed");
+
+  await rm(join(root, "state", "config-previews"));
+  const previews = join(root, "state", "config-previews");
+  await mkdir(previews);
+  await writeFile(join(previews, "other.json"), JSON.stringify({ created_at: old, note: "not a preview" }));
+  assert.deepEqual(await manage(0).prune(), { runs: 0, batches: 0, previews: 0 });
+  assert.deepEqual(await readdir(previews), ["other.json"], "a file that is not a preview is kept");
+});
