@@ -67,10 +67,20 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed` and `doctor` (`verified`, `unverified` or `failed`).
 
-`server` has `version`, `stale` and `config_error?`. `stale` is true once the
-`agent-mcp` on the server's `PATH` has been replaced by another file (an
-upgrade); reconnect the client to use the new version. `config_error` is
-`invalid_config` while the last change to the config files does not load.
+`server` has `version`, `stale`, `config_error?` and `waiting_on`. `stale` is
+true once the `agent-mcp` on the server's `PATH` has been replaced by another
+file (an upgrade); reconnect the client to use the new version. `config_error`
+is `invalid_config` while the last change to the config files does not load.
+`waiting_on` holds the counts that keep a stale server from exiting by itself
+(#63), the same ones its idle check uses: `calls` (tool calls and resource
+reads in progress, this `agents_list` included), `held` (calls waiting for
+the client to come back, such as a pending confirmation), `runs` (runs
+active) and `preparing` (runs being admitted). While stale, the server also
+writes `agent-mcp: stale; waiting on calls=… held=… runs=… preparing=…` to
+stderr when an idle check (after each reply, and every 30 s) sees counts
+different from its last report; a call that starts and ends between two
+checks may leave no line. A closed stderr loses these lines and never stops
+the server.
 
 A stale server exits by itself when its client is Claude Code (MCP client
 name `claude-code`) and it is idle: no tool call is waiting for its reply or

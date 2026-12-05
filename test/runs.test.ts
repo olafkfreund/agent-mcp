@@ -1425,6 +1425,7 @@ test("busy() covers a run still being prepared, before it is accepted (#28)", as
   const started = manager.start(request, deadline());
   await sleep(50);
   assert.deepEqual([manager.busy(), (await manager.list(deadline())).length], [true, 0], "busy while preparing, nothing accepted yet");
+  assert.deepEqual(manager.load(), { runs: 0, preparing: 1 }, "load() counts the run being prepared (#63)");
   await statusIs(manager, idOf(await started), "succeeded");
   await until(() => manager.busy(), (busy) => !busy);
 });

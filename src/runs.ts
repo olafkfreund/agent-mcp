@@ -443,7 +443,13 @@ export class RunManager {
 
   /** True while a run is active or being prepared: an exit now would interrupt it (#28). */
   busy(): boolean {
-    return this.active.size > 0 || this.preparing > 0;
+    const { runs, preparing } = this.load();
+    return runs + preparing > 0;
+  }
+
+  /** What keeps the manager busy, as counts (#63). */
+  load(): { runs: number; preparing: number } {
+    return { runs: this.active.size, preparing: this.preparing };
   }
 
   useConfig(config: Config, adapters: ReadonlyMap<string, Adapter>): void {
