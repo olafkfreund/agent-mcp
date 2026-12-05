@@ -456,4 +456,20 @@ set.
 
 ## Deviations
 
-None yet.
+- **C. Trust is skipped for a cwd containing `"`, `\\` or a control
+  character.** The step 1 spike on 2026-12-05 (codex-cli 0.174.0) used
+  `-c projects.<JSON.stringify(cwd)>.trust_level="trusted"`:
+  - a path with `.` read the file;
+  - a plain path read the file;
+  - a path with `"` had no tools, so Codex doesn't match that key;
+  - `codex mcp list` with the override exited 0.
+
+  agent-mcp therefore passes the override only for paths without those
+  characters. Other paths stay untrusted, which is the default, and
+  `tool_calls` shows it. This narrows the feature and loosens nothing.
+- **Dispatch route.** This session's MCP server is pinned to Claude
+  2.1.336, which is unverified (bug 2 itself), and no reconnect had
+  happened. So the workers run through the agent-mcp CLI (`agent-mcp run
+  --backend claude --kind implement --role worker --tier heavy`). The CLI
+  resolves the probed 2.1.337. Each worker gets a linked worktree the
+  manager created with `git worktree add`, instead of `worktree: "new"`.
