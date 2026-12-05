@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Fixes from a review of the code (#59):
+  - Council review with `findings` now works with Codex: a Codex review
+    with an output schema runs as an ordinary read-only turn.
+  - A run is bound to the binary whose version passed the gate. Probes are
+    kept per version, so `doctor` probing a new backend version no longer
+    refuses runs of the old one, and a server picks up a new binary without
+    a reconnect.
+  - `backends.codex.trust_cwd` (off by default, loosening to enable) lets
+    Codex runs use tools in directories its own config doesn't trust.
+    Results carry `tool_calls`, and `doctor --probe` adds a `tools` line.
+  - The prompt is no longer redacted from file paths and session ids, and
+    only from structured output when it is at least 32 characters.
+  - A child's leftover processes are stopped when its run ends (best
+    effort, Linux).
+  - The project cap counts every linked worktree of a repository.
+  - A failed event write no longer fails a run. `runs_list` reports
+    `deadline_exceeded`. Timeouts are capped at 2 147 483 s.
+  - A role model outside `allowed_models` is loosening. Chained-review
+    markers carry a nonce. The run's git diffs disable hooks and fsmonitor.
+  - `runs prune` also removes old batch records and expired config
+    previews.
+
 - Per-project policy: a repository's `.agent-mcp.json` can add protected
   paths and branches, lower `max_timeout_s`, `max_depth` and its own
   `max_concurrent_runs`, and disable backends; it can never loosen. A broken

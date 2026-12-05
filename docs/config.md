@@ -218,7 +218,10 @@ or removing one is **loosening**.
 
 Days a finished run's directory is kept before it is pruned. Pruning runs
 at server start, once a day, and on `agent-mcp runs prune`. Only finished
-runs are removed. Defaults to `30`; `0` keeps every run. Changes are
+runs are removed. Batch records older than this are removed once all their
+member runs have finished or are gone. Config previews are removed an hour
+after they were made, even with `0`. Notification cursors (`sessions/`) are
+never pruned. Defaults to `30`; `0` keeps every run. Changes are
 **loosening**.
 
 ### `max_result_chars`
@@ -377,7 +380,7 @@ tree it is ignored.
 | `protected_paths` | Added to the owner's list (up to 64). A relative entry is resolved against the top level; `~` is not expanded. A path that doesn't exist refuses runs with `protected_path_unresolved`, as an owner path does. |
 | `protected_branches` | Added to the owner's list (up to 64). |
 | `max_timeout_s`, `max_depth` | The lower of this and the owner's applies. The owner's `default_timeout_s` is lowered to fit. |
-| `max_concurrent_runs` | At most this many runs of this repository at once, per server, under the owner's global cap. |
+| `max_concurrent_runs` | At most this many runs of this repository at once, per server, under the owner's global cap. Every linked worktree of the repository counts toward it (#59). |
 | `backends.<id>.enabled` | Only `false`: that backend is refused here, even as a default. |
 
 Nothing else is read: no commands, models, defaults, environment or

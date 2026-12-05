@@ -270,10 +270,19 @@ only.
 - A config reload never makes policy looser than a restart with the same
   files would. An invalid file keeps the previous config.
 - The staleness check resolves `agent-mcp` on the server's `PATH` only. It
-  reports a stale server and never refuses, restarts or exits.
-- A stale server keeps running. It never exits by itself, because Claude Code
-  does not respawn an exited stdio server. Reconnect the client to use the
-  new version.
+  reports a stale server and never refuses a run because of it.
+- A stale server keeps running its current runs. Under Claude Code, which
+  respawns an exited stdio server, it exits once it is idle (no call waiting
+  and no run active), so the next call starts the new version
+  ([tools](tools.md)). Under other clients
+  (Codex 0.173 does not respawn one) it keeps serving; reconnect the client
+  to use the new version.
+- A child's leftover processes are stopped when its run ends normally,
+  before the final snapshot (#59). This is best effort: on Linux, only when
+  the process group's leader start time was recorded, so a reused process
+  group id is never signalled. Elsewhere, or when the group can't be
+  verified, the run records a `cleanup_unverified` event and the verdict is
+  unchanged. A run can't leave a daemon behind on purpose.
 
 ## What is not protected
 
