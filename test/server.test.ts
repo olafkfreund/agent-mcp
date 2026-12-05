@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { closeSync, constants, existsSync, openSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1199,5 +1199,22 @@ test("an invalid project policy adds a fixed hint, also for a batch member (#38)
   for (const shape of [outputSchemas.run_start.shape, outputSchemas.run_status.shape, outputSchemas.run_result.shape,
     outputSchemas.runs_list.shape.runs.element.shape]) {
     assert.ok("project_policy" in shape);
+  }
+});
+
+test("a runs_list read that stalls answers deadline_exceeded and the server carries on (#59)", { skip: process.platform !== "linux", timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { deadlineMs: 700 });
+  // A meta.json that is a FIFO: reading it blocks until a writer opens it.
+  const dir = join(server.root, "state", "agent-mcp", "runs", "stalled");
+  await mkdir(dir, { recursive: true });
+  const fifo = join(dir, "meta.json");
+  await new Promise<void>((resolve, reject) => spawn("mkfifo", [fifo]).on("exit", (code) => code === 0 ? resolve() : reject(new Error("mkfifo"))));
+  assert.deepEqual(await server.call("runs_list"), { runs: [], reason: "deadline_exceeded" });
+  closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
+  await rm(dir, { recursive: true });
+  assert.deepEqual(await server.call("runs_list"), { runs: [] });
+  for (const name of ["run_start", "run_batch"]) {
+    const { inputSchema } = server.tools.find((tool) => tool.name === name)!;
+    assert.equal((inputSchema.properties?.timeout_s as { maximum?: number }).maximum, 2_147_483, name);
   }
 });

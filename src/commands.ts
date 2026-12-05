@@ -9,6 +9,7 @@ import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable
 import { doctor } from "./doctor.ts";
 import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
+import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
 import { cleanWorktrees } from "./worktrees.ts";
@@ -278,7 +279,15 @@ async function runsCommand(args: string[]): Promise<number> {
   if (action === "list") {
     const { values } = parse(rest, { state: { type: "string" }, limit: { type: "string" } });
     const limit = integer(values.limit, "limit");
-    for (const run of await manage().manager.list({ state: values.state as RunState | undefined, limit })) print(run);
+    let runs;
+    try {
+      runs = await manage().manager.list({ state: values.state as RunState | undefined, limit });
+    } catch (error) {
+      if (!(error instanceof PolicyError)) throw error;
+      process.stderr.write(`agent-mcp runs list: ${error.reason}\n`);
+      return 1;
+    }
+    for (const run of runs) print(run);
     return 0;
   }
   if (action === "report") {
@@ -302,8 +311,8 @@ async function runsCommand(args: string[]): Promise<number> {
     // No reconcile, and for a dry run no store creation: a dry run must not change anything.
     const { manager } = manage({ reconcileOnStart: false, createStore: !dryRun });
     try {
-      const count = await manager.prune({ dryRun });
-      process.stdout.write(`${dryRun ? "would prune" : "pruned"} ${count} runs\n`);
+      const { runs, batches, previews } = await manager.prune({ dryRun });
+      process.stdout.write(`${dryRun ? "would prune" : "pruned"} ${runs} runs, ${batches} batches, ${previews} previews\n`);
       return 0;
     } catch {
       process.stderr.write("agent-mcp runs prune: could not read the run store\n");

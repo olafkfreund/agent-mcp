@@ -14,7 +14,9 @@ import { configSchema } from "../src/config.ts";
 import { doctor } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
+import { PolicyError } from "../src/policy.ts";
 import { readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
+import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
 import { fakeBackend } from "./fake-adapter.ts";
 
@@ -789,9 +791,9 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
 test("runs prune counts, deletes, and a dry run never touches an orphaned record", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
-  assert.equal((await prune("--dry-run")).stdout, "would prune 0 runs\n");
+  assert.equal((await prune("--dry-run")).stdout, "would prune 0 runs, 0 batches, 0 previews\n");
   assert.ok(!existsSync(join(stateDir, "runs")), "a dry run must not create the store");
-  assert.equal((await prune()).stdout, "pruned 0 runs\n");
+  assert.equal((await prune()).stdout, "pruned 0 runs, 0 batches, 0 previews\n");
   const old = Date.now() - 60 * 86_400_000;
   const plant = async (id: string, meta: object) => {
     await mkdir(join(stateDir, "runs", id), { recursive: true });
@@ -800,9 +802,9 @@ test("runs prune counts, deletes, and a dry run never touches an orphaned record
   await plant("orphan", { state: "running", owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead" });
   await plant("done", { state: "succeeded", finished_at: old });
   const orphan = await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8");
-  assert.equal((await prune("--dry-run")).stdout, "would prune 1 runs\n");
+  assert.equal((await prune("--dry-run")).stdout, "would prune 1 runs, 0 batches, 0 previews\n");
   assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
-  assert.equal((await prune()).stdout, "pruned 1 runs\n");
+  assert.equal((await prune()).stdout, "pruned 1 runs, 0 batches, 0 previews\n");
   assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
   assert.equal((await exec([cli, "runs", "nope"], env, root)).code, 2);
 });
@@ -960,4 +962,28 @@ test("doctor shows the project-policy state only inside a git work tree, never t
   const bad = await all(repo);
   assert.equal(bad?.status, "fail");
   assert.ok(!JSON.stringify(bad).includes("MARKER-c4e1"));
+});
+
+test("runs list reports a read past its deadline on stderr and exits 1 (#59)", async (t) => {
+  const { env } = await home(t);
+  const names = ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "AGENT_MCP_CONFIG"] as const;
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  delete process.env.AGENT_MCP_CONFIG;
+  Object.assign(process.env, { HOME: env.HOME, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME, XDG_STATE_HOME: env.XDG_STATE_HOME });
+  // The stall itself is covered through the server (test/server.test.ts); this is the CLI's answer to it.
+  t.mock.method(RunManager.prototype, "list", async () => { throw new PolicyError("deadline_exceeded", "the deadline passed"); });
+  const out = t.mock.method(process.stdout, "write", () => true);
+  const err = t.mock.method(process.stderr, "write", () => true);
+  const code = await main(["runs", "list"]);
+  const written = [out.mock.calls.map((call) => String(call.arguments[0])), err.mock.calls.map((call) => String(call.arguments[0]))];
+  out.mock.restore();
+  err.mock.restore();
+  assert.equal(code, 1);
+  assert.deepEqual(written, [[], ["agent-mcp runs list: deadline_exceeded\n"]]);
 });

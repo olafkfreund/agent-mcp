@@ -485,3 +485,17 @@ set.
     `previewConfig`, which is the path `config_apply` shares.
   - Manager check: 10 new tests fail on 04a0079 and pass here; `npm run
     check` gives 318/318.
+- **Step 3 (Claude worker, opus, heavy; run 17ca4597).**
+  - `cleanup_unverified` is recorded on every platform where the group
+    can't be verified, including all non-Linux runs, not only on Linux
+    without a start time.
+  - `GIT_SAFE` is exported from `policy.ts` and replaces the inline
+    switches in `git()`.
+  - `prune` returns `{runs, batches, previews}` through private
+    `pruneRuns` and `pruneFiles` helpers.
+  - The tool schema fixture was regenerated (the two `timeout_s` maxima
+    only).
+  - The CLI deadline test mocks `list`; a real stall is tested through
+    the server with a FIFO.
+  - Manager check: 10 `#59` tests fail on 04a0079 and pass here; `npm run
+    check` gives 320/320.
