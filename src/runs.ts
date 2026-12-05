@@ -16,7 +16,7 @@ import {
   processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
-import { gateState, readProbes, type BackendProbe } from "./probes.ts";
+import { gateState, probeFor, readProbes, type BackendProbe } from "./probes.ts";
 import { createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 
@@ -405,7 +405,7 @@ export class RunManager {
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
   private readonly stateDir: string;
-  private readonly versions = new WeakMap<Adapter, { until: number; value: Promise<string | undefined> }>();
+  private readonly versions = new WeakMap<Adapter, { path?: string; until: number; value: Promise<string | undefined> }>();
 
   constructor(options: {
     config: Config;
@@ -700,7 +700,12 @@ export class RunManager {
       }
       // Version gate, before a worktree is locked. A hung CLI ends with the deadline.
       // A run that writes always asks the binary again; the read-only kinds may use the cache.
-      const lookup = kind === "implement" ? adapter.version().catch(() => undefined) : this.version(adapter);
+      // The run is bound to this path, so the checked version is the one that runs (#59).
+      let path: string | undefined;
+      try {
+        path = adapter.binary();
+      } catch {}
+      const lookup = kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
       const probes = readProbes(this.stateDir)[backend] as BackendProbe | undefined;
@@ -728,10 +733,10 @@ export class RunManager {
         kind, prompt, cwd, role, instructions: roleContract(role, kind, request.output_schema !== undefined), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
-        depth: depth + 1, runDir,
+        depth: depth + 1, runDir, binary: path,
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
-      await checkGuards(backend, kind, config, { version: installed, guard: probes?.guard });
+      await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
       // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
       const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
@@ -815,10 +820,11 @@ export class RunManager {
   }
 
   /** The installed version, cached for a short time so that each run does not spawn the CLI for it. */
-  private version(adapter: Adapter): Promise<string | undefined> {
+  private version(adapter: Adapter, path: string | undefined): Promise<string | undefined> {
     let cached = this.versions.get(adapter);
-    if (!cached || this.now() >= cached.until) {
-      const entry = { until: this.now() + VERSION_TTL_MS, value: adapter.version().catch(() => undefined) };
+    // A new path is another program: its version is asked at once (#59).
+    if (!cached || cached.path !== path || this.now() >= cached.until) {
+      const entry = { path, until: this.now() + VERSION_TTL_MS, value: adapter.version(path).catch(() => undefined) };
       this.versions.set(adapter, entry);
       // A failed lookup is asked again.
       void entry.value.then((found) => { if (!found) this.versions.delete(adapter); });
@@ -888,7 +894,7 @@ export class RunManager {
         try {
           // The binary may have changed while the run was queued, or before a retry.
           if (run.spec.kind === "implement"
-            && await run.adapter.version().catch(() => undefined) !== run.version) {
+            && await run.adapter.version(run.spec.binary).catch(() => undefined) !== run.version) {
             outcome = emptyOutcome("failed", "backend_unverified");
             break;
           }

@@ -11,11 +11,15 @@ export type BackendProbe = {
   ok?: boolean;
   at: number;
   guard?: { version: string; passed: boolean };
+  /** One entry per version (#59), the 8 most recently written; the fields above are for older readers. */
+  versions?: Record<string, VersionProbe>;
 };
+type VersionProbe = { ok?: boolean; at: number; guard?: { passed: boolean } };
 export type HerdrProbe = { wrapper: string; at: number; labels: Record<string, boolean> };
 export type Probes = { herdr?: HerdrProbe; [backend: string]: BackendProbe | HerdrProbe | undefined };
 
 const STALE_MS = 60_000;
+const KEPT_VERSIONS = 8;
 
 export class ProbesError extends Error {
   override name = "ProbesError";
@@ -33,14 +37,24 @@ export function readProbes(stateDir: string): Probes {
   }
 }
 
+/** What was recorded for exactly this version: its own entry, or the top level of a file without one. */
+export function probeFor(record: BackendProbe | undefined, version: string | undefined): BackendProbe | undefined {
+  if (version === undefined || !record) return;
+  if (record.versions && Object.hasOwn(record.versions, version)) {
+    const { ok, at, guard } = record.versions[version]!;
+    return { version, ok, at, guard: guard && { version, passed: guard.passed } };
+  }
+  return record.version === version ? record : undefined;
+}
+
 /** Whether runs may use this backend version. */
 export function gateState(
   version: string | undefined, testedVersion: string, record: BackendProbe | undefined,
 ): "verified" | "failed" | "unverified" {
   if (version === undefined) return "unverified";
   if (version === testedVersion) return "verified";
-  if (record?.version !== version) return "unverified";
-  return record.ok === true ? "verified" : record.ok === false ? "failed" : "unverified";
+  const found = probeFor(record, version);
+  return found?.ok === true ? "verified" : found?.ok === false ? "failed" : "unverified";
 }
 
 async function staleDirectory(path: string): Promise<boolean> {
@@ -96,9 +110,23 @@ export function recordProbe(
 ): Promise<void> {
   return update(stateDir, (probes) => {
     const previous = probes[backend] as BackendProbe | undefined;
-    // Results for another version say nothing about this one.
-    const kept = previous?.version === version ? previous : undefined;
-    probes[backend] = { ...kept, ...changes, version, at: Date.now() };
+    const versions: Record<string, VersionProbe> = { ...previous?.versions };
+    // A file from before per-version entries keeps its result; a guard for another version says nothing about it.
+    if (previous?.version && !previous.versions) {
+      const { ok, at, guard } = previous;
+      versions[previous.version] = { ok, at, guard: guard?.version === previous.version ? { passed: guard.passed } : undefined };
+    }
+    const seen = Object.hasOwn(versions, version);
+    const { guard, ...rest } = changes;
+    const entry: VersionProbe = { ...versions[version], ...rest, ...(guard && { guard: { passed: guard.passed } }), at: Date.now() };
+    versions[version] = entry;
+    const others = Object.keys(versions).filter((key) => key !== version).sort((a, b) => versions[a]!.at - versions[b]!.at);
+    for (const key of others.slice(0, Math.max(0, others.length - KEPT_VERSIONS + 1))) delete versions[key];
+    // Older readers see the newest version seen: updating an older version's entry leaves the top level alone.
+    const top = previous?.version && previous.version !== version && seen
+      ? { version: previous.version, ok: previous.ok, at: previous.at, guard: previous.guard }
+      : { version, ok: entry.ok, at: entry.at, guard: entry.guard && { version, passed: entry.guard.passed } };
+    probes[backend] = { ...top, versions };
   });
 }
 

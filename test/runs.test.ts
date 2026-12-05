@@ -285,6 +285,44 @@ test("a read past its deadline is not reported as an unknown run", async (t) => 
   assert.equal(await manager.cancel("missing", deadline()), undefined);
 });
 
+test("a run is bound to the binary that passed the gate, and the version cache follows the path (#59)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  // A: the admitted binary, still present; B: a newer one on PATH, unverified.
+  const [A, B] = ["/opt/agent/a", "/opt/agent/b"];
+  let current = A;
+  let flipOnLookup = false;
+  adapter.binary = () => current;
+  adapter.version = async (binary = current) => {
+    const found = binary === A ? "0.0.0" : "9.9.9";
+    if (flipOnLookup) { flipOnLookup = false; current = B; }
+    return found;
+  };
+  const launched: (string | undefined)[] = [];
+  const start = adapter.start;
+  adapter.start = (spec, sink) => { launched.push(spec.binary); return start(spec, sink); };
+  const { root, cwd, manager, request } = await setup(t, adapter);
+
+  // The cached answer for A says nothing about B.
+  assert.equal((await manager.start({ ...request, wait_s: 3 }, deadline())).state, "succeeded");
+  current = B;
+  const refused = await manager.start(request, deadline());
+  assert.deepEqual([refused.reason, (refused as { gate?: { installed_version?: string } }).gate?.installed_version],
+    ["backend_unverified", "9.9.9"]);
+
+  // PATH switches after admission: the implement run still launches the admitted path.
+  current = A;
+  flipOnLookup = true;
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const response = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
+  assert.equal(current, B);
+  // It ran to its verdict (a run that changes nothing is empty_diff), not backend_unverified.
+  assert.equal(response.reason, "empty_diff", JSON.stringify(response));
+  assert.deepEqual(launched, [A, A]);
+});
+
 test("an implement run is refused when the version changes before its first start or a retry", { skip: !linux }, async (t) => {
   for (const [versions, spawns] of [[["0.0.0", "1.0.0"], 0], [["0.0.0", "0.0.0", "1.0.0"], 1]] as const) {
     const args: string[] = [];

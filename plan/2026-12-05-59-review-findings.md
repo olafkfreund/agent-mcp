@@ -504,3 +504,21 @@ set.
   roles tests now expect nonce markers. Red evidence: the new cap test
   failed with "a linked worktree shares its repository's cap" and the
   nonce test failed before the change. `npm run check` gives 330/330.
+- **Step 2 (Claude worker, opus, heavy; run in `step2-run.json`).**
+  - The verdict was `failed` with `denied_actions`: one Bash call was
+    blocked by the guard, which the worker reports as a `git stash` for a
+    red run. The manager checked that HEAD, the index and the stash are
+    unchanged, reviewed the diff, and reran the checks. Under the handoff
+    rules a failed verdict returns to the manager, who finished the step.
+  - The probe top level moves to the version just written only when that
+    version is new or already the top level. This satisfies both the
+    plan's case (a guard update for A still shows B at the top) and
+    `test/cli.test.ts:193`.
+  - The binding test ends `empty_diff`, because the fake changes nothing.
+    It asserts that the run launched the admitted path rather than being
+    refused.
+  - An extra test checks that an ask after a binary switch is refused at
+    once, because the cache is keyed by path.
+  - Doctor's `login` check still resolves its own binary.
+  - Manager check: 4 `#59` tests fail on 9350fdb, and `probes.test.ts`
+    fails there at import (`probeFor`); `npm run check` gives 334/334.

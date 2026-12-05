@@ -71,10 +71,10 @@ export function agyAdapter(config: Config): Adapter {
   const discovery = new Map<string, Promise<string[]>>();
 
   function discover(spec: RunSpec, argv: string[], parse: (text: string) => string[]): Promise<string[]> {
-    const key = JSON.stringify([argv, spec.cwd, spec.env.HOME, spec.env.PATH]);
+    const key = JSON.stringify([argv, spec.cwd, spec.env.HOME, spec.env.PATH, spec.binary]);
     let found = discovery.get(key);
     if (!found) {
-      found = run(binary, argv, { cwd: spec.cwd, env: spec.env }).then(parse).catch((error) => {
+      found = run(() => spec.binary ?? binary(), argv, { cwd: spec.cwd, env: spec.env }).then(parse).catch((error) => {
         discovery.delete(key);
         throw error;
       });
@@ -90,7 +90,7 @@ export function agyAdapter(config: Config): Adapter {
     if (!allowed.length) return ["mcp(*)"];
     try {
       // Fresh on every launch: a server added since the last run must be denied too.
-      const listed = parseServers(await run(binary, ["mcp", "list"], { cwd: spec.cwd, env: spec.env }));
+      const listed = parseServers(await run(() => spec.binary ?? binary(), ["mcp", "list"], { cwd: spec.cwd, env: spec.env }));
       const servers = [...listed, ...await workspaceServers(spec.cwd)];
       // A name with rule syntax in it could widen or break its own deny rule.
       if (servers.some((name) => !/^[\w.-]+$/.test(name))) throw new Error("invalid MCP server name");
@@ -141,7 +141,7 @@ export function agyAdapter(config: Config): Adapter {
     const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
 
     const options = { cwd: spec.cwd, env, herdr: { config, label: "agy" } };
-    const child = await launch<AgyEvent>(binary(), argv, options, sink, receive, (text) => {
+    const child = await launch<AgyEvent>(spec.binary ?? binary(), argv, options, sink, receive, (text) => {
       // Only the configured pattern is kept: stderr may name accounts or paths.
       stderr = (stderr + text).slice(-4096);
       transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));
@@ -244,14 +244,15 @@ export function agyAdapter(config: Config): Adapter {
 
   const probeOptions = () => ({ env: childEnv(process.env, "agy", config, 0) });
 
-  async function version() {
-    return run(binary, ["--version"], probeOptions())
+  async function version(path?: string) {
+    return run(() => path ?? binary(), ["--version"], probeOptions())
       .then((text) => /^\d+\.\d+\.\d+\S*$/.exec(text.trim())?.[0], () => undefined);
   }
 
   return {
     id: "agy",
     testedVersion: agyTestedVersion,
+    binary,
     version,
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,

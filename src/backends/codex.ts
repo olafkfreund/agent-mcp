@@ -514,7 +514,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   async function mcpOverrides(spec: RunSpec) {
     // Fresh on every launch: a server added since the last run must be disabled too (A1).
     const profile = spec.profile ? ["-p", spec.profile] : [];
-    const servers = exec(binary(), [...login, ...trust(spec.cwd), ...profile, "mcp", "list", "--json"], {
+    const servers = exec(spec.binary ?? binary(), [...login, ...trust(spec.cwd), ...profile, "mcp", "list", "--json"], {
         cwd: spec.cwd, env: spec.env, timeout: 5_000,
       }).then(({ stdout }) => {
         const entries = JSON.parse(stdout) as McpServer[];
@@ -555,14 +555,15 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     }
   }
 
-  async function version() {
-    return Promise.resolve().then(() => exec(binary(), ["--version"], { env: probeEnv(), timeout: 5_000 }))
+  async function version(path?: string) {
+    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env: probeEnv(), timeout: 5_000 }))
       .then(({ stdout }) => /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1], () => undefined);
   }
 
   return {
     id: "codex",
     testedVersion: codexTestedVersion,
+    binary,
     version,
     capabilities(spec) {
       const app = !useExec(spec);
@@ -605,8 +606,9 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       // Discovery and the run see the same config.
       const overrides = [...trust(spec.cwd), ...await mcpOverrides(spec)];
       const herdr = { config, label: "codex" };
-      return useExec(spec) ? startExec(binary(), overrides, spec, sink, herdr)
-        : startAppServer(binary(), overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr);
+      const path = spec.binary ?? binary();
+      return useExec(spec) ? startExec(path, overrides, spec, sink, herdr)
+        : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr);
     },
   };
 }

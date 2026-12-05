@@ -18,7 +18,7 @@ import { PolicyError } from "../src/policy.ts";
 import { readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
-import { fakeBackend } from "./fake-adapter.ts";
+import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const cli = file("../src/cli.ts");
@@ -228,6 +228,33 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   });
   assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
   assert.equal(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy.ok, true);
+});
+
+test("doctor adds a tools line after a model probe: ok only when the reply carries the file's nonce (#59)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  for (const [carry, status] of [[true, "ok"], [false, "warn"]] as const) {
+    const args: string[] = [];
+    // An untested version, so --probe spends the model turn.
+    const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
+    const start = adapter.start;
+    adapter.start = async (spec, sink) => {
+      const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
+      const fixture = join(root, `reply-${status}.ndjson`);
+      await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: carry ? `${nonce}\n` : "no file\n" } }));
+      args.splice(0, args.length, "--replay", fixture);
+      return start(spec, sink);
+    };
+    const checks = await doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probe: true, env });
+    assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
+    const tools = checks.find(({ check }) => check === "tools");
+    assert.equal(tools?.status, status, JSON.stringify(checks));
+    if (!carry) assert.equal(tools?.message, "could not read files in an untrusted directory");
+    await rm(join(stateDir, "probes.json"));
+  }
+  // Without --probe no turn runs, so there is no tools line.
+  const quiet = await doctor({ config, adapters: new Map([["agy", { ...fakeAdapter(), testedVersion: "1.0.0" }]]), stateDir, env });
+  assert.equal(quiet.some(({ check }) => check === "tools"), false);
 });
 
 test("doctor clears a version only when every other check passed, in a single attempt", { timeout: 30_000 }, async (t) => {

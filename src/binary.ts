@@ -23,19 +23,24 @@ export function resolveOnPath(name: string, env: NodeJS.ProcessEnv = process.env
 }
 
 /**
- * Resolves a configured binary once: an absolute path, or a bare name looked up on the server's PATH.
- * A relative path is refused, because it would depend on the working directory.
+ * Resolves a configured binary: an absolute path once, or a bare name on the server's PATH, looked up again at most
+ * every 5 s so a self-updated backend is followed (#59). A relative path is refused: it would depend on the cwd.
  */
-export function pinnedBinary(configured: string, env: NodeJS.ProcessEnv = process.env): () => string {
+export function pinnedBinary(
+  configured: string, env: NodeJS.ProcessEnv = process.env, now: () => number = Date.now,
+): () => string {
+  const bare = !isAbsolute(configured) && !configured.includes("/");
   let pinned: string | undefined;
+  let lookedUpAt = 0;
   return () => {
     // A pinned file that was deleted (e.g. an upgrade) is looked up again.
     if (pinned && !existsSync(pinned)) pinned = undefined;
-    if (pinned) return pinned;
+    if (pinned && !(bare && now() - lookedUpAt >= 5_000)) return pinned;
     if (isAbsolute(configured)) {
       pinned = executable(configured);
-    } else if (!configured.includes("/")) {
+    } else if (bare) {
       pinned = resolveOnPath(configured, env);
+      lookedUpAt = now();
     }
     if (!pinned) throw new Error("backend binary not found");
     return pinned;
