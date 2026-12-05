@@ -1809,6 +1809,35 @@ test("no project file, or no git work tree, leaves the owner's policy and no mar
     config.policy.default_timeout_s);
 });
 
+test("a project's run cap counts every linked worktree of one repository (#59)", async (t) => {
+  const release = deferred<void>();
+  const held = fakeAdapter({ args: ["--replay", replay] });
+  const start = held.start;
+  held.start = async (spec, sink) => {
+    const handle = await start(spec, sink);
+    return { ...handle, done: release.promise.then(() => handle.done) };
+  };
+  const a = await project(t, { max_concurrent_runs: 1 }, held);
+  a.manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 4 } }, a.adapters);
+  await git(a.cwd, "add", ".agent-mcp.json");
+  await git(a.cwd, "commit", "-m", "policy");
+  const linked = join(a.root, "linked");
+  await git(a.cwd, "worktree", "add", "-b", "feature", linked);
+  const state = async (id: string) => (await a.manager.get(id, deadline()))?.state;
+  const first = idOf(await a.manager.start(a.request, deadline()));
+  await statusIs(a.manager, first, "running");
+  const second = idOf(await a.manager.start({ ...a.request, cwd: linked }, deadline()));
+  const b = join(a.root, "b");
+  await mkdir(b);
+  await git(b, "init", "-b", "work");
+  const other = idOf(await a.manager.start({ ...a.request, cwd: b }, deadline()));
+  await statusIs(a.manager, other, "running");
+  assert.equal(await state(second), "queued", "a linked worktree shares its repository's cap");
+  release.resolve();
+  await statusIs(a.manager, first, "succeeded");
+  await statusIs(a.manager, second, "succeeded");
+});
+
 test("a project's run cap holds its runs and lets other projects through, even when added mid-run (#38)", async (t) => {
   // Every run holds its slot until released, so the queued state is asserted while the first still runs.
   const release = deferred<void>();

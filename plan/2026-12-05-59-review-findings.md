@@ -499,3 +499,8 @@ set.
     the server with a FIFO.
   - Manager check: 10 `#59` tests fail on 04a0079 and pass here; `npm run
     check` gives 320/320.
+- **Step 4 (manager).** The existing discovery test in
+  `test/project.test.ts` now expects the key `<top>/.git`. The existing
+  roles tests now expect nonce markers. Red evidence: the new cap test
+  failed with "a linked worktree shares its repository's cap" and the
+  nonce test failed before the change. `npm run check` gives 330/330.

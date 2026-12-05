@@ -76,7 +76,14 @@ export async function inspectProject(cwd: string, config: Config) {
   } catch {
     return undefined;
   }
-  const invalid = (...problems: string[]) => ({ top, state: "invalid" as const, problems });
+  // Every linked worktree of one repository shares its common git directory: the key of the project cap (#59).
+  let key: string;
+  try {
+    key = await realpath(resolve(cwd, await git(cwd, ["rev-parse", "--git-common-dir"])));
+  } catch {
+    return undefined;
+  }
+  const invalid = (...problems: string[]) => ({ top, key, state: "invalid" as const, problems });
   try {
     top = await realpath(top);
     const fromTop = relative(top, cwd);
@@ -87,7 +94,7 @@ export async function inspectProject(cwd: string, config: Config) {
     try {
       handle = await open(join(top, ".agent-mcp.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { top, state: "absent" as const };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { top, key, state: "absent" as const };
       throw error;
     }
     let raw;
@@ -116,7 +123,7 @@ export async function inspectProject(cwd: string, config: Config) {
       .map((id) => problem(["backends", id], "unknown backend"));
     if (problems.length) return invalid(...problems);
     const value = parsed.data;
-    return { top, state: "applied" as const, value, effective: effectiveConfig(config, value, top),
+    return { top, key, state: "applied" as const, value, effective: effectiveConfig(config, value, top),
       ...(value.max_concurrent_runs === undefined ? {} : { cap: value.max_concurrent_runs }) };
   } catch {
     return invalid("/: could not read project policy");
@@ -131,7 +138,7 @@ export async function loadProjectPolicy(cwd: string, config: Config): Promise<{
   const result = await inspectProject(cwd, config);
   if (!result) return { config };
   if (result.state === "invalid") throw new PolicyError("project_policy_invalid", "the project policy file is invalid");
-  if (result.state === "absent") return { config, project: { key: result.top } };
+  if (result.state === "absent") return { config, project: { key: result.key } };
   return { config: result.effective, state: "applied", policy: { value: result.value, top: result.top },
-    project: { key: result.top, ...(result.cap === undefined ? {} : { cap: result.cap }) } };
+    project: { key: result.key, ...(result.cap === undefined ? {} : { cap: result.cap }) } };
 }

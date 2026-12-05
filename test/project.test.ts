@@ -25,11 +25,12 @@ test("discovers the project from below and merges only the specified restriction
   const sub = join(top, "sub");
   await mkdir(sub);
   const before = structuredClone(owner);
-  assert.deepEqual(await inspectProject(sub, owner), { top, state: "absent" });
-  assert.deepEqual(await loadProjectPolicy(sub, owner), { config: owner, project: { key: top } });
+  const key = join(top, ".git");
+  assert.deepEqual(await inspectProject(sub, owner), { top, key, state: "absent" });
+  assert.deepEqual(await loadProjectPolicy(sub, owner), { config: owner, project: { key } });
   await writeFile(file, await readFile(new URL("valid-all.json", fixtures)));
   const loaded = await loadProjectPolicy(sub, owner);
-  assert.deepEqual(loaded.project, { key: top, cap: 2 });
+  assert.deepEqual(loaded.project, { key, cap: 2 });
   assert.equal(loaded.state, "applied");
   const { policy, backends } = loaded.config;
   assert.deepEqual(policy, { ...owner.policy, protected_paths: ["/owner", join(top, "private"), "/srv/../srv/private"],
@@ -41,7 +42,7 @@ test("discovers the project from below and merges only the specified restriction
   assert.deepEqual(partial.config.backends, { ...owner.backends, codex: { ...owner.backends.codex, enabled: false } });
   await writeFile(file, '{"max_depth":9999,"max_timeout_s":9999}');
   assert.deepEqual(await loadProjectPolicy(top, owner), {
-    state: "applied", config: owner, project: { key: top }, policy: { top, value: { max_depth: 9999, max_timeout_s: 9999 } },
+    state: "applied", config: owner, project: { key }, policy: { top, value: { max_depth: 9999, max_timeout_s: 9999 } },
   });
   await writeFile(file, '{"protected_paths":["missing"]}');
   const effective = (await loadProjectPolicy(top, configSchema.parse({}))).config;
