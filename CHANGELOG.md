@@ -12,9 +12,10 @@
   - `doctor --probe` asks within `policy.max_timeout_s`, and a probe the
     policy refuses (depth, timeout, protected path) is reported and never
     recorded as a failure.
-  - A corrupt or malformed `probes.json` no longer fails every run as
-    `preflight_failed`: it reads as empty, `doctor` names it, and the next
-    probe rewrites it.
+  - A damaged `probes.json` no longer fails every run as
+    `preflight_failed`: it reads as empty, `doctor` names it, and `doctor
+    --probe` rewrites it. A file that can't be read (permissions) is never
+    overwritten. Malformed entries inside a valid file are ignored.
   - A Codex exec review with an output schema can resume a session.
 
 - Fixes from a review of the code (#59):

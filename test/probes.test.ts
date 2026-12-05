@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
 import { herdrWrap } from "../src/herdr.ts";
 import { checkGuards } from "../src/policy.ts";
-import { gateState, probeFor, readProbes, readProbesOrEmpty, recordProbe, type BackendProbe } from "../src/probes.ts";
+import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, type BackendProbe } from "../src/probes.ts";
 
 async function stateDir(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "agent-mcp-probes-"));
@@ -86,7 +86,27 @@ test("a corrupt probes file is replaced by the next record, and malformed entrie
   assert.equal(probes.herdr, undefined);
   assert.equal(probes.codex, undefined);
   assert.equal(gateState("1.0.0", "0.0.0", probes.agy as BackendProbe), "verified");
-  assert.doesNotThrow(() => gateState("2.0.0", "0.0.0", probes.agy as BackendProbe));
+  // The damaged entry is lost, and the top level's ok: true must not stand in for it.
+  assert.equal(gateState("2.0.0", "0.0.0", probes.agy as BackendProbe), "unverified");
+
+  // A "__proto__" key never becomes an inherited record for another backend.
+  await writeFile(join(dir, "probes.json"), '{"__proto__":{"version":"3.0.0","ok":true,"at":1,"guard":{"version":"3.0.0","passed":true}}}');
+  const poisoned = readProbes(dir);
+  assert.equal(poisoned.codex, undefined);
+  assert.equal(gateState("3.0.0", "0.0.0", poisoned.codex as BackendProbe | undefined), "unverified");
+  assert.equal(Object.getPrototypeOf(poisoned), null);
+});
+
+test("a probes file that can't be read is never overwritten blind (#62)", { skip: process.getuid?.() === 0 }, async (t) => {
+  const dir = await stateDir(t);
+  const file = join(dir, "probes.json");
+  await writeFile(file, JSON.stringify({ agy: { version: "1.0.0", ok: true, at: 1 } }));
+  await chmod(file, 0o000);
+  t.after(() => chmod(file, 0o600).catch(() => {}));
+  assert.deepEqual(readProbesOrEmpty(dir), {}, "the run path tolerates it");
+  await assert.rejects(recordProbe(dir, "agy", "2.0.0", { ok: true }), (error) => error instanceof ProbesError && !error.corrupt);
+  await chmod(file, 0o600);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).agy.version, "1.0.0", "the valid record survived");
 });
 
 test("herdr falls back to a direct spawn when the probes file is corrupt (#62)", async (t) => {

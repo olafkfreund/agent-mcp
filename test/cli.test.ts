@@ -325,6 +325,15 @@ test("doctor's probe stays within the owner's policy, and a policy refusal recor
   const after = await recorded();
   assert.equal(after?.ok, undefined, "no model-probe result was recorded");
   assert.equal(after?.versions, undefined);
+
+  // A probe that never starts (a preflight failure) spends no turn and records nothing either.
+  delete process.env.AGENT_MCP_DEPTH;
+  const broken = probing();
+  broken.capabilities = () => { throw new Error("adapter broke"); };
+  const failed = await doctor({ config: config({}), adapters: new Map([["agy", broken]]), stateDir, probe: true, env });
+  const line = failed.find(({ check }) => check === "version-gate");
+  assert.deepEqual([line?.status, line?.message], ["warn", "not probed: the probe did not start (preflight_failed)"], JSON.stringify(failed));
+  assert.equal((await recorded())?.ok, undefined);
 });
 
 test("doctor names a corrupt probes file, and doctor --probe rewrites it with the probe's result (#62)", { timeout: 30_000 }, async (t) => {
@@ -334,7 +343,13 @@ test("doctor names a corrupt probes file, and doctor --probe rewrites it with th
   const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
   const quiet = await doctor({ config, adapters: new Map([["agy", { ...fakeAdapter(), testedVersion: "1.0.0" }]]), stateDir, env });
   assert.deepEqual(quiet.find(({ check }) => check === "probes-file"),
-    { backend: "-", check: "probes-file", status: "warn", message: "unreadable; doctor --probe rewrites it" });
+    { backend: "-", check: "probes-file", status: "warn", message: "damaged; doctor --probe rewrites it" });
+
+  // Only a tested version: no probe turn runs, and --probe still repairs the file.
+  const tested = await doctor({ config, adapters: new Map([["agy", fakeAdapter()]]), stateDir, probe: true, env });
+  assert.equal(tested.find(({ check }) => check === "probes-file")?.message, "was damaged; rewritten empty");
+  assert.deepEqual(JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")), {});
+  await writeFile(join(stateDir, "probes.json"), "{ not json");
   assert.ok(quiet.some(({ backend, check }) => backend === "agy" && check === "version-gate"), "every backend is still reported");
 
   const args: string[] = [];

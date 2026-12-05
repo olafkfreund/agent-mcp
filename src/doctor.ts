@@ -11,7 +11,7 @@ import type { Adapter } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
-import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, type BackendProbe } from "./probes.ts";
+import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
 
@@ -71,7 +71,7 @@ async function login(binary: () => string, backend: string, env: Record<string, 
  */
 async function modelProbe(
   config: Config, backend: string, adapter: Adapter, stateDir: string, version: string,
-): Promise<{ passed: boolean; reason?: string; read: boolean; refused?: boolean }> {
+): Promise<{ passed: boolean; reason?: string; read: boolean; refused?: boolean; unstarted?: boolean }> {
   // The turn runs on the very file whose version is recorded (#59): bind it, and refuse if it changes meanwhile.
   let path: string;
   try {
@@ -104,7 +104,8 @@ async function modelProbe(
     );
     // A policy refusal is persisted with a run_id and `refused`: it says nothing about the version (#62).
     if ("refused" in started && started.refused) return { passed: false, refused: true, reason: started.reason, read: false };
-    if (!("run_id" in started)) return { passed: false, reason: started.reason, read: false };
+    // No run started (a deadline or preflight failure): no model turn was spent, so there is no result to record.
+    if (!("run_id" in started)) return { passed: false, unstarted: true, reason: started.reason, read: false };
     let { state, reason } = started;
     while (state === "queued" || state === "running" || state === "cancelling" || state === "reviewing") {
       const status = await manager.status(started.run_id, { deadlineAt: Date.now() + 50_000, wait_s: 5 });
@@ -146,7 +147,14 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     readProbes(stateDir);
   } catch (error) {
     if (!(error instanceof ProbesError)) throw error;
-    checks.push({ backend: "-", check: "probes-file", status: "warn", message: "unreadable; doctor --probe rewrites it" });
+    if (!error.corrupt) {
+      checks.push({ backend: "-", check: "probes-file", status: "fail", message: "cannot be read; check its permissions" });
+    } else if (options.probe) {
+      await repairProbes(stateDir);
+      checks.push({ backend: "-", check: "probes-file", status: "warn", message: "was damaged; rewritten empty" });
+    } else {
+      checks.push({ backend: "-", check: "probes-file", status: "warn", message: "damaged; doctor --probe rewrites it" });
+    }
   }
 
   // One at a time: a probe spends a model turn, and the output stays in order.
@@ -232,9 +240,10 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         // A binary that changed under the probe says nothing about this version: record nothing.
         if (result.reason === "binary_changed") {
           add("version-gate", "warn", "not probed: the backend binary changed during the probe; run doctor --probe again");
-        } else if (result.refused) {
-          const reason = result.reason && /^[a-z_]{1,40}$/.test(result.reason) ? result.reason : "refused";
-          add("version-gate", "warn", `not probed: refused by policy (${reason})`);
+        } else if (result.refused || result.unstarted) {
+          const reason = result.reason && /^[a-z_]{1,40}$/.test(result.reason) ? result.reason : "unknown";
+          add("version-gate", "warn", result.refused ? `not probed: refused by policy (${reason})`
+            : `not probed: the probe did not start (${reason})`);
         } else {
           await recordProbe(stateDir, backend, version, { ok: result.passed });
           add("version-gate", result.passed ? "ok" : "fail",
