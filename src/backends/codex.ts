@@ -604,7 +604,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     },
     async start(spec, sink) {
       if (spec.review_target && spec.output_schema) throw new UnsupportedError("Codex review does not support an output schema with a review target");
-      if (useExec(spec) && spec.kind === "review" && spec.resume_session) {
+      // With a schema the review is an ordinary turn, which exec can resume (#62).
+      if (useExec(spec) && spec.kind === "review" && spec.resume_session && !spec.output_schema) {
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
       const overrides = await mcpOverrides(spec);

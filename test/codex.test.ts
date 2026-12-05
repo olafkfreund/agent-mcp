@@ -386,3 +386,19 @@ test("Codex discovery and launch never pass a trust override, in either mode (#6
     assert.ok(!calls.flat().some((arg) => arg.includes("trust_level") || arg.startsWith("projects.")), mode);
   }
 });
+
+test("A Codex exec review with a schema can resume a session; without one it still can't (#62)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [], { mode: "exec", execEvents: [
+    { type: "item.completed", item: { type: "agent_message", text: '{"answer":"ok"}' } },
+    ...execEvents.slice(-1),
+  ] });
+  const session = "01a22c98-6aca-7a01-a024-0957476084f6";
+  const outcome = await (await fake.start({ kind: "review", role: "reviewer", output_schema: schema, resume_session: session })).done;
+  assert.equal(outcome.status, "succeeded");
+  const [, args] = await fake.argv();
+  const at = args.indexOf("resume");
+  assert.ok(at > 0 && args[at + 1] === session, JSON.stringify(args));
+  assert.ok(!args.includes("review"));
+  assert.ok(args.includes("--output-schema"));
+  await assert.rejects(fake.start({ kind: "review", role: "reviewer", resume_session: session }), UnsupportedError);
+});
