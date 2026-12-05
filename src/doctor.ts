@@ -67,7 +67,7 @@ async function login(binary: () => string, backend: string, env: Record<string, 
 
 /**
  * One read-only turn through the normal adapter and policy; it spends a model turn. `read`: the reply carried the
- * nonce from a file in the untrusted temp directory, so the backend could use its file tools there (#59).
+ * nonce from a file in the temp directory, so the backend used its file tools there (#59, #62).
  */
 async function modelProbe(
   config: Config, backend: string, adapter: Adapter, stateDir: string, version: string,
@@ -223,8 +223,8 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
           await recordProbe(stateDir, backend, version, { ok: result.passed });
           add("version-gate", result.passed ? "ok" : "fail",
             result.passed ? "probe passed for this version" : `probe failed: ${result.reason ?? "no result"}`);
-          add("tools", result.read ? "ok" : "warn", result.read ? "read a file in an untrusted directory"
-            : `could not read files in an untrusted directory${backend === "codex" ? "; set backends.codex.trust_cwd (docs/config.md)" : ""}`);
+          add("tools", result.read ? "ok" : "warn", result.read ? "read the probe file"
+            : "did not read the probe file: its model may skip tools at this effort; check tool_calls on its runs");
         }
       }
     } else if (state === "failed") {

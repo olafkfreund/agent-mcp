@@ -354,37 +354,6 @@ test("Codex exec reports command items as tool events", { timeout: 20_000 }, asy
   ]);
 });
 
-test("Codex trusts the cwd on discovery and launch only with trust_cwd, and only for a quotable path", { timeout: 20_000 }, async (t) => {
-  const isList = (args: string[]) => args.includes("mcp") && args.includes("list");
-  const trusted = (cwd: string) => `projects.${JSON.stringify(cwd)}.trust_level="trusted"`;
-  for (const mode of ["app-server", "exec"] as const) {
-    const records = mode === "exec" ? undefined : [...setup, ...first];
-    const off = await harness(t, records, { mode, execEvents: mode === "exec" ? execEvents : undefined });
-    assert.equal((await (await off.start()).done).status, "succeeded");
-    assert.ok(!(await off.argv()).flat().some((arg) => arg.includes("trust_level")), mode);
-
-    const on = await harness(t, records, { mode, execEvents: mode === "exec" ? execEvents : undefined, settings: { trust_cwd: true } });
-    const dotted = join(on.cwd, "repo.v2");
-    await mkdir(dotted);
-    assert.equal((await (await on.start({ cwd: dotted })).done).status, "succeeded");
-    const calls = await on.argv();
-    assert.equal(calls.length, 2, mode);
-    for (const argv of calls) {
-      const at = argv.indexOf(trusted(dotted));
-      assert.ok(at > 0 && argv[at - 1] === "-c", `${mode}: ${isList(argv) ? "discovery" : "launch"}`);
-    }
-    assert.equal(trusted(dotted), `projects."${dotted}".trust_level="trusted"`);
-  }
-  // Codex does not match a key with escapes (deviation C), so such a cwd stays untrusted.
-  const fake = await harness(t, [], { mode: "exec", execEvents, settings: { trust_cwd: true } });
-  for (const name of ['a"b', "a\\b", "a\tb", "a=b"]) {
-    const cwd = join(fake.cwd, name);
-    await mkdir(cwd);
-    assert.equal((await (await fake.start({ cwd })).done).status, "succeeded", name);
-  }
-  assert.ok(!(await fake.argv()).flat().some((arg) => arg.includes("trust_level")));
-});
-
 test("A Codex profile selects exec and can pass a schema file", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { execEvents: [
     { type: "item.completed", item: { type: "agent_message", text: '{"answer":"ok"}' } },
@@ -405,4 +374,15 @@ test("Codex probe initializes and describe reads the model catalog without start
   assert.ok(description.models.includes("gpt-6-luna"));
   assert.ok(description.efforts.includes("low"));
   assert.deepEqual((await fake.messages()).map(({ method }) => method), ["initialize", "initialized", "initialize", "initialized", "model/list"]);
+});
+
+test("Codex discovery and launch never pass a trust override, in either mode (#62)", { timeout: 20_000 }, async (t) => {
+  for (const mode of ["app-server", "exec"] as const) {
+    const fake = await harness(t, mode === "exec" ? undefined : [...setup, ...first],
+      { mode, execEvents: mode === "exec" ? execEvents : undefined });
+    assert.equal((await (await fake.start()).done).status, "succeeded", mode);
+    const calls = await fake.argv();
+    assert.equal(calls.length, 2, `${mode}: discovery and launch`);
+    assert.ok(!calls.flat().some((arg) => arg.includes("trust_level") || arg.startsWith("projects.")), mode);
+  }
 });

@@ -54,10 +54,11 @@ guards, herdr when enabled, the skill directory and the version gate.
   results in `probes.json`, one entry per version, so probing a new version
   keeps an older one that a running server still uses verified (#59). The
   model turn only runs when no other check for that backend failed.
-- After that model turn, a `tools` line says whether the backend could read a
-  file in the probe's temporary directory. A warning means its runs there had
-  no working tools. For Codex this is a directory its own config doesn't
-  trust: see `backends.codex.trust_cwd` in [config](config.md).
+- After that model turn, a `tools` line says whether the backend read a file
+  in the probe's temporary directory. A warning means its model skipped its
+  tools on that turn, which a low-effort model sometimes does. Check
+  `tool_calls` on its runs, and use a higher effort for asks that must read
+  files (#62).
 
 ## Register with a client
 

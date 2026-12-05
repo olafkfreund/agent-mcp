@@ -68,7 +68,6 @@ test("the loosening table covers every config schema path", () => {
     add(`${prefix}.allow_unverified`, true, false, true);
   }
   add("backends.codex.profile_mode", "app-server", "exec");
-  add("backends.codex.trust_cwd", true, false, true);
   add("policy", { protected_paths: ["/safe"] }, undefined);
   add("policy.protected_paths", ["/safe"], ["/more", "/safe"], true);
   add("policy.protected_branches", ["main"], ["main", "release"], true);
@@ -166,9 +165,6 @@ test("loosening compares only the safe lists by set and refuses removals and inh
     ["roles.worker.unfamiliar.model", "a", "b", true],
     ["roles.worker.unfamiliar.model", "a", undefined, true],
     ["roles.worker.unfamiliar.other", "a", "b", true],
-    ["backends.codex.trust_cwd", false, true, true],
-    ["backends.codex.trust_cwd", undefined, true, true],
-    ["backends.codex.trust_cwd", true, false, false],
   ] as const;
   for (const [path, before, after, unsafe] of cases) {
     assert.deepEqual(loosening(atPath(path, before), atPath(path, after)), unsafe ? [path] : [], path);
@@ -200,7 +196,7 @@ test("a role model change is safe only when the new model is in the role's resul
     ["roles.worker.codex.model"]);
 });
 
-test("config_preview reports trust_cwd: true as loosening, and an overlay's allowed_models decides a model change", async (t) => {
+test("config_preview: an overlay's allowed_models decides whether a model change is loosening", async (t) => {
   const { root, env, target } = await setup(t);
   const saved = { ...process.env };
   t.after(() => {
@@ -214,11 +210,8 @@ test("config_preview reports trust_cwd: true as loosening, and an overlay's allo
   await writeFile(overlay, JSON.stringify({ roles: { worker: { allowed_models: ["a", "b"] } } }));
   const { previewConfig } = await import("../src/configure.ts");
   const loose = async (patch: unknown) => ((await previewConfig(patch)) as { loosening?: string[] }).loosening;
-  assert.deepEqual(await loose({ backends: { codex: { trust_cwd: true } } }), ["backends.codex.trust_cwd"]);
   assert.deepEqual(await loose({ roles: { worker: { codex: { model: "b" } } } }), []);
   assert.deepEqual(await loose({ roles: { worker: { codex: { model: "c" } } } }), ["roles.worker.codex.model"]);
-  await writeFile(target, JSON.stringify({ backends: { codex: { trust_cwd: true } } }));
-  assert.deepEqual(await loose({ backends: { codex: { trust_cwd: false } } }), []);
 });
 
 async function setup(t: TestContext) {

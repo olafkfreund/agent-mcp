@@ -249,7 +249,7 @@ test("doctor adds a tools line after a model probe: ok only when the reply carri
     assert.equal(checks.find(({ check }) => check === "version-gate")?.status, "ok", JSON.stringify(checks));
     const tools = checks.find(({ check }) => check === "tools");
     assert.equal(tools?.status, status, JSON.stringify(checks));
-    if (!carry) assert.equal(tools?.message, "could not read files in an untrusted directory");
+    if (!carry) assert.equal(tools?.message, "did not read the probe file: its model may skip tools at this effort; check tool_calls on its runs");
     await rm(join(stateDir, "probes.json"));
   }
   // Without --probe no turn runs, so there is no tools line.

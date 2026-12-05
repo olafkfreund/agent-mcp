@@ -42,8 +42,6 @@ const backends = z
     claude: backend.prefault({}),
     codex: backend.extend({
       profile_mode: z.enum(["app-server", "exec"]).default("app-server"),
-      // Trusting the cwd loads its .codex/config.toml; off unless the owner opts in.
-      trust_cwd: z.boolean().default(false),
     }).prefault({}),
     agy: backend.prefault({}),
   })

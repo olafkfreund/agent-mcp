@@ -830,10 +830,6 @@
                 "app-server",
                 "exec"
               ]
-            },
-            "trust_cwd": {
-              "default": false,
-              "type": "boolean"
             }
           },
           "additionalProperties": false

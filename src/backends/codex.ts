@@ -514,14 +514,11 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   const settings = config.backends.codex;
   const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
-  // Codex matches no project key holding an escape, and splits -c at its first "=" (deviation C): such a cwd stays untrusted.
-  const trust = (cwd: string) => settings.trust_cwd && !/["\\=\x00-\x1f\x7f]/.test(cwd)
-    ? ["-c", `projects.${JSON.stringify(cwd)}.trust_level="trusted"`] : [];
 
   async function mcpOverrides(spec: RunSpec) {
     // Fresh on every launch: a server added since the last run must be disabled too (A1).
     const profile = spec.profile ? ["-p", spec.profile] : [];
-    const servers = exec(spec.binary ?? binary(), [...login, ...trust(spec.cwd), ...profile, "mcp", "list", "--json"], {
+    const servers = exec(spec.binary ?? binary(), [...login, ...profile, "mcp", "list", "--json"], {
         cwd: spec.cwd, env: spec.env, timeout: 5_000,
       }).then(({ stdout }) => {
         const entries = JSON.parse(stdout) as McpServer[];
@@ -610,8 +607,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       if (useExec(spec) && spec.kind === "review" && spec.resume_session) {
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
-      // Discovery and the run see the same config.
-      const overrides = [...trust(spec.cwd), ...await mcpOverrides(spec)];
+      const overrides = await mcpOverrides(spec);
       const herdr = { config, label: "codex" };
       const path = spec.binary ?? binary();
       return useExec(spec) ? startExec(path, overrides, spec, sink, herdr)

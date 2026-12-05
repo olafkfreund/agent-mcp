@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { configFiles, configSchema, loadConfig, renderSchema, stateDir, worktreeRoot } from "../src/config.ts";
+import { ConfigError, configFiles, configSchema, loadConfig, renderSchema, stateDir, worktreeRoot } from "../src/config.ts";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const example = JSON.parse(read("examples/config.example.json"));
@@ -177,7 +177,13 @@ test("both policy timeouts fit a Node timer: 2 147 483 s is accepted and 2 147 4
   assert.deepEqual(issues.map(({ path }) => path.join(".")).sort(), ["policy.default_timeout_s", "policy.max_timeout_s"]);
 });
 
-test("Codex trust_cwd is off by default", () => {
-  assert.equal(configSchema.parse({}).backends.codex.trust_cwd, false);
-  assert.equal(configSchema.parse({ backends: { codex: { trust_cwd: true } } }).backends.codex.trust_cwd, true);
+test("backends.codex.trust_cwd was removed: a config that sets it fails to load (#62)", (t) => {
+  assert.equal(configSchema.safeParse({ backends: { codex: { trust_cwd: true } } }).success, false);
+  for (const value of [true, false]) {
+    assert.throws(() => loadConfig(setup(t, { backends: { codex: { trust_cwd: value } } }).env), (error) => {
+      assert.ok(error instanceof ConfigError);
+      assert.equal(error.publicMessage, "the config file is invalid or unreadable");
+      return true;
+    });
+  }
 });
