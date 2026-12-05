@@ -117,7 +117,7 @@ async function setup(
     return JSON.parse((contents[0] as { text: string }).text);
   }
   return { root, cwd, configPath: join(configDir, "config.json"), client, tools, call, request, finished, read, seen, forms,
-    text: () => latest, stderr: () => stderr, exit, exited: () => exited };
+    text: () => latest, stderr: () => stderr, exit, exited: () => exited, pid: () => transport.pid };
 }
 
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
@@ -1217,4 +1217,64 @@ test("a runs_list read that stalls answers deadline_exceeded and the server carr
     const { inputSchema } = server.tools.find((tool) => tool.name === name)!;
     assert.equal((inputSchema.properties?.timeout_s as { maximum?: number }).maximum, 2_147_483, name);
   }
+});
+
+const idle = { calls: 1, held: 0, runs: 0, preparing: 0 };
+const waiting = (counts: { calls: number; held: number; runs: number; preparing: number }) =>
+  `agent-mcp: stale; waiting on calls=${counts.calls} held=${counts.held} runs=${counts.runs} preparing=${counts.preparing}`;
+const lines = (text: string, line: string) => text.split("\n").filter((each) => each === line).length;
+
+test("agents_list says what keeps the server alive, and the schema requires it (#63)", { timeout: 15_000 }, async (t) => {
+  const server = await setup(t);
+  assert.deepEqual((await server.call("agents_list")).server.waiting_on, idle, "the call itself is the only work");
+  const listed = server.tools.find((tool) => tool.name === "agents_list")!;
+  const serverSchema = (listed.outputSchema as { properties: { server: { required?: string[] } } }).properties.server;
+  assert.ok(serverSchema.required?.includes("waiting_on"));
+});
+
+test("agents_list carries waiting_on on its failure reply too (#63)", { timeout: 20_000 }, async (t) => {
+  // A run whose cancel takes 2 s keeps the server's stop going long enough to ask during it.
+  const server = await setup(t, { fakes: [fake("claude", { args: ["--sleep", "60000"], cancelDelayMs: 2_000 })], shutdownMs: 4_000 });
+  await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  process.kill(server.pid()!, "SIGTERM");
+  await sleep(200);
+  const reply = await server.call("agents_list");
+  assert.equal(reply.reason, "server_exiting", JSON.stringify(reply));
+  assert.equal(reply.server.waiting_on.calls, 1);
+  assert.deepEqual(Object.keys(reply.server.waiting_on).sort(), ["calls", "held", "preparing", "runs"]);
+});
+
+test("a stale server waiting on a confirmation counts it as held (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  let answer!: () => void;
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  const server = await setup(t, {
+    env, serve, clientName: "claude-code",
+    elicit: async () => { await answered; return { action: "accept", content: { confirm: true } }; },
+  });
+  const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":0}}' });
+  const applying = server.call("config_apply", { preview_id });
+  for (let i = 0; i < 100 && !server.forms.length; i++) await sleep(20);
+  await upgrade();
+  await sleep(600);
+  assert.equal(lines(server.stderr(), waiting({ calls: 0, held: 1, runs: 0, preparing: 0 })), 1, server.stderr());
+  assert.deepEqual((await server.call("agents_list")).server.waiting_on, { calls: 1, held: 1, runs: 0, preparing: 0 });
+  answer();
+  await applying;
+  await exits(server);
+});
+
+test("a stale server logs what it waits on once per change, then exits when idle (#63)", { timeout: 20_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, clientName: "claude-code", fakes: [fake("claude", { args: ["--sleep", "60000"] })] });
+  const { run_id } = await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  assert.deepEqual((await server.call("agents_list")).server.waiting_on, { calls: 1, held: 0, runs: 1, preparing: 0 });
+  await upgrade();
+  await sleep(700); // several ticks while the run goes on
+  const busy = waiting({ calls: 0, held: 0, runs: 1, preparing: 0 });
+  assert.equal(lines(server.stderr(), busy), 1, server.stderr());
+  await server.call("run_cancel", { run_id });
+  await exits(server);
+  assert.equal(lines(server.stderr(), busy), 1);
+  assert.equal(lines(server.stderr(), waiting({ calls: 0, held: 0, runs: 0, preparing: 0 })), 1, server.stderr());
 });

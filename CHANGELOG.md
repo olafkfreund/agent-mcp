@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `agents_list` reports `server.waiting_on`: the counts (calls, held calls,
+  runs, runs being admitted) that keep a stale server from exiting by itself,
+  and a stale server logs them to stderr when they change. It is the
+  diagnostic for stale servers that did not self-heal in real sessions
+  (#63, PR A).
+
 - Corrections and small fixes (#62):
   - `backends.codex.trust_cwd` is removed. Codex project trust did not cause
     tool-less asks: measured on codex-cli 0.174.0, `gpt-6-luna` low used the

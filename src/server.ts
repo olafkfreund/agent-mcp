@@ -105,7 +105,12 @@ export const outputSchemas = {
     depth: z.number(),
     max_depth: z.number(),
     reason: maybe,
-    server: z.strictObject({ version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional() }),
+    server: z.strictObject({
+      version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional(),
+      waiting_on: z.strictObject({
+        calls: z.int().nonnegative(), held: z.int().nonnegative(), runs: z.int().nonnegative(), preparing: z.int().nonnegative(),
+      }),
+    }),
   }),
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
@@ -255,6 +260,8 @@ type Context = {
   stale: () => boolean;
   /** True once the server has begun to exit: every tool answers server_exiting. */
   stopping: () => boolean;
+  /** The counts that keep a stale server from exiting, the same ones its idle check uses (#63). */
+  waitingOn: () => { calls: number; held: number; runs: number; preparing: number };
   /**
    * Runs finished since the last final reply, oldest first; taking them empties the queue. `reported` marks a run
    * a reply already showed as final, so a notice that arrives after it is not shown again (#40).
@@ -291,7 +298,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls, notices }: Context): McpServer {
+function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls, notices, waitingOn }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -449,11 +456,12 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       return {
         backends, depth, max_depth: config.policy.max_depth,
         reason: chosen.length ? undefined : "backend_unavailable",
-        server: { version, stale: stale(), config_error: error },
+        server: { version, stale: stale(), config_error: error, waiting_on: waitingOn() },
       };
     },
     (_input, reason, { config, error }) => ({
-      backends: [], depth: 0, max_depth: config.policy.max_depth, reason, server: { version, stale: stale(), config_error: error },
+      backends: [], depth: 0, max_depth: config.policy.max_depth, reason,
+      server: { version, stale: stale(), config_error: error, waiting_on: waitingOn() },
     }));
 
   tool("run_start", "Start a subagent run; waits up to wait_s for its result.", startInput,
@@ -805,6 +813,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   let inFlight = 0;
   /** Calls waiting for the client's input, by request id, until they re-enter or are abandoned. */
   const held = new Map<unknown, NodeJS.Timeout>();
+  const waitingOn = () => ({ calls: inFlight, held: held.size, ...manager.load() });
   const calls: Context["calls"] = {
     enter(id) {
       clearTimeout(held.get(id));
@@ -819,7 +828,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     },
   };
   const context: Context = {
-    source, manager, version, stale, stopping: () => stopping, calls, notices,
+    source, manager, version, stale, stopping: () => stopping, calls, notices, waitingOn,
     deadlineMs, progressMs: options.progressMs ?? 8_000,
   };
   let server: McpServer | undefined;
@@ -842,9 +851,26 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     void manager.shutdown({ deadlineAt }).catch(log).then(settle).finally(() => process.exit(0));
   };
   /** Exits a stale, idle server whose client starts a new one on the next call (#28). */
+  let reported: string | undefined;
+  /** Says once per change what keeps a stale server alive: counts only (#63). Never throws, never awaits. */
+  const report = (w: ReturnType<typeof waitingOn>) => {
+    const line = `stale; waiting on calls=${w.calls} held=${w.held} runs=${w.runs} preparing=${w.preparing}`;
+    if (line === reported) return;
+    reported = line;
+    try {
+      log(line);
+    } catch {
+      // A failed stderr write must not break the idle check.
+    }
+  };
   const maybeExit = () => {
-    if (stopping || inFlight > 0 || held.size > 0 || manager.busy()) return;
-    if (!RESPAWNING_CLIENTS.has(server?.server.getClientVersion()?.name ?? "") || !stale()) return;
+    if (stopping) return;
+    const w = waitingOn();
+    // One sample per check. It is taken on busy ticks too, so a stale server can say what it waits on.
+    const isStale = stale();
+    if (isStale) report(w);
+    if (w.calls > 0 || w.held > 0 || w.runs > 0 || w.preparing > 0) return;
+    if (!RESPAWNING_CLIENTS.has(server?.server.getClientVersion()?.name ?? "") || !isStale) return;
     log("stale and idle; exiting so the client starts the new build");
     stop();
   };
