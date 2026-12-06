@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- New docs: [Getting started](docs/onboarding.md) and a
+  [feature tour](docs/showcase.md), with output from real runs; the README
+  lists every feature and starts with both (#58).
+- `agent-mcp project check` prints `required` for a missing key instead of
+  the rule for its value (#58).
+
 - `agents_list` reports `server.waiting_on`: the counts (calls, held calls,
   runs, runs being admitted) that keep a stale server from exiting by itself,
   and a stale server logs them to stderr when they change. It is the

@@ -19,20 +19,35 @@ flowchart LR
 
 ## What you get
 
-- Nine MCP tools for runs and configuration ([reference](docs/tools.md)).
+- Eleven MCP tools for runs and configuration ([reference](docs/tools.md)).
 - Three kinds of run: `ask` and `review` are read-only, `implement` edits a
-  linked git worktree.
-- A verdict on every run, based on the exit status and on what actually
-  changed in the workspace.
-- A command line for the same runs: `agent-mcp run` and `agent-mcp runs`.
-  Keep `agent-mcp runs --follow [<id>]` open in a herdr pane to see live
-  states, event types and final summaries. Prompts, event text and answers
-  stay out of the display.
+  linked git worktree that agent-mcp can create for you (`worktree: "HEAD"`).
+  Every run that starts ends with a verdict based on the exit status and on
+  what actually changed.
+- Review chains (`review_by`): a successful `implement` run with a diff is
+  reviewed by another provider before the run finishes. Council review (`run_batch`): several
+  providers review the same thing, with comparable findings.
+- Defaults per kind and role, so `backend` is optional, and concurrency
+  caps per backend and role.
+- Per-project policy: a repository's `.agent-mcp.json` can only tighten
+  the rules, and `agent-mcp project check` explains it.
+- Finished-run notices in replies, and an optional `on_finish` command for
+  desktop notifications.
+- `agent-mcp runs --follow`, a status-line command and a Claude Code plugin
+  with `/agent-mcp:` commands and a session-start notice of finished runs.
+- A stale server after an upgrade says so, and under Claude Code exits once
+  idle so the client starts the new build ([#63](https://github.com/olafkfreund/agent-mcp/issues/63) tracks
+  sessions that stay stale).
 - Agent Skills for [delegation](skills/agent-mcp-delegate/SKILL.md) and
-  [review](skills/agent-mcp-review/SKILL.md), and a Claude Code plugin with
-  `/agent-mcp:` commands, a session-start notice of finished runs and a
-  status-line command.
-- Preview and confirm configuration changes through the configure skill or CLI. [Guided setup](docs/guided-setup.md)
+  [review](skills/agent-mcp-review/SKILL.md), and guided configuration
+  changes ([guided setup](docs/guided-setup.md)).
+
+## Start here
+
+1. [Getting started](docs/onboarding.md): from install to everyday use in
+   ten steps.
+2. [Feature tour](docs/showcase.md): what each feature does, with real
+   output.
 
 ## Requirements
 
@@ -153,10 +168,13 @@ vendor's current terms before relying on a subscription login.
 
 ## Documentation
 
+- [Getting started](docs/onboarding.md)
+- [Feature tour](docs/showcase.md)
 - [Install](docs/install.md)
 - [Tools, resources and prompts](docs/tools.md)
 - [Configuration](docs/config.md)
 - [Security](docs/security.md)
+- [Troubleshooting `.agent-mcp.json`](docs/project-policy.md)
 - [Writing an adapter](docs/adapters.md)
 - [Contributing](CONTRIBUTING.md), [security reports](SECURITY.md) and
   [changelog](CHANGELOG.md)

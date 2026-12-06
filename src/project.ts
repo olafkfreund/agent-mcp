@@ -55,11 +55,23 @@ function problem(path: PropertyKey[], rule: string): string {
   return `/${parts.join("/")}: ${rule}`;
 }
 
-function diagnostics(issue: z.core.$ZodIssue): string[] {
+// True when the issue's last path segment is absent from its plain-object parent in the raw input.
+function missing(raw: unknown, path: PropertyKey[]): boolean {
+  if (!path.length) return false;
+  let parent = raw;
+  for (const key of path.slice(0, -1)) {
+    if (parent === null || typeof parent !== "object" || !Object.hasOwn(parent, key)) return false;
+    parent = (parent as Record<PropertyKey, unknown>)[key];
+  }
+  return parent !== null && typeof parent === "object" && !Array.isArray(parent) && !Object.hasOwn(parent, path.at(-1)!);
+}
+
+function diagnostics(issue: z.core.$ZodIssue, raw: unknown): string[] {
   const path = issue.path;
   if (issue.code === "unrecognized_keys") return issue.keys.map((key) => problem([...path, key], "unknown key"));
   let rule: string;
-  if (path[0] === "max_timeout_s" || path[0] === "max_concurrent_runs") rule = "must be a positive integer";
+  if (missing(raw, path)) rule = "required";
+  else if (path[0] === "max_timeout_s" || path[0] === "max_concurrent_runs") rule = "must be a positive integer";
   else if (path[0] === "max_depth") rule = "must be a nonnegative integer";
   else if (issue.code === "too_big") rule = "must have at most 64 entries";
   else if (issue.code === "too_small" || issue.code === "invalid_key") rule = "must be a nonempty string";
@@ -117,7 +129,7 @@ export async function inspectProject(cwd: string, config: Config) {
       await handle.close();
     }
     const parsed = schema.safeParse(raw);
-    if (!parsed.success) return invalid(...parsed.error.issues.flatMap(diagnostics));
+    if (!parsed.success) return invalid(...parsed.error.issues.flatMap((issue) => diagnostics(issue, raw)));
     // Zod drops __proto__ from record output. Check the input keys after structural validation.
     const problems = Object.keys(raw.backends ?? {}).filter((id) => !Object.hasOwn(config.backends, id))
       .map((id) => problem(["backends", id], "unknown backend"));
