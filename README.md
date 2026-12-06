@@ -22,10 +22,10 @@ flowchart LR
 - Eleven MCP tools for runs and configuration ([reference](docs/tools.md)).
 - Three kinds of run: `ask` and `review` are read-only, `implement` edits a
   linked git worktree that agent-mcp can create for you (`worktree: "HEAD"`).
-  Every run ends with a verdict based on the exit status and on what
-  actually changed.
-- Review chains (`review_by`): an `implement` run is reviewed by another
-  provider before it returns. Council review (`run_batch`): several
+  Every run that starts ends with a verdict based on the exit status and on
+  what actually changed.
+- Review chains (`review_by`): a successful `implement` run with a diff is
+  reviewed by another provider before the run finishes. Council review (`run_batch`): several
   providers review the same thing, with comparable findings.
 - Defaults per kind and role, so `backend` is optional, and concurrency
   caps per backend and role.

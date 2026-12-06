@@ -3,21 +3,24 @@
 agent-mcp is an MCP server and a command line that lets one coding agent hand
 work to another. Your Claude Code, Codex or agy session can ask a second agent
 a question, get a read-only review from a different provider, or give it a
-change to implement in its own git worktree. Every run uses the CLI's
-subscription login and ends with a verdict that checks what really changed.
+change to implement in its own git worktree. API keys are stripped, so each
+CLI runs on its own subscription login, and every run that starts ends with a
+verdict that checks what really changed.
 Each section below says when to use a feature, shows one example and its real
 output, and links to the reference.
 
 ```mermaid
 flowchart LR
   M["Manager session<br/>(Claude Code, Codex or agy)"] -->|MCP over stdio| S["agent-mcp server"]
-  U["You, in a terminal"] -->|agent-mcp run, runs| S
+  U["You, in a terminal"] -->|agent-mcp run| K["agent-mcp CLI"]
   S --> P["Policy, caps and<br/>version gate"]
+  K --> P
   P --> C["codex"]
   P --> A["agy"]
   P --> L["claude"]
-  S --> R[("Run store<br/>~/.local/share/agent-mcp/...")]
-  S -->|on finish| N["notifications.on_finish"]
+  S --> R[("Run store<br/>~/.local/state/agent-mcp")]
+  K --> R
+  U -->|agent-mcp runs| R
 ```
 
 Output below comes from agent-mcp 0.1.0 (commit 2946650, 6 December 2026), run in a
@@ -32,13 +35,17 @@ documented form.
 ## 1. Ask a question
 
 **Use it when** you want an answer about code and nothing changed. An `ask` is
-read-only. The verdict fails the run if a file or the index changed.
+meant to be read-only: the verdict fails the run if a file or the index
+(git's staging area) changed.
 
 ```sh
 agent-mcp run --kind ask --prompt "…"
+agent-mcp runs result <run-id>
 ```
 
 With no `--backend`, the `defaults` in your config choose one (see section 8).
+`run` prints a short summary; `runs result` with the full run id prints the
+answer:
 
 ```json
 {"run_id":"6a964255-…","state":"succeeded","verdict":{"status":"succeeded","workspace_unverified":false},"final_text":"`calc.py` defines `average(xs)`, which returns the arithmetic mean of the values in `xs`. An empty list causes division by zero (`ZeroDivisionError`).","changed_files":[],"usage":{"input_tokens":51387,"output_tokens":73,"total_tokens":51460},"tool_calls":1,"log":"agent-mcp://runs/6a964255-…/events"}
@@ -60,13 +67,18 @@ Reference: [`run_start`](tools.md#run_start) and the
 ## 2. Review by another provider
 
 **Use it when** you want a second opinion on a change from an agent that did
-not write it. A `review` is read-only. Every reviewer is told to follow the
+not write it. A `review` that changes files or the index fails its verdict. Every reviewer is told to follow the
 reviewer contract: it is a subagent, it does only the review, and it edits
 nothing ([the role contract](security.md#the-role-contract)).
 
 ```sh
 agent-mcp run --backend codex --kind review --prompt "…"
+agent-mcp runs result <run-id>
 ```
+
+To review your uncommitted changes instead of a prompt, pass
+`--review-target uncommitted` (or `base:<ref>`, `commit:<sha>`); Codex
+then runs its native review, which ignores the prompt.
 
 ```json
 {"run_id":"13ec1ad9-…","state":"succeeded","verdict":{"status":"succeeded","workspace_unverified":false},"final_text":"Direct checks confirmed that ordinary inputs work but two identical finite floats can produce an infinite average. Empty input raises `ZeroDivisionError`; there are no repository callers or tests specifying a different empty-input contract.\n\nReview comment:\n\n- [P2] Avoid overflow when the average fits in a float — ~/src/app/calc.py:2-2\n  `average([1e308, 1e308])` returns `inf` instead of `1e308`: the sum overflows before division. Use `statistics.mean` to compute the finite result, and keep this two-value case as a regression test.","changed_files":[],"tool_calls":2,"log":"agent-mcp://runs/13ec1ad9-…/events"}
@@ -89,7 +101,7 @@ Example shape (the call that produced the capture below):
 
 ```json
 {"kind":"implement","worktree":"HEAD","review_by":"codex","wait_s":0,
- "cwd":"~/src/app",
+ "cwd":"/path/to/app",
  "prompt":"In calc.py, make average() raise ValueError(\"average of an empty list\") on an empty input, and use statistics.fmean so large floats don't overflow. Keep the change minimal."}
 ```
 
@@ -126,8 +138,10 @@ index 2bcc789..af86edc 100644
 ```
 
 The result shows the verdict, the changed files, the usage and a pointer to
-the diff. Nothing is merged. Review the branch and merge it yourself. Then
-run `agent-mcp worktree clean`.
+the diff. The edits are left **uncommitted** in the worktree; nothing is
+merged. Inspect them there, fix and test what you want to keep, commit it on
+the `agent/implement-…` branch, then merge that branch. Run
+`agent-mcp worktree clean` afterwards.
 
 Reference: [`run_start`](tools.md#run_start) (the `worktree` field),
 [created worktrees](security.md#created-worktrees-34),
@@ -138,8 +152,8 @@ Reference: [`run_start`](tools.md#run_start) (the `worktree` field),
 **Use it when** every change should get a review from another provider
 without a second call. Add `review_by` to an `implement` run. When the run
 succeeds with a diff, it moves to `reviewing` and agent-mcp starts a read-only
-review on that backend. The reviewer sees the prompt, the changed files and
-the diff. It never sees the implementer's answer.
+review on that backend. Its prompt holds the task, the changed files and the
+diff, not the implementer's answer.
 
 ```mermaid
 sequenceDiagram
@@ -185,7 +199,7 @@ Example shape of the call (from the capture):
 ```json
 {"backends":["codex","agy"],"kind":"review","findings":true,
  "prompt":"Review calc.py for bugs. Report at most three findings.",
- "cwd":"~/src/app","wait_s":50}
+ "cwd":"/path/to/app","wait_s":50}
 ```
 
 The first reply showed codex done (3 findings) and agy still running. A call
@@ -276,13 +290,14 @@ The run lifecycle, with the state names the server uses:
 stateDiagram-v2
   [*] --> queued
   queued --> running
+  queued --> cancelled
   running --> succeeded
   running --> failed
   running --> cancelling
-  running --> timed_out
   running --> reviewing: implement with review_by
   reviewing --> succeeded
   cancelling --> cancelled
+  cancelling --> timed_out
 ```
 
 Reference: [command line](tools.md#command-line),
@@ -300,18 +315,19 @@ finished since the previous reply. Each entry holds only `run_id`, `backend`,
 Example shape:
 
 ```json
-{"finished":[{"run_id":"967cc49b-…","backend":"codex","kind":"review","state":"succeeded"}]}
+{"finished":[{"run_id":"9391e56c-…","backend":"claude","kind":"implement","state":"succeeded"}]}
 ```
 
 The text reply has one line per run:
 
 ```text
-agent-mcp: run 967cc49b-… succeeded (codex review)
+agent-mcp: run 9391e56c-… succeeded (claude implement)
 ```
 
 **On your desktop.** `notifications.on_finish` runs a command of your choice
-when any run finishes. It runs without a shell and sees only fixed values. It
-is off until you set it.
+when a run finishes. A chained review is announced through its `implement`
+run, and a refused run is not announced. The command runs without a shell
+and sees only fixed values. It is off until you set it.
 
 Example shape (config):
 
@@ -353,7 +369,8 @@ backends.
 
 Caps work at three levels:
 
-- `max_concurrent_runs`: all runs together (default 4).
+- `max_concurrent_runs`: all runs of one server or one `agent-mcp run`
+  process (default 4).
 - `max_concurrent_per_backend` and `max_concurrent_per_role`: extra caps. A run
   waits for a free slot, and runs for other backends start meanwhile.
 - A repository's own `max_concurrent_runs` in `.agent-mcp.json` (section 9).
@@ -430,9 +447,10 @@ full list is in [security.md](security.md). The main points:
 - **Delegation depth.** Each child is one level deeper. At `max_depth`
   (default 2), `run_start` is refused, so agents cannot hand off forever.
 - **The version gate.** A run is refused on a CLI version that has not been
-  tested or probed. `doctor --probe` tests one.
-- **No echo of input.** Replies carry fixed codes. They never repeat
-  environment values, config, stderr or your prompt.
+  tested or probed, unless the owner set `allow_unverified`. `doctor --probe`
+  tests one.
+- **No echo of input.** Refusals and errors carry fixed codes. They never
+  repeat your input, environment values, config or stderr.
 
 `doctor` shows several of these at once (trimmed):
 
@@ -462,7 +480,7 @@ Reference: [security](security.md), [`policy`](config.md#policy),
 
 **Use it when** you update agent-mcp while a session is open.
 
-The server notices when the `agent-mcp` it was started from has been replaced.
+The server notices when `agent-mcp` on its `PATH` now points to a different build.
 It is then **stale**. It keeps its runs going and never refuses a run for
 being stale. `run_start` replies carry `stale_server: true`, and
 `agents_list` shows `"stale": true`, each with a hint to reconnect.

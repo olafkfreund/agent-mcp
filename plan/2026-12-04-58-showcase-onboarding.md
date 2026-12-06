@@ -299,3 +299,18 @@ state.
 - **Step 6, privacy.** The only hits are in files this PR doesn't change:
   `docs/config.md` (the `$schema` URL and an `~/.config/nixos` example) and
   `docs/guided-setup.md` (`/nix/store`, `~/.config/nixos`), all generic.
+- **Diff review (Codex gpt-6.2-astra, NOT READY, 14 findings).** Fixed by
+  the manager: a config and `--backend` before the first `ask`; absolute
+  `cwd` and full run ids in examples; the merge step (edits are left
+  uncommitted in the worktree); softer isolation and no-echo wording;
+  `runs result` shown for CLI answers; the doctor line order; the finished
+  notice uses the `implement` run and states the exclusions; the
+  architecture diagram (the CLI runs its own manager; the store is under
+  `~/.local/state`); per-process caps; `linked_worktree_required`; the
+  stale and version-gate wording; README verdict and review-chain wording;
+  `--review-target` for reviewing a diff; failure notes and a goal for
+  steps 5, 7 and 10; the lifecycle diagram; and the `config_apply`
+  wording. **Accepted as an exception:** the public repository's issue and
+  PR links contain the account name, like the allowed `$schema` URL; they
+  are public citations, not private details. **Not changed (outside this
+  plan):** existing README lines on credentials and staged content.

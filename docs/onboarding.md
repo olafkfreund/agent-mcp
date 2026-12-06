@@ -39,6 +39,12 @@ agent-mcp --version
 0.1.0
 ```
 
+Then write a config. There are no default models: copy
+`examples/config.example.json` to the config path, replace the placeholder
+model names for each role, and enable the backends you use (see
+[configuration](config.md)). Or let a session walk you through it with
+[guided setup](guided-setup.md).
+
 **If it goes wrong:** `command not found` means the install directory
 isn't on `PATH`; see [install](install.md#from-source).
 
@@ -52,10 +58,11 @@ agent-mcp doctor
 
 ```text
 ok    codex  binary  version 0.174.0
-ok    codex  login  subscription login (ChatGPT)
-ok    codex  version-gate  probe passed for this version
-warn  codex  api-key  OPENAI_API_KEY_FILE set in the server environment; stripped from every child
 …
+warn  codex  api-key  OPENAI_API_KEY_FILE set in the server environment; stripped from every child
+ok    codex  login  subscription login (ChatGPT)
+…
+ok    codex  version-gate  probe passed for this version
 ok    agy  binary  version 1.5.24
 ok    agy  version-gate  probe passed for this version
 …
@@ -69,9 +76,9 @@ ok    -  project-policy  no .agent-mcp.json
 A `warn` for `api-key` is fine: it says the key is in your environment and
 is stripped before any child starts.
 
-**If it goes wrong:** a `version-gate` that isn't `ok` means the CLI
-updated itself to a version agent-mcp hasn't tested. Run one probe, which
-spends one model turn:
+**If it goes wrong:** a `version-gate` that isn't `ok` usually means the CLI
+updated itself to a version agent-mcp hasn't verified, or its last probe
+failed. Run one probe, which spends one model turn:
 
 ```bash
 agent-mcp doctor --probe --backend agy
@@ -103,26 +110,26 @@ stale:
 {"server":{"version":"0.1.0","stale":false,"waiting_on":{"calls":1,"held":0,"runs":0,"preparing":0}}}
 ```
 
-**If it goes wrong:** `"stale": true` means the server is older than the
-installed `agent-mcp`. Reconnect the client. See step 10 for upgrades.
+**If it goes wrong:** `"stale": true` means `agent-mcp` on your `PATH` now
+points to a different build than the running server. Reconnect the client. See step 10 for upgrades.
 
 ## 4. Your first `ask`
 
 **Goal:** another agent answers a question about your code, read-only.
 
-From the command line, inside the repository. Without `--backend`, the
-`defaults` in your config choose one (step 8); here it was Codex:
+From the command line, inside the repository. Name the backend; once you
+set `defaults` (step 8) you can leave it out:
 
 ```bash
 cd ~/src/app
-agent-mcp run --kind ask --prompt "What does calc.py do, and what happens on an empty list? Answer in two sentences."
+agent-mcp run --backend codex --kind ask --prompt "What does calc.py do, and what happens on an empty list? Answer in two sentences."
 ```
 
 ```json
 {"run_id":"6a964255-…","state":"succeeded","verdict":{"status":"succeeded","workspace_unverified":false},"changed_files":[]}
 ```
 
-Read the answer with `agent-mcp runs result 6a964255-…`:
+Read the answer with `agent-mcp runs result <run-id>`, using the full id:
 
 ```json
 {"run_id":"6a964255-…","state":"succeeded",
@@ -134,7 +141,10 @@ From a session, the same thing is one `run_start` call with `kind: "ask"`,
 `prompt` and `cwd`. See [`run_start`](tools.md#run_start).
 
 **If it goes wrong:** check `tool_calls`. An answer with `tool_calls: 0`
-never looked at your files.
+never looked at your files. A refusal names its reason, such as
+`backend_required` (no backend given and no default) or
+`role_backend_missing` (the role has no model for that backend in your
+config).
 
 > [!WARNING]
 > **From real use: a small model skipped its tools.** The same kind of
@@ -166,7 +176,16 @@ floats can produce an infinite average. Empty input raises
   overflows before division. …
 ```
 
-A review never changes files: the verdict fails if it does.
+To review your uncommitted changes rather than a question, add
+`--review-target uncommitted` (or `base:<ref>`, `commit:<sha>`). Codex then
+runs its native review, which ignores your prompt; agy and Claude get the
+target added to the prompt.
+
+A review that changes files or the index fails its verdict.
+
+**If it goes wrong:** a review that answers without findings may not have
+looked; check `tool_calls`. Leave out `--review-target` when the reviewer
+must follow your instructions.
 
 > [!TIP]
 > **From real use: the other provider finds real bugs.** In this project,
@@ -181,15 +200,16 @@ A review never changes files: the verdict fails if it does.
 **Goal:** another agent makes a change in its own worktree, and a second
 provider reviews the diff.
 
-From a session, on the main checkout:
+From a session, on the main checkout. `cwd` must be an absolute path:
 
 ```json
-{"kind":"implement","cwd":"~/src/app","worktree":"HEAD","review_by":"codex","wait_s":0,
+{"kind":"implement","cwd":"/path/to/app","worktree":"HEAD","review_by":"codex","wait_s":0,
  "prompt":"In calc.py, make average() raise ValueError(\"average of an empty list\") on an empty input, and use statistics.fmean so large floats don't overflow. Keep the change minimal."}
 ```
 
-`worktree: "HEAD"` makes agent-mcp create a new branch and worktree from
-`HEAD`, so your checkout is never touched. The first reply comes at once:
+`worktree: "HEAD"` makes agent-mcp create a new branch and a linked
+worktree (a second checkout of the same repository, in its own folder) from
+`HEAD`. The agent works there, not in your checkout. The first reply comes at once:
 
 ```json
 {"run_id":"9391e56c-…","state":"running","worktree":{"path":"~/.local/share/agent-mcp/worktrees/app/agent/implement-9391e56c","branch":"agent/implement-9391e56c"}}
@@ -220,19 +240,21 @@ review (codex, succeeded):
 ```
 
 The worker itself said that `fmean` doesn't fix the overflow, and the
-reviewer agreed. Read both before you merge. When you're done, merge the
-branch, then run `agent-mcp worktree clean` (step 10).
+reviewer agreed. The edits are left **uncommitted** in the worktree. Go
+there, fix and test what you want to keep (here: the overflow, and drop the
+`__pycache__` file), commit on the `agent/implement-…` branch, then merge
+that branch. Run `agent-mcp worktree clean` afterwards (step 10).
 
 **If it goes wrong:** a refusal names its reason. `invalid_base` means
-`worktree` isn't a commit; `protected_branch` means `cwd` is on `main`
-without `worktree`. See [Refusals](tools.md#refusals).
+`worktree` isn't a commit; `linked_worktree_required` means you left out
+`worktree` on a main checkout. See [Refusals](tools.md#refusals).
 
 ## 7. Council review
 
 **Goal:** several providers review the same thing, and you compare.
 
 ```json
-{"kind":"review","backends":["codex","agy"],"findings":true,"cwd":"~/src/app","wait_s":50,
+{"kind":"review","backends":["codex","agy"],"findings":true,"cwd":"/path/to/app","wait_s":50,
  "prompt":"Review calc.py for bugs. Report at most three findings."}
 ```
 
@@ -251,6 +273,10 @@ Read it as: **both** found the iterator and empty-list bugs, they
 Each also said what it **couldn't check**: the repository has no tests or
 callers that define the intended behaviour. See
 [`run_batch`](tools.md#run_batch-and-batch_status).
+
+**If it goes wrong:** each member is an ordinary run with its own verdict.
+One failing, for example on quota, doesn't stop the others; read each
+member's `state` and `reason`.
 
 ## 8. Make it yours
 
@@ -280,8 +306,8 @@ In your config ([configuration](config.md)):
   ends.
 
 From a session, `config_preview` shows a change and its safety class, and
-`config_apply` applies it after you confirm. Loosening changes, such as
-`on_finish`, always ask you. See [guided setup](guided-setup.md).
+`config_apply` applies it. Loosening changes, such as `on_finish`, always
+need your confirmation. See [guided setup](guided-setup.md).
 
 ## 9. Protect a repository
 
@@ -328,6 +354,9 @@ never lands.
 > ([#57](https://github.com/olafkfreund/agent-mcp/pull/57))
 
 ## 10. Day to day
+
+**Goal:** see what runs are doing, and keep the run store and worktrees
+tidy.
 
 **Status line.** Add this to your Claude Code status line script:
 
@@ -378,8 +407,9 @@ would remove 0 worktrees
 
 **Upgrades.** After `agent-mcp` is upgraded, a running server reports
 `"stale": true` in `agents_list`. Reconnect your client to load the new
-build. `server.waiting_on` shows what a stale server is still busy with:
-calls, held calls, runs and runs being admitted.
+build. `server.waiting_on` shows what a stale server is still busy with: tool
+calls in progress, calls waiting for your answer in the client, runs, and
+runs being admitted.
 
 > [!WARNING]
 > **From real use: sessions keep an old server.** After upgrades, long
