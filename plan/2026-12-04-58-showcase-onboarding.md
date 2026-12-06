@@ -278,3 +278,24 @@ state.
   read the file.
 - **`runs --follow`** also showed another session's run. The capture keeps
   only this example's two runs.
+- **Step 3, length.** `docs/showcase.md` is about 495 lines, not 300: the
+  captured output blocks take most of it. The manager cut two duplicate
+  blocks and kept the rest, because every section's example is a real
+  capture. The worker (Claude `sonnet` medium, run 4c9482b9) could not run
+  `npm run check` in its fresh worktree (no `node_modules`); the manager
+  ran it.
+- **Step 3, accuracy fixes by the manager.** `stale_server` is only on
+  `run_start` replies, and the self-heal line now says that real Claude
+  Code sessions have stayed stale (#63) and to reconnect.
+- **Step 4, "from real use" boxes dropped.** The 587k-token run has no
+  recorded source in the repository or its issues, and the project-cap
+  candidate was only a test, not an incident; both are dropped. The #57
+  typo box says it was the planned live check. A box on `tool_calls: 0`
+  (#62) was added.
+- **Step 5, reference gaps.** None found: the output-schema names missing
+  from `docs/tools.md` are settings-form fields and internals, and every
+  `configSchema` key is in `docs/config.md`. The README also says #63
+  tracks sessions that stay stale.
+- **Step 6, privacy.** The only hits are in files this PR doesn't change:
+  `docs/config.md` (the `$schema` URL and an `~/.config/nixos` example) and
+  `docs/guided-setup.md` (`/nix/store`, `~/.config/nixos`), all generic.
