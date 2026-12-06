@@ -263,4 +263,18 @@ state.
 
 ## Deviations
 
-None yet.
+- **Step 2, the build.** The captures were taken again on 2026-12-06 from
+  agent-mcp 2946650 (nixos `flake.lock`), after the session reconnected, so
+  the examples include the #59, #62 and #63 fixes. The captures from
+  ce79764 were discarded: on that build Codex council reviews failed
+  `unsupported` and the explorer `ask` could not read the file.
+- **`worktree: "new"` does not exist.** The shipped `worktree` field takes
+  a base commit (`src/worktrees.ts`, `docs/tools.md`); `"new"` is refused
+  with `invalid_base`. The docs use `worktree: "HEAD"`. Steps 3, 4 and 6
+  read `"new"` as `"HEAD"`.
+- **The MCP `ask` capture** returned `tool_calls: 0` (the explorer model
+  skipped its tools, as measured in #62). It is used as a "check
+  `tool_calls`" warning; the main `ask` example is the CLI capture, which
+  read the file.
+- **`runs --follow`** also showed another session's run. The capture keeps
+  only this example's two runs.
