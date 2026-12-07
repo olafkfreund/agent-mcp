@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 64
 intent: intent/2026-12-07-64-schema-mismatch.md
 ---
@@ -46,7 +46,13 @@ is not a faithful validator, so the owner chose ajv on 2026-12-07:
   - a dangling `$ref`, an unknown `type`, a non-object, another draft's
     `$schema` and a self-referencing `{ $ref: "#" }` all throw at compile
     time;
-  - validation returned without throwing in every probe.
+  - validation returned without throwing in every probe;
+  - a top-level `$async: true` schema compiles to a validator that returns
+    a Promise and rejects with a `ValidationError` on a mismatch (probed
+    after the second plan review). The helper refuses it, so it is
+    `invalid_request` at admission. An `$async` subschema under a
+    synchronous root throws at compile time, so only the root needs the
+    check.
 
 **`src/policy.ts`: one helper.** It catches both compile errors and,
 defensively, check-time errors. The plan review found a validator that can
@@ -57,12 +63,14 @@ import Ajv2020 from "ajv/dist/2020.js";
 
 /** A check for a caller's JSON Schema, or undefined when it doesn't compile (#64). */
 export function schemaCheck(schema: Record<string, unknown>): ((value: unknown) => boolean) | undefined {
-  let validate: (value: unknown) => boolean;
+  let validate: ((value: unknown) => unknown) & { $async?: true };
   try {
     validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
   } catch {
     return undefined;
   }
+  // An `$async` schema returns a Promise, whose rejection no try/catch here would catch.
+  if (validate.$async) return undefined;
   return (value) => {
     try {
       return value !== undefined && validate(value) === true;
@@ -159,7 +167,8 @@ member with `findings: true` (each goes through `finish()`), and the CLI
   - `schemaCheck` accepts and rejects the `FINDINGS_SCHEMA` cases above. It
     rejects `{type: "object", required: ["b"]}` for `{a: 1}` and a missing
     required field with a `default`. It returns `undefined` for a dangling
-    `$ref`, a draft-07 `$schema` and `{ $ref: "#" }`.
+    `$ref`, a draft-07 `$schema`, `{ $ref: "#" }` and an `$async: true`
+    schema.
   - `verdict` returns `schema_mismatch` for a mismatching object and for
     missing output, and `succeeded` for a matching one. With no schema it is
     unchanged.
