@@ -185,3 +185,7 @@ ordinary refusal records.
   is refused as `backend_unverified` with `gate: {state: "unverified"}`; the
   chained reviewer reports `["failed", "backend_unverified"]`. After step 2,
   `npm run check` passes: 364 of 364.
+- **Diff review (Codex gpt-6.2-astra): READY, no findings.** It reran the
+  3 tests red on the base `src/runs.ts` and green on HEAD, checked a
+  `run_batch` with a missing binary (`binary_not_found`, `refused: true`,
+  no `gate`, only `meta.json` kept), and `npm run check` (364 of 364).
