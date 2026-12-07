@@ -13,6 +13,18 @@
   and a stale server logs them to stderr when they change. It is the
   diagnostic for stale servers that did not self-heal in real sessions
   (#63, PR A).
+- Lifecycle fixes (#63, PR B):
+  - A stale server now exits by itself under Claude Code 2.1.337, which
+    uses the 2026-07-28 protocol and never sends `initialize`: the client
+    is recognized from each request's client info. Sessions still running
+    an older server need one more reconnect.
+  - A run whose backend leaves a process holding its output ends 2 s after
+    the backend exits, with an `output_held_open` warning, instead of at its
+    timeout.
+  - A cancel during the cleanup after a backend ended on its own answers
+    `run_finished` and no longer turns the run into `cancelled`.
+  - A configured absolute backend path that is a symlink is followed when
+    the link is repointed, checked every 5 s like a bare name.
 
 - Corrections and small fixes (#62):
   - `backends.codex.trust_cwd` is removed. Codex project trust did not cause

@@ -83,7 +83,9 @@ checks may leave no line. A closed stderr loses these lines and never stops
 the server.
 
 A stale server exits by itself when its client is Claude Code (MCP client
-name `claude-code`) and it is idle: no tool call is waiting for its reply or
+name `claude-code`) and it is idle. The name comes from the `initialize`
+handshake or, in the 2026-07-28 protocol that Claude Code uses without a
+handshake, from the client info each request carries (#63). Idle means: no tool call is waiting for its reply or
 for the owner's confirmation, and no run is queued, being prepared, running,
 cancelling or reviewing. It checks after each reply and every 30 s, writes
 `agent-mcp: stale and idle; exiting so the client starts the new build` to
@@ -256,6 +258,9 @@ Input: `run_id`. Output: `run_id`, `state` (final, `cancelling`, or
 On a `reviewing` run it cancels the review; the run then ends with its own
 verdict and `review.state: "cancelled"`. `run_send` on a `reviewing` run
 answers `run_finished`.
+A cancel that arrives after the backend has ended on its own, while the run
+is still cleaning up, answers the current `state` with
+`reason: "run_finished"` and the run keeps its outcome (#63).
 
 ### runs_list
 
