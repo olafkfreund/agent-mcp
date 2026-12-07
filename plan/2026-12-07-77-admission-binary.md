@@ -52,15 +52,21 @@ the manager in this session; they are sequential and small, so no
 ## Steps
 
 1. **`test/runs.test.ts`: the red tests.**
-   - A new test after the gate test (line 186): a `fakeAdapter` whose
-     `binary` throws `new Error("backend binary not found")` and whose
-     `start` counts calls, on a manager with `allow_unverified: true` (the
-     `lenient` config of the gate test). `ask` and `review` are refused
-     with exactly `{run_id, state: "failed", reason: "binary_not_found",
-     refused: true}`, and `start` was never called. Then `binary` is
-     restored to `() => process.execPath` and a new `ask` succeeds.
-   - In the same test: the default manager (no `allow_unverified`) refuses
-     `ask` the same way, with no `gate`.
+   Two new tests after the gate test (line 186), each with its own name so
+   the red run shows both failures. Both use a `fakeAdapter` whose
+   `binary` throws `new Error("backend binary not found")` and whose
+   `start` counts calls; every refusal is asserted while `binary` still
+   throws.
+   - "binary_not_found: allow_unverified does not admit a run with no
+     binary": a manager with `allow_unverified: true` (the `lenient`
+     config of the gate test). `ask` and `review` are refused with exactly
+     `{run_id, state: "failed", reason: "binary_not_found", refused:
+     true}`, and `start` was never called. Then `binary` is restored to
+     `() => process.execPath`, and a new `ask` with `wait_s: 3` ends
+     `succeeded` (the fixture's default is `wait_s: 0`).
+   - "binary_not_found: a missing binary is not reported as an unverified
+     version": the default manager (no `allow_unverified`) refuses `ask`
+     with the same exact object, with no `gate`.
    - In "a refused, failing or writing reviewer leaves the implement verdict
      alone" (line 1206): one more case, a `chained(t)` whose
      `reviewer.binary` throws. The `implement` run ends `succeeded` and
@@ -114,14 +120,24 @@ the manager in this session; they are sequential and small, so no
    → verify, live:
      - (a) In a throwaway `XDG_CONFIG_HOME`/`XDG_STATE_HOME` whose config
        sets `backends.claude.binary` to a missing absolute path and
-       `allow_unverified: true`, `agent-mcp run --backend claude --kind
-       ask` is refused with `binary_not_found`.
+       `allow_unverified: true`, run
+       `agent-mcp run --backend claude --kind ask --prompt smoke --cwd "$scratch"`
+       with an allowed scratch directory. It exits 1, and its JSON has
+       `state: "failed"`, `reason: "binary_not_found"`, `refused: true`
+       and no `gate`.
      - (b) The #63 self-heal: this session's agent-mcp server (reconnected
-       to 4c32b8b on 2026-12-07) becomes stale with the deploy. It should
-       exit by itself once idle, and the next agent-mcp tool call is
-       answered by a fresh, non-stale server.
-   Record both under Deviations here, and (b) in the #63 plan through the
-   same PR or a small docs PR; then close #63.
+       to 4c32b8b on 2026-12-07) becomes stale with the deploy. Before the
+       p620 switch, record that server's pid. After it, with no agent-mcp
+       call, run or preparation in flight, show that the pid exits and its
+       log has "stale and idle; exiting so the client starts the new
+       build" (the exit also needs a recognized respawning client). Then
+       the next `agents_list` call from this session reports
+       `server.stale: false` from a new pid.
+   The PR is merged before these checks run, so the evidence goes in a
+   **post-merge docs PR**: this plan's Deviations get (a) and (b), and the
+   #63 plan (`plan/2026-12-06-63-lifecycle-b.md`, its Deviations only)
+   gets (b). That PR adds the #63 plan to this plan's `files:` as a
+   recorded deviation. Then close #63.
    Traps: subscription logins only (strip the API-key variables); p510
    bumps of agent-mcp are approved; announce on the bus before switching;
    never print secrets; no `--force` pushes.
@@ -132,11 +148,35 @@ the manager in this session; they are sequential and small, so no
 - The new tests fail on 4c32b8b (step 1) and pass after step 2.
 - Live checks (a) and (b) in step 4.
 
+## Plan reviews
+
+- **Codex (gpt-6.2-astra), NOT READY, 4 findings, all confirmed against the
+  code and folded in:**
+  1. The live check in 4(a) had no `--prompt`, so the CLI would refuse it
+     before admission (`src/commands.ts:116`). Fixed: the full command and
+     the expected exit code and JSON.
+  2. Step 1 restored the shared adapter before the strict-manager check,
+     and the recovery `ask` used `wait_s: 0`. Fixed: two separately named
+     tests, every refusal asserted while `binary` throws, and `wait_s: 3`.
+  3. A fresh reply alone doesn't prove the self-heal. Fixed: record the old
+     pid, see it exit with the idle-exit log line, then see `stale: false`
+     from a new pid. The evidence goes in a post-merge docs PR.
+  4. Rollback had no exact target. Fixed: record the lock revision and
+     each host's generation first.
+
 ## Rollback
 
-Revert the merge commit in agent-mcp, then bump `agent-mcp` in nixos_config
-back and redeploy. No state or config format changes: refusal records with
-the new reason are ordinary refusal records.
+Before the switch, record the current `agent-mcp` revision in nixos_config's
+`flake.lock` and each host's current system generation.
+
+- **A live check fails on a host:** switch that host back to its recorded
+  generation, then check the active generation and `systemctl --failed`.
+- **The change itself is wrong:** revert the merge commit in agent-mcp, pin
+  nixos_config's `agent-mcp` input back to the recorded revision, and
+  redeploy as in step 4.
+
+No state or config format changes: refusal records with the new reason are
+ordinary refusal records.
 
 ## Deviations
 
