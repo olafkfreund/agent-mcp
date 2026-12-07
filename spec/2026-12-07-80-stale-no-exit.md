@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 80
 intent: intent/2026-12-07-80-stale-no-exit.md
 ---
