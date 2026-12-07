@@ -305,7 +305,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 
 **Refused before starting** (`reason` on `run_start`):
 `invalid_request`, `invalid_timeout`, `invalid_depth`, `max_depth`,
-`backend_unavailable`, `backend_unverified`, `invalid_cwd`, `protected_path`,
+`backend_unavailable`, `backend_unverified`, `binary_not_found`, `invalid_cwd`, `protected_path`,
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
@@ -339,6 +339,11 @@ A refused `run_start` has `refused: true`, a `reason` and a `run_id`. For
 
 The hint names `agent-mcp doctor --probe --backend <id>`. For
 `project_policy_invalid` it names `agent-mcp project check`.
+
+`binary_not_found` means the configured binary (`backends.<id>.binary`, or
+the name on `PATH`) was not found when the run was admitted.
+`allow_unverified` does not cover it: it admits an unchecked version, never
+a run with no binary.
 
 Each run is bound to the backend executable whose version passed the gate,
 so the program that runs is the one that was checked. A bare `binary` name

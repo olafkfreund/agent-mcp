@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A run whose backend binary is missing is refused as `binary_not_found`,
+  even with `allow_unverified`, so every run uses the binary checked when it
+  was admitted (#77).
 - New docs: [Getting started](docs/onboarding.md) and a
   [feature tour](docs/showcase.md), with output from real runs; the README
   lists every feature and starts with both (#58).
