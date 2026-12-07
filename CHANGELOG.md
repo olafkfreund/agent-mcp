@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A stale server no longer exits under Claude Code, which doesn't restart it
+  (Claude Code 2.1.337). It keeps serving with `stale: true`; reconnect after
+  an upgrade (#80).
 - A run whose backend binary is missing is refused as `binary_not_found`,
   even with `allow_unverified`, so every run uses the binary checked when it
   was admitted (#77).

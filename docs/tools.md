@@ -71,35 +71,18 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 true once the `agent-mcp` on the server's `PATH` has been replaced by another
 file (an upgrade); reconnect the client to use the new version. `config_error`
 is `invalid_config` while the last change to the config files does not load.
-`waiting_on` holds the counts that keep a stale server from exiting by itself
-(#63), the same ones its idle check uses: `calls` (tool calls and resource
-reads in progress, this `agents_list` included), `held` (calls waiting for
-the client to come back, such as a pending confirmation), `runs` (runs
-active) and `preparing` (runs being admitted). While stale, the server also
-writes `agent-mcp: stale; waiting on calls=… held=… runs=… preparing=…` to
-stderr when an idle check (after each reply, and every 30 s) sees counts
-different from its last report; a call that starts and ends between two
-checks may leave no line. A closed stderr loses these lines and never stops
-the server.
+`waiting_on` says what the server is still busy with, which a reconnect would
+interrupt (#63): `calls` (tool calls and resource reads in progress, this
+`agents_list` included), `held` (calls waiting for the client to come back,
+such as a pending confirmation), `runs` (runs active) and `preparing` (runs
+being admitted).
 
-A stale server exits by itself when its client is Claude Code (MCP client
-name `claude-code`) and it is idle. The name comes from the `initialize`
-handshake or, in the 2026-07-28 protocol that Claude Code uses without a
-handshake, from the client info each request carries (#63). Idle means: no tool call is waiting for its reply or
-for the owner's confirmation, and no run is queued, being prepared, running,
-cancelling or reviewing. It checks after each reply and every 30 s, writes
-`agent-mcp: stale and idle; exiting so the client starts the new build` to
-stderr, and Claude Code starts the new build on the next call. A call that
-arrives while it exits gets `reason: server_exiting`; call again. Runs
-finished before the exit are read from the new server as usual. Other
-clients keep the stale server and need a reconnect (`/mcp` → Reconnect) or
-a restart: Codex 0.173.0 doesn't restart an exited server, and agy is
-untested.
-
-To retest a client: a stdio MCP server that records each start and exits
-right after answering one `tools/call`, called twice from the client. A
-client that restarts servers shows two starts and a working second call;
-add its client name to `RESPAWNING_CLIENTS` in `src/server.ts` (#28).
+A stale server never exits by itself, under any client (#80). It keeps
+serving on its build, keeps its runs, and every reply carries the reconnect
+hint. Reconnect (`/mcp` → agent-mcp → Reconnect in Claude Code) to load the
+new build. Claude Code 2.1.337 and Codex 0.173.0 don't restart an exited
+stdio server: Claude Code marks it failed and drops its tools until a
+reconnect, so a server that exited would leave the session with none.
 
 Listing entries that aren't plain names are dropped.
 

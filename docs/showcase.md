@@ -485,7 +485,8 @@ It is then **stale**. It keeps its runs going and never refuses a run for
 being stale. `run_start` replies carry `stale_server: true`, and
 `agents_list` shows `"stale": true`, each with a hint to reconnect.
 
-`agents_list` shows what the server is waiting on before it can exit:
+`agents_list` shows what the server is still busy with, which a reconnect
+would interrupt:
 
 Example shape:
 
@@ -493,17 +494,11 @@ Example shape:
 {"server":{"version":"0.1.0","stale":true,"waiting_on":{"calls":1,"held":0,"runs":1,"preparing":0}}}
 ```
 
-What happens next depends on the client. This is stated as tested with these
-versions:
-
-- **Claude Code 2.1.336** restarts an exited stdio server. A stale server
-  exits once it is idle, and the next call starts the new build. Real
-  sessions have also been seen staying stale; `waiting_on` was added to
-  find out why ([#63](https://github.com/olafkfreund/agent-mcp/issues/63)).
-  Until that is fixed, reconnect if `stale` stays `true`.
-- **Codex 0.173.0** does not restart an exited server. The stale server keeps
-  serving until you reconnect or restart the client.
-- agy is untested.
+A stale server keeps serving until you reconnect (`/mcp` → agent-mcp →
+Reconnect in Claude Code) or restart the client. It never exits by itself:
+Claude Code 2.1.337 and Codex 0.173.0 don't restart an exited stdio server,
+so the session would lose agent-mcp instead
+([#80](https://github.com/olafkfreund/agent-mcp/issues/80)).
 
 To reconnect in Claude Code, use `/mcp` → agent-mcp → Reconnect. Finished
 runs are kept on disk, so the new server still reads them.
