@@ -126,8 +126,9 @@ member with `findings: true` (each goes through `finish()`), and the CLI
     `failed` / `schema_mismatch`, keeping `final_text`;
   - a matching answer ends `succeeded`;
   - an uncompilable schema is `invalid_request` with no run started;
-  - Codex `review_target` plus `output_schema` still ends `unsupported`, not
-    `schema_mismatch` (an existing test, unchanged).
+  - a run whose adapter fails with `UnsupportedError` and that has an
+    `output_schema` still ends `unsupported`, not `schema_mismatch` (new; this
+    is the Codex `review_target` case at `src/backends/codex.ts:621`).
 - **Batch:** a `run_batch` with `findings: true` where one member answers
   off-schema reports that member `failed` / `schema_mismatch` and the
   others as usual.
