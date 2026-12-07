@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 77
 spec: spec/2026-12-07-77-admission-binary.md
 tiers:
