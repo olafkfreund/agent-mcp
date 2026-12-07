@@ -97,7 +97,8 @@ the manager in this session; they are sequential and small, so no
      missing is refused as `binary_not_found`, even with
      `allow_unverified`, so every run uses the binary checked when it was
      admitted (#77).
-   → verify: `npm run check` (it includes the docs checks).
+   → verify: `npm run check` passes (it has no docs check), and
+   `git diff origin/main -- docs CHANGELOG.md` shows only these lines.
    Traps: no host names, user names or home paths in docs.
 
 4. **Deploy and live checks.**
