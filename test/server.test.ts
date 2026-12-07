@@ -1018,6 +1018,50 @@ test("an idle stale server exits on its timer, without a further call", { timeou
   await exits(server);
 });
 
+// Claude Code 2.1.337 uses the modern protocol: no initialize, the name only in each request's envelope (#63).
+test("a stale server exits for a modern-protocol Claude Code once idle (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, mode: "auto", clientName: "claude-code" });
+  assert.equal(server.client.getNegotiatedProtocolVersion(), "2026-07-28");
+  await server.call("agents_list");
+  await upgrade();
+  await exits(server);
+});
+
+test("a resource read alone tells a stale server the modern client restarts it (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, mode: "auto", clientName: "claude-code" });
+  await assert.rejects(server.read("agent-mcp://runs/unknown-run"));
+  await upgrade();
+  await exits(server);
+});
+
+test("a modern-protocol Claude Code gets the restart hint on a stale reply (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, {
+    env, serve, mode: "auto", clientName: "claude-code", fakes: [fake("claude", { describeDelayMs: 1_500 })],
+  });
+  const listing = server.call("agents_list");
+  await sleep(300);
+  await upgrade();
+  assert.equal((await listing).server.stale, true);
+  assert.match(server.text(), /restarts on the new build once idle/);
+  await exits(server);
+});
+
+test("a stale server keeps running for another modern-protocol client (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, mode: "auto" });
+  await server.call("agents_list");
+  await upgrade();
+  await sleep(600);
+  assert.equal((await server.call("agents_list")).server.stale, true);
+  assert.match(server.text(), /reconnect this client/);
+  await sleep(300);
+  assert.equal(server.exited(), false);
+  assert.ok(!server.stderr().includes(EXITING));
+});
+
 test("a pending configuration confirmation delays the exit until answered", { timeout: 15_000 }, async (t) => {
   const { env, serve, upgrade } = await launcher(t);
   let answer!: () => void;
