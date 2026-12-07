@@ -193,6 +193,8 @@ type Run = {
   stopStarted: Promise<void>;
   resolveStopStarted: () => void;
   finishing?: boolean;
+  /** The backend ended on its own; a stop during the cleanup that follows no longer changes the outcome (#63). */
+  settled?: boolean;
   /** finish() left the run reviewing; followReview() owns the rest (#35). */
   reviewing?: boolean;
   /** The run's final record was written: only then is it announced (#40). */
@@ -945,6 +947,7 @@ export class RunManager {
         await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });
       }
       clearTimeout(timer);
+      if (!run.stop) run.settled = true;
       // Processes the run left behind are stopped before the final snapshot (#59). Best effort: only a group whose
       // leader's start time was recorded can be told apart from a reused pgid.
       if (!run.stop && run.meta.pgid) {
@@ -962,13 +965,13 @@ export class RunManager {
   }
 
   private requestStop(run: Run, status: Stopped): void {
-    if (run.meta.state === "reviewing" || (run.finishing && !terminal(run.meta.state))) {
+    if (run.meta.state === "reviewing" || ((run.finishing || run.settled) && !terminal(run.meta.state))) {
       // The implementer is done (or finishing): stop a review it may chain; followReview() ends the run (#35).
       run.reviewStop ??= status;
       if (run.review) this.requestStop(run.review, status);
       return;
     }
-    if (run.stop || run.finishing || terminal(run.meta.state)) return;
+    if (run.stop || run.finishing || run.settled || terminal(run.meta.state)) return;
     run.stop = status;
     const queued = run.meta.state === "queued";
     void this.persist(run, { state: "cancelling" }).catch(() => {});
@@ -1129,6 +1132,13 @@ export class RunManager {
         : undefined;
     }
     if (this.now() >= at) return { run_id: id, state: run.meta.state };
+    // The backend already ended on its own and the run is cleaning up: its outcome stands, and a review it would chain
+    // is stopped (#63). It still waits like any cancel, so a caller that stops every run sees the real end state.
+    if (run.settled && !run.stop && run.meta.state === "running") {
+      this.requestStop(run, "cancelled");
+      const state = await this.within(run.done.then(() => run.meta.state), at, () => run.meta.state);
+      return { run_id: id, state, reason: "run_finished" };
+    }
     this.requestStop(run, "cancelled");
     const state = await this.within(run.done.then(() => run.meta.state), at,
       () => terminal(run.meta.state) || run.meta.state === "reviewing" ? run.meta.state : "cancelling" as const);

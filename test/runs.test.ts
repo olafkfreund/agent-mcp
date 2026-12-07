@@ -13,7 +13,8 @@ import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink } f
 import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
-import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
+import { launch } from "../src/backends/codex.ts";
+import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
 const config = configSchema.parse({
@@ -2047,6 +2048,73 @@ test("after a normal exit the run's leftover processes are stopped before the fi
   assert.deepEqual(started.result.changed_files, [{ status: "A", path: "early.txt" }]);
   await sleep(1200);
   assert.equal(existsSync(join(linked, "late.txt")), false);
+});
+
+test("a run whose backend leaves stdout held open ends with its verdict, and the leftover is stopped (#63)", { skip: !linux, timeout: 20_000 }, async (t) => {
+  const adapter = fakeAdapter();
+  const { root, manager, request } = await setup(t, adapter);
+  const pidFile = join(root, "held.pid");
+  const script = join(root, "held.sh");
+  await writeFile(script, HELD_STDOUT);
+  adapter.start = async (spec, sink) => {
+    const child = await launch<unknown>("/bin/sh", [script], { cwd: spec.cwd, env: { ...spec.env, PIDFILE: pidFile } }, sink, () => {});
+    const done = child.closed.then(({ exit_code, signal }) => ({
+      status: "succeeded" as const, exit_code, signal, final_text: "done", denied_actions: [],
+    }));
+    return { pid: child.pid, sessionId: () => undefined, done, send: async () => {}, cancel: async () => { child.terminate(); await done; } };
+  };
+  const started = await manager.start({ ...request, timeout_s: 20, wait_s: 8 }, deadline(10_000));
+  const pid = Number(await readFile(pidFile, "utf8"));
+  t.after(() => { if (live(pid)) process.kill(pid, "SIGKILL"); });
+  assert.equal(started.state, "succeeded", JSON.stringify(started));
+  assert.equal(live(pid), false, "the leftover is gone when the run ends");
+  const events: Record<string, unknown>[] = (await manager.events(idOf(started), 0, 100))!.events;
+  assert.ok(events.some((event) => event.type === "warning" && event.text === "output_held_open"));
+  assert.ok(!events.some((event) => event.text === "cleanup_unverified"));
+});
+
+/** A run whose leftover acknowledges the cleanup's SIGTERM and ignores it, holding the cleanup until its SIGKILL. */
+async function heldCleanup(t: TestContext) {
+  const adapter = fakeAdapter();
+  const { root, stateDir, manager, request } = await setup(t, adapter);
+  const pidFile = join(root, "leftover.pid");
+  const ackFile = join(root, "term.ack");
+  adapter.start = async (spec) => {
+    // The leftover writes its pid only once its handler is installed; the leader exits only after that.
+    const leftover = `const fs = require("node:fs"); process.on("SIGTERM", () => fs.writeFileSync(${JSON.stringify(ackFile)}, "1"));`
+      + ` fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const leader = `const fs = require("node:fs");`
+      + ` require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(leftover)}], { stdio: "ignore" }).unref();`
+      + ` const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(pidFile)})) clearInterval(wait); }, 20);`;
+    const child = spawn(process.execPath, ["-e", leader], { cwd: spec.cwd, env: spec.env, detached: true, stdio: "ignore" });
+    await once(child, "spawn");
+    const done = once(child, "exit").then(([code, signal]) => ({
+      status: "succeeded" as const, exit_code: code as number | null, signal: signal as string | null,
+      final_text: "done", denied_actions: [],
+    }));
+    return { pid: child.pid, sessionId: () => undefined, done, send: async () => {}, cancel: async () => { child.kill(); await done; } };
+  };
+  const id = idOf(await manager.start({ ...request, wait_s: 0 }, deadline()));
+  for (let i = 0; i < 200 && !existsSync(ackFile); i++) await sleep(50);
+  assert.ok(existsSync(ackFile), "the cleanup reached the leftover");
+  const pid = Number(await readFile(pidFile, "utf8"));
+  t.after(() => { if (live(pid)) process.kill(pid, "SIGKILL"); });
+  return { manager, stateDir, id, pid };
+}
+
+test("a cancel during the cleanup after a normal exit answers run_finished and keeps the outcome (#63)", { skip: !linux, timeout: 20_000 }, async (t) => {
+  const { manager, stateDir, id, pid } = await heldCleanup(t);
+  assert.deepEqual(await manager.cancel(id, deadline(500)), { run_id: id, state: "running", reason: "run_finished" });
+  assert.equal(JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")).state, "running");
+  assert.deepEqual(await manager.cancel(id, deadline(5_000)), { run_id: id, state: "succeeded", reason: "run_finished" });
+  assert.equal((await manager.get(id))?.state, "succeeded");
+  assert.equal(live(pid), false);
+});
+
+test("stopping every run during that cleanup keeps the run's outcome (#63)", { skip: !linux, timeout: 20_000 }, async (t) => {
+  const { manager, id } = await heldCleanup(t);
+  await manager.shutdown(deadline(5_000));
+  assert.equal((await manager.get(id))?.state, "succeeded");
 });
 
 test("a failed event write is ignored, but a failed meta write still ends the run as run_store_failed (#59)",

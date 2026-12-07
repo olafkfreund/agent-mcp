@@ -288,6 +288,9 @@ only.
   ([tools](tools.md)). Under other clients
   (Codex 0.173 does not respawn one) it keeps serving; reconnect the client
   to use the new version.
+- The client name that decides this is compared and then dropped:
+  agent-mcp never keeps it in its own state, logs it or puts it in a reply
+  (#63). The MCP SDK itself keeps the name a client sends in `initialize`.
 - A child's leftover processes are stopped when its run ends normally,
   before the final snapshot (#59). This is best effort: on Linux, only when
   the process group's leader start time was recorded, so a reused process
@@ -295,6 +298,10 @@ only.
   verified, the run records a `cleanup_unverified` event and the verdict is
   unchanged. Only the run's process group is stopped: a child that starts
   a new session (`setsid`, a double fork into another group) escapes it.
+- A leftover that keeps the backend's output open no longer holds the run:
+  2 s after the backend exits, agent-mcp stops reading its output, records
+  a `warning` event with the fixed text `output_held_open`, and the cleanup
+  above stops the leftover (#63).
 
 ## What is not protected
 

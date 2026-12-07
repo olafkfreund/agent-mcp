@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -50,9 +50,25 @@ test("a bare name follows a PATH change after the 5 s step (#59)", (t) => {
   assert.equal(resolve(), realpathSync(first.file), "no lookup within 5 s");
   now += 1;
   assert.equal(resolve(), realpathSync(second.file));
-  // An absolute path is pinned as before.
+  // An absolute path whose target is unchanged stays the same.
   const absolute = pinnedBinary(first.file, env, () => now);
   assert.equal(absolute(), realpathSync(first.file));
   now += 10_000;
   assert.equal(absolute(), realpathSync(first.file));
+});
+
+test("an absolute path that is a symlink follows a repointed link after the 5 s step (#63)", (t) => {
+  const first = dirWith(t, "agent-test-binary");
+  const second = dirWith(t, "agent-test-binary");
+  const link = join(first.dir, "agent-test-link");
+  symlinkSync(first.file, link);
+  let now = 1_000_000;
+  const resolve = pinnedBinary(link, {}, () => now);
+  assert.equal(resolve(), realpathSync(first.file));
+  unlinkSync(link);
+  symlinkSync(second.file, link);
+  now += 4_999;
+  assert.equal(resolve(), realpathSync(first.file), "no lookup within 5 s");
+  now += 1;
+  assert.equal(resolve(), realpathSync(second.file));
 });

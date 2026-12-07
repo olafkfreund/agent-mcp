@@ -267,8 +267,13 @@ type Context = {
    * a reply already showed as final, so a notice that arrives after it is not shown again (#40).
    */
   notices: { take(): Fields[]; reported(run_id: string): void };
-  /** Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). */
-  calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
+  /** True when the client restarts a server that exits: Claude Code, by handshake or request envelope (#28, #63). */
+  respawning: () => boolean;
+  /**
+   * Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). `envelope` is
+   * the request's modern-protocol envelope, where a client that skips initialize names itself (#63).
+   */
+  calls: { enter(id: unknown, envelope?: Record<string, unknown>): void; leave(id: unknown, waiting: boolean): void };
 };
 
 function within<T>(task: Promise<T>, at: number, fallback: T): Promise<T> {
@@ -298,7 +303,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls, notices, waitingOn }: Context): McpServer {
+function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls, notices, waitingOn, respawning }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -344,7 +349,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     const config = { description, inputSchema: accepting as z.ZodObject, outputSchema, annotations: annotations[name] };
     const known = Object.keys(inputSchema.shape);
     server.registerTool(name, config, async (raw: Record<string, unknown>, ctx: ServerContext) => {
-      calls.enter(ctx.mcpReq.id);
+      calls.enter(ctx.mcpReq.id, ctx.mcpReq.envelope);
       let waiting = false;
       try {
         const reply = await answer(raw, ctx);
@@ -390,7 +395,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
           && structuredContent.reason === "not_found";
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
-      const respawns = RESPAWNING_CLIENTS.has(server.server.getClientVersion()?.name ?? "");
+      const respawns = respawning();
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
       // The runs this reply reports: its own run, or a batch's members (#36).
       const reports = [structuredContent, ...(Array.isArray(structuredContent.members) ? structuredContent.members : [])]
@@ -593,15 +598,17 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     (_input, reason) => ({ reason }));
 
   // A resource read is a request in progress too: a stale server must not exit in the middle of one (#28).
-  const counted = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
-    const id = Symbol("resource");
-    calls.enter(id);
-    try {
-      return await read(...args);
-    } finally {
-      calls.leave(id, false);
-    }
-  };
+  // Every resource here is a template: its callback is (uri, variables, ctx).
+  const counted = <V, R>(read: (uri: URL, variables: V, ctx: ServerContext) => Promise<R>) =>
+    async (uri: URL, variables: V, ctx: ServerContext): Promise<R> => {
+      const id = Symbol("resource");
+      calls.enter(id, ctx.mcpReq.envelope);
+      try {
+        return await read(uri, variables, ctx);
+      } finally {
+        calls.leave(id, false);
+      }
+    };
   const json = (uri: URL, value: unknown) =>
     ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(value) }] });
   server.registerResource("run", new ResourceTemplate("agent-mcp://runs/{id}", { list: undefined }),
@@ -817,8 +824,17 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   /** Calls waiting for the client's input, by request id, until they re-enter or are abandoned. */
   const held = new Map<unknown, NodeJS.Timeout>();
   const waitingOn = () => ({ calls: inFlight, held: held.size, ...manager.load() });
+  /** Whether the latest request envelope named a respawning client; a modern client never sends initialize (#63). */
+  let envelopeRespawns = false;
+  const respawning = () => {
+    const handshake = server?.server.getClientVersion()?.name;
+    return handshake !== undefined ? RESPAWNING_CLIENTS.has(handshake) : envelopeRespawns;
+  };
   const calls: Context["calls"] = {
-    enter(id) {
+    enter(id, envelope) {
+      // Only the comparison is kept: the name is never stored, logged or echoed (#63).
+      const name = (envelope?.["io.modelcontextprotocol/clientInfo"] as { name?: unknown } | undefined)?.name;
+      if (typeof name === "string" && name.length <= 64) envelopeRespawns = RESPAWNING_CLIENTS.has(name);
       clearTimeout(held.get(id));
       held.delete(id);
       inFlight++;
@@ -831,7 +847,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     },
   };
   const context: Context = {
-    source, manager, version, stale, stopping: () => stopping, calls, notices, waitingOn,
+    source, manager, version, stale, stopping: () => stopping, calls, notices, waitingOn, respawning,
     deadlineMs, progressMs: options.progressMs ?? 8_000,
   };
   let server: McpServer | undefined;
@@ -873,7 +889,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     const isStale = stale();
     if (isStale) report(w);
     if (w.calls > 0 || w.held > 0 || w.runs > 0 || w.preparing > 0) return;
-    if (!RESPAWNING_CLIENTS.has(server?.server.getClientVersion()?.name ?? "") || !isStale) return;
+    if (!respawning() || !isStale) return;
     log("stale and idle; exiting so the client starts the new build");
     stop();
   };

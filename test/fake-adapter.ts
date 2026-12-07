@@ -120,3 +120,11 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     },
   };
 }
+
+/** A leader that exits while a descendant keeps its stdout open, and writes one more line within the grace (#63). */
+export const HELD_STDOUT = `printf '%s\\n' '{"a":1}'
+( while kill -0 $$ 2>/dev/null; do sleep 0.05; done; printf '%s\\n' '{"b":2}'; sleep 30 ) &
+echo $! > "$PIDFILE"
+sleep 0.5
+exit 0
+`;

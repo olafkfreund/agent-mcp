@@ -4,10 +4,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { codexAdapter } from "../src/backends/codex.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { codexAdapter, launch } from "../src/backends/codex.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
-import { fakeBackend } from "./fake-adapter.ts";
+import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
 type Message = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown };
 type RecordLine = { t: number; dir: string; msg: Message | string };
@@ -401,4 +402,38 @@ test("A Codex exec review with a schema can resume a session; without one it sti
   assert.ok(!args.includes("review"));
   assert.ok(args.includes("--output-schema"));
   await assert.rejects(fake.start({ kind: "review", role: "reviewer", resume_session: session }), UnsupportedError);
+});
+
+async function launchScript(t: TestContext, script: string) {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-launch-"));
+  const pidFile = join(dir, "held.pid");
+  await writeFile(join(dir, "run.sh"), script);
+  const events: RunEvent[] = [];
+  const received: unknown[] = [];
+  const child = await launch<unknown>("/bin/sh", [join(dir, "run.sh")],
+    { cwd: dir, env: { PATH: process.env.PATH ?? "", PIDFILE: pidFile } }, (event) => events.push(event), (m) => received.push(m));
+  t.after(async () => {
+    // Only a descendant that is still alive keeps this group in use; then the group is ours to kill.
+    const held = Number(await readFile(pidFile, "utf8").catch(() => "0"));
+    let alive = false;
+    try { alive = held > 0 && process.kill(held, 0); } catch { /* gone */ }
+    if (alive) try { process.kill(-child.pid!, "SIGKILL"); } catch { /* the group is gone */ }
+    await rm(dir, { recursive: true, force: true });
+  });
+  const closed = await Promise.race([child.closed, sleep(4_000, "still open" as const, { ref: false })]);
+  return { closed, events, received };
+}
+
+test("launch stops waiting for a leftover that holds stdout, after reading what it wrote in the grace (#63)", { timeout: 10_000, skip: process.platform !== "linux" }, async (t) => {
+  const { closed, events, received } = await launchScript(t, HELD_STDOUT);
+  assert.deepEqual(closed, { exit_code: 0, signal: null });
+  assert.deepEqual(received, [{ a: 1 }, { b: 2 }]);
+  assert.deepEqual(events.filter((event) => "text" in event && event.text === "output_held_open").map((event) => event.type), ["warning"]);
+});
+
+test("launch adds no warning when the output closes with the process (#63)", { timeout: 10_000 }, async (t) => {
+  const { closed, events, received } = await launchScript(t, `printf '%s\\n' '{"a":1}'\nexit 0\n`);
+  assert.deepEqual(closed, { exit_code: 0, signal: null });
+  assert.deepEqual(received, [{ a: 1 }]);
+  assert.equal(events.some((event) => "text" in event && event.text === "output_held_open"), false);
 });

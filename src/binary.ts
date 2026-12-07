@@ -33,8 +33,9 @@ export function resolveOnPath(name: string, env: NodeJS.ProcessEnv = process.env
 }
 
 /**
- * Resolves a configured binary: an absolute path once, or a bare name on the server's PATH, looked up again at most
- * every 5 s so a self-updated backend is followed (#59). A relative path is refused: it would depend on the cwd.
+ * Resolves a configured binary: an absolute path to its real file, or a bare name on the server's PATH. Both are looked
+ * up again at most every 5 s, so a self-updated backend or a repointed symlink is followed (#59, #63). A relative path
+ * is refused: it would depend on the cwd.
  */
 export function pinnedBinary(
   configured: string, env: NodeJS.ProcessEnv = process.env, now: () => number = Date.now,
@@ -45,9 +46,10 @@ export function pinnedBinary(
   return () => {
     // A pinned file that was deleted (e.g. an upgrade) is looked up again.
     if (pinned && !existsSync(pinned)) pinned = undefined;
-    if (pinned && !(bare && now() - lookedUpAt >= 5_000)) return pinned;
+    if (pinned && now() - lookedUpAt < 5_000) return pinned;
     if (isAbsolute(configured)) {
       pinned = executable(configured);
+      lookedUpAt = now();
     } else if (bare) {
       pinned = resolveOnPath(configured, env);
       lookedUpAt = now();

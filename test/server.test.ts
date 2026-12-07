@@ -1018,6 +1018,50 @@ test("an idle stale server exits on its timer, without a further call", { timeou
   await exits(server);
 });
 
+// Claude Code 2.1.337 uses the modern protocol: no initialize, the name only in each request's envelope (#63).
+test("a stale server exits for a modern-protocol Claude Code once idle (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, mode: "auto", clientName: "claude-code" });
+  assert.equal(server.client.getNegotiatedProtocolVersion(), "2026-07-28");
+  await server.call("agents_list");
+  await upgrade();
+  await exits(server);
+});
+
+test("a resource read alone tells a stale server the modern client restarts it (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, mode: "auto", clientName: "claude-code" });
+  await assert.rejects(server.read("agent-mcp://runs/unknown-run"));
+  await upgrade();
+  await exits(server);
+});
+
+test("a modern-protocol Claude Code gets the restart hint on a stale reply (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, {
+    env, serve, mode: "auto", clientName: "claude-code", fakes: [fake("claude", { describeDelayMs: 1_500 })],
+  });
+  const listing = server.call("agents_list");
+  await sleep(300);
+  await upgrade();
+  assert.equal((await listing).server.stale, true);
+  assert.match(server.text(), /restarts on the new build once idle/);
+  await exits(server);
+});
+
+test("a stale server keeps running for another modern-protocol client (#63)", { timeout: 15_000 }, async (t) => {
+  const { env, serve, upgrade } = await launcher(t);
+  const server = await setup(t, { env, serve, mode: "auto" });
+  await server.call("agents_list");
+  await upgrade();
+  await sleep(600);
+  assert.equal((await server.call("agents_list")).server.stale, true);
+  assert.match(server.text(), /reconnect this client/);
+  await sleep(300);
+  assert.equal(server.exited(), false);
+  assert.ok(!server.stderr().includes(EXITING));
+});
+
 test("a pending configuration confirmation delays the exit until answered", { timeout: 15_000 }, async (t) => {
   const { env, serve, upgrade } = await launcher(t);
   let answer!: () => void;
@@ -1238,7 +1282,12 @@ test("agents_list says what keeps the server alive, and the schema requires it (
 test("agents_list carries waiting_on on its failure reply too (#63)", { timeout: 20_000 }, async (t) => {
   // A run whose cancel takes 2 s keeps the server's stop going long enough to ask during it.
   const server = await setup(t, { fakes: [fake("claude", { args: ["--sleep", "60000"], cancelDelayMs: 2_000 })], shutdownMs: 4_000 });
-  await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  const { run_id } = await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  // `running` is written before the backend starts; pgid only once the run has a handle a cancel can reach.
+  const meta = join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json");
+  const started = async () => JSON.parse(await readFile(meta, "utf8").catch(() => "{}")).pgid !== undefined;
+  for (let i = 0; i < 100 && !(await started()); i++) await sleep(50);
+  assert.ok(await started(), "the run has a handle");
   process.kill(server.pid()!, "SIGTERM");
   await sleep(200);
   const reply = await server.call("agents_list");
