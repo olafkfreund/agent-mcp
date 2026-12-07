@@ -189,3 +189,17 @@ ordinary refusal records.
   3 tests red on the base `src/runs.ts` and green on HEAD, checked a
   `run_batch` with a missing binary (`binary_not_found`, `refused: true`,
   no `gate`, only `meta.json` kept), and `npm run check` (364 of 364).
+- **Step 4 (2026-12-07).** Deployed: agent-mcp PR #79 (dfdbc29), nixos_config
+  7d96657 on p620, razer and p510, 0 failed units on each.
+  - (a) **Passed.** With `backends.claude.binary` set to a missing absolute
+    path and `allow_unverified: true`, `agent-mcp run --backend claude --kind
+    ask --prompt smoke` exits 1 with
+    `{"state":"failed","reason":"binary_not_found","refused":true}` and no
+    `gate`.
+  - (b) **Failed.** The session's server stayed up and idle after the switch
+    until its first request taught it the client. One `agents_list` answered
+    `stale: true`, and the server exited as designed. Claude Code 2.1.337
+    then marked agent-mcp as failed and dropped its tools; no new server
+    started until the owner's `/mcp` reconnect, which answered `stale:
+    false`. Filed as #80, which removes the exit. The evidence went into
+    #80's PR, not a separate docs PR.
