@@ -263,4 +263,11 @@ No state or config format changes.
 
 ## Deviations
 
-None yet.
+- **Step 1 red, on dfdbc29's `src/server.ts`:** the new test fails at its
+  first `exited()` check (`actual: true`) in the legacy Claude Code case: the
+  stale server exits.
+- **Step 2, a gap in the spec:** the kept tests at 1003, 1052 and 1099 used
+  `EXITING`; they now assert `doesNotMatch(stderr, /exiting/)`, as the plan
+  review asked. "agents_list says what keeps the server alive" is renamed to
+  "… what the server is busy with". After step 2, `npm run check` passes:
+  357 of 357 (8 exit tests deleted, 1 added), and the removal grep exits 1.
