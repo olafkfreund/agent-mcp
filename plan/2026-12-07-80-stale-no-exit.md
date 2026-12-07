@@ -67,13 +67,14 @@ step in this session; they are sequential, so there is no `coders:` handoff.
 1. **`test/server.test.ts`: the red test.**
    After the `launcher()` helper (around line 984), add a test named "a
    stale server keeps serving under Claude Code and never exits on its own
-   (#80)". It loops over `[{ mode: "legacy" }, { mode: "auto" }]` and, for
-   each:
+   (#80)". It loops `for (const mode of ["legacy", "auto"] as const)` and,
+   for each:
    - `setup(t, { env, serve, mode, clientName: "claude-code" })`, using
      `launcher(t)` with `staleTtlMs: 100`;
-   - a first `agents_list`, then `upgrade()`, then `sleep(800)` with no
-     call in flight;
-   - assert `server.exited()` is false and stderr has no `exiting` line;
+   - a first `agents_list` (for `auto`, also the protocol-version assertion
+     the test at 1022 uses, so a fallback to legacy can't pass both cases),
+     then `upgrade()`, then `sleep(800)` with no call in flight;
+   - assert `server.exited()` is false and stderr doesn't match `/exiting/`;
    - a further `agents_list` answers `server.stale: true`, and
      `server.text()` matches `/reconnect this client/`;
    - after another `sleep(800)`, the server still has not exited.
@@ -100,17 +101,28 @@ step in this session; they are sequential, so there is no `coders:` handoff.
      (712-714) becomes the single reconnect hint.
    - `serve`:
      - delete `envelopeRespawns` and `respawning` (827-832);
-     - in `enter` delete the name read (835-837);
+     - `enter(id)` drops its `envelope` parameter (834), and its name read
+       (835-837) is deleted;
+     - `let server` (852) is then written but never read: delete it and
+       call `serveStdio(() => createServer(context), …)` (853);
      - in `leave` delete `setImmediate(maybeExit)` (846);
      - drop `respawning` from `context` (850);
-     - delete the doc comment above `reported`, then `reported`, `report`
-       and `maybeExit`, and the `setInterval(maybeExit, …)` (873-896).
+     - delete the doc comment above `reported` (872), then `reported`,
+       `report` and `maybeExit`, and the `setInterval(maybeExit, …)`
+       (873-896).
+   - Update the idle-exit explanations in comments at 263 (`waitingOn`) and
+     600 (`counted`).
    - If `waitingOn`, `held`, `CLIENT_CAPABILITIES_META_KEY` or any import
      becomes unused, `tsc` will say so. Keep `waitingOn` and `held`,
      because `agents_list` reads them.
    - In `test/server.test.ts`:
      - delete the tests listed in the spec (991, 1014, 1022, 1031, 1039,
        1065, 1085, 1333) and the `exits()` helper and `EXITING`;
+     - the kept tests at 1003, 1052 and 1099 use `EXITING` (1011, 1062,
+       1107): replace each with `assert.doesNotMatch(server.stderr(),
+       /exiting/)`, keeping their stderr check (a gap in the spec, recorded
+       under Deviations);
+     - update the idle-exit comments in the tests at 1274 and 1306;
      - in 1313, replace `await exits(server)` with `assert.equal(
        server.exited(), false)` and drop its stderr-line assertion (and
        the `lines`/`waiting` helpers if now unused);
@@ -121,15 +133,16 @@ step in this session; they are sequential, so there is no `coders:` handoff.
    → verify:
      - step 1's test passes;
      - `npm run check` passes;
-     - `grep -n "respawn\|RESPAWNING\|maybeExit\|stale and idle" src test`
-       prints nothing.
+     - `grep -rnE "respawn|RESPAWNING_CLIENTS|maybeExit|stale and idle|EXITING" src test`
+       exits 1 (no match).
    Traps:
    - `stop()` must still run on stdin end and close, and on SIGINT,
      SIGTERM and SIGHUP; the test at 595 covers stdin close.
    - Error text never echoes caller input.
 
 3. **Docs** (lines on dfdbc29).
-   - `docs/tools.md` 70-101:
+   - `docs/tools.md` 70-102 (102 tells readers to add a client to
+     `RESPAWNING_CLIENTS`; delete that sentence):
      - `waiting_on` is what a stale server is still busy with (what a
        reconnect would interrupt);
      - delete the paragraph on exiting under Claude Code;
@@ -138,7 +151,7 @@ step in this session; they are sequential, so there is no `coders:` handoff.
      - Claude Code 2.1.337 and Codex 0.173.0 don't restart an exited
        stdio server.
    - `docs/security.md` 283-292: the same; delete the client-name bullet.
-   - `docs/showcase.md` 484-506: the per-client list becomes: Claude Code
+   - `docs/showcase.md` 484-506 (488 explains the exit): the per-client list becomes: Claude Code
      2.1.337 and Codex 0.173.0 keep the stale server; reconnect. Delete the
      #63 "being investigated" sentence.
    - `docs/onboarding.md` 409-423: the warning says to reconnect after an
@@ -146,8 +159,8 @@ step in this session; they are sequential, so there is no `coders:` handoff.
    - `CHANGELOG.md` under Unreleased: "A stale server no longer exits
      under Claude Code, which doesn't restart it (Claude Code 2.1.337). It
      keeps serving with `stale: true`; reconnect after an upgrade (#80)."
-   → verify: `grep -rn "restarts on the new build\|stale and idle\|being
-   investigated" docs` prints nothing.
+   → verify: `grep -rnE "restarts on the new build|stale and idle|being investigated|RESPAWNING_CLIENTS|respawn" docs`
+   exits 1 (no match).
    Traps: no host names, user names or home paths in docs.
 
 4. **Evidence (Deviations sections only).**
@@ -171,10 +184,13 @@ step in this session; they are sequential, so there is no `coders:` handoff.
 
 5. **Deploy and live check.**
    1. After the diff review and fixes: PR, CI, merge.
-   2. nixos worktree off `origin/main`: `nix flake update agent-mcp`;
-      build the p620, razer and p510 toplevels; PR, CI, merge.
-   3. Rebuild from `origin/main`. Record the `agent-mcp` lock revision and
-      each host's generation, and this session's server pid.
+   The PR says "Refs #80", not "Closes": #80 closes only after the
+      next-deploy check.
+   2. Before the bump, record the deployed `agent-mcp` lock revision (the
+      rollback target). Then, in a nixos worktree off `origin/main`, run
+      `nix flake update agent-mcp` and record the candidate revision. Build
+      the p620, razer and p510 toplevels; PR, CI, merge.
+   3. Rebuild from `origin/main`. Record each host's active generation.
    4. Bus `read_new`, then the heads-up. Switch p620 (`nix-env --set`
       plus `AGENT_BUS_ANNOUNCED=1 switch`); razer and p510 with `nix copy`
       plus ssh.
@@ -188,8 +204,12 @@ step in this session; they are sequential, so there is no `coders:` handoff.
        stale): record this session's server pid before the switch. Then:
        - one `agents_list` answers `stale: true` with the reconnect hint;
        - after at least 2 idle minutes, the same pid is still running;
+       - wait at least 30 s after the switch (the staleness watcher's
+         cache) before the first `agents_list`;
        - a second `agents_list` still answers, so Claude Code kept the
-         tools.
+         tools;
+       - the owner reconnects (`/mcp`), and `agents_list` answers
+         `stale: false` from a new pid.
    - Record the pending check on #80, and close #63 now with a comment
      carrying the evidence.
    - Close #80 after the next-deploy check, with a comment carrying its
@@ -208,15 +228,36 @@ step in this session; they are sequential, so there is no `coders:` handoff.
 - The greps in steps 2 and 3 print nothing.
 - The live check in step 5.
 
+## Plan reviews
+
+- **Codex (gpt-6.2-astra), NOT READY, 5 findings, all confirmed against the
+  code and folded in:**
+  1. Kept tests use `EXITING` (1011, 1062, 1107), which step 2 deletes.
+     Fixed: direct `/exiting/` assertions. The spec listed both deleting
+     the constant and keeping those tests unchanged.
+  2. The live check stopped before the reconnect the spec requires, and
+     "Closes #80" would close the issue at merge. Fixed: a 30 s wait for
+     the watcher's cache, a reconnect with `stale: false` at the end, and
+     "Refs #80" in the PR.
+  3. Rollback recorded the candidate revision. Fixed: the pre-bump
+     revision, plus reconnecting sessions after a rollback.
+  4. The removal grep wasn't recursive, and missed `docs/tools.md:102`.
+     Fixed: `grep -rnE`, exit status 1, and the docs line added.
+  5. `let server` becomes write-only, `enter` keeps an unused parameter,
+     and comments at 263, 600, 1274, 1306 and `showcase.md:488` describe
+     the exit. Fixed in steps 2 and 3.
+
 ## Rollback
 
-Before the switch, record the `agent-mcp` revision in nixos_config's
-`flake.lock` and each host's generation.
+Before the bump, record the deployed `agent-mcp` revision in nixos_config's
+`flake.lock` (the rollback target, not the candidate). Before the switch,
+record each host's active generation.
 
 - **A host misbehaves:** switch it back to its recorded generation, then
   check `systemctl --failed`.
 - **The change is wrong:** revert the merge in agent-mcp, pin nixos_config
-  back to the recorded revision, and redeploy.
+  back to the recorded pre-bump revision, and redeploy. Then reconnect the
+  Claude Code sessions, so their servers load the restored build.
 
 No state or config format changes.
 
