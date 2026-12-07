@@ -720,10 +720,10 @@ export class RunManager {
       try {
         path = adapter.binary();
       } catch {}
-      const binaryIdentity = path === undefined ? undefined : fileIdentity(path);
-      // No binary found: nothing was checked, so nothing may run on a lookup made later.
-      const lookup = path === undefined ? Promise.resolve(undefined)
-        : kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
+      // No binary found: nothing can be checked, and allow_unverified covers an unchecked version, not a missing file (#77).
+      if (path === undefined) throw new PolicyError("binary_not_found", "backend binary not found");
+      const binaryIdentity = fileIdentity(path);
+      const lookup = kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
       const probes = readProbesOrEmpty(this.stateDir)[backend] as BackendProbe | undefined;
