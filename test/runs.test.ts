@@ -228,6 +228,45 @@ test("an unprobed version is refused; allow_unverified lets only review and ask 
   await executed(manager, request);
 });
 
+/** A backend whose binary is missing (#77): `binary()` throws until `restore()`; `starts` counts launches. */
+function missingBinary() {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const control = { starts: 0, restore: () => { adapter.binary = () => process.execPath; } };
+  adapter.binary = () => { throw new Error("backend binary not found"); };
+  const start = adapter.start.bind(adapter);
+  adapter.start = (spec, sink) => { control.starts++; return start(spec, sink); };
+  return { adapter, control };
+}
+
+async function refusedMissing(run: RunManager, input: RunRequest) {
+  const started = await run.start(input, deadline());
+  assert.deepEqual(started, { run_id: idOf(started), state: "failed", reason: "binary_not_found", refused: true });
+}
+
+test("binary_not_found: allow_unverified does not admit a run with no binary", async (t) => {
+  const { adapter, control } = missingBinary();
+  const { stateDir, adapters, request } = await setup(t, adapter);
+  const roles = { explorer: { agy: { model: "m" } }, reviewer: { agy: { model: "m" } }, worker: { agy: { model: "m" } } };
+  const lenient = new RunManager({
+    config: configSchema.parse({ roles, backends: { agy: { enabled: true, allow_unverified: true } } }), adapters, stateDir,
+  });
+  for (const kind of ["ask", "review"] as const) {
+    await refusedMissing(lenient, { ...request, kind });
+  }
+  assert.equal(control.starts, 0);
+  // Fixing the path admits a new request as usual.
+  control.restore();
+  const started = await lenient.start({ ...request, wait_s: 3 }, deadline());
+  assert.equal(started.state, "succeeded", JSON.stringify(started));
+});
+
+test("binary_not_found: a missing binary is not reported as an unverified version", async (t) => {
+  const { adapter, control } = missingBinary();
+  const { manager, request } = await setup(t, adapter);
+  await refusedMissing(manager, request);
+  assert.equal(control.starts, 0);
+});
+
 test("a refused run retains only metadata and is excluded from usage reports", async (t) => {
   const adapter = fakeAdapter();
   adapter.version = async () => "1.0 evil";
@@ -1212,6 +1251,16 @@ test("a refused, failing or writing reviewer leaves the implement verdict alone"
   assert.deepEqual([review?.state, review?.reason], ["failed", "backend_unverified"]);
   assert.ok(review?.run_id, "the refusal record is linked");
   assert.equal((await refused.manager.list(deadline())).find((run) => run.run_id === review?.run_id)?.review_of, id);
+
+  // A reviewer whose binary is missing is refused as binary_not_found (#77).
+  const missing = await chained(t);
+  missing.reviewer.binary = () => { throw new Error("backend binary not found"); };
+  const missingId = idOf(await missing.manager.start(missing.input, deadline()));
+  await statusIs(missing.manager, missingId, "succeeded");
+  const missingReview = (await missing.manager.result(missingId, deadline()))?.review;
+  assert.deepEqual([missingReview?.state, missingReview?.reason], ["failed", "binary_not_found"]);
+  assert.equal((await missing.manager.list(deadline())).find((run) => run.run_id === missingReview?.run_id)?.review_of,
+    missingId);
 
   const failing = await chained(t, { reviewer: ["--exit", "3"] });
   const second = idOf(await failing.manager.start(failing.input, deadline()));

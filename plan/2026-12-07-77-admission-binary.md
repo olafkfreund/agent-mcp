@@ -180,4 +180,8 @@ ordinary refusal records.
 
 ## Deviations
 
-None yet.
+- **Step 1 red, on 4c32b8b's `src/runs.ts` with this branch's tests:** all 3
+  fail. The lenient `ask` is admitted (`state: "running"`); the strict `ask`
+  is refused as `backend_unverified` with `gate: {state: "unverified"}`; the
+  chained reviewer reports `["failed", "backend_unverified"]`. After step 2,
+  `npm run check` passes: 364 of 364.
