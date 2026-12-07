@@ -78,6 +78,9 @@ function parseStructured(text: string, schema: RunSpec["output_schema"], sink: E
   }
 }
 
+/** How long after a backend exits its output may stay open before launch stops reading it (#63). */
+const CLOSE_GRACE_MS = 2_000;
+
 /** A backend child in its own process group, speaking NDJSON on stdout. The agy adapter uses it too. */
 export async function launch<T>(
   binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void,
@@ -107,13 +110,25 @@ export async function launch<T>(
   let exitTimer: NodeJS.Timeout | undefined;
   let killTimer: NodeJS.Timeout | undefined;
   const closed = new Promise<Pick<BackendOutcome, "exit_code" | "signal">>((resolve) => {
+    let graceTimer: NodeJS.Timeout | undefined;
     child.on("error", () => {});
-    child.once("exit", () => {
+    child.once("exit", (exit_code, signal) => {
       exited = true;
       clearTimeout(exitTimer);
       clearTimeout(killTimer);
+      // A process the backend left behind can hold stdout open forever; stop waiting for it after a grace. The run's
+      // own cleanup stops that process; nothing here signals after exit (#63).
+      graceTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        sink({ t: Date.now(), type: "warning", text: "output_held_open" });
+        resolve({ exit_code, signal });
+      }, CLOSE_GRACE_MS).unref();
     });
-    child.once("close", (exit_code, signal) => resolve({ exit_code, signal }));
+    child.once("close", (exit_code, signal) => {
+      clearTimeout(graceTimer);
+      resolve({ exit_code, signal });
+    });
   });
   createInterface({ input: child.stdout! }).on("line", (line) => {
     let message: T;
