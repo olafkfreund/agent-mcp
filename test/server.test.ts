@@ -1282,7 +1282,12 @@ test("agents_list says what keeps the server alive, and the schema requires it (
 test("agents_list carries waiting_on on its failure reply too (#63)", { timeout: 20_000 }, async (t) => {
   // A run whose cancel takes 2 s keeps the server's stop going long enough to ask during it.
   const server = await setup(t, { fakes: [fake("claude", { args: ["--sleep", "60000"], cancelDelayMs: 2_000 })], shutdownMs: 4_000 });
-  await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  const { run_id } = await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  // `running` is written before the backend starts; pgid only once the run has a handle a cancel can reach.
+  const meta = join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json");
+  const started = async () => JSON.parse(await readFile(meta, "utf8").catch(() => "{}")).pgid !== undefined;
+  for (let i = 0; i < 100 && !(await started()); i++) await sleep(50);
+  assert.ok(await started(), "the run has a handle");
   process.kill(server.pid()!, "SIGTERM");
   await sleep(200);
   const reply = await server.call("agents_list");
