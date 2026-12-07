@@ -2073,6 +2073,37 @@ test("a run whose backend leaves stdout held open ends with its verdict, and the
   assert.ok(!events.some((event) => event.text === "cleanup_unverified"));
 });
 
+test("a cancel during the cleanup after a normal exit answers run_finished and keeps the outcome (#63)", { skip: !linux, timeout: 20_000 }, async (t) => {
+  const adapter = fakeAdapter();
+  const { root, stateDir, manager, request } = await setup(t, adapter);
+  const pidFile = join(root, "leftover.pid");
+  const ackFile = join(root, "term.ack");
+  adapter.start = async (spec) => {
+    // The leftover acknowledges the cleanup's SIGTERM and ignores it, which holds the cleanup until its SIGKILL.
+    const leftover = `const fs = require("node:fs"); process.on("SIGTERM", () => fs.writeFileSync(${JSON.stringify(ackFile)}, "1"));`
+      + ` fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const leader = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(leftover)}], { stdio: "ignore" }).unref();`
+      + " setTimeout(() => {}, 500);";
+    const child = spawn(process.execPath, ["-e", leader], { cwd: spec.cwd, env: spec.env, detached: true, stdio: "ignore" });
+    await once(child, "spawn");
+    const done = once(child, "exit").then(([code, signal]) => ({
+      status: "succeeded" as const, exit_code: code as number | null, signal: signal as string | null,
+      final_text: "done", denied_actions: [],
+    }));
+    return { pid: child.pid, sessionId: () => undefined, done, send: async () => {}, cancel: async () => { child.kill(); await done; } };
+  };
+  const id = idOf(await manager.start({ ...request, wait_s: 0 }, deadline()));
+  for (let i = 0; i < 100 && !existsSync(ackFile); i++) await sleep(50);
+  assert.ok(existsSync(ackFile), "the cleanup reached the leftover");
+  const pid = Number(await readFile(pidFile, "utf8"));
+  t.after(() => { if (live(pid)) process.kill(pid, "SIGKILL"); });
+  assert.deepEqual(await manager.cancel(id, deadline(500)), { run_id: id, state: "running", reason: "run_finished" });
+  assert.equal(JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")).state, "running");
+  for (let i = 0; i < 100 && (await manager.get(id))?.state === "running"; i++) await sleep(50);
+  assert.equal((await manager.get(id))?.state, "succeeded");
+  assert.equal(live(pid), false);
+});
+
 test("a failed event write is ignored, but a failed meta write still ends the run as run_store_failed (#59)",
   { skip: !linux || process.getuid?.() === 0 }, async (t) => {
     const adapter = fakeAdapter({ args: ["--replay", replay] });
