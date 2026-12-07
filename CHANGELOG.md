@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A stale server no longer exits under Claude Code, which doesn't restart it
+  (Claude Code 2.1.337). It keeps serving with `stale: true`; reconnect after
+  an upgrade (#80).
 - A run whose backend binary is missing is refused as `binary_not_found`,
   even with `allow_unverified`, so every run uses the binary checked when it
   was admitted (#77).
@@ -12,15 +15,9 @@
   the rule for its value (#58).
 
 - `agents_list` reports `server.waiting_on`: the counts (calls, held calls,
-  runs, runs being admitted) that keep a stale server from exiting by itself,
-  and a stale server logs them to stderr when they change. It is the
-  diagnostic for stale servers that did not self-heal in real sessions
-  (#63, PR A).
+  runs, runs being admitted) that a reconnect would interrupt (#63, PR A;
+  the stderr log of them went with the idle exit in #80).
 - Lifecycle fixes (#63, PR B):
-  - A stale server now exits by itself under Claude Code 2.1.337, which
-    uses the 2026-07-28 protocol and never sends `initialize`: the client
-    is recognized from each request's client info. Sessions still running
-    an older server need one more reconnect.
   - A run whose backend leaves a process holding its output ends 2 s after
     the backend exits, with an `output_held_open` warning, instead of at its
     timeout.
@@ -86,12 +83,9 @@
   summaries for one run or all active runs. It fits in a herdr pane and
   keeps prompts, event text and answers out of the display (#39).
 - `backend` and `wait_s` are optional on `run_start` and `agent-mcp run`: the config's new `defaults` picks a backend by role, then kind (none: `backend_required`, a recorded refusal) and the wait. `policy.max_concurrent_per_backend` and `policy.max_concurrent_per_role` cap active runs per backend and per role under `max_concurrent_runs`; a capped run waits without blocking the runs behind it (#38, part a).
-- A stale server (agent-mcp was upgraded under it) exits by itself once idle
-  when its client is Claude Code, which starts the new build on the next
-  call: no more `/mcp` → Reconnect after a deploy. It waits for tool calls,
-  pending confirmations and runs to finish; once exiting, every tool answers
-  `server_exiting`. Other clients keep the stale server and the reconnect
-  hint (#28).
+- A stale server (agent-mcp was upgraded under it) says so: `stale` in
+  `agents_list`, `stale_server` on `run_start`, each with a reconnect hint
+  (#28). The idle exit added here was removed in #80.
 - The Claude plugin brings `/agent-mcp:runs`, `:status`, `:result` and
   `:cancel`, and a SessionStart hook that lists the runs in this project that
   finished since the last session (fixed fields only). New commands:

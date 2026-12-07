@@ -414,11 +414,9 @@ runs being admitted.
 > [!WARNING]
 > **From real use: sessions keep an old server.** After upgrades, long
 > running sessions kept the old binary, config and backend paths until
-> they reconnected. Since #28 a stale server says so. A stale, idle server
-> under Claude Code exits so the client starts the new build: Claude Code
-> 2.1.336 restarted it in testing, but Codex 0.173.0 answered
-> `Transport closed`, so reconnect Codex sessions by hand. Real Claude Code
-> sessions have also been seen staying stale; that is being investigated
-> in #63, so reconnect if `stale` stays `true`.
+> they reconnected. Since #28 a stale server says so, and keeps working on
+> its old build. Reconnect each session after an upgrade. A stale server
+> that exited would not come back: Claude Code 2.1.337 drops an exited
+> server's tools until a reconnect, so agent-mcp no longer exits by itself.
 > ([#28](https://github.com/olafkfreund/agent-mcp/issues/28),
-> [#63](https://github.com/olafkfreund/agent-mcp/issues/63))
+> [#80](https://github.com/olafkfreund/agent-mcp/issues/80))

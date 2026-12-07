@@ -28,8 +28,6 @@ const TOOL_BUDGET_MS = 45_000;
 // SDK clients kill the server about 4 s after closing stdin; children must be dead before then.
 const SHUTDOWN_BUDGET_MS = 1_500;
 const safeName = /^[\w.:@\/-]+$/;
-// Tested 2026-12-04 (#28): the client starts a new server on the next call. Codex 0.173.0 does not.
-const RESPAWNING_CLIENTS = new Set(["claude-code"]);
 
 const state = z.enum(["queued", "running", "cancelling", "reviewing", "succeeded", "failed", "cancelled", "timed_out"]);
 const text = z.string();
@@ -260,20 +258,15 @@ type Context = {
   stale: () => boolean;
   /** True once the server has begun to exit: every tool answers server_exiting. */
   stopping: () => boolean;
-  /** The counts that keep a stale server from exiting, the same ones its idle check uses (#63). */
+  /** What the server is busy with, which a reconnect would interrupt (#63, #80). */
   waitingOn: () => { calls: number; held: number; runs: number; preparing: number };
   /**
    * Runs finished since the last final reply, oldest first; taking them empties the queue. `reported` marks a run
    * a reply already showed as final, so a notice that arrives after it is not shown again (#40).
    */
   notices: { take(): Fields[]; reported(run_id: string): void };
-  /** True when the client restarts a server that exits: Claude Code, by handshake or request envelope (#28, #63). */
-  respawning: () => boolean;
-  /**
-   * Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). `envelope` is
-   * the request's modern-protocol envelope, where a client that skips initialize names itself (#63).
-   */
-  calls: { enter(id: unknown, envelope?: Record<string, unknown>): void; leave(id: unknown, waiting: boolean): void };
+  /** Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). */
+  calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
 };
 
 function within<T>(task: Promise<T>, at: number, fallback: T): Promise<T> {
@@ -303,7 +296,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   };
 }
 
-function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls, notices, waitingOn, respawning }: Context): McpServer {
+function createServer({ source, manager, version, deadlineMs, progressMs, stale, stopping, calls, notices, waitingOn }: Context): McpServer {
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
@@ -349,7 +342,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     const config = { description, inputSchema: accepting as z.ZodObject, outputSchema, annotations: annotations[name] };
     const known = Object.keys(inputSchema.shape);
     server.registerTool(name, config, async (raw: Record<string, unknown>, ctx: ServerContext) => {
-      calls.enter(ctx.mcpReq.id, ctx.mcpReq.envelope);
+      calls.enter(ctx.mcpReq.id);
       let waiting = false;
       try {
         const reply = await answer(raw, ctx);
@@ -395,7 +388,6 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
           && structuredContent.reason === "not_found";
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
-      const respawns = respawning();
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
       // The runs this reply reports: its own run, or a batch's members (#36).
       const reports = [structuredContent, ...(Array.isArray(structuredContent.members) ? structuredContent.members : [])]
@@ -411,7 +403,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       }
       const finished = notices.take().filter((run) => !own.has(run.run_id));
       if (finished.length) structuredContent.finished = finished;
-      const text = fallbackText(name, structuredContent, backend, respawns)
+      const text = fallbackText(name, structuredContent, backend)
         + finished.map((run) => `\nagent-mcp: run ${run.run_id} ${run.state} (${run.backend} ${run.kind})`).join("")
         + (ignored ? "\nwarning: unknown input keys were ignored" : "");
       return { content: [{ type: "text", text }], structuredContent,
@@ -597,12 +589,12 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     },
     (_input, reason) => ({ reason }));
 
-  // A resource read is a request in progress too: a stale server must not exit in the middle of one (#28).
+  // A resource read is a request in progress too, so waiting_on counts it (#28).
   // Every resource here is a template: its callback is (uri, variables, ctx).
   const counted = <V, R>(read: (uri: URL, variables: V, ctx: ServerContext) => Promise<R>) =>
     async (uri: URL, variables: V, ctx: ServerContext): Promise<R> => {
       const id = Symbol("resource");
-      calls.enter(id, ctx.mcpReq.envelope);
+      calls.enter(id);
       try {
         return await read(uri, variables, ctx);
       } finally {
@@ -685,7 +677,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
 }
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
-export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string, respawns = false): string {
+export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
   if ((name === "run_batch" || name === "batch_status") && output.members) {
     const members: Record<string, any>[] = output.members;
     const states = members.map(m => m.backend + " " + m.state + (m.reason ? " (" + m.reason + ")" : ""));
@@ -709,9 +701,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       output.backup && `Backup: ${output.backup}`].filter(Boolean).join("\n");
   }
   if (name === "runs_list") return [`${output.runs.length} runs`, output.reason].filter(Boolean).join(", ");
-  const reconnect = !(output.stale_server || output.server?.stale) ? ""
-    : respawns ? "\nhint: agent-mcp was upgraded; it restarts on the new build once idle (#28)"
-    : "\nhint: agent-mcp was upgraded; reconnect this client to use it (Claude Code: /mcp → agent-mcp → Reconnect)";
+  const reconnect = !(output.stale_server || output.server?.stale) ? "" : "\nhint: agent-mcp was upgraded; reconnect this client to use it (Claude Code: /mcp → agent-mcp → Reconnect)";
   if (name === "agents_list") {
     return [
       `depth ${output.depth} of ${output.max_depth}`, output.reason,
@@ -824,17 +814,8 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   /** Calls waiting for the client's input, by request id, until they re-enter or are abandoned. */
   const held = new Map<unknown, NodeJS.Timeout>();
   const waitingOn = () => ({ calls: inFlight, held: held.size, ...manager.load() });
-  /** Whether the latest request envelope named a respawning client; a modern client never sends initialize (#63). */
-  let envelopeRespawns = false;
-  const respawning = () => {
-    const handshake = server?.server.getClientVersion()?.name;
-    return handshake !== undefined ? RESPAWNING_CLIENTS.has(handshake) : envelopeRespawns;
-  };
   const calls: Context["calls"] = {
-    enter(id, envelope) {
-      // Only the comparison is kept: the name is never stored, logged or echoed (#63).
-      const name = (envelope?.["io.modelcontextprotocol/clientInfo"] as { name?: unknown } | undefined)?.name;
-      if (typeof name === "string" && name.length <= 64) envelopeRespawns = RESPAWNING_CLIENTS.has(name);
+    enter(id) {
       clearTimeout(held.get(id));
       held.delete(id);
       inFlight++;
@@ -843,15 +824,13 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       inFlight--;
       // The legacy shim re-enters with the same id within its round timeout (deadlineMs); the margin covers that hop.
       if (waiting) held.set(id, setTimeout(() => held.delete(id), deadlineMs + 1_000).unref());
-      setImmediate(maybeExit);
     },
   };
   const context: Context = {
-    source, manager, version, stale, stopping: () => stopping, calls, notices, waitingOn, respawning,
+    source, manager, version, stale, stopping: () => stopping, calls, notices, waitingOn,
     deadlineMs, progressMs: options.progressMs ?? 8_000,
   };
-  let server: McpServer | undefined;
-  serveStdio(() => (server = createServer(context)), { onerror: log });
+  serveStdio(() => createServer(context), { onerror: log });
 
   // Child agents would otherwise outlive the client, unsupervised.
   const stop = () => {
@@ -869,31 +848,6 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     };
     void manager.shutdown({ deadlineAt }).catch(log).then(settle).finally(() => process.exit(0));
   };
-  /** Exits a stale, idle server whose client starts a new one on the next call (#28). */
-  let reported: string | undefined;
-  /** Says once per change what keeps a stale server alive: counts only (#63). Never throws, never awaits. */
-  const report = (w: ReturnType<typeof waitingOn>) => {
-    const line = `stale; waiting on calls=${w.calls} held=${w.held} runs=${w.runs} preparing=${w.preparing}`;
-    if (line === reported) return;
-    reported = line;
-    try {
-      log(line);
-    } catch {
-      // A failed stderr write must not break the idle check.
-    }
-  };
-  const maybeExit = () => {
-    if (stopping) return;
-    const w = waitingOn();
-    // One sample per check. It is taken on busy ticks too, so a stale server can say what it waits on.
-    const isStale = stale();
-    if (isStale) report(w);
-    if (w.calls > 0 || w.held > 0 || w.runs > 0 || w.preparing > 0) return;
-    if (!respawning() || !isStale) return;
-    log("stale and idle; exiting so the client starts the new build");
-    stop();
-  };
-  setInterval(maybeExit, options.staleTtlMs ?? 30_000).unref();
   process.stdin.once("end", stop).once("close", stop);
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
 }
