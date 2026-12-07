@@ -18,7 +18,7 @@ files:
   - test/policy.test.ts
   - test/schema-check.test.ts  # new: the helper's own tests, kept apart so a missing export can't stop the behaviour tests loading
   - test/runs.test.ts
-  - test/server.test.ts
+  - test/server.test.ts  # the existing findings fixture, and the new run_start refusal test
   - docs/tools.md
   - CHANGELOG.md
   - package.json
@@ -56,7 +56,8 @@ handoff.
   - One new runtime dependency plus four small ones (`fast-deep-equal`,
     `fast-uri`, `json-schema-traverse`, `require-from-string`).
 - **The helper**, `schemaCheck(schema)` in `src/policy.ts`, exactly as in
-  the spec: it returns `undefined` when compiling throws, otherwise a
+  the spec: it returns `undefined` when compiling throws or the root schema
+  is `$async` (its validator returns a Promise), otherwise a
   predicate that is false for `undefined`, catches any check-time error and
   returns false.
 - **Admission:** a schema that doesn't compile fails the request as
@@ -84,8 +85,12 @@ handoff.
    assertion, not on an import or a type error.
    - **`test/policy.test.ts`, next to the verdict tests (around 178).** Add
      "schema_mismatch: the verdict checks structured output against the
-     schema (#64)". No new import: on 21e5732 `verdict` ignores the fifth
-     argument, so the mismatch cases fail on `assert.equal`. Use the file's
+     schema (#64)". No new import. Call it through a test-local typed
+     alias, `const check: (b: Snapshot, a: Snapshot, o: BackendOutcome, k:
+     RunKind, schema?: Record<string, unknown>) => ReturnType<typeof
+     verdict> = verdict;`, so the test type-checks against both the old
+     four-parameter and the new signature. On 21e5732 `verdict` ignores the
+     fifth argument, so the mismatch cases fail on `assert.equal`. Use the file's
      `repo(t)`, `snapshot` and `success`, kind `ask`, and the schema
      `S = {type: "object", required: ["b"], properties: {b: {type: "string"}}}`:
      - `{...success, structured_output: {a: 1}}` with `S` → reason
@@ -112,7 +117,7 @@ handoff.
      - the predicate is false for `undefined`;
      - `undefined` from `schemaCheck` for `{$ref: "#/nope"}`,
        `{type: "nope"}`, `{$schema: "http://json-schema.org/draft-07/schema#"}`
-       and `{$ref: "#"}`.
+       `{$ref: "#"}` and `{$async: true, type: "object"}`.
    - **`test/runs.test.ts`, after test 856.** Add "schema_mismatch: a run
      whose answer doesn't match its schema fails and keeps its output
      (#64)". Replay fixtures in the test's temp root, written like the one
@@ -124,12 +129,20 @@ handoff.
        `result.final_text` and `result.structured_output` are both kept;
      - **prose:** `response: "prose"`, no `structured_output` → `failed` /
        `schema_mismatch`, `final_text` `"prose"`;
-     - **matching:** `structured_output: {answer: "x"}` → `succeeded`.
+     - **matching:** `response: "{\"answer\":\"x\"}"`, `structured_output:
+       {answer: "x"}` → `succeeded`. The response must be non-empty, or the
+       existing `empty_response` check (`src/policy.ts:412`) fires first.
    - **`test/runs.test.ts`, its own test.** "an output schema that doesn't
      compile is refused as invalid_request (#64)": `manager.start` with
      `output_schema: {$ref: "#/nope"}` returns `{state: "failed", reason:
      "invalid_request"}`; the adapter's `start` is never called; the run
      list (`manager.list`, or the state dir's `runs/`) is unchanged.
+   - **`test/server.test.ts`, next to the input tests (around 864).** Add
+     "run_start refuses an output schema that doesn't compile without
+     echoing it (#64)": `run_start` with an object-shaped
+     `output_schema: {$ref: "#/SENTINEL-VALUE"}` returns `{state: "failed",
+     reason: "invalid_request"}`, the response and `server.text()` don't
+     contain `SENTINEL`, and `runs_list` is unchanged.
    - **`test/runs.test.ts`, next to test 390.** "an unsupported request with
      an output schema still fails as unsupported (#64)": the same throwing
      adapter with `{...request, output_schema: S}` → reason `unsupported`.
@@ -143,8 +156,8 @@ handoff.
    - `npx tsc --noEmit -p tsconfig.test.json` with `test/schema-check.test.ts`
      temporarily absent passes, so the other tests type-check;
    - `node --test --test-name-pattern="#64" test/policy.test.ts
-     test/runs.test.ts`: every new test except the `unsupported` guard
-     fails on an assertion;
+     test/runs.test.ts test/server.test.ts`: every new test except the
+     `unsupported` guard fails on an assertion;
    - `node --test test/schema-check.test.ts` fails to load (no export).
    Record the three results under Deviations.
    Traps:
@@ -179,7 +192,9 @@ handoff.
      `node --test`. If it differs from the spec's line, record it under
      Deviations.
    - The verdict must never throw: `schemaCheck` catches both compile and
-     check errors. A non-object schema never reaches it, because the record
+     check errors, and refuses a root `$async` schema, whose Promise
+     rejection no try/catch would catch (an unhandled rejection ends the
+     Node process). A non-object schema never reaches it, because the record
      type rejects it first.
    - Refine error text: zod's default "Invalid input" message is fine, and
      the server already maps request errors to a fixed `invalid_request`
@@ -262,7 +277,9 @@ handoff.
 Before the bump, record the deployed `agent-mcp` revision in nixos_config's
 `flake.lock`. Before the switch, record each host's generation.
 
-- **A host misbehaves:** switch it back to its recorded generation.
+- **A host misbehaves:** switch it back to its recorded generation, then
+  reconnect that host's open sessions (`/mcp` → agent-mcp → Reconnect) and
+  confirm `agents_list` shows `stale: false`.
 - **The change is wrong:** revert the merge in agent-mcp, pin nixos_config
   back to the recorded revision, redeploy. Since #80, running servers don't
   exit, so each open session keeps the code it started with: reconnect
