@@ -271,3 +271,14 @@ No state or config format changes.
   review asked. "agents_list says what keeps the server alive" is renamed to
   "… what the server is busy with". After step 2, `npm run check` passes:
   357 of 357 (8 exit tests deleted, 1 added), and the removal grep exits 1.
+- **Diff review (Codex gpt-6.2-astra): NOT READY, 3 findings, all
+  confirmed.**
+  1. Three Unreleased CHANGELOG entries (#28, #63 PR A and B) still
+     promised the exit. Fixed: they now describe what remains, and the docs
+     grep in step 3 missed `CHANGELOG.md`.
+  2. `docs/tools.md` said every reply carries the reconnect hint. Only
+     `agents_list` and `run_start` do. Fixed.
+  3. Step 4 also recorded #63's held-output live result, which the plan
+     doesn't list. It's kept as a deviation: that result was the other
+     pending step 7 record for #63, and it belongs in the same Deviations
+     section.

@@ -78,8 +78,8 @@ such as a pending confirmation), `runs` (runs active) and `preparing` (runs
 being admitted).
 
 A stale server never exits by itself, under any client (#80). It keeps
-serving on its build, keeps its runs, and every reply carries the reconnect
-hint. Reconnect (`/mcp` → agent-mcp → Reconnect in Claude Code) to load the
+serving on its build and keeps its runs; `agents_list` and `run_start`
+replies carry the reconnect hint. Reconnect (`/mcp` → agent-mcp → Reconnect in Claude Code) to load the
 new build. Claude Code 2.1.337 and Codex 0.173.0 don't restart an exited
 stdio server: Claude Code marks it failed and drops its tools until a
 reconnect, so a server that exited would leave the session with none.
