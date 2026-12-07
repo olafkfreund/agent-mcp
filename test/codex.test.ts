@@ -413,7 +413,11 @@ async function launchScript(t: TestContext, script: string) {
   const child = await launch<unknown>("/bin/sh", [join(dir, "run.sh")],
     { cwd: dir, env: { PATH: process.env.PATH ?? "", PIDFILE: pidFile } }, (event) => events.push(event), (m) => received.push(m));
   t.after(async () => {
-    try { process.kill(-child.pid!, "SIGKILL"); } catch { /* the group is gone */ }
+    // Only a descendant that is still alive keeps this group in use; then the group is ours to kill.
+    const held = Number(await readFile(pidFile, "utf8").catch(() => "0"));
+    let alive = false;
+    try { alive = held > 0 && process.kill(held, 0); } catch { /* gone */ }
+    if (alive) try { process.kill(-child.pid!, "SIGKILL"); } catch { /* the group is gone */ }
     await rm(dir, { recursive: true, force: true });
   });
   const closed = await Promise.race([child.closed, sleep(4_000, "still open" as const, { ref: false })]);

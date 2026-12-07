@@ -288,8 +288,9 @@ only.
   ([tools](tools.md)). Under other clients
   (Codex 0.173 does not respawn one) it keeps serving; reconnect the client
   to use the new version.
-- The client name that decides this is compared and then dropped: it is
-  never stored, logged or put in a reply (#63).
+- The client name that decides this is compared and then dropped:
+  agent-mcp never keeps it in its own state, logs it or puts it in a reply
+  (#63). The MCP SDK itself keeps the name a client sends in `initialize`.
 - A child's leftover processes are stopped when its run ends normally,
   before the final snapshot (#59). This is best effort: on Linux, only when
   the process group's leader start time was recorded, so a reused process

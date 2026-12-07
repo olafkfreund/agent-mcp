@@ -1131,12 +1131,14 @@ export class RunManager {
       return meta ? { run_id: id, state: meta.state, ...(terminal(meta.state) ? {} : { reason: "run_not_owned" }) }
         : undefined;
     }
-    // The backend already ended on its own; its outcome stands (#63). A chained review is still stopped.
-    if (run.settled && !run.stop) {
-      this.requestStop(run, "cancelled");
-      return { run_id: id, state: run.meta.state, reason: "run_finished" };
-    }
     if (this.now() >= at) return { run_id: id, state: run.meta.state };
+    // The backend already ended on its own and the run is cleaning up: its outcome stands, and a review it would chain
+    // is stopped (#63). It still waits like any cancel, so a caller that stops every run sees the real end state.
+    if (run.settled && !run.stop && run.meta.state === "running") {
+      this.requestStop(run, "cancelled");
+      const state = await this.within(run.done.then(() => run.meta.state), at, () => run.meta.state);
+      return { run_id: id, state, reason: "run_finished" };
+    }
     this.requestStop(run, "cancelled");
     const state = await this.within(run.done.then(() => run.meta.state), at,
       () => terminal(run.meta.state) || run.meta.state === "reviewing" ? run.meta.state : "cancelling" as const);
