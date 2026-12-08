@@ -291,3 +291,19 @@ test("follow prints a review's backend only from the closed set", { timeout }, a
   assert.doesNotMatch(view.lines.join("\n"), /ignoreall/);
 });
 
+
+test("follow shows what a queued run waits on (#66)", { timeout: 2 * timeout }, async (t) => {
+  const { plant, meta, follow } = await store(t);
+  const line = (id: string, suffix = "") => `${tick}${id} queued claude implement (model claude-sonnet)${suffix}`;
+  await plant("waiting", { state: "queued", waiting_on: "global" });
+  await plant("unknown", { state: "queued", waiting_on: "SENTINEL" });
+  const view = follow();
+  await view.until(line("waiting", ", waiting on global"));
+  await view.until(line("unknown"));
+  await meta("waiting", { state: "queued", waiting_on: "backend" });
+  await view.until(line("waiting", ", waiting on backend"));
+  await meta("waiting", { state: "cancelled", finished_at: created_at + 1000 });
+  await meta("unknown", { state: "cancelled", finished_at: created_at + 1000 });
+  assert.equal(await view.done, 0);
+  assert.ok(!view.lines.some((text) => text.includes("SENTINEL")), view.lines.join("\n"));
+});

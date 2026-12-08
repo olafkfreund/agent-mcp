@@ -519,7 +519,9 @@ for (const [label, withProgress] of [["with", true], ["without", false]] as cons
       assert.equal((await timed("run_cancel", { run_id: queued.run_id })).state, "cancelled");
       if (withProgress) {
         assert.ok(notes.length >= 3, `${notes.length} progress notifications`);
-        assert.ok(notes.every(({ message }) => /^\w+: waiting$/.test(message)));
+        // run_start and run_status say what the run is doing (#66); other tools still just wait.
+        assert.ok(notes.every(({ message }) => /^(run_start|run_status): (waiting|[a-z]+(, .*)?)$/.test(message)
+          || /^\w+: waiting$/.test(message)), JSON.stringify(notes));
       }
     });
 }
@@ -1296,4 +1298,27 @@ test("the published run_start output schema rejects malformed dry replies (#65)"
   ]) {
     assert.ok(!valid(reply), `${JSON.stringify(reply)} should be rejected`);
   }
+});
+
+test("run_status says what a run waits on and does (#66)", async (t) => {
+  const server = await setup(t, {
+    config: { policy: { max_concurrent_runs: 1 } },
+    fakes: [fake("claude", { args: ["--replay", replay, "--sleep", "3000"], toolCall: "Bash" })],
+  });
+  const a = await server.call("run_start", server.request("claude"));
+  const b = await server.call("run_start", server.request("claude"));
+  assert.equal(b.state, "queued");
+  assert.equal(b.waiting_on, "global");
+  // The record is written just after the reply.
+  for (let i = 0; i < 100 && (await server.call("run_status", { run_id: b.run_id, wait_s: 0 })).waiting_on !== "global"; i++) await sleep(20);
+  assert.match(server.text(), /^queued, waiting on global/);
+
+  const held: Output[] = [];
+  const admitted: Output[] = [];
+  await Promise.all([
+    server.call("run_status", { run_id: a.run_id, until: "terminal", wait_s: 2 }, held),
+    server.call("run_start", server.request("claude", { wait_s: 2 }), admitted),
+  ]);
+  assert.ok(held.some(({ message }) => message === "run_status: running, 1 tool calls, last Bash"), JSON.stringify(held));
+  assert.ok(admitted.some(({ message }) => message === "run_start: queued, waiting on global"), JSON.stringify(admitted));
 });

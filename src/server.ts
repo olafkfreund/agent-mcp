@@ -93,7 +93,10 @@ const batchOutput = z.strictObject({
  * run admitted or refused. A field added to run_start's output must be placed in a list here.
  */
 const SHARED_KEYS = ["stale_server", "ignored_input", "finished"];
-const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "refused", "gate", "worktree", "review", "project_policy"];
+const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "refused", "gate", "worktree", "review", "project_policy",
+  "waiting_on"];
+/** Why a queued run waits (#66). */
+const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
 const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "timeout_s", "caps",
   "would_queue", "project_policy", "worktree", "review_by"];
 const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy"];
@@ -123,6 +126,7 @@ export const outputSchemas = {
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state: state.optional(), reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
     refused, gate, worktree: z.union([runResult.worktree.unwrap(), z.literal("new")]).optional(), review, project_policy: projectPolicy,
+    waiting_on: waitingOn,
     // A dry run (#65).
     dry_run: z.literal(true).optional(), admitted: z.boolean().optional(), backend: maybe, kind: maybe, role: maybe, model: maybe,
     effort: maybe, timeout_s: count, caps: z.record(z.string(), z.unknown()).optional(), would_queue: z.boolean().optional(),
@@ -142,7 +146,9 @@ export const outputSchemas = {
   run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
-    review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy,
+    review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy, waiting_on: waitingOn,
+    // What a running run is doing, from its events log (#66).
+    progress: z.strictObject({ tool_calls: z.int().nonnegative(), last_event_at: count, last_event: maybe, last_tool: maybe }).optional(),
     result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
   run_result: z.strictObject({ ...ignoredInput, ...fullResult }),
@@ -153,7 +159,7 @@ export const outputSchemas = {
   runs_list: z.strictObject({ ...ignoredInput,
     runs: z.array(z.strictObject({
       run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
-      tier: maybe, escalated_from: maybe, review_of: maybe, review_run: maybe, project_policy: projectPolicy,
+      tier: maybe, escalated_from: maybe, review_of: maybe, review_run: maybe, project_policy: projectPolicy, waiting_on: waitingOn,
       request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number(), review_by: maybe }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
@@ -437,14 +443,34 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     }
   }
 
+  /** The run a call with a progress token reports on: run_status's, or run_start's once admitted (#66). */
+  const watched = new WeakMap<ServerContext, { run_id?: string }>();
+  const watch = (ctx: ServerContext, run_id: string) => {
+    const live = watched.get(ctx);
+    if (live) live.run_id = run_id;
+  };
+
   function progress(ctx: ServerContext, name: string): () => void {
     const progressToken = ctx.mcpReq._meta?.progressToken;
     if (progressToken === undefined) return () => {};
+    const live: { run_id?: string } = {};
+    watched.set(ctx, live);
     let ticks = 0;
+    let said: string | undefined;
+    let asking = false;
+    // A tick sends the latest answer, so one that arrives after done() is never sent.
     const timer = setInterval(() => {
       ticks++;
+      if (live.run_id && !asking) {
+        asking = true;
+        manager.describe(live.run_id).then((text) => { said = text; }, () => {
+          said = undefined;
+          log("progress: a run could not be described");
+        })
+          .finally(() => { asking = false; });
+      }
       void ctx.mcpReq.notify({
-        method: "notifications/progress", params: { progressToken, progress: ticks, message: `${name}: waiting` },
+        method: "notifications/progress", params: { progressToken, progress: ticks, message: `${name}: ${said ?? "waiting"}` },
       }).catch(log);
     }, progressMs).unref();
     return () => clearInterval(timer);
@@ -488,7 +514,10 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     }));
 
   tool("run_start", "Start a subagent run; waits up to wait_s for its result.", startInput,
-    async (input, at) => ({ ...await manager.start(input, { deadlineAt: at }), ...stale() && { stale_server: true as const } }),
+    async (input, at, ctx) => ({
+      ...await manager.start(input, { deadlineAt: at, onAdmitted: (run_id) => watch(ctx, run_id) }),
+      ...stale() && { stale_server: true as const },
+    }),
     (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
 
   const failedBatch = (_input: unknown, reason: string) => ({ state: "failed" as const, reason });
@@ -506,9 +535,10 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       run_id: runId, after_event: z.int().nonnegative().optional(), wait_s: waitSeconds.default(20),
       until: z.enum(["event", "terminal"]).optional(),
     }),
-    async ({ run_id, after_event, wait_s, until }, at) => {
+    async ({ run_id, after_event, wait_s, until }, at, ctx) => {
       const run = await manager.get(run_id, { deadlineAt: at });
       if (!run) return unknown(run_id);
+      watch(ctx, run_id);
       const status = await manager.status(run_id, { after_event, wait_s, until, deadlineAt: at })
         ?? { run_id, state: run.state, reason: "deadline_exceeded" };
       if (["queued", "running", "cancelling", "reviewing"].includes(status.state)) return status;
@@ -749,7 +779,12 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const answer = name === "run_result" ? output.final_text
     : name === "run_start" || name === "run_status" ? output.result?.final_text : undefined;
   const knownId = !["not_found", "deadline_exceeded", "internal_error"].includes(reason);
-  const head = [state, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
+  // What the run waits on or does (#66): an enum, a count and a checked tool name.
+  const waiting = ["global", "backend", "role", "project"].includes(output.waiting_on) && `waiting on ${output.waiting_on}`;
+  const { progress } = output;
+  const doing = Number.isInteger(progress?.tool_calls) && `${progress.tool_calls} tool calls`
+    + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "");
+  const head = [state, waiting, doing, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   const hint = reason === "project_policy_invalid" ? PROJECT_HINT : reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
     ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``

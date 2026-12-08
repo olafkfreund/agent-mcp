@@ -23,7 +23,12 @@ queued → running → succeeded | failed | cancelled | timed_out
   answers within 50 s of the request. A read that runs out of time reports
   `deadline_exceeded`.
 - When the client sends a progress token, any tool that is still working sends
-  a progress notification every 8 s. It carries no prompt or output.
+  a progress notification every 8 s. It carries no prompt or output. Most
+  tools say `<tool>: waiting`. `run_status`, and `run_start` once the run is
+  admitted, say what the run is doing (#66): `<tool>: <state>`, plus
+  `, waiting on <limit>` for a queued run or `, <n> tool calls, last <tool>`
+  for a running one, such as `run_status: running, 12 tool calls, last
+  Bash`. Each message reports what the previous tick read.
 - Runs are stored under `$XDG_STATE_HOME/agent-mcp/runs/<id>/`, so results
   survive a client restart. Runs themselves don't: when the client goes away,
   the server cancels them and kills whatever hasn't stopped within 1.5 s. A
@@ -199,6 +204,9 @@ What the answer can't promise:
 
 The text fallback leaves out the model, which can be caller text.
 
+A run still `queued` when `run_start` answers carries `waiting_on`, as in
+`run_status` (#66).
+
 Send a dry run **without** a prompt. A server older than #65 drops the
 unknown `dry_run` key, and with a prompt it would start a real run; without
 one it refuses the request as `invalid_request`. A server that supports it
@@ -251,7 +259,22 @@ Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20),
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
 `events` (time and type, at most 100 per call; tool events add a validated
 `name` of at most 64 characters), `elapsed_s`, `review?` (`run_id` of a
-chained review, once it exists) and `result?`. A terminal run carries
+chained review, once it exists), `waiting_on?`, `progress?` and `result?`.
+
+- `waiting_on` (#66), on a `queued` run only, names the limit it waits on,
+  the first that applies in this order: `global` (the server is at
+  `max_concurrent_runs`), then its own `backend`, `role` or `project` cap
+  (`max_concurrent_per_backend`, `max_concurrent_per_role`, a project's
+  `max_concurrent_runs`). It is kept in the run's record, so any session can
+  read it. It is unrelated to `agents_list`'s `server.waiting_on`, which
+  counts what the server itself is busy with.
+- `progress` (#66), on a `running`, `cancelling` or `reviewing` run, is read
+  from the events log: `{tool_calls, last_event_at?, last_event?,
+  last_tool?}`. `last_event` is the type of the last event (`?` when it
+  isn't a valid type) and `last_event_at` its time in epoch ms;
+  `last_tool` is the newest tool name that passes the name check. A run with
+  no events yet has `{tool_calls: 0}`. With `until: "terminal"` it comes with
+  the final read. A terminal run carries
 `result`: the same fields as `run_result` minus `run_id` and `state`. It is
 missing while the run is queued, running, cancelling or reviewing, and when the
 read hits the deadline; then call `run_result`.
@@ -304,7 +327,8 @@ Input: `state?`, `limit?` (at most 200, default 50). Output: `runs`, newest
 first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 (`backend`, `kind`, `cwd`, `role`, `timeout_s`, `review_by?`), the times,
 `review_of?` (on a chained review: its `implement` run), `review_run?` (on an
-`implement` run: its review), `tier?`,
+`implement` run: its review), `waiting_on?` (on a queued run, as in
+`run_status`), `tier?`,
 `escalated_from?` and `retried?`. The retry flag refers to an internal
 backend retry. A refusal is listed with `refused: true`. A read that runs past
 the tool deadline replies `runs: []` with `reason: "deadline_exceeded"`
@@ -449,7 +473,9 @@ put the state, reason, run id and then `final_text` in the text content,
 followed by `review <state>[: <reason>]` and the review's text when there is a
 chained review. `agents_list` lists each
 backend's availability and delegation; `runs_list` gives a count; the others
-in the run lifecycle give state, reason, error and run id on one line.
+in the run lifecycle give state, reason, error and run id on one line. A
+queued run adds `waiting on <limit>`, and a running one `<n> tool calls,
+last <tool>` (#66).
 The configuration tools include the diff, loosening list, questions or
 follow-up command when applicable.
 
@@ -475,8 +501,9 @@ agent-mcp worktree clean --dry-run
   reconciles or writes.
 - `agent-mcp runs --follow [<id>]` shows live state changes and event types,
   with valid tool names and a final summary of elapsed time, recorded tokens
-  and any chained review. It never shows prompts, event text, tool inputs or
-  outputs, or answers. Give an ID to follow a single run or see its summary
+  and any chained review. A queued run's line ends with `, waiting on
+  <limit>`, and a new line is printed when the limit changes (#66). It never
+  shows prompts, event text, tool inputs or outputs, or answers. Give an ID to follow a single run or see its summary
   if it has finished. Omit the ID to follow all live runs, including new
   runs that appear while the command is running. It exits when no runs are
   left, or on Ctrl-C. The read-only view works well in a herdr pane.
