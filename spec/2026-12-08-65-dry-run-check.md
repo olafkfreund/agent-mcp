@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 65
 intent: intent/2026-12-08-65-dry-run-check.md
 ---
@@ -46,11 +46,21 @@ child MCP list and `checkGuards`. An invalid `output_schema` stays an
 
 **Worktree checks.** `createWorktree`'s checks before it creates anything
 move into an exported `checkWorktreeBase(source, base, config)` in
-`src/worktrees.ts`, which `createWorktree` calls first:
+`src/worktrees.ts`, which `createWorktree` calls first. It creates nothing:
 - the base is valid and resolves to a commit (`invalid_base`);
 - the source is inside a git repository (`linked_worktree_required`);
 - the worktree root's placement passes `place()`'s protected-path check
-  (`checkProtected`), without creating missing directories.
+  (`checkProtected`), without creating missing directories;
+- each component of the planned parent path `<root>/<repo>/agent` that
+  already exists is a real directory, not a symlink or a file. This is the
+  check `mkdirs` makes after creating each component; read-only here, with
+  `lstat`. Otherwise `worktree_create_failed`;
+- the planned parent passes `checkProtected`.
+
+What the dry run does not predict: failures that depend on the run's own
+id or on git at creation time (the target path or `agent/<kind>-<id>`
+branch already existing, `git worktree add` failing). The real run can
+still refuse those as `worktree_create_failed`. `docs/tools.md` says so.
 
 A dry run with `worktree` set skips `checkWorkspace`. The new worktree would
 be on a fresh `agent/…` branch with an empty index, so that check can't fail
@@ -58,13 +68,21 @@ on it.
 
 **Lock check.** `checkWorkspace` (`src/policy.ts:163`) takes an option
 `{ probe: true }`. With it, the branch, protected-branch and index checks run
-as today, but instead of `acquireLock` it calls a new `lockHeld(gitDir)`:
-- read the lock file the same way `removeStaleLock` does;
-- held if the lock exists and its owner is not gone (`ownerGone`);
-- nothing is unlinked, created or reaped.
+as today, but instead of `acquireLock` it calls a new `lockHeld(gitDir)`,
+which mirrors when `acquireLock` would refuse, read-only:
+- no directory entry at the lock path (`lstat` gives `ENOENT`, so a
+  dangling symlink counts as an entry) → free;
+- an entry whose owner can't be read (a symlink, a directory, a full
+  buffer, bad JSON: what `removeStaleLock` declines to reap) → held;
+- a readable owner that is not gone (`ownerGone`) → held;
+- a gone owner while another server's recovery is running (a `<lock>.reap`
+  directory younger than 60 s, the age `removeStaleLock` uses) → held,
+  because `acquireLock` refuses then too;
+- a gone owner otherwise → free: a real run would reap it.
 
-The read moves into a shared `readLockOwner(lock)`, which `removeStaleLock`
-also uses. A held lock gives `worktree_locked`, as a real run would.
+Nothing is unlinked, created or reaped. The owner read moves into a shared
+`readLockOwner(lock)`, which `removeStaleLock` also uses. A held lock gives
+`worktree_locked`, as a real run would.
 
 ### Reply
 
@@ -140,6 +158,9 @@ The usage text gains the flag.
 - **The dry run and the real run could drift at the five points above.**
   Tests pin each one, and a table test compares the dry-run reason with the
   real refusal for the same request.
+- **The worktree prediction is partial.** Collisions on the run's own
+  target path or branch, and `git worktree add` failures, are only found by
+  a real run. They depend on the run id or on git at that moment.
 - **A "would be admitted" answer is a moment in time.** A run can take the
   lock or a slot right after. This is documented in `docs/tools.md`.
 - **A dry `implement` run spawns the backend binary for its version.** That
@@ -165,9 +186,15 @@ The usage text gains the flag.
     - no lock file;
     - no worktree or `agent/…` branch, with `worktree: "new"`;
     - the backend fake with no turn started.
-  - **Lock state.** A lock held by a live owner gives `worktree_locked`. A
-    lock whose owner is gone reads as free, and the lock file is still
-    there afterwards.
+  - **Worktree parity.** A symlink at `<root>/<repo>` (the existing
+    `worktrees.test` case) gives `worktree_create_failed` for both the dry
+    and the real run, and the dry run leaves the symlink's target empty.
+  - **Lock state, dry against real.** Each gives the same reason for the
+    dry and the real run: a live owner (`worktree_locked`), a dangling
+    symlink at the lock path (`worktree_locked`), a gone owner with a fresh
+    `.reap` directory (`worktree_locked`), a gone owner alone (admitted).
+    After the dry run the lock entry and any `.reap` directory are
+    unchanged.
   - **`would_queue`.** True when `max_concurrent_runs` is reached, false
     otherwise.
   - **Prompt.** A missing prompt without `dry_run` gives `invalid_request`.
