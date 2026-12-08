@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 65
 spec: spec/2026-12-08-65-dry-run-check.md
 tiers:
