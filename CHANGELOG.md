@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `run_status`, `runs_list` and a queued `run_start` reply say why a queued
+  run waits (`waiting_on`: `global`, `backend`, `role` or `project`), and
+  `run_status` says what a running run does (`progress`: tool calls, last
+  event and last tool, from its log). Progress notifications for
+  `run_status` and `run_start` carry the same, and `agent-mcp runs --follow`
+  shows `waiting on <limit>` (#66).
 - `run_start` takes `dry_run: true`, and the CLI `agent-mcp run --dry-run`:
   the admission checks run and answer, admitted with the settings the run
   would get or refused with the reason a real run would get, without a
