@@ -762,7 +762,7 @@ export class RunManager {
       }
       if (request.worktree !== undefined) {
         if (kind !== "implement") throw new PolicyError("worktree_unsupported", "worktree is only for implement runs");
-        if (dry) await checkWorktreeBase({ source: cwd, base: request.worktree, config });
+        if (dry) await checkWorktreeBase({ source: cwd, base: request.worktree, config, offline: true });
         else {
           made = await createWorktree({ source: cwd, runId: run_id, kind, base: request.worktree, config, stateDir: this.stateDir });
           cwd = made.path;

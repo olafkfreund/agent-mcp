@@ -184,6 +184,11 @@ What the answer can't promise:
 - It is a moment in time. Another run can take the worktree lock or a slot
   right after.
 - `would_queue` counts this server's runs only, not other sessions' servers.
+  It is also true whenever other runs are waiting in this server's queue,
+  even when this run would fit a free slot and start ahead of them.
+- In a partial clone it never fetches, so a `worktree` base that isn't local
+  yet is refused as `invalid_base`, where a real run would fetch it.
+- A `.reap` directory whose contents it can't read counts as held.
 - With `worktree`, it checks the base and where the worktree would go. A
   real run can still fail as `worktree_create_failed` on a name collision,
   a `git worktree add` failure, or a `worktrees.copy` or `worktrees.symlink`
@@ -193,6 +198,11 @@ What the answer can't promise:
   The dry run never starts one of its own.
 
 The text fallback leaves out the model, which can be caller text.
+
+Send a dry run **without** a prompt. A server older than #65 drops the
+unknown `dry_run` key, and with a prompt it would start a real run; without
+one it refuses the request as `invalid_request`. A server that supports it
+lists `dry_run` in `run_start`'s input schema.
 
 Use routing names such as `economy` or `premium` for tiers. Keep account names,
 task data and other private details out of labels. Both labels are optional

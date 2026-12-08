@@ -349,4 +349,14 @@ test("lockHeld reads the lock as acquireLock would, and changes nothing (#65)", 
     assert.equal(lockHeld(root), held, name);
     assert.deepEqual([look(lock), look(reap)], before, `${name}: changed`);
   }
+  // An unwritable git dir fails acquireLock whatever the lock says, so the probe fails too.
+  if (process.getuid?.() !== 0) {
+    await rm(lock, { force: true });
+    await chmod(root, 0o555);
+    try {
+      assert.throws(() => lockHeld(root), { code: "EACCES" });
+    } finally {
+      await chmod(root, 0o700);
+    }
+  }
 });

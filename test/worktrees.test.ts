@@ -409,3 +409,17 @@ test("checkWorktreeBase refuses what creation would, and creates nothing (#65)",
     assert.equal(await outcome(check(over)), await outcome(create("HEAD", undefined, over)), file);
   }
 });
+
+test("checkWorktreeBase offline never fetches into a partial clone (#65)", { skip: !linux }, async (t) => {
+  const { root, source } = await repo(t);
+  await git(source, "config", "uploadpack.allowFilter", "true");
+  const blob = await git(source, "rev-parse", "HEAD:tracked.txt");
+  const clone = join(root, "partial");
+  execFileSync("git", ["clone", "-q", "--no-local", "--filter=blob:none", "--no-checkout", `file://${source}`, clone],
+    { env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))) });
+  const packs = async () => (await readdir(join(clone, ".git", "objects", "pack"))).length;
+  const before = await packs();
+  const config = configSchema.parse({ worktrees: { root: join(root, "trees") } });
+  await assert.rejects(checkWorktreeBase({ source: clone, base: blob, config, offline: true }), refusal("invalid_base"));
+  assert.equal(await packs(), before, "the dry check fetched an object");
+});

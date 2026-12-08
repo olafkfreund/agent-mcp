@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { RunKind } from "./backends/types.ts";
 import { worktreeRoot, type Config } from "./config.ts";
-import { acquireLock, checkProtected, git, PolicyError } from "./policy.ts";
+import { acquireLock, checkProtected, git, OFFLINE, PolicyError } from "./policy.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
 export type WorktreeRecord = {
@@ -72,8 +72,8 @@ async function place(path: string, config: Config): Promise<{ base: string; miss
   return { base, missing };
 }
 
-async function rev(cwd: string, args: string[]): Promise<string | undefined> {
-  return git(cwd, args).catch(() => undefined);
+async function rev(cwd: string, args: string[], extra?: Record<string, string>): Promise<string | undefined> {
+  return git(cwd, args, undefined, extra).catch(() => undefined);
 }
 
 async function writeRecord(stateDir: string, record: WorktreeRecord): Promise<string> {
@@ -146,13 +146,17 @@ async function lockOwner(gitDir: string): Promise<string | null | undefined> {
  * the root. It does not predict a collision on the run's own path or branch, `git worktree add`, or the configured
  * copies and links, which are checked once the worktree exists.
  */
-export async function checkWorktreeBase({ source, base, config }: { source: string; base: string; config: Config }) {
+export async function checkWorktreeBase(
+  { source, base, config, offline }: { source: string; base: string; config: Config; offline?: boolean },
+) {
+  // A dry run never fetches (#65): in a partial clone, a base that isn't local yet is refused instead.
+  const extra = offline ? OFFLINE : undefined;
   if (!validBase.test(base)) throw new PolicyError("invalid_base", "the worktree base is not a commit");
-  const topLevel = await rev(source, ["rev-parse", "--show-toplevel"]);
-  const commonDir = await rev(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const topLevel = await rev(source, ["rev-parse", "--show-toplevel"], extra);
+  const commonDir = await rev(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], extra);
   if (!topLevel || !commonDir) throw new PolicyError("linked_worktree_required", "worktree requires cwd inside a git repository");
   const [top, common] = await Promise.all([realpath(topLevel), realpath(commonDir)]);
-  const base_commit = await rev(source, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${base}^{commit}`]);
+  const base_commit = await rev(source, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${base}^{commit}`], extra);
   if (!base_commit) throw new PolicyError("invalid_base", "the worktree base is not a commit");
   const repoName = basename(dirname(common)).replace(/[^A-Za-z0-9._-]/g, "");
   const repo = ["", ".", ".."].includes(repoName) ? "repo" : repoName;

@@ -676,3 +676,36 @@ Every other check runs unchanged and in today's order, including
   graceful cancel run before signalling the group" failed once at
   `test/runs.test.ts:143`. It passed 3/3 alone and in the full `npm run
   check` (381/381). The test doesn't involve this change.
+- **Codex diff review (gpt-6.2-astra): NOT READY, 5 findings.** All
+  confirmed; the fixes:
+  1. **A partial clone could fetch during a dry run** (a missing base
+     object was lazily fetched, writing a pack). The dry path's git calls
+     (`checkWorktreeBase` with `offline: true`, and the probe's branch and
+     index checks) set `GIT_NO_LAZY_FETCH=1` (`OFFLINE` in `src/policy.ts`).
+     A real run is unchanged. A dry run therefore refuses a base that isn't
+     local yet (`invalid_base`) where a real run would fetch it; documented.
+     Test: "checkWorktreeBase offline never fetches into a partial clone",
+     which fails with `offline: false`.
+  2. **A server older than #65 drops `dry_run`**, so a dry request with a
+     prompt would start a real run there. `docs/tools.md` says to send a dry
+     run without a prompt (an old server then refuses it as
+     `invalid_request`), and how to tell that a server supports it.
+  3. **Lock permissions:**
+     - `lockHeld` now checks that the git dir is writable (`accessSync
+       W_OK|X_OK`), so an unwritable dir fails both paths as
+       `preflight_failed`, tested;
+     - a `.reap` directory whose contents can't be read stays "held"
+       (recovery could still remove it if empty), as a `shortcut:` comment
+       and in the docs.
+  4. **`would_queue` with a non-empty queue:** it follows the approved
+     formula (true whenever this server's queue is non-empty), which can
+     report true for a run that the scheduler would start ahead of a
+     capped waiting run. Documented as such; no spec change.
+  5. **Tests tightened:**
+     - `sameRefusal` asserts that the real run is a recorded refusal
+       (`state`, `reason`, `refused`, `run_id`);
+     - the stale-lock cases assert that the real run was accepted and not
+       refused;
+     - "a dry run leaves nothing behind" now compares the admitted settings
+       with the real run's `meta.json`, as step 1 says.
+  - After the fixes: `npm run check` 382/382, `nix build` OK.

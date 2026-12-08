@@ -2447,7 +2447,8 @@ async function sameRefusal(manager: RunManager, input: Record<string, unknown>, 
   const dry = await dryStart(manager, input);
   assert.equal((await manager.list(deadline())).length, before, `${reason}: the dry run left a record`);
   const real = wire(await manager.start(input, deadline()));
-  assert.equal(real.reason, reason, JSON.stringify(real));
+  // The real run is refused, recorded, with that reason: not merely failed later.
+  assert.deepEqual([real.state, real.reason, real.refused, typeof real.run_id], ["failed", reason, true, "string"], JSON.stringify(real));
   assert.deepEqual(dry, { dry_run: true, admitted: false, reason, ...(real.gate !== undefined && { gate: real.gate }) }, reason);
 }
 
@@ -2537,8 +2538,12 @@ test("dry and real runs agree on the worktree lock (#65)", { skip: !linux }, asy
       assert.equal((real as { reason?: string }).reason, reason, name);
     } else {
       assert.equal(dry.admitted, true, `${name}: ${JSON.stringify(dry)}`);
+      // Admitted for real: not a refusal, and it took the lock (the reap worked).
+      assert.ok(!("refused" in real) && ["queued", "running", "succeeded", "failed"].includes(String(real.state)), `${name}: ${JSON.stringify(real)}`);
       const id = idOf(real);
       await until(() => manager.status(id, deadline()), (status) => !!status && !["queued", "running", "cancelling"].includes(status.state));
+      const record = await manager.get(id, deadline());
+      assert.ok(record && !record.refused && record.reason !== "worktree_locked", `${name}: ${JSON.stringify(record)}`);
     }
   }
   await rm(lock, { force: true });
@@ -2591,6 +2596,14 @@ test("a dry run leaves nothing behind (#65)", { skip: !linux }, async (t) => {
   assert.equal((await dryStart(manager, { ...request, kind: "implement", cwd: linked })).reason, "staged_changes");
   assert.deepEqual(await look(), before);
   assert.equal(starts, 0);
+  // The settings a real run records for the same request.
+  await git(linked, "reset", "-q");
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline()));
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  const { dry_run: _dry, admitted: _admitted, would_queue: _queue, kind: _kind, caps, timeout_s, backend, role, ...model } = admitted;
+  assert.deepEqual({ backend, role, timeout_s, caps, ...model },
+    { backend: meta.request.backend, role: meta.request.role, timeout_s: meta.request.timeout_s, caps: meta.caps,
+      model: meta.model, ...(meta.effort !== undefined && { effort: meta.effort }) });
 });
 
 test("would_queue reflects this server's caps (#65)", async (t) => {
