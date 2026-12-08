@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 65
 intent: intent/2026-12-08-65-dry-run-check.md
 ---
@@ -61,8 +61,9 @@ What the dry run does not predict: failures that depend on the run's own
 id or on git at creation time (the target path or `agent/<kind>-<id>`
 branch already existing, `git worktree add` failing), and failures of the
 configured `worktrees.copy` and `worktrees.symlink` entries, which are
-checked only once the worktree exists (an entry missing in the source, or
-not ignored by git there). For `worktree: "new"`, the dry run checks the
+checked only once the worktree exists (for example an entry that git
+doesn't ignore there, or one that isn't a regular file or link; an entry
+missing in the source is skipped, not refused). For `worktree: "new"`, the dry run checks the
 base and the placement only. The real run can still refuse the rest as
 `worktree_create_failed`. `docs/tools.md` says so.
 
