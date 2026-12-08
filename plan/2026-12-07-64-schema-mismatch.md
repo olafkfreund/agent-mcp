@@ -329,3 +329,5 @@ No state or config format changes. Old run records keep their verdicts.
   - `docs/tools.md` now says the check sees the output before prompt
     redaction, and that earlier verdict reasons take precedence.
   - `npm run check`: 364 of 364 pass.
+  - A slow `pattern` regex blocks the server thread while it matches. The
+    owner chose to document it and track the fix in #82, outside #64.

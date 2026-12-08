@@ -126,7 +126,9 @@ An earlier verdict reason, such as `unsupported` or `modified_workspace`,
 takes precedence. Otherwise a mismatch is `failed` / `schema_mismatch`, and
 `final_text` and any parsed `structured_output` are kept. A schema that
 doesn't compile, uses `$async`, names a `__proto__` property or names
-another draft in `$schema` is refused as `invalid_request`.
+another draft in `$schema` is refused as `invalid_request`. The check runs on
+the server thread, so a slow `pattern` regex blocks the server while it
+matches (#82).
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
