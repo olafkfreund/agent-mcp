@@ -13,7 +13,7 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError, stripSecrets,
-  processIdentity, removeStaleLock, resolveCwd, resolveModel, schemaCheck, snapshot, verdict,
+  processIdentity, removeStaleLock, resolveCwd, resolveModel, SCHEMA_LIMIT_MS, schemaCheck, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -462,6 +462,7 @@ export class RunManager {
   private readonly now: () => number;
   private readonly serverId: string;
   private readonly killAfterMs: number;
+  private readonly schemaLimitMs: number;
   private readonly owner: ProcessOwner;
   private readonly ready: Promise<void>;
   private readonly active = new Map<string, Run>();
@@ -486,6 +487,8 @@ export class RunManager {
     now?: () => number;
     serverId?: string;
     killAfterMs?: number;
+    /** Tests only: the output_schema check's time limit (#82). */
+    schemaLimitMs?: number;
     reconcileOnStart?: boolean;
     /** false: only read an existing store, never create it or change its mode (a dry-run prune). */
     createStore?: boolean;
@@ -499,6 +502,7 @@ export class RunManager {
     this.now = options.now ?? Date.now;
     this.serverId = options.serverId ?? randomUUID();
     this.killAfterMs = options.killAfterMs ?? 10_000;
+    this.schemaLimitMs = options.schemaLimitMs ?? SCHEMA_LIMIT_MS;
     this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
     this.ready = options.createStore === false ? Promise.resolve()
       : mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
@@ -1127,10 +1131,14 @@ export class RunManager {
     await run.stopping;
     const after = await snapshot(run.spec.cwd, run.exclude).catch((): Snapshot => ({ workspace_unverified: true }));
     const files = await changedFiles(run.spec.cwd, run.before, after).catch(() => []);
+    // Only a run that would otherwise succeed waits for its schema. The check runs before `finishing`, so a stop during
+    // it is handled like a stop during the snapshot above (#82).
+    const schema = run.spec.output_schema && !run.stop && verdict(run.before, after, outcome, run.spec.kind).status === "succeeded"
+      ? await schemaMatch(run.spec.output_schema, outcome.structured_output, this.schemaLimitMs) : undefined;
     run.finishing = true;
     await run.stopping;
     if (run.stop) outcome = { ...outcome, status: run.stop };
-    const decision = verdict(run.before, after, outcome, run.spec.kind, run.spec.output_schema);
+    const decision = verdict(run.before, after, outcome, run.spec.kind, schema);
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.spec.prompt;
     await run.writes;

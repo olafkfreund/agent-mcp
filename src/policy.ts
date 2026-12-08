@@ -1,10 +1,12 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 import type { BackendOutcome, Capabilities, RunKind, RunSpec } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 
@@ -473,8 +475,57 @@ export function schemaCheck(schema: Record<string, unknown>): ((value: unknown) 
   };
 }
 
+export const SCHEMA_LIMIT_MS = 5_000;
+export type SchemaMatch = "match" | "mismatch" | "timeout";
+
+const ajvPath = createRequire(import.meta.url).resolve("ajv/dist/2020.js");
+// schemaCheck's rules, in a worker: it posts only a boolean, never the schema or the value.
+const matchCode = `
+const { parentPort, workerData } = require("node:worker_threads");
+// Outside the try: a failure to load ajv is the worker's error ("timeout"), never a schema mismatch.
+const { Ajv2020 } = require(workerData.ajv);
+let ok = false;
+try {
+  if (!JSON.stringify(workerData.schema).includes('"__proto__"')) {
+    const validate = new Ajv2020({ strict: false, validateFormats: false, ownProperties: true }).compile(workerData.schema);
+    ok = !validate.$async && validate(workerData.value) === true;
+  }
+} catch {}
+parentPort.postMessage(ok);`;
+
+/**
+ * Checks a value against a caller's schema in a worker thread, so a slow `pattern` can't block the server (#82).
+ * The limit, a worker error or an exit without an answer is "timeout"; the worker is gone before this resolves.
+ */
+export function schemaMatch(schema: Record<string, unknown>, value: unknown, limitMs = SCHEMA_LIMIT_MS): Promise<SchemaMatch> {
+  if (value === undefined) return Promise.resolve("mismatch");
+  return new Promise((resolve) => {
+    let worker: Worker;
+    try {
+      worker = new Worker(matchCode, {
+        // execArgv: []: an inherited flag such as --input-type=module would break this CommonJS code.
+        eval: true, execArgv: [], workerData: { ajv: ajvPath, schema, value }, resourceLimits: { maxOldGenerationSizeMb: 128 },
+      });
+    } catch {
+      resolve("timeout");
+      return;
+    }
+    let settled = false;
+    const done = (answer: SchemaMatch) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void worker.terminate().catch(() => {}).then(() => resolve(answer));
+    };
+    const timer = setTimeout(() => done("timeout"), limitMs);
+    worker.once("message", (ok) => done(ok === true ? "match" : "mismatch"));
+    worker.once("error", () => done("timeout"));
+    worker.once("exit", () => done("timeout"));
+  });
+}
+
 export function verdict(
-  before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: Record<string, unknown>,
+  before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: SchemaMatch,
 ) {
   const workspace_unverified = before.workspace_unverified || after.workspace_unverified;
   const failed = (reason: string) => ({ status: "failed" as const, reason, workspace_unverified });
@@ -498,6 +549,7 @@ export function verdict(
       return failed("modified_workspace");
     }
   }
-  if (schema && !schemaCheck(schema)?.(outcome.structured_output)) return failed("schema_mismatch");
+  if (schema === "mismatch") return failed("schema_mismatch");
+  if (schema === "timeout") return failed("schema_timeout");
   return { status: "succeeded" as const, workspace_unverified };
 }

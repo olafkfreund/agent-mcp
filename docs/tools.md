@@ -132,9 +132,10 @@ An earlier verdict reason, such as `unsupported` or `modified_workspace`,
 takes precedence. Otherwise a mismatch is `failed` / `schema_mismatch`, and
 `final_text` and any parsed `structured_output` are kept. A schema that
 doesn't compile, uses `$async`, names a `__proto__` property or names
-another draft in `$schema` is refused as `invalid_request`. The check runs on
-the server thread, so a slow `pattern` regex blocks the server while it
-matches (#82).
+another draft in `$schema` is refused as `invalid_request`. The check runs in
+a worker thread with a 5 s limit, so a slow `pattern` regex can't block the
+server; a check that doesn't finish in time is `failed` / `schema_timeout`,
+and the output is kept (#82).
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
@@ -378,7 +379,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
 `modified_workspace`, `branch_changed`, `head_moved`, `staged_changes`,
-`empty_diff`, `schema_mismatch`, `cancelled`, `timed_out`, `server_exited`,
+`empty_diff`, `schema_mismatch`, `schema_timeout`, `cancelled`, `timed_out`, `server_exited`,
 `run_store_failed`.
 
 **Tool calls**: `not_found`, `not_finished`, `deadline_exceeded`,

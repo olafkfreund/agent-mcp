@@ -32,13 +32,13 @@ const live = (pid: number) => {
   return !!identity && identity.state !== "Z";
 };
 
-async function setup(t: TestContext, adapter: Adapter) {
+async function setup(t: TestContext, adapter: Adapter, options: { schemaLimitMs?: number } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
   const cwd = join(root, "workspace");
   await mkdir(cwd);
   const adapters = new Map([["agy", adapter]]);
-  const manager = new RunManager({ config, adapters, stateDir, serverId: "first", killAfterMs: 250 });
+  const manager = new RunManager({ config, adapters, stateDir, serverId: "first", killAfterMs: 250, ...options });
   t.after(async () => {
     for (const run of await manager.list(deadline())) {
       await manager.cancel(run.run_id, deadline());
@@ -874,6 +874,56 @@ test("a run with an output schema asks for the bare JSON instead of a summary", 
   await until(() => manager.status(id, deadline()), (status) => status?.state !== "queued" && status?.state !== "running");
   assert.match(seen[0] ?? "", /only the JSON value/);
   assert.doesNotMatch(seen[0] ?? "", /short summary/);
+});
+
+const slowSchema = { type: "object", properties: { s: { type: "string", pattern: "^(a+)+$" } } };
+const slowOutput = { s: "a".repeat(40) + "b" };
+
+test("schema_timeout: a run whose schema is too slow to check fails and keeps its output (#82)", { timeout: 30_000 }, async (t) => {
+  const args: string[] = [];
+  const { root, manager, request } = await setup(t, fakeAdapter({ args }), { schemaLimitMs: 300 });
+  const fixture = join(root, "slow.ndjson");
+  await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "slow", structured_output: slowOutput } }));
+  args.push("--replay", fixture);
+  const started = await manager.start({ ...request, output_schema: slowSchema, wait_s: 8 }, deadline(10_000));
+  assert.ok("result" in started && started.result, JSON.stringify(started));
+  assert.deepEqual([started.result.verdict?.status, started.result.verdict?.reason], ["failed", "schema_timeout"]);
+  assert.equal(started.result.final_text, "slow");
+  assert.deepEqual(started.result.structured_output, slowOutput);
+});
+
+test("shutdown during a slow schema check leaves the run cancelled (#82)", { timeout: 30_000 }, async (t) => {
+  const args: string[] = [];
+  const { root, stateDir, manager, request } = await setup(t, fakeAdapter({ args }), { schemaLimitMs: 4000 });
+  const fixture = join(root, "slow.ndjson");
+  await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "slow", structured_output: slowOutput } }));
+  args.push("--replay", fixture);
+  const id = idOf(await manager.start({ ...request, output_schema: slowSchema }, deadline()));
+  // The fake backend logs no event for its result: wait for its process to end, then for the snapshot before the check.
+  const metaPath = join(stateDir, "runs", id, "meta.json");
+  let pgid: number | undefined;
+  while (!pgid || live(pgid)) {
+    pgid ??= JSON.parse(await readFile(metaPath, "utf8")).pgid;
+    await sleep(20);
+  }
+  await sleep(500);
+  await manager.shutdown(deadline(100));
+  await sleep(4000);
+  const meta = JSON.parse(await readFile(metaPath, "utf8"));
+  assert.deepEqual([meta.state, meta.reason], ["cancelled", "cancelled"]);
+});
+
+test("a run that already failed doesn't wait for its schema check (#82)", { timeout: 30_000 }, async (t) => {
+  const args: string[] = [];
+  const { root, manager, request } = await setup(t, fakeAdapter({ args }), { schemaLimitMs: 4000 });
+  const fixture = join(root, "failed.ndjson");
+  await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "ERROR", response: "slow", structured_output: slowOutput } }));
+  args.push("--replay", fixture);
+  const began = Date.now();
+  const started = await manager.start({ ...request, output_schema: slowSchema, wait_s: 8 }, deadline(10_000));
+  assert.ok("result" in started && started.result, JSON.stringify(started));
+  assert.equal(started.result.verdict?.reason, "backend_failed");
+  assert.ok(Date.now() - began < 3000, `took ${Date.now() - began} ms`);
 });
 
 test("schema_mismatch: a run whose answer doesn't match its schema fails and keeps its output (#64)", async (t) => {

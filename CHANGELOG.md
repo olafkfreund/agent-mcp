@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix: the `output_schema` check runs in a worker thread with a 5 s limit,
+  so a slow `pattern` regex no longer blocks the server, its other requests
+  and its timers. A check that doesn't finish in time fails the run as
+  `schema_timeout` and keeps its output (#82).
 - `run_status`, `runs_list` and a queued `run_start` reply say why a queued
   run waits (`waiting_on`: `global`, `backend`, `role` or `project`), and
   `run_status` says what a running run does (`progress`: tool calls, last
