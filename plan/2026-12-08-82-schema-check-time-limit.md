@@ -255,4 +255,36 @@ records, which older builds read as an unknown reason.
 
 ## Deviations
 
-None yet.
+- **Step 1, `execArgv: []` on the worker.** Not in the plan. The
+  subprocess test, run with `--input-type=module`, answered `timeout` in
+  182 ms, under its own 300 ms limit. The eval worker had inherited that
+  flag, so its CommonJS code failed at once, and a worker error maps to
+  `timeout`. The worker now starts with `execArgv: []`. The subprocess
+  test first asserts a `match` and then a `timeout`. Without the fix it
+  fails (mutation-checked).
+- **Step 1, `test/policy.test.ts`.** The typed `check` helper is dropped:
+  `verdict`'s fifth parameter is now typed, so the test calls `verdict`
+  directly.
+- **Step 2, the abandon-during-check test.** The fake backend logs no event
+  for its result line, so the test can't poll for it. It waits a fixed
+  1.5 s after the start, with `schemaLimitMs: 4000` and a 4 s wait after
+  the shutdown call, instead of 3000 ms and 3.5 s. Deleting the
+  `if (run.stop !== stop) return;` guard makes it fail with `failed` /
+  `schema_timeout` (mutation-checked).
+
+## Evidence
+
+- 1 red: `node --test test/schema-check.test.ts` failed: `SyntaxError: The
+  requested module '../src/policy.ts' does not provide an export named
+  'schemaMatch'`.
+- 1 green: `node --test test/schema-check.test.ts test/policy.test.ts`
+  passed 16/16. The slow-match test took 2.9 s and the subprocess test
+  0.6 s.
+- 2 red: with `src/runs.ts` and `src/policy.ts` from 0846dfc,
+  `timeout 60 node --test --test-name-pattern='schema_timeout' test/runs.test.ts`
+  exited 124. The synchronous match blocked every timer, including the
+  test's own 30 s timeout.
+- 2 green: `node --test --test-name-pattern="#82|#64" test/runs.test.ts`
+  passed 6/6: `schema_timeout` in 0.6 s, the abandon test in 5.8 s, and
+  the #64 and batch tests unchanged.
+- 3: `npm run check`: tsc clean, 393/393 tests pass.

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { test } from "node:test";
-import { schemaCheck } from "../src/policy.ts";
+import { promisify } from "node:util";
+import { schemaCheck, schemaMatch } from "../src/policy.ts";
 import { FINDINGS_SCHEMA } from "../src/runs.ts";
 
 test("schemaCheck validates faithfully and refuses what doesn't compile (#64)", () => {
@@ -28,4 +30,40 @@ test("schemaCheck validates faithfully and refuses what doesn't compile (#64)", 
   ]) assert.equal(schemaCheck(schema), undefined, JSON.stringify(schema));
   // A self-reference compiles but overflows the stack when checking: a mismatch, never a throw.
   assert.equal(schemaCheck({ $ref: "#" })?.({}), false);
+});
+
+test("schemaMatch matches like schemaCheck and ends a slow match (#82)", { timeout: 30_000 }, async () => {
+  const finding = { file: null, line: null, severity: "nit", summary: "x" };
+  for (const [schema, value] of [
+    [FINDINGS_SCHEMA, { findings: [finding], not_checked: null }],
+    [FINDINGS_SCHEMA, { findings: [{ ...finding, severity: "huge" }], not_checked: null }],
+    [{ type: "object", required: ["b"] }, { a: 1 }],
+    [{ type: "object", required: ["constructor"] }, {}],
+    [{ type: "object", properties: { toString: { type: "string" } } }, {}],
+    [{ $ref: "#" }, {}],
+  ] as [Record<string, unknown>, unknown][]) {
+    assert.equal(await schemaMatch(schema, value), schemaCheck(schema)?.(value) ? "match" : "mismatch", JSON.stringify(schema));
+  }
+  assert.equal(await schemaMatch({ type: "object" }, undefined), "mismatch");
+  // Startup fits in the limit, so the timeouts below come from the match itself.
+  assert.equal(await schemaMatch({ type: "string", pattern: "^a" }, "ab", 1000), "match");
+  const slow = "a".repeat(40) + "b";
+  let ticks = 0;
+  const interval = setInterval(() => ticks++, 10);
+  try {
+    assert.equal(await schemaMatch({ type: "string", pattern: "^(a+)+$" }, slow, 1000), "timeout");
+    assert.ok(ticks >= 3, `the main thread ticked ${ticks} times`);
+  } finally {
+    clearInterval(interval);
+  }
+  assert.equal(await schemaMatch({ type: "object", patternProperties: { "^(a+)+$": {} } }, { [slow]: 1 }, 1000), "timeout");
+});
+
+test("schemaMatch leaves nothing that keeps the process alive (#82)", { timeout: 30_000 }, async () => {
+  const policy = new URL("../src/policy.ts", import.meta.url).href;
+  const script = `import { schemaMatch } from ${JSON.stringify(policy)};
+console.log(await schemaMatch({ type: "string", pattern: "^a" }, "ab", 5000));
+console.log(await schemaMatch({ type: "string", pattern: "^(a+)+$" }, "a".repeat(40) + "b", 300));`;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { timeout: 10_000 });
+  assert.deepEqual(stdout.trim().split("\n"), ["match", "timeout"]);
 });
