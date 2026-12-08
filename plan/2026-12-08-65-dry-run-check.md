@@ -44,7 +44,10 @@ dependencies: []
   and re-approved (a6054c7, 3c0a07a). Round 2 (343a1a8): NOT READY, 8
   findings, all confirmed. Three were spec gaps; the owner chose to narrow
   the promise, and the spec was reopened and re-approved (5969dd2,
-  cd70777). This draft fixes all eight.
+  cd70777). Round 3 (4649594): NOT READY, 5 findings. One was a spec
+  error (a missing copy entry is skipped, not refused), corrected and
+  re-approved (61b1648, 3e06a59). This draft fixes the other four; the
+  manager checked them against the code (round 4 only if the owner asks).
 
 ## Approved decisions (from the spec)
 
@@ -240,11 +243,23 @@ Every other check runs unchanged and in today's order, including
      red. A fake adapter whose `version()` waits on a promise the test
      holds. With kind `implement` (which always asks the binary) in a
      clean linked worktree:
-     - start a dry run, wait until `version()` was called, call
-       `manager.shutdown`, release the promise → `server_exiting`, and the
-       lock and `runs/` are unchanged;
-     - start a dry run with a deadline 300 ms out, hold `version()` past
-       it, release → `deadline_exceeded`.
+     - **Exit, mid-admission:** start a dry run (no prompt) without
+       awaiting it. `await Promise.race([versionCalled, started.then(() =>
+       "returned")])` and assert the winner is the version call. On c74f20f
+       `start` returns `invalid_request` first, so the test fails on that
+       assertion, not on a hang. Then call `manager.shutdown(...)`
+       **without awaiting it** (it may wait for preparation), release the
+       held version, and await both. The reply is `{state: "failed",
+       reason: "server_exiting"}`; the lock and `runs/` are unchanged.
+     - **Deadline, after the last await:** the manager is built with an
+       injected clock (`now`, `src/runs.ts:436`) that the test controls.
+       The fake adapter's `capabilities()`, called after the version gate
+       and before `checkGuards`, moves that clock past the request's
+       deadline. The reply is `{state: "failed", reason:
+       "deadline_exceeded"}`. This exercises the final `expired()` check:
+       while implementing step 3, temporarily remove that check and
+       confirm the test fails (admitted), then restore it. Record that
+       under Deviations.
    - **`test/runs.test.ts`, "a prompt is required unless dry_run".** A
      **guard**, passing on c74f20f:
      - `start` without `prompt` → `invalid_request`;
@@ -279,7 +294,11 @@ Every other check runs unchanged and in today's order, including
        - `{state: "failed", admitted: true}` (an ordinary reply with a dry
          field);
        - a refused dry reply with `refused: true`;
-       - an admitted dry reply with `worktree: {path: "/x", branch: "b"}`.
+       - an admitted dry reply with `worktree: {path: "/x", branch: "b"}`;
+       - `{dry_run: true, admitted: false, reason: "backend_unavailable",
+         model: "x"}` (a refused reply with an admitted-only field);
+       - an admitted reply with `review: {state: "running"}` (a real-run
+         field).
      - On c74f20f, the admitted sample fails the strict schema, so this is
        red on an assertion.
    - **`test/cli.test.ts`**, near line 1016. "run --dry-run exits 0 when
@@ -330,9 +349,15 @@ Every other check runs unchanged and in today's order, including
        - `lstatSync(lock)`: `ENOENT` → false; other errors are thrown;
        - `readLockOwner(lock)` undefined → true;
        - `!ownerGone(owner)` → true;
-       - `lstatSync(lock + ".reap")` exists and `Date.now() - mtimeMs <=
-         60_000` → true;
-       - otherwise false.
+       - `lstatSync(lock + ".reap")`: `ENOENT` → false (free);
+       - an entry that is a directory, older than 60 s
+         (`Date.now() - mtimeMs > 60_000`, the comparison at line 57) and
+         empty (`readdirSync(reap).length === 0`) → false (free), because
+         `removeStaleLock` can `rmdirSync` it and take recovery;
+       - any other entry (fresh, non-empty, a file or a symlink) → true
+         (held), because `rmdirSync` fails or is skipped, the retried
+         `mkdirSync` gets `EEXIST`, and `acquireLock` refuses;
+       - a `readdirSync` error on it → true (held).
 
        Name the 60 s once, as a constant shared with `removeStaleLock`'s
        line 57.
@@ -352,7 +377,18 @@ Every other check runs unchanged and in today's order, including
        - each component is `lstat`ed;
        - `ENOENT` ends the walk, because the rest would be created;
        - an existing component that isn't a real directory → `throw
-         failed()`.
+         failed()`, as `mkdirs` does;
+       - any other error (such as `ENOTDIR`) is thrown as is, as `mkdir`
+         throws it in the real run.
+
+       Parity, not a new reason: when the configured root, or one of its
+       parents, is a regular file, the real run fails outside a
+       `PolicyError` (`place()`'s `exists` or `mkdirs`'s `mkdir` throws
+       `ENOTDIR`), which admission reports as `preflight_failed`. The dry
+       walk throws the same error and gives the same reason. Codex round 3
+       expected `worktree_create_failed` here; that would make the dry run
+       disagree with the real one, so the plan keeps parity, and the test
+       below pins it.
      - `checkProtected` the walked full path `join(realpath(at), …all
        parts)`.
      - It returns `{ top, common, base_commit, repo }`.
@@ -364,6 +400,9 @@ Every other check runs unchanged and in today's order, including
        and the lock entry unchanged after each.
      - `test/worktrees.test.ts`: `checkWorktreeBase` refuses
        `invalid_base`, a protected root and a symlink at `<root>/myrepo`,
+       with a regular file at the root and at a parent of the root giving
+       the same outcome as `createWorktree` (compare the two, not a fixed
+       reason),
        and creates no directory under a missing root.
 
    → verify: `node --test test/policy.test.ts test/worktrees.test.ts`
@@ -466,24 +505,30 @@ Every other check runs unchanged and in today's order, including
        z.literal("new")]).optional()`, or the equivalent for its current
        type. The `oneOf` below pins which form each shape may carry.
    - **`.meta({ oneOf: [...] })`**, following `batchOutput` (line 80):
+     Each branch lists the keys it may carry with `propertyNames: { enum:
+     [...] }`, so a field from another shape fails. `C` below is the keys
+     every reply may carry: `stale_server`, `ignored_input` and `finished`
+     (`ignoredInput`, line 74).
      - **ordinary:** `{ required: ["state"], properties: { worktree: {
-       type: "object" } }, not: { anyOf: [{ required: ["dry_run"] }, {
-       required: ["admitted"] }, { required: ["would_queue"] }, { required:
-       ["caps"] }] } }`;
-     - **admitted:** `{ properties: { dry_run: { const: true }, admitted:
-       { const: true }, worktree: { const: "new" } }, required: ["dry_run",
+       type: "object" } }, propertyNames: { enum: [...C, "run_id", "state",
+       "reason", "result", "refused", "gate", "worktree", "review",
+       "project_policy"] } }`;
+     - **admitted:** `{ properties: { dry_run: { const: true }, admitted: {
+       const: true }, worktree: { const: "new" } }, required: ["dry_run",
        "admitted", "backend", "kind", "role", "model", "timeout_s", "caps",
-       "would_queue"], not: { anyOf: [{ required: ["run_id"] }, { required:
-       ["state"] }, { required: ["reason"] }, { required: ["refused"] }, {
-       required: ["gate"] }, { required: ["result"] }] } }`;
+       "would_queue"], propertyNames: { enum: [...C, "dry_run", "admitted",
+       "backend", "kind", "role", "model", "effort", "timeout_s", "caps",
+       "would_queue", "project_policy", "worktree", "review_by"] } }`;
      - **refused:** `{ properties: { dry_run: { const: true }, admitted: {
-       const: false } }, required: ["dry_run", "admitted", "reason"], not:
-       { anyOf: [{ required: ["run_id"] }, { required: ["state"] }, {
-       required: ["refused"] }, { required: ["worktree"] }, { required:
-       ["would_queue"] }, { required: ["caps"] }, { required: ["result"]
-       }] } }`.
+       const: false } }, required: ["dry_run", "admitted", "reason"],
+       propertyNames: { enum: [...C, "dry_run", "admitted", "reason", "gate",
+       "project_policy"] } }`.
 
-     `stale_server` stays allowed in all three. The zod side keeps the
+     Write the three lists once as constants next to the schema, so a
+     field added later to the strict object has to be placed in a branch:
+     the ajv test's accepted samples catch a missing one.
+
+     The zod side keeps the
      fields optional; only the published JSON Schema enforces the shapes,
      which is why step 1 tests it with ajv.
    - **`isError` (line 386):** unchanged. A dry reply has neither `refused`
