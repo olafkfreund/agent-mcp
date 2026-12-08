@@ -196,6 +196,21 @@ test("verdict uses the content baseline and checks the branch, HEAD and real ind
   assert.equal(verdict(clean, await snapshot(cwd), success, "implement").reason, "branch_changed");
 });
 
+test("schema_mismatch: the verdict checks structured output against the schema (#64)", async (t) => {
+  // Typed for the optional schema parameter, so this test also type-checks against the four-parameter verdict.
+  const check: (...args: [...Parameters<typeof verdict>, Record<string, unknown>?]) => ReturnType<typeof verdict> = verdict;
+  const { cwd, tracked } = await repo(t);
+  const clean = await snapshot(cwd);
+  const schema = { type: "object", required: ["b"], properties: { b: { type: "string" } } };
+  assert.equal(check(clean, clean, { ...success, structured_output: { a: 1 } }, "ask", schema).reason, "schema_mismatch");
+  assert.equal(check(clean, clean, { ...success, structured_output: { b: "x" } }, "ask", schema).status, "succeeded");
+  assert.equal(check(clean, clean, success, "ask", schema).reason, "schema_mismatch");
+  assert.equal(check(clean, clean, { ...success, structured_output: { a: 1 } }, "ask").status, "succeeded");
+  assert.equal(check(clean, clean, { ...success, error: "unsupported: x", structured_output: { a: 1 } }, "ask", schema).reason, "unsupported");
+  await writeFile(tracked, "edited by an ask\n");
+  assert.equal(check(clean, await snapshot(cwd), { ...success, structured_output: { a: 1 } }, "ask", schema).reason, "modified_workspace");
+});
+
 test("review detects changes to dirty tracked files and untracked files, but ignores ignored files", async (t) => {
   const { cwd, tracked } = await repo(t);
   const untracked = join(cwd, "untracked");

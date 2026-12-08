@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A run with `output_schema`, and each `run_batch` member with
+  `findings: true`, succeeds only when its structured output matches the
+  schema (JSON Schema 2020-12, checked with ajv); otherwise it fails as
+  `schema_mismatch`. A schema that doesn't compile is refused as
+  `invalid_request` (#64).
 - A stale server no longer exits under Claude Code, which doesn't restart it
   (Claude Code 2.1.337). It keeps serving with `stale: true`; reconnect after
   an upgrade (#80).

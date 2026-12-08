@@ -118,6 +118,13 @@ The text fallback then adds `hint: agent-mcp was upgraded; reconnect this
 client to use it (Claude Code: /mcp → agent-mcp → Reconnect)` when the server
 is stale.
 
+`output_schema` is checked (#64): the run succeeds only when its
+`structured_output` exists and matches the schema (JSON Schema 2020-12,
+checked with ajv; `format` isn't checked). Otherwise the verdict is
+`failed` / `schema_mismatch`, and `final_text` and any parsed
+`structured_output` are kept. A schema that doesn't compile, uses `$async`
+or names another draft in `$schema` is refused as `invalid_request`.
+
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
 instructions. On agy and Claude the target is added to the prompt.
@@ -301,7 +308,8 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
 `modified_workspace`, `branch_changed`, `head_moved`, `staged_changes`,
-`empty_diff`, `cancelled`, `timed_out`, `server_exited`, `run_store_failed`.
+`empty_diff`, `schema_mismatch`, `cancelled`, `timed_out`, `server_exited`,
+`run_store_failed`.
 
 **Tool calls**: `not_found`, `not_finished`, `deadline_exceeded`,
 `internal_error`.

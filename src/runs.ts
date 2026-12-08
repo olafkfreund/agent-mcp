@@ -13,7 +13,7 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError, stripSecrets,
-  processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot, verdict,
+  processIdentity, removeStaleLock, resolveCwd, resolveModel, schemaCheck, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -41,7 +41,7 @@ export const runRequestSchema = z.strictObject({
   escalated_from: z.string().refine((value) => validId.test(value)).optional(),
   mode: name.optional(),
   agent: name.optional(),
-  output_schema: z.record(z.string(), z.unknown()).optional(),
+  output_schema: z.record(z.string(), z.unknown()).refine((schema) => schemaCheck(schema) !== undefined).optional(),
   resume_session: name.optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
@@ -1001,7 +1001,7 @@ export class RunManager {
     run.finishing = true;
     await run.stopping;
     if (run.stop) outcome = { ...outcome, status: run.stop };
-    const decision = verdict(run.before, after, outcome, run.spec.kind);
+    const decision = verdict(run.before, after, outcome, run.spec.kind, run.spec.output_schema);
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.spec.prompt;
     await run.writes;

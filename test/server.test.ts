@@ -879,6 +879,14 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
   assert.ok(how.isError && !JSON.stringify(how).includes("SENTINEL"));
 });
 
+test("run_start refuses an output schema that doesn't compile without echoing it (#64)", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t);
+  const refused = await server.call("run_start", server.request("claude", { output_schema: { $ref: "#/SENTINEL-VALUE" } }), undefined, true);
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.ok(!server.text().includes("SENTINEL"));
+  assert.equal((await server.call("runs_list", {})).runs.length, 0);
+});
+
 test("a read past the deadline is not an unknown run, and run_status pages at 100 events", { timeout: 20_000 }, async (t) => {
   const late = await setup(t, { deadlineMs: 0 });
   for (const [name, input] of [
@@ -1125,7 +1133,7 @@ test("on_finish runs once for a run the server ends on exit, and its deadline ou
 });
 
 test("batch tools refuse unsupported input before admission, reload config and publish full results", async t => {
-  const structured_output = { findings: [{ severity: "nit", summary: "example" }], not_checked: "runtime" };
+  const structured_output = { findings: [{ file: null, line: null, severity: "nit", summary: "example" }], not_checked: "runtime" };
   const trace = await recording(t, "batch", [{ event: "result", result: { status: "SUCCESS", response: "review", structured_output } }]);
   const { call, cwd, configPath, text, seen } = await setup(t, {
     fakes: [fake("codex", { args: ["--replay", trace] }), fake("claude")], real: ["agy"],

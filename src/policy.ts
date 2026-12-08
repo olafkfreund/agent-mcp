@@ -1,3 +1,4 @@
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { closeSync, constants, mkdirSync, openSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
@@ -398,7 +399,28 @@ export async function checkGuards(backend: string, kind: RunKind, config: Config
   }
 }
 
-export function verdict(before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind) {
+/** A check for a caller's JSON Schema, or undefined when it doesn't compile (#64). */
+export function schemaCheck(schema: Record<string, unknown>): ((value: unknown) => boolean) | undefined {
+  let validate: ((value: unknown) => unknown) & { $async?: true };
+  try {
+    validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
+  } catch {
+    return undefined;
+  }
+  // An `$async` schema returns a Promise, whose rejection no try/catch here would catch.
+  if (validate.$async) return undefined;
+  return (value) => {
+    try {
+      return value !== undefined && validate(value) === true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+export function verdict(
+  before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: Record<string, unknown>,
+) {
   const workspace_unverified = before.workspace_unverified || after.workspace_unverified;
   const failed = (reason: string) => ({ status: "failed" as const, reason, workspace_unverified });
   if (outcome.status === "cancelled" || outcome.status === "timed_out") {
@@ -421,5 +443,6 @@ export function verdict(before: Snapshot, after: Snapshot, outcome: BackendOutco
       return failed("modified_workspace");
     }
   }
+  if (schema && !schemaCheck(schema)?.(outcome.structured_output)) return failed("schema_mismatch");
   return { status: "succeeded" as const, workspace_unverified };
 }

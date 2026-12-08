@@ -290,4 +290,30 @@ No state or config format changes. Old run records keep their verdicts.
 
 ## Deviations
 
-None yet.
+- **Step 1, red runs on 21e5732 (2026-12-08):**
+  - `npx tsc --noEmit -p tsconfig.test.json` with `test/schema-check.test.ts`
+    set aside: passes (exit 0).
+  - `node --test --test-name-pattern="#64" test/policy.test.ts
+    test/runs.test.ts test/server.test.ts`: 5 fail on assertions (the
+    verdict, the run, the admission, the batch and the `run_start` tests),
+    and the `unsupported` guard passes, as planned.
+  - `node --test test/schema-check.test.ts`: fails to load, "does not
+    provide an export named 'schemaCheck'".
+- **Step 1, the alias:** written as `(...args: [...Parameters<typeof
+  verdict>, Record<string, unknown>?]) => ReturnType<typeof verdict>`
+  instead of naming the parameter types. It has the same effect and needs
+  no new type imports.
+- **Step 2, the import:** the spec's default import failed `tsc` (TS2351,
+  "not constructable"). The named `import { Ajv2020 } from
+  "ajv/dist/2020.js"` passes `tsc`, `node --test` and the built package.
+- **Step 2, `{ $ref: "#" }`:** the spec says it throws at compile time.
+  It doesn't: ajv 8.20.0 compiles it, and the check throws a `RangeError`
+  (stack overflow). The earlier probe ran compile and check together. The
+  helper catches it, so such a run ends `schema_mismatch` instead of being
+  refused at admission, and nothing crashes. The helper test now asserts
+  the predicate returns false for it.
+- **Step 2:** `npmDepsHash` is now
+  `sha256-q81j3+g1yBFbmk2cftqHuuAk+BCne1/BM+NuwiiAhVo=`; `nix build .#`
+  succeeds. The lockfile adds only ajv and its four deps.
+- **Step 3:** only the two planned tests failed after step 2; fixed as
+  planned. `npm run check`: 364 of 364 pass.
