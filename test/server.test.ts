@@ -1308,9 +1308,10 @@ test("run_status says what a run waits on and does (#66)", async (t) => {
   const a = await server.call("run_start", server.request("claude"));
   const b = await server.call("run_start", server.request("claude"));
   assert.equal(b.state, "queued");
-  const queued = await server.call("run_status", { run_id: b.run_id });
-  assert.equal(queued.waiting_on, "global");
-  assert.match(server.text(), /waiting on global/);
+  assert.equal(b.waiting_on, "global");
+  // The record is written just after the reply.
+  for (let i = 0; i < 100 && (await server.call("run_status", { run_id: b.run_id, wait_s: 0 })).waiting_on !== "global"; i++) await sleep(20);
+  assert.match(server.text(), /^queued, waiting on global/);
 
   const held: Output[] = [];
   const admitted: Output[] = [];
