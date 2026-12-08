@@ -398,6 +398,14 @@ test("an unsupported request fails as unsupported and keeps the raw error in the
   assert.match(JSON.stringify((await manager.events(id, 0, 10))?.events), /unsupported: no schema for reviews/);
 });
 
+test("an unsupported request with an output schema still fails as unsupported (#64)", async (t) => {
+  const adapter = fakeAdapter();
+  adapter.start = async () => { throw new UnsupportedError("no schema for reviews"); };
+  const { manager, request } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, output_schema: { type: "object", required: ["answer"] } }, deadline()));
+  assert.equal((await statusIs(manager, id, "failed"))?.reason, "unsupported");
+});
+
 test("every run carries the role contract for its role and kind", async (t) => {
   const adapter = fakeAdapter({ args: ["--replay", replay] });
   const start = adapter.start;
@@ -866,6 +874,39 @@ test("a run with an output schema asks for the bare JSON instead of a summary", 
   await until(() => manager.status(id, deadline()), (status) => status?.state !== "queued" && status?.state !== "running");
   assert.match(seen[0] ?? "", /only the JSON value/);
   assert.doesNotMatch(seen[0] ?? "", /short summary/);
+});
+
+test("schema_mismatch: a run whose answer doesn't match its schema fails and keeps its output (#64)", async (t) => {
+  const args: string[] = [];
+  const { root, manager, request } = await setup(t, fakeAdapter({ args }));
+  const output_schema = { type: "object", required: ["answer"], properties: { answer: { type: "string" } } };
+  const run = async (name: string, result: Record<string, unknown>) => {
+    const fixture = join(root, name + ".ndjson");
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", ...result } }));
+    args.splice(0, args.length, "--replay", fixture);
+    const started = await manager.start({ ...request, output_schema, wait_s: 3 }, deadline());
+    assert.ok("result" in started && started.result, JSON.stringify(started));
+    return started.result;
+  };
+  const wrong = await run("wrong", { response: '{"wrong":1}', structured_output: { wrong: 1 } });
+  assert.deepEqual([wrong.verdict?.status, wrong.verdict?.reason], ["failed", "schema_mismatch"]);
+  assert.equal(wrong.final_text, '{"wrong":1}');
+  assert.deepEqual(wrong.structured_output, { wrong: 1 });
+  const prose = await run("prose", { response: "prose" });
+  assert.deepEqual([prose.verdict?.status, prose.verdict?.reason], ["failed", "schema_mismatch"]);
+  assert.equal(prose.final_text, "prose");
+  const matching = await run("matching", { response: '{"answer":"x"}', structured_output: { answer: "x" } });
+  assert.equal(matching.verdict?.status, "succeeded");
+});
+
+test("an output schema that doesn't compile is refused as invalid_request (#64)", async (t) => {
+  const adapter = fakeAdapter();
+  const start = t.mock.method(adapter, "start");
+  const { manager, request } = await setup(t, adapter);
+  const refused = await manager.start({ ...request, output_schema: { $ref: "#/nope" } }, deadline());
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.equal(start.mock.callCount(), 0);
+  assert.equal((await manager.list(deadline())).length, 0);
 });
 
 const DAY = 86_400_000;
@@ -1709,8 +1750,13 @@ test("server exit announces a reviewing parent alone (#40)", { skip: !linux }, a
 });
 
 test("batch members use ordinary slots and results, in order, across managers", async t => {
-  const adapter = fakeAdapter({ args: ["--replay", replay], startDelayMs: 250 });
-  const { manager, adapters, stateDir, cwd } = await setup(t, adapter);
+  const args: string[] = [];
+  const adapter = fakeAdapter({ args, startDelayMs: 250 });
+  const { root, manager, adapters, stateDir, cwd } = await setup(t, adapter);
+  // findings: true sends FINDINGS_SCHEMA, so each member must answer matching findings (#64).
+  const fixture = join(root, "findings.ndjson");
+  await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok\n", structured_output: { findings: [], not_checked: null } } }));
+  args.push("--replay", fixture);
   const backends = ["codex", "claude", "agy"];
   const schemas: unknown[] = [];
   const start = adapter.start;
@@ -1742,6 +1788,22 @@ test("batch members use ordinary slots and results, in order, across managers", 
   assert.ok(!JSON.stringify(await other.batchStatus(partial.batch_id, 0, deadline())).includes("SENTINEL"));
   assert.ok(!(await readFile(join(dir, partial.batch_id + ".json"), "utf8")).includes("SENTINEL"));
   assert.equal((await manager.list(deadline())).length, 5);
+});
+
+test("a batch member with off-schema findings fails as schema_mismatch (#64)", async t => {
+  const { root, manager, adapters, cwd } = await setup(t, fakeAdapter());
+  const replayOf = async (name: string, result: Record<string, unknown>) => {
+    const fixture = join(root, name + ".ndjson");
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", ...result } }));
+    return fakeAdapter({ args: ["--replay", fixture] });
+  };
+  adapters.set("codex", await replayOf("matching", { response: "ok", structured_output: { findings: [], not_checked: null } }));
+  adapters.set("agy", await replayOf("prose", { response: "looks fine to me" }));
+  const backends = ["codex", "agy"];
+  manager.useConfig(configSchema.parse({ roles: { reviewer: Object.fromEntries(backends.map(id => [id, { model: "test" }])) } }), adapters);
+  const started = await manager.startBatch({ kind: "review", prompt: "review test", cwd, backends, findings: true, wait_s: 4 }, deadline());
+  assert.ok("members" in started);
+  assert.deepEqual(started.members.map(m => [m.state, m.reason]), [["succeeded", undefined], ["failed", "schema_mismatch"]]);
 });
 
 test("batch validates the whole request before admission", async t => {
