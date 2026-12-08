@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `run_start` takes `dry_run: true`, and the CLI `agent-mcp run --dry-run`:
+  the admission checks run and answer, admitted with the settings the run
+  would get or refused with the reason a real run would get, without a
+  prompt, a model turn, a record, a worktree or a lock (#65).
 - A run with `output_schema`, and each `run_batch` member with
   `findings: true`, succeeds only when its structured output matches the
   schema (JSON Schema 2020-12, checked with ajv); otherwise it fails as

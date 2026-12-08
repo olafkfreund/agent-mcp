@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
-import { processIdentity } from "../src/policy.ts";
+import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
 import { launch } from "../src/backends/codex.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
@@ -45,7 +45,7 @@ async function setup(t: TestContext, adapter: Adapter) {
     }
     await rm(root, { recursive: true, force: true });
   });
-  const request: RunRequest = { backend: "agy", kind: "ask", prompt: "run manager test", cwd, wait_s: 0 };
+  const request = { backend: "agy", kind: "ask", prompt: "run manager test", cwd, wait_s: 0 } satisfies RunRequest;
   return { root, stateDir, cwd, manager, adapters, request };
 }
 
@@ -1098,7 +1098,7 @@ test("implement with worktree creates one from the main checkout and runs there"
   const { cwd, manager, request, trees } = await mainCheckout(t, adapter);
   const started = await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline());
   const id = idOf(started);
-  assert.ok("worktree" in started && started.worktree, "the immediate reply names the worktree");
+  assert.ok(!("dry_run" in started) && "worktree" in started && started.worktree, "the immediate reply names the worktree");
   const { path, branch } = started.worktree;
   assert.equal(branch, `agent/implement-${id.slice(0, 8)}`);
   assert.ok(path.startsWith(trees));
@@ -1115,8 +1115,8 @@ test("the immediate reply names the worktree while the run is still running", { 
   const adapter = fakeAdapter({ args: ["--replay", replay, "--sleep", "1000"] });
   const { manager, request } = await mainCheckout(t, adapter);
   const started = await manager.start({ ...request, kind: "implement", worktree: "HEAD", wait_s: 0 }, deadline());
-  assert.ok("state" in started && ["queued", "running"].includes(started.state), JSON.stringify(started));
-  assert.ok("worktree" in started && started.worktree?.branch.startsWith("agent/implement-"));
+  assert.ok(!("dry_run" in started) && "state" in started && ["queued", "running"].includes(started.state), JSON.stringify(started));
+  assert.ok(!("dry_run" in started) && "worktree" in started && started.worktree?.branch.startsWith("agent/implement-"));
 });
 
 test("worktree is refused for ask and review, from a protected checkout, and rolled back after a later refusal", { skip: !linux }, async (t) => {
@@ -1559,7 +1559,7 @@ test("wait_s defaults to config.defaults.wait_s (#38)", async (t) => {
   manager.useConfig(configSchema.parse({ ...config, defaults: { wait_s: 0 } }), adapters);
   const { wait_s: _w, ...input } = request;
   const started = await manager.start(input, deadline(8000));
-  assert.ok("state" in started && ["queued", "running"].includes(started.state), JSON.stringify(started));
+  assert.ok(!("dry_run" in started) && "state" in started && ["queued", "running"].includes(started.state), JSON.stringify(started));
   await statusIs(manager, idOf(started), "succeeded");
 });
 
@@ -2432,4 +2432,229 @@ test("a corrupt probes file blocks no tested version and leaves untested ones un
   const untested = await corrupt("9.9.9");
   const refused = await untested.manager.start(untested.request, deadline());
   assert.deepEqual([refused.state, refused.reason], ["failed", "backend_unverified"]);
+});
+
+// ---- Dry runs (#65) ----
+
+/** The wire form: undefined fields dropped, as the MCP reply and meta.json have them. */
+const wire = (value: unknown) => JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
+const dryStart = async (manager: RunManager, input: Record<string, unknown>, options = deadline()) =>
+  wire(await manager.start({ ...input, dry_run: true }, options));
+
+/** The dry run first, then the real one: the same fixed reason, and the dry run leaves no record. */
+async function sameRefusal(manager: RunManager, input: Record<string, unknown>, reason: string) {
+  const before = (await manager.list(deadline())).length;
+  const dry = await dryStart(manager, input);
+  assert.equal((await manager.list(deadline())).length, before, `${reason}: the dry run left a record`);
+  const real = wire(await manager.start(input, deadline()));
+  assert.equal(real.reason, reason, JSON.stringify(real));
+  assert.deepEqual(dry, { dry_run: true, admitted: false, reason, ...(real.gate !== undefined && { gate: real.gate }) }, reason);
+}
+
+/** A main checkout on `base` with a linked worktree on `branch`. */
+async function lockedTree(cwd: string, root: string, branch = "worker") {
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  const linked = join(root, "linked");
+  await git(cwd, "worktree", "add", "-b", branch, linked);
+  return { linked, lock: join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock") };
+}
+
+test("a dry run gives the same refusal as a real run (#65)", { skip: !linux }, async (t) => {
+  const { root, cwd, manager, adapters, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const { backend: _backend, ...bare } = request;
+  await sameRefusal(manager, bare, "backend_required");
+  await sameRefusal(manager, { ...request, timeout_s: config.policy.max_timeout_s + 1 }, "invalid_timeout");
+  await sameRefusal(manager, { ...request, backend: "nope" }, "backend_unavailable");
+  await sameRefusal(manager, { ...request, review_by: "codex" }, "review_unsupported");
+  await sameRefusal(manager, { ...request, worktree: "HEAD" }, "worktree_unsupported");
+  await sameRefusal(manager, { ...request, kind: "implement" }, "linked_worktree_required");
+  const { linked } = await lockedTree(cwd, root, "main");
+  await sameRefusal(manager, { ...request, kind: "implement", cwd: linked }, "protected_branch");
+  await git(linked, "switch", "-c", "worker");
+  await writeFile(join(linked, "staged.txt"), "staged\n");
+  await git(linked, "add", "staged.txt");
+  await sameRefusal(manager, { ...request, kind: "implement", cwd: linked }, "staged_changes");
+  await git(linked, "reset", "-q");
+  await sameRefusal(manager, { ...request, kind: "implement", cwd, worktree: "nope^^" }, "invalid_base");
+  manager.useConfig(configSchema.parse({
+    ...config, roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, allowed_models: ["fake-model"] } },
+  }), adapters);
+  await sameRefusal(manager, { ...request, model: "other-model" }, "model_not_allowed");
+  manager.useConfig(config, new Map([["agy", fakeAdapter({ capabilities: { mcp_allowlist: "unenforced" } })]]));
+  await sameRefusal(manager, request, "mcp_allowlist_unenforced");
+});
+
+test("a dry run gives the same version-gate and missing-binary refusals as a real run (#65)", async (t) => {
+  const unverified = fakeAdapter({ args: ["--replay", replay] });
+  unverified.version = async () => "9.9.9";
+  const first = await setup(t, unverified);
+  await sameRefusal(first.manager, first.request, "backend_unverified");
+  const { adapter, control } = missingBinary();
+  const second = await setup(t, adapter);
+  await sameRefusal(second.manager, second.request, "binary_not_found");
+  assert.equal(control.starts, 0);
+});
+
+/** An entry's type, time and content, or null when it is absent. */
+async function entry(path: string) {
+  const info = await lstat(path).catch(() => null);
+  if (!info) return null;
+  const content = info.isSymbolicLink() ? await readlink(path)
+    : info.isDirectory() ? (await readdir(path)).join(",") : await readFile(path, "utf8");
+  return { link: info.isSymbolicLink(), dir: info.isDirectory(), mtime: info.mtimeMs, content };
+}
+
+test("dry and real runs agree on the worktree lock (#65)", { skip: !linux }, async (t) => {
+  const { root, cwd, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const { linked, lock } = await lockedTree(cwd, root);
+  const reap = `${lock}.reap`;
+  const input = { ...request, kind: "implement", cwd: linked, wait_s: 3 };
+  const live = { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: "other" };
+  const stale = { pid: process.pid, start_time: "0", run_id: "old" };
+  const old = (Date.now() - 120_000) / 1000;
+  const cases: [string, () => Promise<void>, string | undefined][] = [
+    ["a live owner", () => writeFile(lock, JSON.stringify(live)), "worktree_locked"],
+    ["a dangling symlink", () => symlink(join(root, "nowhere"), lock), "worktree_locked"],
+    ["a stale owner during a fresh recovery", async () => { await writeFile(lock, JSON.stringify(stale)); await mkdir(reap); }, "worktree_locked"],
+    ["a stale owner with an old non-empty .reap", async () => {
+      await writeFile(lock, JSON.stringify(stale)); await mkdir(reap); await writeFile(join(reap, "x"), ""); await utimes(reap, old, old);
+    }, "worktree_locked"],
+    ["a stale owner with a .reap file", async () => { await writeFile(lock, JSON.stringify(stale)); await writeFile(reap, ""); }, "worktree_locked"],
+    ["a stale owner with an old empty .reap", async () => { await writeFile(lock, JSON.stringify(stale)); await mkdir(reap); await utimes(reap, old, old); }, undefined],
+    ["a stale owner alone", () => writeFile(lock, JSON.stringify(stale)), undefined],
+  ];
+  for (const [name, arrange, reason] of cases) {
+    await rm(lock, { force: true });
+    await rm(reap, { recursive: true, force: true });
+    await arrange();
+    const before = [await entry(lock), await entry(reap)];
+    const dry = await dryStart(manager, input);
+    assert.deepEqual([await entry(lock), await entry(reap)], before, `${name}: the dry run touched the lock`);
+    const real = await manager.start(input, deadline());
+    if (reason) {
+      assert.deepEqual(dry, { dry_run: true, admitted: false, reason }, name);
+      assert.equal((real as { reason?: string }).reason, reason, name);
+    } else {
+      assert.equal(dry.admitted, true, `${name}: ${JSON.stringify(dry)}`);
+      const id = idOf(real);
+      await until(() => manager.status(id, deadline()), (status) => !!status && !["queued", "running", "cancelling"].includes(status.state));
+    }
+  }
+  await rm(lock, { force: true });
+  await rm(reap, { recursive: true, force: true });
+});
+
+test("dry and real runs agree on a symlink under the worktree root (#65)", { skip: !linux }, async (t) => {
+  const { root, manager, request, trees } = await mainCheckout(t, fakeAdapter({ args: ["--replay", replay] }));
+  const elsewhere = join(root, "elsewhere");
+  await mkdir(elsewhere);
+  await mkdir(trees, { recursive: true });
+  await symlink(elsewhere, join(trees, "workspace"));
+  await sameRefusal(manager, { ...request, kind: "implement", worktree: "HEAD" }, "worktree_create_failed");
+  assert.deepEqual(await readdir(elsewhere), []);
+});
+
+test("a dry run does not predict worktree copy failures (#65)", { skip: !linux }, async (t) => {
+  const { cwd, manager, request } = await mainCheckout(t, fakeAdapter({ args: ["--replay", replay] }), {}, { copy: ["plain.txt"] });
+  // An unignored copy is refused only once the worktree exists: the documented gap.
+  await writeFile(join(cwd, "plain.txt"), "not ignored");
+  const input = { ...request, kind: "implement", worktree: "HEAD" };
+  assert.equal((await dryStart(manager, input)).admitted, true);
+  assert.equal((wire(await manager.start(input, deadline()))).reason, "worktree_create_failed");
+});
+
+test("a dry run leaves nothing behind (#65)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  let starts = 0;
+  const start = adapter.start.bind(adapter);
+  adapter.start = (spec, sink) => { starts++; return start(spec, sink); };
+  const { root, cwd, stateDir, manager, request } = await mainCheckout(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  const look = async () => [
+    (await readdir(stateDir, { recursive: true })).sort(), (await manager.list(deadline())).length,
+    await git(cwd, "worktree", "list", "--porcelain"), await git(cwd, "branch", "--list", "agent/*"), existsSync(lock),
+  ];
+  const before = await look();
+  const admitted = await dryStart(manager, { ...request, kind: "implement", cwd: linked });
+  const roleSettings = config.roles.worker!.agy!;
+  assert.deepEqual(admitted, {
+    dry_run: true, admitted: true, backend: "agy", kind: "implement", role: "worker",
+    ...wire(resolveModel(config, "worker", "agy", {})), timeout_s: config.policy.default_timeout_s,
+    caps: wire(capFor("implement", "agy", roleSettings, {})), would_queue: false,
+  });
+  assert.equal((await dryStart(manager, { ...request, kind: "implement", worktree: "HEAD" })).admitted, true);
+  await writeFile(join(linked, "staged.txt"), "staged\n");
+  await git(linked, "add", "staged.txt");
+  assert.equal((await dryStart(manager, { ...request, kind: "implement", cwd: linked })).reason, "staged_changes");
+  assert.deepEqual(await look(), before);
+  assert.equal(starts, 0);
+});
+
+test("would_queue reflects this server's caps (#65)", async (t) => {
+  const { manager, adapters, request } = await setup(t, fakeAdapter({ args: ["--replay", replay, "--sleep", "60000"] }));
+  manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 1 } }, adapters);
+  assert.equal((await dryStart(manager, request)).would_queue, false);
+  const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "running");
+  assert.equal((await dryStart(manager, request)).would_queue, true);
+});
+
+test("a dry run with a past deadline is not admitted (#65)", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter());
+  const { prompt: _prompt, ...noPrompt } = request;
+  assert.deepEqual(await dryStart(manager, noPrompt, { deadlineAt: Date.now() - 1 }), { state: "failed", reason: "deadline_exceeded" });
+});
+
+test("a dry run during exit is not admitted (#65)", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter());
+  const { prompt: _prompt, ...noPrompt } = request;
+  await manager.shutdown(deadline());
+  assert.deepEqual(await dryStart(manager, noPrompt), { state: "failed", reason: "server_exiting" });
+});
+
+test("the late rechecks stop a dry admission (#65)", { skip: !linux }, async (t) => {
+  // Exit while the version is asked.
+  {
+    const adapter = fakeAdapter();
+    const entered = deferred<void>();
+    const release = deferred<string>();
+    adapter.version = () => { entered.resolve(); return release.promise; };
+    const { root, cwd, stateDir, manager, request } = await setup(t, adapter);
+    const { linked, lock } = await lockedTree(cwd, root);
+    const { prompt: _prompt, ...noPrompt } = request;
+    const pending = manager.start({ ...noPrompt, kind: "implement", cwd: linked, dry_run: true }, deadline());
+    const first = await Promise.race([entered.promise.then(() => "version"), pending.then(() => "returned")]);
+    assert.equal(first, "version", JSON.stringify(await Promise.race([pending, Promise.resolve("pending")])));
+    const stopping = manager.shutdown(deadline());
+    release.resolve("0.0.0");
+    assert.deepEqual(wire(await pending), { state: "failed", reason: "server_exiting" });
+    await stopping;
+    assert.equal(existsSync(lock), false);
+    assert.deepEqual(await readdir(join(stateDir, "runs")), []);
+  }
+  // The deadline passes after the last await, before the answer.
+  {
+    const adapter = fakeAdapter();
+    const { adapters, stateDir, request } = await setup(t, adapter);
+    let now = Date.now();
+    const at = now + 4000;
+    const capabilities = adapter.capabilities.bind(adapter);
+    adapter.capabilities = (spec) => { now = at; return capabilities(spec); };
+    const manager = new RunManager({ config, adapters, stateDir, now: () => now });
+    const { prompt: _prompt, ...noPrompt } = request;
+    assert.deepEqual(wire(await manager.start({ ...noPrompt, dry_run: true }, { deadlineAt: at })),
+      { state: "failed", reason: "deadline_exceeded" });
+  }
+});
+
+test("a prompt is required unless dry_run (#65)", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter());
+  const { prompt: _prompt, ...noPrompt } = request;
+  assert.deepEqual(await manager.start(noPrompt, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request" });
+  const { backend: _backend, ...shared } = noPrompt;
+  assert.deepEqual(await manager.startBatch({ ...shared, backends: ["agy", "codex"] }, deadline()), { state: "failed", reason: "invalid_request" });
 });

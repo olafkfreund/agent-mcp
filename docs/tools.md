@@ -92,7 +92,7 @@ Listing entries that aren't plain names are dropped.
 | --- | --- | --- |
 | `backend` | no | `codex`, `agy` or `claude`; without it, `defaults` in the config by role, then kind, else `backend_required` |
 | `kind` | yes | `implement`, `review` or `ask` |
-| `prompt` | yes | goes to the child on stdin or in the protocol |
+| `prompt` | yes, unless `dry_run` | goes to the child on stdin or in the protocol |
 | `cwd` | yes | absolute path; `implement` needs a linked git worktree, unless `worktree` is set |
 | `role` | no | `manager`, `reviewer`, `worker`, `explorer`; default `worker`, `reviewer` or `explorer` by kind |
 | `model`, `effort` | no | override the role; `model` must be in `allowed_models` when that is set |
@@ -107,6 +107,7 @@ Listing entries that aren't plain names are dropped.
 | `wait_s` | no | 0 to 50, default `defaults.wait_s` (20) |
 | `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
 | `review_by` | no | `implement` only: another backend that reviews the run's diff when it succeeds |
+| `dry_run` | no | `true`: check admission and answer, without starting anything (below) |
 
 Output: `run_id?`, `state`, `reason?`, `worktree?`, `review?`, `result?` (as `run_result`),
 `stale_server?` (`true` when the server is stale, refusals included) and, for
@@ -162,6 +163,36 @@ which the review never changes, and the result has `review`: `run_id?`,
 `review_unsupported` (not `implement`), `review_same_backend` and
 `review_backend_unavailable` (unknown or disabled). A refused or failed
 review shows in `review.state` and `review.reason`.
+
+`dry_run: true` runs the admission checks and answers without starting a run
+(#65). It needs no prompt, and ignores `wait_s`. It starts no agent and spends
+no model turn, and writes no run record, creates no worktree and takes no
+worktree lock. The answer has no `run_id` and no `state`, and isn't a tool
+error:
+
+- admitted: `{dry_run: true, admitted: true, backend, kind, role, model,
+  effort?, timeout_s, caps, would_queue, project_policy?, worktree?: "new",
+  review_by?}`, the settings the run would get;
+- refused: `{dry_run: true, admitted: false, reason, gate?,
+  project_policy?}`, with the reason a real run would be refused with.
+
+`deadline_exceeded`, `server_exiting`, `invalid_request` and
+`preflight_failed` stay `{state: "failed", reason}`: the check didn't finish.
+
+What the answer can't promise:
+
+- It is a moment in time. Another run can take the worktree lock or a slot
+  right after.
+- `would_queue` counts this server's runs only, not other sessions' servers.
+- With `worktree`, it checks the base and where the worktree would go. A
+  real run can still fail as `worktree_create_failed` on a name collision,
+  a `git worktree add` failure, or a `worktrees.copy` or `worktrees.symlink`
+  entry that git doesn't ignore or that isn't a regular file or link.
+- Like every `run_start` and `agents_list` call, it first reloads a changed
+  config, and a raised cap can then start runs that were already queued.
+  The dry run never starts one of its own.
+
+The text fallback leaves out the model, which can be caller text.
 
 Use routing names such as `economy` or `premium` for tiers. Keep account names,
 task data and other private details out of labels. Both labels are optional
@@ -474,6 +505,10 @@ agent-mcp worktree clean --dry-run
   `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--tier`,
   `--escalated-from`, `--mode`, `--agent`, `--review-target`,
   `--resume-session`, `--output-schema` (a file), `--timeout-s` and `--wait-s`.
+- `agent-mcp run --dry-run --kind ask --backend codex` checks admission only
+  (#65): no prompt needed, no model turn, nothing written. It prints the
+  answer as one JSON line and exits 0 when admitted, 1 when refused and 2 on
+  a usage error.
 
 ### Usage reports
 

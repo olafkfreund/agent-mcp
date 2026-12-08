@@ -88,6 +88,16 @@ const batchOutput = z.strictObject({
   { properties: { state: { const: "failed" } }, required: ["reason"] },
 ] });
 
+/**
+ * run_start's three reply shapes (#65), each with the keys it may carry: a real start or ordinary failure, and a dry
+ * run admitted or refused. A field added to run_start's output must be placed in a list here.
+ */
+const SHARED_KEYS = ["stale_server", "ignored_input", "finished"];
+const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "refused", "gate", "worktree", "review", "project_policy"];
+const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "timeout_s", "caps",
+  "would_queue", "project_policy", "worktree", "review_by"];
+const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy"];
+
 export const outputSchemas = {
   agents_list: z.strictObject({ ...ignoredInput,
     backends: z.array(z.strictObject({
@@ -111,9 +121,24 @@ export const outputSchemas = {
     }),
   }),
   run_start: z.strictObject({ ...ignoredInput,
-    run_id: maybe, state, reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
-    refused, gate, worktree: runResult.worktree, review, project_policy: projectPolicy,
-  }),
+    run_id: maybe, state: state.optional(), reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
+    refused, gate, worktree: z.union([runResult.worktree.unwrap(), z.literal("new")]).optional(), review, project_policy: projectPolicy,
+    // A dry run (#65).
+    dry_run: z.literal(true).optional(), admitted: z.boolean().optional(), backend: maybe, kind: maybe, role: maybe, model: maybe,
+    effort: maybe, timeout_s: count, caps: z.record(z.string(), z.unknown()).optional(), would_queue: z.boolean().optional(),
+    review_by: maybe,
+  }).meta({ oneOf: [
+    { required: ["state"], properties: { worktree: { type: "object" } }, propertyNames: { enum: ORDINARY_KEYS } },
+    {
+      properties: { dry_run: { const: true }, admitted: { const: true }, worktree: { const: "new" } },
+      required: ["dry_run", "admitted", "backend", "kind", "role", "model", "timeout_s", "caps", "would_queue"],
+      propertyNames: { enum: ADMITTED_KEYS },
+    },
+    {
+      properties: { dry_run: { const: true }, admitted: { const: false } },
+      required: ["dry_run", "admitted", "reason"], propertyNames: { enum: REFUSED_KEYS },
+    },
+  ] }),
   run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count,
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
@@ -383,6 +408,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
       if (ignored) structuredContent.ignored_input = true;
       const isBatch = name === "run_batch" || name === "batch_status";
+      // A dry run_start (#65) has neither `refused` nor `state`: its answer, admitted or refused, is not an error.
       const isError = isBatch ? structuredContent.state === "failed" : name === "run_start"
         ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
@@ -708,6 +734,16 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       ...output.backends.map((backend: Record<string, unknown>) =>
         `${backend.id} available=${backend.available} delegation_allowed=${backend.delegation_allowed}`),
     ].filter(Boolean).join("; ") + reconnect;
+  }
+  if (name === "run_start" && output.dry_run) {
+    // Never the model: it can be caller text (#65). backend is a configured adapter id; kind and role are enums.
+    const head = output.admitted
+      ? `admitted: ${output.kind} as ${output.role} on ${output.backend}, timeout ${output.timeout_s}s${output.would_queue ? ", would queue" : ""}`
+      : `refused: ${output.reason}`;
+    const hint = output.reason === "project_policy_invalid" ? PROJECT_HINT : output.reason !== "backend_unverified" ? ""
+      : backend && safeName.test(backend) ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
+      : "\nhint: run `agent-mcp doctor --probe` for this backend";
+    return `${head}${hint}${reconnect}`;
   }
   const { state, reason, error, run_id } = output;
   const answer = name === "run_result" ? output.final_text

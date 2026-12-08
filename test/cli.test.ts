@@ -1126,3 +1126,53 @@ test("runs list reports a read past its deadline on stderr and exits 1 (#59)", a
   assert.equal(code, 1);
   assert.deepEqual(written, [[], ["agent-mcp runs list: deadline_exceeded\n"]]);
 });
+
+/** A home whose agy is a fake at the tested version, as for the Ctrl-C test. */
+async function dryHome(t: TestContext) {
+  const context = await home(t);
+  const binary = await context.script("agy", `[ "$1" = --version ] && { echo ${agyTestedVersion}; exit 0; }
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  await mkdir(join(context.env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(context.env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  const dry = (...extra: string[]) => exec([cli, "run", "--backend", "agy", "--kind", "ask", "--dry-run", "--cwd", context.root, ...extra], context.env, context.root);
+  return { ...context, dry };
+}
+
+test("run --dry-run exits 0 when admitted, 1 when refused, 2 on a usage error (#65)", { timeout: 30_000 }, async (t) => {
+  const { root, env, dry } = await dryHome(t);
+  const admitted = await dry();
+  assert.equal(admitted.code, 0, admitted.stdout + admitted.stderr);
+  assert.equal(JSON.parse(admitted.stdout).admitted, true);
+  const refused = await dry("--backend", "nope");
+  assert.equal(refused.code, 1);
+  assert.deepEqual(JSON.parse(refused.stdout), { dry_run: true, admitted: false, reason: "backend_unavailable" });
+  assert.equal((await exec([cli, "run", "--dry-run"], env, root)).code, 2);
+  // Ordinary `run` keeps its contract: a usage error is its JSON line and exit 1.
+  assert.equal((await exec([cli, "run"], env, root)).code, 1);
+});
+
+test("run --dry-run writes no state and reaps nothing (#65)", { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {
+  const { stateDir, dry } = await dryHome(t);
+  const first = await dry();
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  assert.equal(JSON.parse(first.stdout).admitted, true);
+  assert.equal(existsSync(stateDir), false, "the store was created");
+
+  // An orphan: its owner is gone, so reconciling would rewrite it and clear its marker.
+  const id = "orphan-run";
+  await mkdir(join(stateDir, "runs", id), { recursive: true });
+  await mkdir(join(stateDir, "active"), { recursive: true });
+  const meta = JSON.stringify({
+    run_id: id, request: { backend: "agy", kind: "ask", cwd: "/", role: "explorer", timeout_s: 60 }, model: "m",
+    state: "running", created_at: 1, started_at: 1, owner: { pid: 2147483646, start_time: "0" }, server_id: "gone",
+  });
+  await writeFile(join(stateDir, "runs", id, "meta.json"), meta);
+  await writeFile(join(stateDir, "active", id), "");
+  const second = await dry();
+  assert.equal(second.code, 0, second.stdout + second.stderr);
+  assert.equal(JSON.parse(second.stdout).admitted, true);
+  assert.equal(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"), meta);
+  assert.ok(existsSync(join(stateDir, "active", id)));
+});

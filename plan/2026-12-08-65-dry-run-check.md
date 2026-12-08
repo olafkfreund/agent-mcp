@@ -645,4 +645,34 @@ Every other check runs unchanged and in today's order, including
 
 ## Deviations
 
-None yet.
+- **Step 1 red, on c74f20f** (the source unchanged, tests added):
+  `npx tsc --noEmit -p tsconfig.test.json` passed.
+  - `node --test --test-name-pattern="#65" test/runs.test.ts`: 11 tests;
+    9 failed on `AssertionError` (each reply was `invalid_request`), and
+    the two guards passed (past deadline, prompt required).
+  - `test/server.test.ts`: both failed on assertions (the prompt was
+    required; the published schema required `state`).
+  - `test/cli.test.ts`: both failed on assertions (`invalid_input`).
+- **Mutation check (step 1's late-recheck test):** with the dry path's
+  final `if (expired()) return;` removed, "the late rechecks stop a dry
+  admission" failed; restored, it passes.
+- **`start` calls `check` for every request**, not `prepare` for real
+  ones. Both run `prepareRun` with the same counter; `prepare` only adds
+  the dry-run guard that the batch and chained-review callers need.
+- **Four existing test assertions narrow with `!("dry_run" in started)`**
+  (`test/runs.test.ts` worktree and default-wait tests), as step 3 allows
+  for callers the type-check flags.
+- **Shared helpers not named in the plan:** `checkBranchAndIndex` in
+  `src/policy.ts` (the branch, protected-branch and index checks, shared by
+  the probe and the real path, unchanged), and `fits` / `wouldQueue` as
+  planned.
+- **`createWorktree` runs `checkWorktreeBase` whole**, including its
+  read-only placement walk, before its own `place` and `mkdirs`. The same
+  checks run twice; behaviour is unchanged, and the existing worktree tests
+  pass.
+- **CLI usage:** a separate `run --dry-run` line rather than a flag on the
+  existing `run` line.
+- **One timing flake** while running four suites together: "cancel lets the
+  graceful cancel run before signalling the group" failed once at
+  `test/runs.test.ts:143`. It passed 3/3 alone and in the full `npm run
+  check` (381/381). The test doesn't involve this change.

@@ -22,6 +22,8 @@ Commands:
           [--tier T] [--escalated-from ID]
           [--review-target T] [--resume-session S] [--output-schema F]
           [--timeout-s N] [--wait-s N]
+  run     --dry-run [--backend X] --kind K [the run options above]: admission
+          only, no prompt needed; exit 0 admitted, 1 refused, 2 usage
   runs    [list [--state S] [--limit N]] | show <id>
   runs    --active [--short] | result <id> | news --project <dir>
   runs    --follow [<id>]

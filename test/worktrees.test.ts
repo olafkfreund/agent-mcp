@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { configSchema, type Config } from "../src/config.ts";
-import { cleanWorktrees, createWorktree, type WorktreeRecord } from "../src/worktrees.ts";
+import { checkWorktreeBase, cleanWorktrees, createWorktree, type WorktreeRecord } from "../src/worktrees.ts";
 import { processIdentity, snapshot } from "../src/policy.ts";
 
 const exec = promisify(execFile);
@@ -383,4 +383,29 @@ test("clean keeps a worktree re-added at a recorded path", { skip: !linux }, asy
   await git(source, "worktree", "add", made.path, made.branch);
   assert.equal(await outcome(made.path, { days: 30 }), "kept (no longer matches its record)");
   assert.ok(existsSync(made.path));
+});
+
+test("checkWorktreeBase refuses what creation would, and creates nothing (#65)", { skip: !linux }, async (t) => {
+  const { root, source, trees, config, create } = await repo(t);
+  const check = (over: Config = config, base = "HEAD") => checkWorktreeBase({ source, base, config: over });
+  await assert.rejects(check(config, "nope^^"), refusal("invalid_base"));
+  const protectedRoot = configSchema.parse({ worktrees: { root: trees }, policy: { protected_paths: [root] } });
+  await assert.rejects(check(protectedRoot), refusal("protected_path"));
+  // A missing root: checked, never made.
+  await check();
+  assert.equal(existsSync(trees), false);
+  // A symlink at <root>/<repo>.
+  const elsewhere = join(root, "elsewhere");
+  await mkdir(elsewhere);
+  await mkdir(trees, { recursive: true });
+  await symlink(elsewhere, join(trees, "myrepo"));
+  await assert.rejects(check(), refusal("worktree_create_failed"));
+  await rm(join(trees, "myrepo"));
+  // A regular file at the root, or above it: the same outcome as creating.
+  const outcome = (promise: Promise<unknown>) => promise.then(() => "ok", (error) => (error as { reason?: string; code?: string }).reason ?? (error as { code?: string }).code);
+  for (const file of [join(root, "file-root"), join(root, "file-parent")]) {
+    await writeFile(file, "");
+    const over = configSchema.parse({ worktrees: { root: file.endsWith("parent") ? join(file, "trees") : file } });
+    assert.equal(await outcome(check(over)), await outcome(create("HEAD", undefined, over)), file);
+  }
 });

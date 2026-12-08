@@ -141,10 +141,12 @@ async function lockOwner(gitDir: string): Promise<string | null | undefined> {
   }
 }
 
-export async function createWorktree(
-  { source, runId, kind, base, config, stateDir }:
-  { source: string; runId: string; kind: RunKind; base: string; config: Config; stateDir: string },
-): Promise<Created> {
+/**
+ * The checks before a worktree is created, read-only (#65): the base, the source repository and the placement under
+ * the root. It does not predict a collision on the run's own path or branch, `git worktree add`, or the configured
+ * copies and links, which are checked once the worktree exists.
+ */
+export async function checkWorktreeBase({ source, base, config }: { source: string; base: string; config: Config }) {
   if (!validBase.test(base)) throw new PolicyError("invalid_base", "the worktree base is not a commit");
   const topLevel = await rev(source, ["rev-parse", "--show-toplevel"]);
   const commonDir = await rev(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -152,14 +154,41 @@ export async function createWorktree(
   const [top, common] = await Promise.all([realpath(topLevel), realpath(commonDir)]);
   const base_commit = await rev(source, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${base}^{commit}`]);
   if (!base_commit) throw new PolicyError("invalid_base", "the worktree base is not a commit");
+  const repoName = basename(dirname(common)).replace(/[^A-Za-z0-9._-]/g, "");
+  const repo = ["", ".", ".."].includes(repoName) ? "repo" : repoName;
+  // What createWorktree checks while it makes the directories, without making them: the parts it would create are
+  // new directories, and an existing part must be a real one. Other errors (ENOTDIR) surface as they would there.
+  const root = config.worktrees.root ?? worktreeRoot();
+  const planned = await place(root, config);
+  let parent = join(planned.base, ...planned.missing);
+  if (planned.missing.length === 0) {
+    parent = await realpath(root);
+    await checkProtected(parent, config);
+    for (const part of [repo, "agent"]) {
+      parent = join(parent, part);
+      const info = await lstat(parent).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!info) break;
+      if (!info.isDirectory() || info.isSymbolicLink()) throw failed();
+    }
+  }
+  await checkProtected(parent, config);
+  return { top, common, base_commit, repo };
+}
+
+export async function createWorktree(
+  { source, runId, kind, base, config, stateDir }:
+  { source: string; runId: string; kind: RunKind; base: string; config: Config; stateDir: string },
+): Promise<Created> {
+  const { top, common, base_commit, repo } = await checkWorktreeBase({ source, base, config });
   const named = base === "HEAD"
     ? await rev(source, ["symbolic-ref", "--quiet", "HEAD"])
     // Without --verify, rev-parse echoes --end-of-options as its own line: the ref is the last one.
     : (await rev(source, ["rev-parse", "--symbolic-full-name", "--end-of-options", base]))?.split("\n").at(-1);
   const base_ref = named && /^refs\/(heads|remotes)\//.test(named) ? named : undefined;
 
-  const repoName = basename(dirname(common)).replace(/[^A-Za-z0-9._-]/g, "");
-  const repo = ["", ".", ".."].includes(repoName) ? "repo" : repoName;
   const leaf = `${kind}-${runId.slice(0, 8)}`;
   const branch = `agent/${leaf}`;
   // The root is checked before it is created; below it, every directory must be a real one, never a symlink.
