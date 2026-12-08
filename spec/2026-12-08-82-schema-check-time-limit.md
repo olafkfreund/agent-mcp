@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 82
 intent: intent/2026-12-08-82-schema-check-time-limit.md
 ---
