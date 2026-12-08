@@ -6,8 +6,8 @@ tiers:
   1: standard # new regression tests in existing files, using existing fixtures (setup, fakeAdapter, git worktrees)
   2: heavy    # the worktree lock read and the worktree-creation split guard the implement-run safety invariant (risk-first: concurrency)
   3: heavy    # changes the shared admission path for every run; a dry-run slip could start a run or leave state
-  4: standard # the published run_start output schema, isError and the text reply, with regression tests
-  5: light    # one CLI flag, the usage line, with the cli test
+  4: standard # the published run_start input and output schemas, isError and the text reply, with regression tests
+  5: standard # CLI flag, exit codes and a store-free manager, with CLI tests
   6: light    # docs and changelog
   7: heavy    # deployment to three hosts and the live check (risk-first rubric: deployment is heavy)
 reviewers:
@@ -17,8 +17,8 @@ files:
   - plan/2026-12-08-65-dry-run-check.md
   - src/policy.ts      # readLockOwner, lockHeld, checkWorkspace probe option
   - src/worktrees.ts   # checkWorktreeBase split out of createWorktree
-  - src/runs.ts        # request schema, start, prepareRun dry branch, the shared cap predicate
-  - src/server.ts      # run_start output schema, isError, fallbackText
+  - src/runs.ts        # request schema, start, prepare/check, prepareRun dry branch, the shared cap predicate
+  - src/server.ts      # run_start output schema, fallbackText
   - src/commands.ts    # run --dry-run
   - src/cli.ts         # usage text
   - test/runs.test.ts
@@ -26,6 +26,7 @@ files:
   - test/worktrees.test.ts
   - test/server.test.ts
   - test/cli.test.ts
+  - test/fixtures/tool-input-schemas.json  # the published run_start input changes (dry_run, prompt no longer required)
   - docs/tools.md
   - CHANGELOG.md
 dependencies: []
@@ -38,327 +39,435 @@ dependencies: []
 - **Who:** the manager does every step in this session. The steps are
   sequential (each builds on the previous one's helpers), so there is no
   `coders:` handoff.
+- **History:** the first draft (c8502b6) had a Codex plan review: NOT READY,
+  10 findings, all confirmed. Two were spec gaps, so the spec was reopened
+  and re-approved (a6054c7, 3c0a07a). This draft fixes all ten.
 
 ## Approved decisions (from the spec)
 
 ### Input
 - `runRequestSchema` (`src/runs.ts:31`) gains `dry_run: z.boolean().optional()`.
 - `prompt` becomes optional in that schema.
-  - `RunManager.start` (`src/runs.ts:491`) returns `{state: "failed",
-    reason: "invalid_request"}` when the prompt is absent and `dry_run` isn't
-    `true`. An empty or blank prompt stays `invalid_request` through the
-    existing refine.
+  - `RunManager.start` returns `{state: "failed", reason:
+    "invalid_request"}` when the prompt is absent and `dry_run` isn't
+    `true`. A blank prompt stays `invalid_request` through the existing
+    refine.
   - A dry run that sends a prompt is accepted; the prompt isn't used.
 - **`run_batch`** keeps a required prompt and gets no `dry_run`.
 - **`wait_s`** is accepted and ignored by a dry run.
 
 ### Admission
-One path, `prepareRun` (`src/runs.ts:643`). A dry run differs at five
-points only:
+One path, `prepareRun` (`src/runs.ts:643`). A dry run differs only here:
 1. **`reconcile` before `implement`** (`src/runs.ts:703`): skipped.
-2. **The version lookup:** unchanged. `implement` asks the binary; the other
-   kinds use the cache.
-3. **`worktree` set:** only `checkWorktreeBase(source, base, config)` runs,
-   a new export in `src/worktrees.ts` that `createWorktree` calls first. It
-   checks that:
-   - the base is valid and resolves to a commit (`invalid_base`);
-   - the source is inside a git repository (`linked_worktree_required`);
+2. **The version lookup:** unchanged.
+3. **`worktree` set:** `createWorktree` is replaced by
+   `checkWorktreeBase`, a new export in `src/worktrees.ts` that
+   `createWorktree` calls first. It creates nothing and checks:
+   - a valid base that resolves to a commit (`invalid_base`);
+   - a source inside a git repository (`linked_worktree_required`);
    - the root placement passes `place()`'s protected-path check, with no
-     directory created.
+     directory created;
+   - every **existing** component of `<root>/<repo>/agent` is a real
+     directory, checked with `lstat` (`worktree_create_failed`);
+   - the planned parent passes `checkProtected`.
 
-   `checkWorkspace` is then skipped.
-4. **`implement` workspace:** `checkWorkspace(kind, cwd, config, owner,
-   { probe: true })` runs the branch, protected-branch and index checks. In
-   place of `acquireLock` it calls a new `lockHeld(gitDir)`:
-   - it reads the lock through a new `readLockOwner(lock)`, shared with
-     `removeStaleLock`;
-   - the lock is held when it exists and `!ownerGone(owner)`, which gives
-     `worktree_locked`;
-   - nothing is unlinked, created or reaped.
+   It does not predict a collision on the run's own target path or branch,
+   or a `git worktree add` failure. `checkWorkspace` is skipped.
+4. **The `implement` workspace:** `checkWorkspace(..., { probe: true })`
+   calls `lockHeld(gitDir)` in place of `acquireLock`, at the same point,
+   before the branch checks. `lockHeld` is read-only:
+
+   | At the lock path | Result |
+   |---|---|
+   | nothing (`lstat` gives `ENOENT`) | free |
+   | an entry whose owner can't be read | held |
+   | a live owner | held |
+   | a gone owner, with a `<lock>.reap` directory under 60 s old | held |
+   | a gone owner otherwise | free |
+
+   "Held" gives `worktree_locked`. Nothing is unlinked, created or reaped.
+   The owner read moves into `readLockOwner(lock)`, shared with
+   `removeStaleLock`.
 5. **After the checks:** no snapshot, run directory, active marker or queue
    entry. A refusal is **not** written as a run record.
 
-Every other check runs unchanged, in today's order. An invalid
-`output_schema` stays `invalid_request` from the schema.
+Every other check runs unchanged and in today's order, including
+`resolveModel`, `capFor`, `childMcp` (`mcp_allowlist_unenforced`,
+`delegation_unenforced`), `checkGuards` and `childEnv`.
 
 ### Reply (no `run_id`, no `state`)
 - **Admitted:**
   - always: `{dry_run: true, admitted: true, backend, kind, role, model,
-    effort?, timeout_s, caps, would_queue}`;
-  - when they apply: `project_policy`, `worktree: "new"`, `review_by`.
+    timeout_s, caps, would_queue}`;
+  - when they apply: `effort`, `project_policy`, `worktree: "new"` and
+    `review_by`.
 - **Refused:** `{dry_run: true, admitted: false, reason, gate?,
   project_policy?}`, with the same fixed reason a real refusal gives.
 - **Ordinary failures:** `deadline_exceeded`, `server_exiting`,
   `invalid_request` and `preflight_failed` stay `{state: "failed", reason}`.
 - **`would_queue`:** this server's queue is non-empty, `running >=
   max_concurrent_runs`, or the run's backend, role or project cap is
-  reached. It uses the same predicate as `drain()`, moved into a method that
-  both call. It counts this server's runs only.
+  reached. It uses `drain()`'s predicate, and counts this server's runs
+  only.
 - **MCP:** a completed dry run is not `isError`. `stale_server` is added as
-  for any `run_start`. The `run_start` output schema and `fallbackText` gain
-  the shape.
+  for any `run_start`.
 
 ### CLI and docs
-- **CLI:** `agent-mcp run --dry-run`, with `--prompt`/`--prompt-file`
-  optional when it is set. It prints the reply as JSON. Exit 0 when
-  admitted, 1 when refused, 2 on a usage error.
-- **Docs:** `docs/tools.md` documents the flag, the reply and that an
-  "admitted" answer is a moment in time. `CHANGELOG.md` gets one entry.
+- **CLI:** `agent-mcp run --dry-run`. The prompt flags are optional with it.
+  It prints the reply as JSON.
+
+  | Result | Exit code |
+  |---|---|
+  | admitted | 0 |
+  | refused | 1 |
+  | usage error | 2 |
+  | other failures | 1, as today |
+
+- **Docs:** `docs/tools.md` covers the flag, the reply, that an "admitted"
+  answer is a moment in time, and what the worktree check can't predict.
+  `CHANGELOG.md` gets one entry.
 
 ## Steps
 
-1. **The red tests** (`test/runs.test.ts` unless named). Each must fail on
-   c74f20f on an assertion, not on a load or type error.
-   - **The call.** The tests call `manager.start({...request, dry_run:
-     true})`. On c74f20f the strict schema refuses the unknown key as
-     `invalid_request`, so every expectation of `dry_run: true` fails on
-     `assert`. Name each test with "(#65)".
-   - **Parity table** ("dry run gives the same refusal as a real run").
-     For each case, run the dry run first and then the real run, and assert
-     the same `reason`. Build each case from the file's existing fixtures:
+1. **The red tests.** Each red test must fail on c74f20f on an assertion,
+   not on a load or type error. Name every test with "(#65)".
+   - **How to write them:**
+     - Compare whole replies with `assert.deepEqual`, or narrow with `"x" in
+       reply` before reading a new field, so they type-check against
+       today's return type.
+     - On c74f20f, `manager.start` refuses the unknown `dry_run` key as
+       `invalid_request` (strict schema), so every dry expectation fails on
+       an assertion.
+   - **`test/runs.test.ts`, the fixture first.** In `setup` (line 48),
+     change `const request: RunRequest = {…}` to `const request = {…}
+     satisfies RunRequest`. `request.prompt` then stays a `string` once
+     `prompt` is optional, as the `includes` at line 282 needs. This passes
+     on c74f20f too.
+   - **`test/runs.test.ts`, "a dry run gives the same refusal as a real
+     run".** For each case, run the dry run, then the real run with a
+     prompt. Assert:
+     - the dry reply deep-equals `{dry_run: true, admitted: false, reason,
+       ...gate}`;
+     - the real reply has the same `reason` and today's shape.
+
+     The cases:
      - `backend_required`: no backend, no default;
      - `invalid_timeout`: over `max_timeout_s`;
      - `backend_unavailable`: an unknown backend;
      - `review_unsupported`: `review_by` with `ask`;
-     - `binary_not_found`: as at test 243;
+     - `binary_not_found`: as at line 243;
      - `backend_unverified`: as at 278, with `gate` equal on both;
      - `worktree_unsupported`: `worktree` with `ask`;
      - `linked_worktree_required`: `implement` in a main checkout;
      - `protected_branch`: a linked worktree on `main`;
      - `staged_changes`: a staged file in a linked worktree;
      - `model_not_allowed`: a role with `allowed_models`;
-     - `invalid_base`: `worktree: "nope^^"`.
-
-     The dry-run reply has no `run_id`, `state` or `refused`. The real one
-     keeps today's shape.
-   - **"a dry run leaves nothing behind".** An admitted dry `implement` in a
-     clean linked worktree, and a refused one (`staged_changes`), plus an
-     admitted dry run with `worktree: "HEAD"`. After them:
+     - `invalid_base`: `worktree: "nope^^"`;
+     - `mcp_allowlist_unenforced`: a fake adapter whose `capabilities()`
+       returns `mcp_allowlist: "unenforced"`, with a role `child_mcp` list.
+   - **`test/runs.test.ts`, "dry and real runs agree on the worktree
+     lock"**, linux only, like test 693. A linked worktree. For each lock
+     state, run the dry run, assert the lock entry and any `.reap`
+     directory are unchanged (same `lstat` type and mtime, same bytes),
+     then run the real run. Assert the same reason:
+     - a live owner (`{pid: process.pid, start_time: <current>, run_id:
+       "other"}`) → `worktree_locked`;
+     - a dangling symlink at the lock path → `worktree_locked`;
+     - a stale owner (`start_time: "0"`) plus a fresh `<lock>.reap`
+       directory → `worktree_locked`;
+     - a stale owner alone → the dry run is admitted, and the real run is
+       accepted and reaps it, as today.
+   - **`test/runs.test.ts`, "dry and real runs agree on a symlink under
+     the worktree root".** Set up as `test/worktrees.test.ts:364`, through
+     the manager with `worktree: "HEAD"` and `config.worktrees.root`. Both
+     give `worktree_create_failed`, and the symlink's target stays empty.
+   - **`test/runs.test.ts`, "a dry run leaves nothing behind".** An
+     admitted dry `implement` in a clean linked worktree, a refused one
+     (`staged_changes`), and an admitted dry run with `worktree: "HEAD"`.
+     Afterwards:
      - the state dir's `runs/` and active markers are unchanged, and
        `manager.list` is unchanged;
-     - there is no `agent-mcp.lock` in the worktree's git dir;
+     - there is no lock entry in the worktree's git dir;
      - `git worktree list` and `git branch --list 'agent/*'` are unchanged;
-     - the fake adapter's `start` was never called (wrap it with a
-       counter);
-     - the admitted reply equals `{dry_run: true, admitted: true, backend,
-       kind: "implement", role: "worker", model, timeout_s, caps,
-       would_queue: false}`, compared field by field, with `effort` only
-       if the fixture's role sets it.
-   - **"a dry run reads the lock without taking or reaping it"**, linux
-     only, like test 693:
-     - a lock owned by this live process (`run_id: "other"`, a current
-       `start_time`) → `worktree_locked`, and the file is unchanged;
-     - a stale lock (`start_time: "0"`) → admitted, and the lock file is
-       still there, byte for byte.
-   - **"would_queue reflects this server's caps"**, with
-     `max_concurrent_runs: 1`:
-     - with no run active, a dry `ask` gives `would_queue: false`;
+     - the fake adapter's `start` was never called (a counter);
+     - the admitted `implement` reply deep-equals `{dry_run: true,
+       admitted: true, backend: "agy", kind: "implement", role: "worker",
+       model, timeout_s, caps, would_queue: false}`, plus `effort` only if
+       the fixture's role sets one. Take `model` and `caps` from what the
+       real run's `meta.json` records for the same request.
+   - **`test/runs.test.ts`, "would_queue reflects this server's caps"**,
+     with `max_concurrent_runs: 1`:
+     - with no run, a dry `ask` gives `would_queue: false`;
      - with a slow fake run started (`--sleep`, as at 533), it gives
        `true`.
-   - **"a prompt is required unless dry_run"**:
+   - **`test/runs.test.ts`, "a dry run past its deadline or during exit is
+     not admitted".**
+     - With a `deadline()` already past → `{state: "failed", reason:
+       "deadline_exceeded"}`.
+     - After `manager.shutdown`, it gives `server_exiting`.
+
+     These are guards: they pass on c74f20f, where both fail earlier.
+   - **`test/runs.test.ts`, "a prompt is required unless dry_run".** A
+     **guard**, passing on c74f20f:
      - `start` without `prompt` → `invalid_request`;
      - `{dry_run: false}` without a prompt → `invalid_request`;
      - `startBatch` without a prompt → `batchFailure("invalid_request")`.
-
-     The first passes on c74f20f too: it is a guard.
-   - **`test/server.test.ts`, near the run_start input tests.** "a dry
+   - **`test/server.test.ts`, near the input tests (~line 105).** "a dry
      run_start is not an error and has no run_id (#65)":
-     - for an admitted case and a refused case (`backend_unavailable`),
-       `isError` is absent and `structuredContent.dry_run === true`;
-     - there is no `run_id`, and the text contains `admitted` or the
-       reason;
-     - the reply validates against `outputSchemas.run_start`, which
-       `server.test` already checks for every reply.
-   - **`test/cli.test.ts`.** "run --dry-run exits 0 when admitted and 1
-     when refused (#65)": in the file's `home(t)` env, with `--kind ask
-     --dry-run` and no prompt.
-     - With the fake agy backend that the existing run tests use (line 1016)
-       and a verified probe → exit 0, and stdout parses with `admitted:
-       true`.
-     - With `--backend nope` → exit 1 and `admitted: false`.
-     - `run --dry-run` without `--kind` → exit 2.
+     - `call("run_start", {backend: "claude", kind: "ask", cwd, dry_run:
+       true})`, **with no prompt**, expecting `isError` false. On c74f20f
+       the old server refuses the missing prompt as an error, so the test
+       fails at the `isError` assertion;
+     - the reply has `dry_run: true` and `admitted: true`, and no
+       `run_id`;
+     - the same for a refused case (`backend: "nope"`), with `admitted:
+       false` and a reason.
+   - **`test/server.test.ts`, "the published run_start output schema
+     rejects malformed dry replies (#65)".**
+     - Compile the `outputSchema` that `tools/list` publishes for
+       `run_start`, with `Ajv2020` from `ajv/dist/2020.js` (already a
+       dependency) and `{strict: false}`.
+     - Assert it accepts a real reply, an admitted reply and a refused
+       reply taken from the test above.
+     - Assert it rejects:
+       - `{dry_run: true, admitted: true}` (no resolved fields);
+       - `{dry_run: true, admitted: false}` (no reason);
+       - an admitted reply with a `run_id` or a `state`;
+       - `{reason: "x"}` (no `state`, not a dry run).
+     - On c74f20f, the admitted sample fails the strict schema, so this is
+       red on an assertion.
+   - **`test/cli.test.ts`**, near line 1016. "run --dry-run exits 0 when
+     admitted, 1 when refused, 2 on a usage error (#65)". In the file's
+     `home(t)` env:
+     - `run --backend agy --kind ask --dry-run --cwd <root>`, no prompt,
+       with the fake agy and a verified probe as at 1016 → exit 0, and
+       stdout parses with `admitted: true`;
+     - `--backend nope` → exit 1, with `admitted: false`;
+     - `run --dry-run` without `--kind` → exit 2;
+     - `run` without `--kind`, no dry run → still exit 1 (today's
+       contract, line 32).
+   - **`test/cli.test.ts`**, "run --dry-run writes no state and reaps
+     nothing (#65)":
+     - with no state dir in the env's home, after an admitted dry run the
+       state dir still doesn't exist;
+     - with a state dir holding an active marker for a run whose owner is
+       gone, the marker is still there after a dry run.
 
    → verify, red, on c74f20f before step 2:
-   - `npx tsc --noEmit -p tsconfig.test.json` passes, so the tests
-     type-check;
+   - `npx tsc --noEmit -p tsconfig.test.json` passes;
    - `node --test --test-name-pattern="#65" test/runs.test.ts
-     test/server.test.ts test/cli.test.ts`: every new test fails on an
-     assertion, except the prompt guard.
+     test/server.test.ts test/cli.test.ts`: every new non-guard test fails
+     on an assertion, and the guards pass.
 
    Record the result under Deviations.
 
    Traps:
    - `git stash` is denied, so run the red check before step 2.
    - `node --test` strips types; the type-check is separate.
-   - Untyped extra keys in the `start` input are fine, because it takes
-     `unknown`.
    - The Bash hook blocks command lines containing the host-stop word.
    - Fixtures go in the test's temp root.
 
-2. **The helpers**, in `src/policy.ts` and `src/worktrees.ts`.
+2. **The helpers.**
    - **`src/policy.ts:42-84`:**
-     - extract lines 62-78 into `readLockOwner(lock): LockOwner |
-       undefined`. It returns `undefined` for what `removeStaleLock` treats
-       as "not stale" today: a full buffer, `SyntaxError`, `ENOENT`,
-       `ELOOP`, `EISDIR` and `EAGAIN`. Other errors are thrown.
-     - `removeStaleLock` uses it, with no change in behaviour.
-     - add `lockHeld(gitDir): boolean`: the lock path is
-       `join(gitDir, "agent-mcp.lock")`. Return false when
-       `!existsSync(lock)`. Otherwise read the owner, and return `!owner ||
-       !ownerGone(owner)`, so an unreadable lock counts as held, as
-       `acquireLock` would refuse it.
-   - **`checkWorkspace` (`src/policy.ts:163`)** gains a last parameter
-     `options?: { probe?: boolean }`. With `probe`:
-     - when `lockHeld(gitDir)`, throw `worktree_locked`;
-     - otherwise run the same branch, protected-branch and index checks;
-     - return `{ workspace_unverified: false }`, with no lock and no
-       release.
+     - Extract the owner read at lines 62-78 into `readLockOwner(lock):
+       LockOwner | undefined`. It returns `undefined` exactly where
+       `removeStaleLock` returns false today: a full buffer,
+       `SyntaxError`, `ENOENT`, `ELOOP`, `EISDIR` and `EAGAIN`. It throws
+       other errors. `removeStaleLock` uses it, unchanged in behaviour.
+     - Add `lockHeld(gitDir): boolean`:
+       - `lock = join(gitDir, "agent-mcp.lock")`;
+       - `lstatSync(lock)`: `ENOENT` → false; other errors are thrown;
+       - `readLockOwner(lock)` undefined → true;
+       - `!ownerGone(owner)` → true;
+       - `lstatSync(lock + ".reap")` exists and `Date.now() - mtimeMs <=
+         60_000` → true;
+       - otherwise false.
 
-     The type `Workspace` already allows that shape for the read-only
-     kinds.
-   - **`src/worktrees.ts:144-170`:**
-     - export `checkWorktreeBase({ source, base, config })`. It holds the
-       checks at lines 148-154, and computes the root as
-       `config.worktrees.root ?? worktreeRoot()`. It runs `place(root,
-       config)`, which checks the planned path and creates nothing.
-       - When the root exists, it also runs `checkProtected(await
-         realpath(root), config)`.
-       - It returns `{ top, common, base_commit, root }`.
-     - `createWorktree` calls it first and keeps the rest from line 155.
-       The behaviour is unchanged: `place` and `checkProtected(rootReal)`
-       run again after `mkdirs`, as today.
+       Name the 60 s once, as a constant shared with `removeStaleLock`'s
+       line 57.
+   - **`checkWorkspace` (`src/policy.ts:163`)** gains a last parameter
+     `options?: { probe?: boolean }`. At line 181, with `probe`: `if
+     (lockHeld(gitDir)) throw new PolicyError("worktree_locked", …)`, with
+     the same message as `acquireLock`. Then run the same branch,
+     protected-branch and index checks, and return `{ workspace_unverified:
+     false }`, with no lock and no release.
+   - **`src/worktrees.ts:144-173`:** export
+     `checkWorktreeBase({ source, base, config })`.
+     - It takes lines 148-154 as they are.
+     - It derives `repo` as at lines 161-162.
+     - `root = config.worktrees.root ?? worktreeRoot()`, then
+       `{ base: at, missing } = await place(root, config)`.
+     - Walk `[...missing, repo, "agent"]` from `at`, read-only:
+       - each component is `lstat`ed;
+       - `ENOENT` ends the walk, because the rest would be created;
+       - an existing component that isn't a real directory → `throw
+         failed()`.
+     - `checkProtected` the walked full path `join(realpath(at), …all
+       parts)`.
+     - It returns `{ top, common, base_commit, repo }`.
+
+     `createWorktree` calls it first and keeps the rest, from line 155,
+     unchanged.
    - **Tests:**
-     - `test/policy.test.ts`: `lockHeld` is false for no lock, true for a
-       live owner and false for a stale owner, and the lock file stays.
-     - `test/worktrees.test.ts`: `checkWorktreeBase` refuses `invalid_base`
-       and a protected root, and creates no directory under a missing
-       root.
+     - `test/policy.test.ts`: `lockHeld` for each row of the table above,
+       and the lock entry unchanged after each.
+     - `test/worktrees.test.ts`: `checkWorktreeBase` refuses
+       `invalid_base`, a protected root and a symlink at `<root>/myrepo`,
+       and creates no directory under a missing root.
 
    → verify: `node --test test/policy.test.ts test/worktrees.test.ts`
    passes, including the existing lock and worktree tests; `npx tsc
    --noEmit`.
 
    Traps:
-   - `place()` checks the planned path before any directory exists. That is
-     the protection; don't move `mkdirs` ahead of it.
-   - `removeStaleLock`'s `.reap` serialisation stays in `removeStaleLock`.
-     `lockHeld` takes no `.reap` dir, because it changes nothing.
+   - `place()` checks the planned path before any directory exists; that
+     check stays.
+   - `lockHeld` must not take the `.reap` directory.
    - Reasons stay fixed codes; never put a path in an error message.
 
 3. **The admission branch** (`src/runs.ts`).
-   - **`runRequestSchema`, line 35:** `prompt: z.string().refine(...).optional()`.
-     Add `dry_run: z.boolean().optional()`.
-   - **`batchRequestSchema`, line 69:** after `.pick`, `.extend` with `prompt:
-     runRequestSchema.shape.prompt.unwrap()`, so a batch prompt stays
-     required. Its `run_start` input, `startInput` in `src/server.ts`,
-     spreads `runRequestSchema.shape` and gets both changes automatically.
-   - **`start` (line 491):** after the parse,
-     `if (!request.data.dry_run && request.data.prompt === undefined)
-     return {state: "failed", reason: "invalid_request"}`.
-   - **`RunSpec.prompt`** stays a `string`. Build the spec only for a real
-     run, which has a prompt by then. Use `prompt!` with a one-line comment
-     naming the check in `start`.
+   - **Schemas:**
+     - `runRequestSchema`, line 35: `prompt: z.string().refine(…).optional()`,
+       plus `dry_run: z.boolean().optional()`.
+     - `batchRequestSchema`, line 69: in its `.extend`, `prompt:
+       runRequestSchema.shape.prompt.unwrap()`, so a batch prompt stays
+       required.
+     - Lines 547 and 1058 build their requests with a prompt, so
+       `runRequestSchema.parse` there is unaffected.
+   - **Types.** Add `type DryReply = { dry_run: true; admitted: boolean;
+     … }`.
+     - `prepareRun` returns `Run | refusal | DryReply | undefined`.
+     - `prepare` (line 634), used by `startBatch` (549) and the chained
+       review (1062), keeps returning only `Run | refusal | undefined`.
+       After `prepareRun`, it throws `new Error("dry run outside start")`
+       if the result has `dry_run`; this is unreachable, because neither
+       caller sets it.
+     - Add `private async check(...)`, with the same `preparing++/--`,
+       returning the full union, for `start` only.
+   - **`start` (line 491):**
+     - after the parse, `if (!request.data.dry_run && request.data.prompt
+       === undefined) return {state: "failed", reason:
+       "invalid_request"}`;
+     - for a dry request, call `check` and return its result as is when
+       it has `dry_run`; the ordinary failures keep today's handling;
+     - real requests call `prepare` as today.
    - **`prepareRun`:** read `const dry = request.dry_run === true`.
      - **Line 703:** `if (kind === "implement" && !dry) await
        this.reconcile(...)`.
-     - **Lines 734-738, the worktree:** when `dry`, `await
+     - **Lines 739-743, the worktree:** when `dry`, `await
        checkWorktreeBase({ source: cwd, base: request.worktree, config })`,
-       with no `createWorktree`, and skip `checkWorkspace`.
+       and skip line 744's `checkWorkspace`.
      - **Otherwise:** `checkWorkspace(kind, cwd, config, owner, dry ? {
        probe: true } : undefined)`.
-     - **After `checkGuards` (line 754):** when `dry`, return `{ dry_run:
-       true, admitted: true, backend, kind, role, ...model, timeout_s,
-       caps, would_queue: this.wouldQueue(backend, role, project), plus
-       project_policy, worktree: "new" and review_by when they apply }`.
-       This comes before `childEnv`, the snapshot and `mkdir`.
-     - **The catch and refusal path:** when `dry` and the reason is a
-       `PolicyError` reason that isn't one of the four ordinary failures,
-       return `{ dry_run: true, admitted: false, reason, gate?,
-       project_policy? }` before `this.refuse`. The `finally` block is
-       unchanged. In a dry run, `made`, `release`, `marked` and `created`
-       are never set, so it does nothing.
-   - **`drain()`:** move the `free` closure into `private fits(backend,
-     role, project): boolean`, used by `drain` through `run.meta.request.backend`,
-     `run.spec.role` and `run.project`. Add `wouldQueue(backend, role,
-     project) = this.queue.length > 0 || this.running >=
-     policy.max_concurrent_runs || !this.fits(...)`.
-   - **`start`'s reply:** when `prepared` has `dry_run`, return it as is,
-     without `wait_s` or a `run_id`. Adjust the `"reason" in prepared`
-     branch so a refused dry reply, which has `reason`, isn't turned into
-     `{state: "failed"}`. Check `dry_run` first.
+     - **Lines 750-758:** build the `RunSpec` in both modes with `prompt:
+       prompt ?? ""`. A dry spec never reaches an adapter's `start`;
+       comment it. `childMcp`, `checkGuards` and `childEnv` then run for
+       both.
+     - **After line 758:** when `dry`:
+       - `if (expired()) return;`
+       - `if (this.closed) return { reason: "server_exiting" };`
+       - return the admitted `DryReply`, before the snapshot and `mkdir`.
+     - **The catch and refusal path (lines 806-823):** keep the
+       `expired`, `closed` and ordinary-failure returns. Then, when `dry`,
+       return `{ dry_run: true, admitted: false, reason, ...(gate && {
+       gate }), ...(project_policy && { project_policy }) }` before
+       `this.refuse`. The `finally` is unchanged; in a dry run, `made`,
+       `release`, `marked` and `created` are never set.
+   - **`drain()`:** move the `free` closure into `private fits(backend:
+     string, role: string, project?: Run["project"]): boolean`, which
+     `drain` calls with `run.meta.request.backend`, `run.spec.role` and
+     `run.project`. Add `private wouldQueue(…) = this.queue.length > 0 ||
+     this.running >= policy.max_concurrent_runs || !this.fits(…)`.
+   - **The admitted reply carries no `cwd` and no prompt.**
 
    → verify:
    - step 1's `runs.test` tests pass;
    - all of `test/runs.test.ts` and `test/worktrees.test.ts` pass;
-   - `npx tsc --noEmit`.
+   - `npx tsc --noEmit`, and `npx tsc --noEmit -p tsconfig.test.json`.
 
    Traps:
-   - The order of checks must not change for real runs; the existing
-     refusal tests guard it.
-   - `startBatch` calls `prepare`, never with `dry_run`.
-   - `expired()` and `this.closed` handling stay, so a dry run past its
-     deadline gives `deadline_exceeded`.
-   - The admitted reply must not include `cwd` (resolved paths are
-     recorded, but `runs_list` is the only place that shows them; keep the
-     reply minimal) or the prompt.
+   - The check order must not change for real runs; the existing refusal
+     tests guard it.
+   - `expired()` is re-checked before the dry success, as the real path
+     does after its awaits.
 
 4. **The MCP reply** (`src/server.ts`).
    - **`outputSchemas.run_start` (line 113):**
-     - make `state` optional;
+     - `state` becomes optional;
      - add `dry_run: z.literal(true).optional()`, `admitted:
-       z.boolean().optional()`, `backend`, `kind`, `role`, `model` and
-       `effort` as `maybe`, `timeout_s: count`, `caps: z.record(z.string(),
-       z.unknown()).optional()` and `would_queue: z.boolean().optional()`.
-       Reuse `review_by: maybe` and the existing `worktree` and `gate`
-       fields if their types fit. Otherwise add `worktree` as
-       `z.union([runResult.worktree, z.literal("new")])`.
-     - add `.meta({ oneOf: [{ required: ["state"] }, { required:
-       ["dry_run", "admitted"] }] })`, following `batchOutput` (line 80),
-       so a real reply still must carry `state`.
-   - **`isError` (line 386):** unchanged. A dry reply has no `refused` and
-     no `state`, so it is never an error. Add a test-backed comment.
-   - **`fallbackText` (line 680):** when `output.dry_run`, return
-     `admitted: <backend> <kind> as <role>, model <model>, timeout
-     <timeout_s>s${would_queue ? ", would queue" : ""}`, or `refused:
-     <reason>` plus the existing `backend_unverified` and project hints.
-     Then append `reconnect`.
+       z.boolean().optional()`, `backend`, `kind`, `role`, `model`,
+       `effort` and `review_by` as `maybe`, `timeout_s: count`, `caps:
+       z.record(z.string(), z.unknown()).optional()` and `would_queue:
+       z.boolean().optional()`;
+     - `worktree` becomes `z.union([runResult.worktree.unwrap(),
+       z.literal("new")]).optional()`, or the equivalent for its current
+       type.
+   - **`.meta({ oneOf: [...] })`**, following `batchOutput` (line 80):
+     - **ordinary:** `{ required: ["state"], not: { required: ["dry_run"] } }`;
+     - **admitted:** `{ properties: { dry_run: { const: true }, admitted:
+       { const: true } }, required: ["dry_run", "admitted", "backend",
+       "kind", "role", "model", "timeout_s", "caps", "would_queue"], not:
+       { anyOf: [{ required: ["run_id"] }, { required: ["state"] }, {
+       required: ["reason"] }] } }`;
+     - **refused:** `{ properties: { dry_run: { const: true }, admitted: {
+       const: false } }, required: ["dry_run", "admitted", "reason"], not:
+       { anyOf: [{ required: ["run_id"] }, { required: ["state"] }] } }`.
+   - **`isError` (line 386):** unchanged. A dry reply has neither `refused`
+     nor `state`. Add a one-line comment.
+   - **`fallbackText` (line 680):** before the generic head, when
+     `output.dry_run`:
+     - admitted: `admitted: <kind> as <role> on <backend>`, plus `, model
+       <model>` only when `safeName.test(model)`, plus `, timeout
+       <timeout_s>s` and `, would queue` when it applies;
+     - refused: `refused: <reason>`, plus the existing
+       `backend_unverified` and project hints;
+     - then `reconnect`.
+
+     `backend` and `role` are printed only when they pass `safeName`.
+   - **`test/fixtures/tool-input-schemas.json`:** regenerate with
+     `UPDATE_TOOL_SCHEMAS=1 node --test test/server.test.ts`, then check
+     with `git diff` that only `run_start` changed: `dry_run` added and
+     `prompt` dropped from `required`.
 
    → verify: `node --test test/server.test.ts` passes, including step 1's
-   test and the existing schema-conformance checks.
+   two tests and the size check (< 3000 bytes per input schema).
 
-   Traps:
-   - agy drops a tool whose published schema passes its size budget (#17).
-     These are output schemas, which agy doesn't size, but keep the
-     additions minimal.
-   - The text never echoes caller input. `backend` is printed only when it
-     matches `safeName`, as the hint does.
+5. **The CLI** (`src/commands.ts`, `src/cli.ts:20`).
+   - **`runOnce` (line 107):**
+     - `parse` gains `"dry-run": { type: "boolean" }`;
+     - it refuses both `--prompt` and `--prompt-file` in any mode, and
+       requires exactly one without `--dry-run`;
+     - it reads `--prompt-file` only when it is given;
+     - the request gets `dry_run: values["dry-run"] || undefined` and the
+       optional prompt.
+   - **With `--dry-run`:**
+     - `manage({ reconcileOnStart: false, createStore: false })`, as `runs
+       news` does (line 227), so nothing reconciles or creates the store;
+     - after `manager.start`, `print(started)`;
+     - return 0 when `"admitted" in started && started.admitted`, else 1;
+     - keep the `backend_unverified` stderr hint;
+     - return before the signal handlers and the status loop.
+   - **`runCommand` (line 84):** keep the single JSON line. Return 2
+     instead of 1 for a `UsageError` when `args.includes("--dry-run")`.
+     Ordinary `run` keeps exit 1 (test line 32).
+   - **Usage (`src/cli.ts:20`):** add a line,
+     `run --dry-run [--backend X] --kind K [--cwd D] [--role R] […]`, with
+     the prompt flags optional, and keep the existing `run` line.
 
-5. **The CLI** (`src/commands.ts:107-160`, `src/cli.ts:20`).
-   - `parse` gains `"dry-run": { type: "boolean" }`.
-   - When it is set:
-     - skip the "exactly one of `--prompt` and `--prompt-file`" check, but
-       still refuse both;
-     - pass `dry_run: true` and the optional prompt;
-     - print `started`, and return 0 when `started.admitted === true`,
-       else 1. A refused `backend_unverified` keeps the stderr hint.
-   - Usage line 20: `run [--backend X] --kind … [--dry-run] (--prompt P |
-     --prompt-file F)`.
    → verify: `node --test test/cli.test.ts`.
-   Traps:
-   - Don't wait or poll for a dry run.
-   - The signal handlers and keep-alive are harmless, but return before
-     the status loop.
 
 6. **Docs.**
-   - `docs/tools.md`, under `run_start`:
-     - the `dry_run` input;
+   - **`docs/tools.md`, under `run_start`:**
+     - the `dry_run` input, and that the prompt is optional with it;
      - the two reply shapes, and that a dry run isn't `isError`;
      - `would_queue` counts this server only;
      - an "admitted" answer is a moment in time;
-     - `run --dry-run` in the CLI section.
-   - `CHANGELOG.md`: one entry under Unreleased.
+     - what the worktree check can't predict;
+     - `run --dry-run` and its exit codes in the CLI section.
+   - **`CHANGELOG.md`:** one entry under Unreleased.
    - No host names, user names or paths.
-   → verify: `npm run check`, which runs the doc checks.
+
+   → verify: `npm run check`.
 
 7. **Ship and deploy.**
    1. `npm run check` (all), `nix build`. Then commit, push, open the PR
@@ -366,27 +475,28 @@ Every other check runs unchanged, in today's order. An invalid
       CI with polls of 60 s or more, then merge.
    2. nixos worktree off `origin/main`, `nix flake update agent-mcp`. Build
       the p620, razer and p510 toplevels, PR, CI, merge.
-   3. Bus `read_new`, then the heads-up. p620: `nix-env --set` plus
+   3. **#80's live check, in the same deploy.** Before the switch, record
+      this session's agent-mcp server pid. Don't reconnect afterwards.
+   4. Bus `read_new`, then the heads-up. p620: `nix-env --set` plus
       `AGENT_BUS_ANNOUNCED=1 switch-to-configuration switch`. razer and
       p510: `nix copy` plus ssh. Then `systemctl --failed` and the bus
       "Done".
-   4. **#80's live check, in the same deploy:**
-      - record this session's server pid before the switch;
-      - don't reconnect, and wait at least 2 minutes;
-      - `agents_list` shows `stale: true` with the hint, and the tools
-        still work.
-   5. **Live check for #65:** after a `/mcp` reconnect:
+   5. **#80, continued:** at least 2 minutes after the switch, with no
+      reconnect, `agents_list` shows `stale: true` with the hint, and a
+      `runs_list` call still works. Then reconnect with `/mcp`.
+   6. **Live check for #65:**
       - `agent-mcp run --dry-run --kind ask --backend <each of codex, agy,
-        claude>` gives the admitted or refused answer with no new run in
-        `agent-mcp runs list`;
+        claude>` gives an admitted or refused answer, and `agent-mcp runs
+        list` gains no run;
       - one `implement` dry run in a linked worktree while a real
         `implement` holds its lock gives `worktree_locked`.
-      Comment the results on #65.
+
+      Comment the results on #65 and #80.
    → verify: as listed. 0 failed units on each host.
    Traps:
    - The claude backend shows `doctor: unverified` after 2.1.339. Its dry
-     run should say `backend_unverified`, which is itself a useful live
-     check. Don't run the probe without the owner.
+     run should say `backend_unverified`, which is itself a live check.
+     Don't run the probe without the owner.
 
 ## Tests
 
