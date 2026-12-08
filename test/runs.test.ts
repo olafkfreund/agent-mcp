@@ -899,12 +899,31 @@ test("shutdown during a slow schema check leaves the run cancelled (#82)", { tim
   await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "slow", structured_output: slowOutput } }));
   args.push("--replay", fixture);
   const id = idOf(await manager.start({ ...request, output_schema: slowSchema }, deadline()));
-  // The fake backend logs no event for its result, so wait until finish() is well into the 4 s check.
-  await sleep(1500);
+  // The fake backend logs no event for its result: wait for its process to end, then for the snapshot before the check.
+  const metaPath = join(stateDir, "runs", id, "meta.json");
+  let pgid: number | undefined;
+  while (!pgid || live(pgid)) {
+    pgid ??= JSON.parse(await readFile(metaPath, "utf8")).pgid;
+    await sleep(20);
+  }
+  await sleep(500);
   await manager.shutdown(deadline(100));
   await sleep(4000);
-  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
-  assert.deepEqual([meta.state, meta.reason, meta.review], ["cancelled", "cancelled", undefined]);
+  const meta = JSON.parse(await readFile(metaPath, "utf8"));
+  assert.deepEqual([meta.state, meta.reason], ["cancelled", "cancelled"]);
+});
+
+test("a run that already failed doesn't wait for its schema check (#82)", { timeout: 30_000 }, async (t) => {
+  const args: string[] = [];
+  const { root, manager, request } = await setup(t, fakeAdapter({ args }), { schemaLimitMs: 4000 });
+  const fixture = join(root, "failed.ndjson");
+  await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "ERROR", response: "slow", structured_output: slowOutput } }));
+  args.push("--replay", fixture);
+  const began = Date.now();
+  const started = await manager.start({ ...request, output_schema: slowSchema, wait_s: 8 }, deadline(10_000));
+  assert.ok("result" in started && started.result, JSON.stringify(started));
+  assert.equal(started.result.verdict?.reason, "backend_failed");
+  assert.ok(Date.now() - began < 3000, `took ${Date.now() - began} ms`);
 });
 
 test("schema_mismatch: a run whose answer doesn't match its schema fails and keeps its output (#64)", async (t) => {

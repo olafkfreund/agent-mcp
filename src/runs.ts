@@ -1131,14 +1131,14 @@ export class RunManager {
     await run.stopping;
     const after = await snapshot(run.spec.cwd, run.exclude).catch((): Snapshot => ({ workspace_unverified: true }));
     const files = await changedFiles(run.spec.cwd, run.before, after).catch(() => []);
+    // Only a run that would otherwise succeed waits for its schema. The check runs before `finishing`, so a stop during
+    // it is handled like a stop during the snapshot above (#82).
+    const schema = run.spec.output_schema && !run.stop && verdict(run.before, after, outcome, run.spec.kind).status === "succeeded"
+      ? await schemaMatch(run.spec.output_schema, outcome.structured_output, this.schemaLimitMs) : undefined;
     run.finishing = true;
     await run.stopping;
     if (run.stop) outcome = { ...outcome, status: run.stop };
-    const stop = run.stop;
-    const schema = run.spec.output_schema && await schemaMatch(run.spec.output_schema, outcome.structured_output, this.schemaLimitMs);
-    // abandon() (shutdown) set run.stop during the check and owns the record now (#82).
-    if (run.stop !== stop) return;
-    const decision = verdict(run.before, after, outcome, run.spec.kind, schema || undefined);
+    const decision = verdict(run.before, after, outcome, run.spec.kind, schema);
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.spec.prompt;
     await run.writes;

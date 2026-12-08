@@ -271,6 +271,34 @@ records, which older builds read as an unknown reason.
   the shutdown call, instead of 3000 ms and 3.5 s. Deleting the
   `if (run.stop !== stop) return;` guard makes it fail with `failed` /
   `schema_timeout` (mutation-checked).
+- **Codex diff review (NOT READY, 4 findings, all confirmed and fixed):**
+  1. **When the `run.stop !== stop` guard fired, `finish()` returned and
+     `dispose()` could write `run_store_failed`** while `abandon()` was
+     still in its cleanup. The guard is gone. The check now runs before
+     `run.finishing = true`, after the workspace snapshot. A stop during the
+     check then takes the same path as a stop during the snapshot today:
+     - an ordinary cancel of a settled run records `reviewStop`, and the
+       outcome stands;
+     - `abandon()` sets `run.stop`, and `finish()` then writes `cancelled`
+       like `abandon()` does.
+
+     This replaces the plan's "Shutdown during the check" decision, which
+     returned from `finish()`.
+  2. **The check started even when an earlier reason had already decided
+     the verdict,** holding the slot for up to 5 s. `finish()` now runs it
+     only when `run.stop` is unset and `verdict()` without a schema would
+     succeed. New test: `a run that already failed doesn't wait for its
+     schema check (#82)`.
+  3. **The shutdown test's fixed 1.5 s sleep didn't prove the check was
+     running.** It now waits until the fake backend's process group is
+     gone, plus 500 ms for the snapshot. The `review === undefined`
+     assertion, which proved nothing for an `ask`, is removed.
+  4. **A failure to load ajv in the worker read as `mismatch`.** The
+     `require` moved outside the validation `try`, so it is a worker error
+     and gives `timeout`. There is no automated test (making ajv
+     unavailable to a single worker needs a test hook). Checked by hand,
+     with `ajvPath` pointed at a missing file: `mismatch` before the fix,
+     `timeout` after.
 
 ## Evidence
 
@@ -288,3 +316,9 @@ records, which older builds read as an unknown reason.
   passed 6/6: `schema_timeout` in 0.6 s, the abandon test in 5.8 s, and
   the #64 and batch tests unchanged.
 - 3: `npm run check`: tsc clean, 393/393 tests pass.
+- Diff-review fixes:
+  - Mutation 1: the check moved back after `finishing`, without the guard.
+    The shutdown test and the short-circuit test fail.
+  - Mutation 2: the precedence gate dropped. The short-circuit test fails
+    (4.3 s).
+  - `npm run check`: 394/394.

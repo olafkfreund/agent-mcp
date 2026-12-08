@@ -482,10 +482,11 @@ const ajvPath = createRequire(import.meta.url).resolve("ajv/dist/2020.js");
 // schemaCheck's rules, in a worker: it posts only a boolean, never the schema or the value.
 const matchCode = `
 const { parentPort, workerData } = require("node:worker_threads");
+// Outside the try: a failure to load ajv is the worker's error ("timeout"), never a schema mismatch.
+const { Ajv2020 } = require(workerData.ajv);
 let ok = false;
 try {
   if (!JSON.stringify(workerData.schema).includes('"__proto__"')) {
-    const { Ajv2020 } = require(workerData.ajv);
     const validate = new Ajv2020({ strict: false, validateFormats: false, ownProperties: true }).compile(workerData.schema);
     ok = !validate.$async && validate(workerData.value) === true;
   }
