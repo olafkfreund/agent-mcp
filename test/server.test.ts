@@ -1258,3 +1258,42 @@ test("a stale server waiting on a confirmation counts it as held (#63)", { timeo
   assert.equal(server.exited(), false, "a stale server never exits on its own (#80)");
 });
 
+
+test("a dry run_start is not an error and has no run_id (#65)", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t);
+  const admitted = await server.call("run_start", { backend: "claude", kind: "ask", cwd: server.cwd, dry_run: true, model: "SENTINEL-model" });
+  assert.equal(admitted.dry_run, true);
+  assert.equal(admitted.admitted, true);
+  assert.equal(admitted.run_id, undefined);
+  // The model can be caller text: the structured reply carries it, the text does not.
+  assert.equal(admitted.model, "SENTINEL-model");
+  assert.ok(!server.text().includes("SENTINEL"), server.text());
+  assert.ok(server.text().startsWith("admitted"), server.text());
+  const refused = await server.call("run_start", { backend: "nope", kind: "ask", cwd: server.cwd, dry_run: true });
+  assert.deepEqual([refused.dry_run, refused.admitted, refused.reason, refused.run_id], [true, false, "backend_unavailable", undefined]);
+  assert.ok(server.text().startsWith("refused: backend_unavailable"), server.text());
+  assert.equal((await server.call("runs_list")).runs.length, 0);
+});
+
+test("the published run_start output schema rejects malformed dry replies (#65)", { timeout: 10_000 }, async (t) => {
+  const { Ajv2020 } = await import("ajv/dist/2020.js");
+  const server = await setup(t);
+  const tool = server.tools.find((entry) => entry.name === "run_start")!;
+  const valid = new Ajv2020({ strict: false }).compile(tool.outputSchema!);
+  const admitted = {
+    dry_run: true, admitted: true, backend: "claude", kind: "ask", role: "explorer", model: "m", timeout_s: 60,
+    caps: {}, would_queue: false,
+  };
+  const refused = { dry_run: true, admitted: false, reason: "backend_unavailable" };
+  for (const reply of [{ run_id: "r", state: "queued" }, { state: "failed", reason: "invalid_request" }, admitted,
+    { ...admitted, worktree: "new", stale_server: true }, refused]) {
+    assert.ok(valid(reply), `${JSON.stringify(reply)}: ${JSON.stringify(valid.errors)}`);
+  }
+  for (const reply of [
+    { dry_run: true, admitted: true }, { dry_run: true, admitted: false }, { ...admitted, run_id: "r" },
+    { ...admitted, state: "queued" }, { reason: "x" }, { state: "failed", admitted: true }, { ...refused, refused: true },
+    { ...admitted, worktree: { path: "/x", branch: "b" } }, { ...refused, model: "x" }, { ...admitted, review: { state: "running" } },
+  ]) {
+    assert.ok(!valid(reply), `${JSON.stringify(reply)} should be rejected`);
+  }
+});

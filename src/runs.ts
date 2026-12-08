@@ -18,7 +18,7 @@ import {
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
 import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
-import { createWorktree, type Created } from "./worktrees.ts";
+import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 
 const name = z.string().min(1);
@@ -32,7 +32,8 @@ export const runRequestSchema = z.strictObject({
   // Optional: config.defaults supplies it by role, then kind (#38).
   backend: name.optional(),
   kind: z.enum(["implement", "review", "ask"]),
-  prompt: z.string().refine((text) => Boolean(text.trim())),
+  // Optional only for a dry run (#65): start refuses a request without one otherwise.
+  prompt: z.string().refine((text) => Boolean(text.trim())).optional(),
   cwd: name.refine(isAbsolute),
   role: z.enum(["manager", "reviewer", "worker", "explorer"]).optional(),
   model: name.optional(),
@@ -52,6 +53,8 @@ export const runRequestSchema = z.strictObject({
   // A second backend that reviews the implement run's diff when it succeeds (#35).
   review_by: name.optional(),
   wait_s: waitSeconds.optional(), // config.defaults.wait_s when absent (#38)
+  // Run the admission checks and answer, without starting anything (#65).
+  dry_run: z.boolean().optional(),
 });
 // Strict-mode compatible (#59): Codex sends schemas with strict: true, which needs every property required and no
 // additional properties, so the optional fields are nullable instead.
@@ -69,6 +72,7 @@ export const FINDINGS_SCHEMA = {
 export const batchRequestSchema = runRequestSchema.pick({
   kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true,
 }).extend({
+  prompt: runRequestSchema.shape.prompt.unwrap(),
   kind: z.enum(["review", "ask"]),
   backends: z.array(name).min(2).max(5).refine(ids => new Set(ids).size === ids.length),
   findings: z.boolean().optional(),
@@ -118,6 +122,14 @@ type Refusal = {
   gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
 };
 type CreatedWorktree = { path: string; branch: string };
+/**
+ * A dry run's answer (#65): no run_id and no state, since no run exists. `state` and `reason` are declared so callers
+ * of start() can still read them on its wider result.
+ */
+type DryReply = { dry_run: true; state?: undefined; project_policy?: Refusal["project_policy"] } & ({
+  admitted: true; reason?: undefined; backend: string; kind: RunSpec["kind"]; role: string; model: string; effort?: string;
+  timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
+} | { admitted: false; reason: string; gate?: Refusal["gate"] });
 /** The review chained to an implement run (#35). */
 type Review = {
   run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;
@@ -493,12 +505,14 @@ export class RunManager {
     if (this.now() >= at) return { state: "failed" as const, reason: "deadline_exceeded" };
     const request = runRequestSchema.safeParse(input);
     if (!request.success) return { state: "failed" as const, reason: "invalid_request" };
+    if (!request.data.dry_run && request.data.prompt === undefined) return { state: "failed" as const, reason: "invalid_request" };
     let expired = false;
-    const prepared = await this.within(this.prepare(request.data, at, () => expired || this.now() >= at), at, () => {
+    const prepared = await this.within(this.check(request.data, at, () => expired || this.now() >= at), at, () => {
       expired = true;
       return undefined;
     });
     if (!prepared) return { state: "failed" as const, reason: "deadline_exceeded" };
+    if ("dry_run" in prepared) return prepared;
     if ("reason" in prepared) return { state: "failed" as const, ...prepared };
     const run = prepared;
     const wait_s = request.data.wait_s ?? this.setup.config.defaults.wait_s;
@@ -631,7 +645,15 @@ export class RunManager {
     return latest;
   }
 
+  /** Admission for the batch and chained-review callers, which never send dry_run. */
   private async prepare(...args: Parameters<RunManager["prepareRun"]>) {
+    const prepared = await this.check(...args);
+    if (prepared && "dry_run" in prepared) throw new Error("dry run outside start");
+    return prepared;
+  }
+
+  /** Admission, real or dry (#65). */
+  private async check(...args: Parameters<RunManager["prepareRun"]>) {
     this.preparing++;
     try {
       return await this.prepareRun(...args);
@@ -654,6 +676,8 @@ export class RunManager {
     const run_id = randomUUID();
     const runDir = this.dir(run_id);
     const { kind, prompt } = request;
+    // A dry run checks admission and answers: no reconcile, no worktree, no lock, no record, nothing queued (#65).
+    const dry = request.dry_run === true;
     // Resolved inside the try below, so a missing one is a recorded refusal that names no backend (#38).
     let backend = "";
     // Recomputed once the project policy has loaded: it may lower the default (#38).
@@ -700,7 +724,7 @@ export class RunManager {
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
       const depth = checkDepth(process.env, config);
       await this.ready;
-      if (kind === "implement") await this.reconcile({ deadlineAt: at });
+      if (kind === "implement" && !dry) await this.reconcile({ deadlineAt: at });
       if (expired()) return;
       const adapter = adapters.get(backend);
       if (!adapter || config.backends[backend]?.enabled === false) {
@@ -738,17 +762,23 @@ export class RunManager {
       }
       if (request.worktree !== undefined) {
         if (kind !== "implement") throw new PolicyError("worktree_unsupported", "worktree is only for implement runs");
-        made = await createWorktree({ source: cwd, runId: run_id, kind, base: request.worktree, config, stateDir: this.stateDir });
-        cwd = made.path;
+        if (dry) await checkWorktreeBase({ source: cwd, base: request.worktree, config, offline: true });
+        else {
+          made = await createWorktree({ source: cwd, runId: run_id, kind, base: request.worktree, config, stateDir: this.stateDir });
+          cwd = made.path;
+        }
       }
-      const workspace = await checkWorkspace(kind, cwd, config, { ...this.owner, run_id });
+      // A new worktree is on a fresh branch with an empty index, so a dry run has nothing more to check there.
+      const workspace = dry && request.worktree !== undefined ? { workspace_unverified: false as const, lock: undefined, release: undefined }
+        : await checkWorkspace(kind, cwd, config, { ...this.owner, run_id }, dry ? { probe: true } : undefined);
       release = workspace.workspace_unverified ? undefined : workspace.release;
       model = resolveModel(config, role, backend, request);
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
       const caps = capFor(kind, backend, settings, request);
       const spec: RunSpec = {
-        kind, prompt, cwd, role, instructions: roleContract(role, kind, request.output_schema !== undefined), ...model, ...caps, agent: request.agent ?? settings.agent,
+        // A dry run has no prompt; its spec only feeds the checks below and never reaches an adapter's start.
+        kind, prompt: prompt ?? "", cwd, role, instructions: roleContract(role, kind, request.output_schema !== undefined), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         depth: depth + 1, runDir, binary: path,
@@ -756,6 +786,15 @@ export class RunManager {
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
+      if (dry) {
+        if (expired()) return;
+        if (this.closed) return { reason: "server_exiting" };
+        return {
+          dry_run: true, admitted: true, backend, kind, role, ...model, timeout_s, caps, would_queue: this.wouldQueue(backend, role, project),
+          ...(project_policy && { project_policy }), ...(request.worktree !== undefined && { worktree: "new" as const }),
+          ...(review_by && { review_by }),
+        } satisfies DryReply as DryReply;
+      }
       // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
       const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
       const before = await snapshot(cwd, exclude);
@@ -808,6 +847,9 @@ export class RunManager {
     if (expired()) return;
     if (this.closed) return { reason: "server_exiting" };
     if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason };
+    if (dry) {
+      return { dry_run: true, admitted: false, reason, ...(gate && { gate }), ...(project_policy && { project_policy }) } satisfies DryReply as DryReply;
+    }
     const now = this.now();
     try {
       await this.refuse(runDir, {
@@ -856,17 +898,27 @@ export class RunManager {
    * Starts queued runs in order while under max_concurrent_runs. A run whose backend or role is at its own cap
    * (#38) keeps its place, and the runs behind it that are under their caps start meanwhile.
    */
+  /** Whether a run of this backend, role and project is under its own caps (#38). */
+  private fits(backend: string, role: string | undefined, project?: Run["project"]): boolean {
+    const { policy } = this.setup.config;
+    const count = (key: string) => this.runningBy.get(key) ?? 0;
+    const backendCap = policy.max_concurrent_per_backend[backend];
+    const roleCap = policy.max_concurrent_per_role[role as keyof typeof policy.max_concurrent_per_role];
+    const projectCap = project?.cap;
+    return (backendCap === undefined || count(`backend:${backend}`) < backendCap)
+      && (roleCap === undefined || count(`role:${role}`) < roleCap)
+      && (projectCap === undefined || count(`project:${project!.key}`) < projectCap);
+  }
+
+  /** Whether a run admitted now would wait in this server's queue (#65). Other servers' runs are not seen. */
+  private wouldQueue(backend: string, role: string | undefined, project?: Run["project"]): boolean {
+    return this.queue.length > 0 || this.running >= this.setup.config.policy.max_concurrent_runs || !this.fits(backend, role, project);
+  }
+
   private drain(): void {
     const { policy } = this.setup.config;
     const count = (key: string) => this.runningBy.get(key) ?? 0;
-    const free = (run: Run) => {
-      const backendCap = policy.max_concurrent_per_backend[run.meta.request.backend];
-      const roleCap = policy.max_concurrent_per_role[run.spec.role as keyof typeof policy.max_concurrent_per_role];
-      const projectCap = run.project?.cap;
-      return (backendCap === undefined || count(`backend:${run.meta.request.backend}`) < backendCap)
-        && (roleCap === undefined || count(`role:${run.spec.role}`) < roleCap)
-        && (projectCap === undefined || count(`project:${run.project!.key}`) < projectCap);
-    };
+    const free = (run: Run) => this.fits(run.meta.request.backend, run.spec.role, run.project);
     while (this.running < policy.max_concurrent_runs) {
       for (let i = this.queue.length - 1; i >= 0; i--) if (this.queue[i]!.stop) this.queue.splice(i, 1);
       const index = this.queue.findIndex(free);

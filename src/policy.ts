@@ -1,6 +1,6 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
-import { closeSync, constants, mkdirSync, openSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
@@ -39,6 +39,60 @@ export function ownerGone(owner: ProcessOwner): boolean {
   }
 }
 
+const REAP_STALE_MS = 60_000;
+
+/** The lock's owner, or undefined where it can't be read: what removeStaleLock never reaps. */
+function readLockOwner(lock: string): LockOwner | undefined {
+  try {
+    const fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const data = Buffer.alloc(1024);
+      const size = readSync(fd, data);
+      if (size === data.length) return undefined;
+      return JSON.parse(data.toString("utf8", 0, size)) ?? undefined;
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (error instanceof SyntaxError || ["ENOENT", "ELOOP", "EISDIR", "EAGAIN"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Whether acquireLock would refuse this worktree's lock now, read-only (#65): nothing is reaped, taken or unlinked.
+ * A gone owner is free only when removeStaleLock could take recovery: no .reap entry, or an old empty .reap directory.
+ */
+export function lockHeld(gitDir: string): boolean {
+  // acquireLock writes a temporary file here first: an unwritable git dir fails it whatever the lock says.
+  accessSync(gitDir, constants.W_OK | constants.X_OK);
+  const lock = join(gitDir, "agent-mcp.lock");
+  try {
+    lstatSync(lock);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  const owner = readLockOwner(lock);
+  if (!owner || !ownerGone(owner)) return true;
+  const recovery = `${lock}.reap`;
+  let info;
+  try {
+    info = lstatSync(recovery);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  try {
+    return !(info.isDirectory() && Date.now() - info.mtimeMs > REAP_STALE_MS && readdirSync(recovery).length === 0);
+  } catch {
+    // shortcut: an unreadable .reap can't be shown empty, so it counts as held; recovery could still remove it if empty.
+    return true;
+  }
+}
+
 export function removeStaleLock(lock: string, runId?: string): boolean {
   const recovery = `${lock}.reap`;
   // Serialize the stale-owner check and unlink across servers.
@@ -52,30 +106,14 @@ export function removeStaleLock(lock: string, runId?: string): boolean {
     }
   };
   if (!take()) {
-    // shortcut: a .reap dir older than 60 s is taken as left by a killed server; a reap running longer could race.
+    // shortcut: a .reap dir older than REAP_STALE_MS is taken as left by a killed server; a reap running longer could race.
     try {
-      if (Date.now() - statSync(recovery).mtimeMs > 60_000) rmdirSync(recovery);
+      if (Date.now() - statSync(recovery).mtimeMs > REAP_STALE_MS) rmdirSync(recovery);
     } catch {}
     if (!take()) return false;
   }
   try {
-    let owner: LockOwner;
-    try {
-      const fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const data = Buffer.alloc(1024);
-        const size = readSync(fd, data);
-        if (size === data.length) return false;
-        owner = JSON.parse(data.toString("utf8", 0, size));
-      } finally {
-        closeSync(fd);
-      }
-    } catch (error) {
-      if (error instanceof SyntaxError || ["ENOENT", "ELOOP", "EISDIR", "EAGAIN"].includes((error as NodeJS.ErrnoException).code ?? "")) {
-        return false;
-      }
-      throw error;
-    }
+    const owner = readLockOwner(lock);
     if (!owner || (runId !== undefined && owner.run_id !== runId) || !ownerGone(owner)) return false;
     unlinkSync(lock);
     return true;
@@ -130,12 +168,16 @@ const exec = promisify(execFile);
 export const GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
 
 /** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */
-export async function git(cwd: string, args: string[], index?: string): Promise<string> {
+/** For a dry run (#65): a partial clone must not fetch a missing object, which writes a pack. Older git ignores it. */
+export const OFFLINE = { GIT_NO_LAZY_FETCH: "1" } as const;
+
+export async function git(cwd: string, args: string[], index?: string, extra?: Record<string, string>): Promise<string> {
   const env: NodeJS.ProcessEnv = stripSecrets(Object.fromEntries(Object.entries(process.env)
     .filter((entry): entry is [string, string] => !entry[0].startsWith("GIT_") && entry[1] !== undefined)));
   env.LC_ALL = "C";
   env.GIT_OPTIONAL_LOCKS = "0";
   if (index !== undefined) env.GIT_INDEX_FILE = index;
+  Object.assign(env, extra);
   const { stdout } = await exec("git", ["-C", cwd, ...GIT_SAFE, ...args], { env });
   return stdout.replace(/\n$/, "");
 }
@@ -150,9 +192,9 @@ async function insideWorktree(cwd: string): Promise<boolean> {
   }
 }
 
-async function indexEmpty(cwd: string): Promise<boolean> {
+async function indexEmpty(cwd: string, extra?: Record<string, string>): Promise<boolean> {
   try {
-    await git(cwd, ["diff", "--cached", "--quiet", "--ignore-submodules=none"]);
+    await git(cwd, ["diff", "--cached", "--quiet", "--ignore-submodules=none"], undefined, extra);
     return true;
   } catch (error) {
     if ((error as { code?: number }).code === 1) return false;
@@ -160,8 +202,18 @@ async function indexEmpty(cwd: string): Promise<boolean> {
   }
 }
 
+/** `probe` (#65): the same checks, but the lock is only read (lockHeld), never taken. */
+async function checkBranchAndIndex(cwd: string, config: Config, extra?: Record<string, string>): Promise<void> {
+  const branch = await git(cwd, ["branch", "--show-current"], undefined, extra);
+  if (!branch) throw new PolicyError("detached_head", "implement requires a branch");
+  if (config.policy.protected_branches.includes(branch)) {
+    throw new PolicyError("protected_branch", "implement is forbidden on a protected branch");
+  }
+  if (!(await indexEmpty(cwd, extra))) throw new PolicyError("staged_changes", "implement requires an empty index");
+}
+
 export async function checkWorkspace(
-  kind: RunKind, path: string, config: Config, owner?: LockOwner,
+  kind: RunKind, path: string, config: Config, owner?: LockOwner, options?: { probe?: boolean },
 ): Promise<Workspace> {
   const cwd = await resolveCwd(path, config);
   if (!(await stat(cwd)).isDirectory()) throw new PolicyError("invalid_cwd", "cwd must be a directory");
@@ -178,6 +230,11 @@ export async function checkWorkspace(
   if (gitDir === commonDir) {
     throw new PolicyError("linked_worktree_required", "implement requires a linked git worktree");
   }
+  if (options?.probe) {
+    if (lockHeld(gitDir)) throw new PolicyError("worktree_locked", "this worktree already has an implement lock");
+    await checkBranchAndIndex(cwd, config, OFFLINE);
+    return { workspace_unverified: false };
+  }
   const lock = await acquireLock(gitDir, owner);
   let release: Promise<void> | undefined;
   // The lock goes away with a created worktree that was rolled back first.
@@ -185,12 +242,7 @@ export async function checkWorkspace(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   });
   try {
-    const branch = await git(cwd, ["branch", "--show-current"]);
-    if (!branch) throw new PolicyError("detached_head", "implement requires a branch");
-    if (config.policy.protected_branches.includes(branch)) {
-      throw new PolicyError("protected_branch", "implement is forbidden on a protected branch");
-    }
-    if (!(await indexEmpty(cwd))) throw new PolicyError("staged_changes", "implement requires an empty index");
+    await checkBranchAndIndex(cwd, config);
     return { workspace_unverified: false, lock, release: releaseLock };
   } catch (error) {
     await releaseLock();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, utimesSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, removeStaleLock, resolveCwd, resolveModel, snapshot,
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot,
   verdict,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
@@ -319,4 +319,44 @@ test("secret names never reach the fake backend, even through markers or extra_e
   assert.deepEqual(JSON.parse(await readFile(join(cwd, "env.json"), "utf8")), [
     "AGENT_MCP_DEPTH", "AGY_CODER", "EXTRA", "LANG", "LC_ALL", "NIX_PATH",
   ]);
+});
+
+test("lockHeld reads the lock as acquireLock would, and changes nothing (#65)", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-held-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lock = join(root, "agent-mcp.lock");
+  const reap = `${lock}.reap`;
+  const old = (Date.now() - 120_000) / 1000;
+  const live = JSON.stringify({ pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: "r" });
+  const gone = JSON.stringify({ pid: process.pid, start_time: "1", run_id: "r" });
+  const look = (path: string) => { try { const s = lstatSync(path); return [s.mode, s.mtimeMs, s.isFile() ? readFileSync(path, "utf8") : ""]; } catch { return null; } };
+  const cases: [string, () => Promise<void> | void, boolean][] = [
+    ["no lock", () => {}, false],
+    ["a live owner", () => writeFileSync(lock, live), true],
+    ["bad JSON", () => writeFileSync(lock, "{"), true],
+    ["a dangling symlink", () => symlink(join(root, "nowhere"), lock), true],
+    ["a gone owner", () => writeFileSync(lock, gone), false],
+    ["a gone owner, fresh .reap", () => { writeFileSync(lock, gone); mkdirSync(reap); }, true],
+    ["a gone owner, old empty .reap", () => { writeFileSync(lock, gone); mkdirSync(reap); utimesSync(reap, old, old); }, false],
+    ["a gone owner, old non-empty .reap", () => { writeFileSync(lock, gone); mkdirSync(reap); writeFileSync(join(reap, "x"), ""); utimesSync(reap, old, old); }, true],
+    ["a gone owner, a .reap file", () => { writeFileSync(lock, gone); writeFileSync(reap, ""); utimesSync(reap, old, old); }, true],
+  ];
+  for (const [name, arrange, held] of cases) {
+    await rm(lock, { force: true });
+    await rm(reap, { recursive: true, force: true });
+    await arrange();
+    const before = [look(lock), look(reap)];
+    assert.equal(lockHeld(root), held, name);
+    assert.deepEqual([look(lock), look(reap)], before, `${name}: changed`);
+  }
+  // An unwritable git dir fails acquireLock whatever the lock says, so the probe fails too.
+  if (process.getuid?.() !== 0) {
+    await rm(lock, { force: true });
+    await chmod(root, 0o555);
+    try {
+      assert.throws(() => lockHeld(root), { code: "EACCES" });
+    } finally {
+      await chmod(root, 0o700);
+    }
+  }
 });

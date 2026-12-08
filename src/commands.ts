@@ -91,7 +91,8 @@ async function runCommand(args: string[]): Promise<number> {
     print({ state: "failed", reason });
     if (error instanceof UsageError) process.stderr.write(`agent-mcp run: ${error.message}\n`);
     if (error instanceof ConfigError) process.stderr.write(`agent-mcp run: ${error.publicMessage}\n`);
-    return 1;
+    // A dry run's usage error is 2, so a script can tell it from a refusal (#65); `run` keeps 1.
+    return error instanceof UsageError && args.includes("--dry-run") ? 2 : 1;
   }
 }
 
@@ -110,13 +111,18 @@ async function runOnce(args: string[]): Promise<number> {
     backend: text, kind: text, prompt: text, "prompt-file": text, cwd: text, role: text, model: text, effort: text,
     tier: text, "escalated-from": text,
     mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
-    "timeout-s": text, "wait-s": text,
+    "timeout-s": text, "wait-s": text, "dry-run": { type: "boolean" },
   });
+  const dry = values["dry-run"] === true;
   if (!values.kind) throw new UsageError("run needs --kind");
-  if ((values.prompt === undefined) === (values["prompt-file"] === undefined)) {
+  if (values.prompt !== undefined && values["prompt-file"] !== undefined) {
+    throw new UsageError("run takes only one of --prompt and --prompt-file");
+  }
+  if (!dry && values.prompt === undefined && values["prompt-file"] === undefined) {
     throw new UsageError("run needs exactly one of --prompt and --prompt-file");
   }
-  const prompt = values.prompt ?? await input("prompt-file", values["prompt-file"]!, (content) => content);
+  const prompt = values["prompt-file"] === undefined ? values.prompt
+    : await input("prompt-file", values["prompt-file"], (content) => content);
   const schema = values["output-schema"] === undefined ? undefined
     : await input("output-schema", values["output-schema"], (content): unknown => JSON.parse(content));
   const request = {
@@ -127,7 +133,19 @@ async function runOnce(args: string[]): Promise<number> {
     timeout_s: integer(values["timeout-s"], "timeout-s"),
     // Omitted: the manager uses config.defaults.wait_s, as for an MCP call (#38).
     wait_s: values["wait-s"] === undefined ? undefined : Math.min(50, integer(values["wait-s"], "wait-s")!),
+    ...(dry && { dry_run: true }),
   };
+  if (dry) {
+    // No reconcile and no store (#65): a dry run must not touch other runs' records, markers or locks.
+    const { manager } = manage({ reconcileOnStart: false, createStore: false });
+    const answer = await manager.start(request, deadline());
+    print(answer);
+    if (answer.reason === "backend_unverified") {
+      const id = request.backend && /^[A-Za-z0-9_-]{1,64}$/.test(request.backend) ? ` --backend ${request.backend}` : "";
+      process.stderr.write(`hint: run \`agent-mcp doctor --probe${id}\`\n`);
+    }
+    return "admitted" in answer && answer.admitted ? 0 : 1;
+  }
   const { manager } = manage();
   // Cancels the run, and kills it if it does not stop at once.
   const stop = () => { void manager.shutdown({ deadlineAt: Date.now() + 1_500 }); };

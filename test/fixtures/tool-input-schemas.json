@@ -91,11 +91,13 @@
         "type": "number",
         "minimum": 0,
         "maximum": 50
+      },
+      "dry_run": {
+        "type": "boolean"
       }
     },
     "required": [
       "kind",
-      "prompt",
       "cwd"
     ],
     "$schema": "https://json-schema.org/draft/2020-12/schema"
