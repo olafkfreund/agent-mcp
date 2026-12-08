@@ -20,6 +20,8 @@ export interface FakeOptions {
   versionDelayMs?: number;
   models?: string[];
   killAfterMs?: number;
+  /** A tool_call event with this name, sent when the run starts (#66). */
+  toolCall?: string;
 }
 
 export function fakeAdapter(options: FakeOptions = {}): Adapter {
@@ -49,6 +51,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     capabilities: () => capabilities,
     async start(spec, sink) {
       if (options.startDelayMs) await sleep(options.startDelayMs, undefined, { ref: false });
+      if (options.toolCall) sink({ t: Date.now(), type: "tool_call", name: options.toolCall });
       const child = spawn(process.execPath, [fakeBackend, ...(options.args ?? [])], {
         cwd: spec.cwd,
         env: spec.env,

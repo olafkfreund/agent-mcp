@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink } from "../src/backends/types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
@@ -2670,4 +2670,138 @@ test("a prompt is required unless dry_run (#65)", async (t) => {
   assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request" });
   const { backend: _backend, ...shared } = noPrompt;
   assert.deepEqual(await manager.startBatch({ ...shared, backends: ["agy", "codex"] }, deadline()), { state: "failed", reason: "invalid_request" });
+});
+
+// #66: what a queued or running run is doing.
+type Wire = Record<string, unknown>;
+const metaOf = async (stateDir: string, id: string) =>
+  JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as Wire;
+
+/** A first run holding its slot and a second one queued behind it under `policy`. */
+async function queuedBehind(t: TestContext, policy: object, inProject = false) {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const context = inProject ? await project(t, { max_concurrent_runs: 1 }, adapter) : await setup(t, adapter);
+  context.manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 4, ...policy } }, context.adapters);
+  const first = idOf(await context.manager.start(context.request, deadline()));
+  await statusIs(context.manager, first, "running");
+  const second = idOf(await context.manager.start(context.request, deadline()));
+  return { ...context, first, second };
+}
+
+async function waitsOn(context: Awaited<ReturnType<typeof queuedBehind>>, id: string, expected: string) {
+  const { manager, stateDir } = context;
+  await until(async () => wire(await manager.status(id, deadline())).waiting_on, (value) => value === expected);
+  assert.equal(wire((await manager.list(deadline())).find((run) => run.run_id === id) ?? {}).waiting_on, expected);
+  assert.equal((await metaOf(stateDir, id)).waiting_on, expected);
+}
+
+test("waiting_on names the blocking limit (#66)", async (t) => {
+  const cases: [object, string, boolean?][] = [
+    [{ max_concurrent_runs: 1 }, "global"],
+    [{ max_concurrent_per_backend: { agy: 1 } }, "backend"],
+    [{ max_concurrent_per_role: { explorer: 1 } }, "role"],
+    [{}, "project", true],
+    [{ max_concurrent_runs: 1, max_concurrent_per_backend: { agy: 1 } }, "global"],
+  ];
+  for (const [policy, expected, inProject] of cases) {
+    const context = await queuedBehind(t, policy, inProject);
+    await waitsOn(context, context.second, expected);
+  }
+});
+
+test("waiting_on clears when the run leaves the queue and follows a config change (#66)", async (t) => {
+  const context = await queuedBehind(t, { max_concurrent_runs: 1 });
+  const { manager, adapters, stateDir, second, request } = context;
+  const use = (policy: object) => manager.useConfig({ ...config, policy: { ...config.policy, ...policy } }, adapters);
+  await waitsOn(context, second, "global");
+  use({ max_concurrent_runs: 2, max_concurrent_per_backend: { agy: 1 } });
+  await waitsOn(context, second, "backend");
+  assert.equal((await manager.status(second, deadline()))?.state, "queued");
+  use({ max_concurrent_runs: 2, max_concurrent_per_backend: { agy: 2 } });
+  await statusIs(manager, second, "running");
+  assert.equal(wire(await manager.status(second, deadline())).waiting_on, undefined);
+  assert.ok(!("waiting_on" in await metaOf(stateDir, second)));
+
+  const third = idOf(await manager.start(request, deadline()));
+  await waitsOn(context, third, "global");
+  await manager.cancel(third, deadline());
+  await statusIs(manager, third, "cancelled");
+  const final = await until(() => metaOf(stateDir, third), (meta) => meta.state === "cancelled");
+  assert.ok(!("waiting_on" in final), JSON.stringify(final));
+});
+
+test("waiting_on writes the record only when it changes (#66)", async (t) => {
+  const { manager, adapters, stateDir, second } = await queuedBehind(t, { max_concurrent_runs: 1 });
+  const path = join(stateDir, "runs", second, "meta.json");
+  await until(() => metaOf(stateDir, second), (meta) => meta.waiting_on === "global");
+  const identity = async () => { const { ino, mtimeMs } = await stat(path); return `${ino}:${mtimeMs}`; };
+  let last = await identity();
+  let since = Date.now();
+  await until(async () => {
+    const now = await identity();
+    if (now !== last) [last, since] = [now, Date.now()];
+    return Date.now() - since;
+  }, (quiet) => quiet >= 300);
+  const same = { ...config, policy: { ...config.policy, max_concurrent_runs: 1 } };
+  for (let i = 0; i < 3; i++) manager.useConfig(same, adapters);
+  await sleep(300);
+  assert.equal(await identity(), last, "an unchanged reason writes nothing");
+});
+
+test("progress summarises a running run from its log (#66)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const start = adapter.start;
+  let script: RunEvent[] = [];
+  adapter.start = (spec, sink) => {
+    for (const event of script) sink(event);
+    return start(spec, sink);
+  };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const t0 = Date.now();
+  script = [
+    { t: t0, type: "tool_call", name: "Bash" },
+    { t: t0 + 1, type: "tool_result", name: "Bash", ok: true },
+    { t: t0 + 2, type: "subagent", name: "x", status: "tool_call" },
+    { t: t0 + 3, type: "message_delta", text: "SENTINEL-TEXT" },
+    { t: t0 + 4, type: "tool_call", name: "bad name!" },
+    { t: t0 + 5, type: "status", status: "busy" },
+  ];
+  const logOf = (id: string) => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => "");
+  const id = idOf(await manager.start(request, deadline()));
+  const lines = await until(async () => (await logOf(id)).split("\n").filter(Boolean), (found) => found.length === 6);
+  const parsed = lines.map((line) => JSON.parse(line) as Wire);
+  const named = parsed.filter((event) => ["tool_call", "tool_result"].includes(String(event.type))
+    && /^[\w.:@\/-]{1,64}$/.test(String(event.name)));
+  const full = {
+    tool_calls: parsed.filter((event) => event.type === "tool_call").length,
+    last_event: parsed.at(-1)!.type, last_event_at: parsed.at(-1)!.t, last_tool: named.at(-1)?.name,
+  };
+  assert.deepEqual(full, { tool_calls: 2, last_event: "status", last_event_at: t0 + 5, last_tool: "Bash" });
+  const status = wire(await manager.status(id, { ...deadline(), after_event: 6 }));
+  assert.equal(status.state, "running");
+  assert.deepEqual(status.progress, full);
+  const text = JSON.stringify(status);
+  assert.ok(!text.includes("SENTINEL") && !text.includes("bad name"), text);
+
+  script = [{ t: t0, type: "tool_call", name: "bad name!" }];
+  const other = idOf(await manager.start(request, deadline()));
+  await until(() => logOf(other), (log) => log.endsWith("\n"));
+  assert.deepEqual(wire(await manager.status(other, { ...deadline(), after_event: 1 })).progress,
+    { tool_calls: 1, last_event: "tool_call", last_event_at: t0 });
+});
+
+test("a stored unknown waiting_on is never shown (#66)", async (t) => {
+  const { plant, manage, at } = await pruneStore(t);
+  await plant("planted", {
+    state: "queued", waiting_on: "SENTINEL", created_at: at(0), model: "fake-model",
+    request: { backend: "agy", kind: "ask", cwd: "/" },
+  });
+  const manager = manage();
+  const describe = (manager as unknown as { describe?: (id: string) => Promise<string | undefined> }).describe;
+  assert.equal(typeof describe, "function", "describe exists");
+  const said = await describe!.call(manager, "planted");
+  assert.equal(said, "queued");
+  for (const text of [JSON.stringify(await manager.status("planted", deadline())), JSON.stringify(await manager.list(deadline()))]) {
+    assert.ok(!text.includes("SENTINEL"), text);
+  }
 });
