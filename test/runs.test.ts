@@ -2791,7 +2791,7 @@ test("progress summarises a running run from its log (#66)", async (t) => {
 });
 
 test("a stored unknown waiting_on is never shown (#66)", async (t) => {
-  const { plant, manage, at } = await pruneStore(t);
+  const { plant, manage, at, runs } = await pruneStore(t);
   await plant("planted", {
     state: "queued", waiting_on: "SENTINEL", created_at: at(0), model: "fake-model",
     request: { backend: "agy", kind: "ask", cwd: "/" },
@@ -2804,4 +2804,15 @@ test("a stored unknown waiting_on is never shown (#66)", async (t) => {
   for (const text of [JSON.stringify(await manager.status("planted", deadline())), JSON.stringify(await manager.list(deadline()))]) {
     assert.ok(!text.includes("SENTINEL"), text);
   }
+  // An unknown state is never described, though it is a plain word.
+  await plant("odd", { state: "sample_state", created_at: at(0), model: "fake-model", request: { backend: "agy", kind: "ask", cwd: "/" } });
+  assert.equal(await describe!.call(manager, "odd"), undefined);
+  // An escaped type still counts, and a type that isn't a plain word is never shown, in the page or the summary.
+  await plant("busy", { state: "running", created_at: at(0), model: "fake-model", request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await writeFile(join(runs, "busy", "events.ndjson"),
+    '{"t":1,"type":"tool\\u005fcall","name":"Bash"}\n{"t":2,"type":"free SENTINEL"}\n');
+  const status = wire(await manager.status("busy", deadline()));
+  assert.deepEqual(status.progress, { tool_calls: 1, last_event: "?", last_event_at: 2, last_tool: "Bash" });
+  assert.ok(!JSON.stringify(status).includes("SENTINEL"), JSON.stringify(status));
+  assert.equal(await describe!.call(manager, "busy"), "running, 1 tool calls, last Bash");
 });

@@ -463,7 +463,10 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       ticks++;
       if (live.run_id && !asking) {
         asking = true;
-        manager.describe(live.run_id).then((text) => { said = text; }, () => log("progress: a run could not be described"))
+        manager.describe(live.run_id).then((text) => { said = text; }, () => {
+          said = undefined;
+          log("progress: a run could not be described");
+        })
           .finally(() => { asking = false; });
       }
       void ctx.mcpReq.notify({

@@ -179,11 +179,13 @@ const parsed = (line: string): Record<string, unknown> | undefined => {
 /** Parses only the lines that can count: those naming a tool call, and the last line. */
 function progressOf(lines: string[]): Progress {
   let tool_calls = 0;
-  for (const line of lines) if (line.includes('"tool_call"') && parsed(line)?.type === "tool_call") tool_calls++;
+  // A line can name a tool only in plain text or through a \u escape; every other line is skipped unparsed.
+  const maybe = (line: string, word: string) => line.includes(word) || line.includes("\\u");
+  for (const line of lines) if (maybe(line, '"tool_call"') && parsed(line)?.type === "tool_call") tool_calls++;
   const last = lines.length ? parsed(lines[lines.length - 1]!) : undefined;
   let last_tool: string | undefined;
   for (let i = lines.length - 1; i >= 0 && !last_tool; i--) {
-    if (!lines[i]!.includes('"tool_')) continue;
+    if (!maybe(lines[i]!, '"tool_')) continue;
     const event = parsed(lines[i]!);
     if ((event?.type === "tool_call" || event?.type === "tool_result") && typeof event.name === "string" && toolName.test(event.name)) {
       last_tool = event.name;
@@ -232,6 +234,8 @@ type Run = {
   adapter: Adapter;
   transientErrors: string[];
   toolCalls: number;
+  /** How many waiting_on writes advise() has queued (#66). */
+  advised?: number;
   spec: RunSpec;
   before: Snapshot;
   /** Paths agent-mcp put into a created worktree; left out of both snapshots (#34). */
@@ -271,6 +275,7 @@ const terminal = (state: RunState): state is Verdict["status"] =>
 const finished = new Set<unknown>(["succeeded", "failed", "cancelled", "timed_out"]);
 /** The states a run has a process or a review for, so its log can say what it does (#66). */
 const ACTIVE = new Set<unknown>(["running", "cancelling", "reviewing"]);
+const STATES = new Set<unknown>(["queued", ...ACTIVE, ...finished]);
 const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 const VERSION_TTL_MS = 30_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
@@ -1006,8 +1011,10 @@ export class RunManager {
   private advise(run: Run, waiting: WaitingOn): void {
     run.meta.waiting_on = waiting;
     const meta = { ...run.meta };
+    // Only the newest reason's failure resets it: an older one failing must not erase a newer value.
+    const n = run.advised = (run.advised ?? 0) + 1;
     run.writes = run.writes.then(() => atomicMeta(run.spec.runDir, meta).catch(() => {
-      if (run.meta.waiting_on === waiting) run.meta.waiting_on = undefined;
+      if (run.advised === n && run.meta.waiting_on === waiting) run.meta.waiting_on = undefined;
     }));
   }
 
@@ -1403,7 +1410,7 @@ export class RunManager {
   /** One line for a progress notification (#66): fixed words, counts and checked names only. */
   async describe(id: string): Promise<string | undefined> {
     const meta = await this.meta(id);
-    if (!meta || typeof meta.state !== "string" || !eventType.test(meta.state)) return;
+    if (!meta || !STATES.has(meta.state)) return;
     const waiting = meta.state === "queued" ? validWaiting(meta.waiting_on) : undefined;
     if (waiting) return `queued, waiting on ${waiting}`;
     if (!ACTIVE.has(meta.state)) return meta.state;
@@ -1429,10 +1436,12 @@ export class RunManager {
         // At most 100 per call; the cursor carries on from there.
         const events = lines.slice(cursor, cursor + 100).map((line) => {
           const event = JSON.parse(line) as RunEvent;
-          const { t, type } = event;
+          const { t } = event;
+          // The type is shown only when it is a plain word, as in the follow view (#66).
+          const type = typeof event.type === "string" && eventType.test(event.type) ? event.type : "?";
           return {
             t, type,
-            ...((type === "tool_call" || type === "tool_result") &&
+            ...((event.type === "tool_call" || event.type === "tool_result") &&
               typeof event.name === "string" && toolName.test(event.name) && { name: event.name }),
           };
         });
