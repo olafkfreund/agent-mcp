@@ -120,10 +120,13 @@ is stale.
 
 `output_schema` is checked (#64): the run succeeds only when its
 `structured_output` exists and matches the schema (JSON Schema 2020-12,
-checked with ajv; `format` isn't checked). Otherwise the verdict is
-`failed` / `schema_mismatch`, and `final_text` and any parsed
-`structured_output` are kept. A schema that doesn't compile, uses `$async`
-or names another draft in `$schema` is refused as `invalid_request`.
+checked with ajv; `format` isn't checked). The check sees the backend's
+output before prompt redaction, so a returned value can read `[redacted]`.
+An earlier verdict reason, such as `unsupported` or `modified_workspace`,
+takes precedence. Otherwise a mismatch is `failed` / `schema_mismatch`, and
+`final_text` and any parsed `structured_output` are kept. A schema that
+doesn't compile, uses `$async`, names a `__proto__` property or names
+another draft in `$schema` is refused as `invalid_request`.
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your

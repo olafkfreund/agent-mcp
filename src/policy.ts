@@ -401,9 +401,12 @@ export async function checkGuards(backend: string, kind: RunKind, config: Config
 
 /** A check for a caller's JSON Schema, or undefined when it doesn't compile (#64). */
 export function schemaCheck(schema: Record<string, unknown>): ((value: unknown) => boolean) | undefined {
+  // ajv can't enforce a `__proto__` property (it accepts any value for it), so such a schema is refused.
+  if (JSON.stringify(schema).includes('"__proto__"')) return undefined;
   let validate: ((value: unknown) => unknown) & { $async?: true };
   try {
-    validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
+    // ownProperties: an inherited name such as `constructor` must not satisfy `required`.
+    validate = new Ajv2020({ strict: false, validateFormats: false, ownProperties: true }).compile(schema);
   } catch {
     return undefined;
   }

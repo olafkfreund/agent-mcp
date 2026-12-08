@@ -317,3 +317,15 @@ No state or config format changes. Old run records keep their verdicts.
   succeeds. The lockfile adds only ajv and its four deps.
 - **Step 3:** only the two planned tests failed after step 2; fixed as
   planned. `npm run check`: 364 of 364 pass.
+- **Codex diff review (gpt-6.2-astra), fixes:**
+  - An inherited name satisfied `required` (`required: ["constructor"]`
+    accepted `{}`), and an optional `toString` property rejected `{}`.
+    Reproduced; fixed with ajv's `ownProperties: true`, with tests.
+  - ajv doesn't check a `__proto__` property: a schema typing it as a
+    string accepted `{"__proto__": 3}`, even with `ownProperties`.
+    Reproduced; such a schema is now refused at admission (`schemaCheck`
+    returns `undefined`), with tests. An extra `__proto__` key in the
+    output is still rejected by `additionalProperties: false`.
+  - `docs/tools.md` now says the check sees the output before prompt
+    redaction, and that earlier verdict reasons take precedence.
+  - `npm run check`: 364 of 364 pass.
