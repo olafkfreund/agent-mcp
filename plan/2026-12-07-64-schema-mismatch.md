@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 64
 spec: spec/2026-12-07-64-schema-mismatch.md
 tiers:
