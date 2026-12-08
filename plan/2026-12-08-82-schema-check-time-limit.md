@@ -29,6 +29,15 @@ dependencies: []
 - **Who:** the manager does every step in this session. The steps are
   sequential (2 needs 1's function, 3 describes 1–2, 4 ships them), so
   there is no `coders:` handoff.
+- **History:** the first draft (125facd) had a Codex plan review: NOT
+  READY, 5 findings, all confirmed against the code. This draft fixes them:
+  - the worker's exit is awaited, and a construction failure is caught;
+  - a shutdown `abandon()` during the check now owns finalization;
+  - the live check uses controlled output instead of asking Codex for
+    output its own schema forbids;
+  - the red and green runs have explicit deadlines, and the fixture has a
+    `response`;
+  - the timing assertions are looser, with a subprocess exit check added.
 
 ## Approved decisions (from the spec)
 
@@ -47,8 +56,10 @@ dependencies: []
   - `message` `true` gives `match`, and `false` gives `mismatch`.
   - The time limit, a worker `error`, or an `exit` before any message
     gives `timeout`.
-  - The timer is cleared and `worker.terminate()` called on every path; no
-    thread outlives the check.
+  - The answer is settled once. The timer is cleared, and
+    `await worker.terminate()` runs before the promise resolves, so no
+    thread outlives the check (Codex plan review, finding 1).
+  - A synchronous throw from `new Worker(...)` gives `timeout`.
   - `value === undefined` gives `mismatch` without starting a worker.
 - **`SCHEMA_LIMIT_MS = 5_000`**, fixed, not a config key.
 - **`verdict()`** stays synchronous. Its fifth parameter becomes the match
@@ -59,6 +70,11 @@ dependencies: []
 - **`finish()`** awaits `schemaMatch` just before `verdict`, only when
   `run.spec.output_schema` is set. That is after `run.finishing = true` and
   the `run.stop` read.
+- **Shutdown during the check** (finding 2): `requestStop()` never sets
+  `run.stop` on a finishing run; it records `reviewStop`, as today. So if
+  `run.stop` changed across the `await`, `abandon()` has begun and owns the
+  record. In that case `finish()` returns without writing a verdict,
+  releasing or chaining a review. Ordinary cancellation is unchanged.
 - **Admission is unchanged.** `runRequestSchema` still compiles the schema
   with `schemaCheck`.
 - **`RunManager` gets a `schemaLimitMs` option**, for tests only.
@@ -79,25 +95,39 @@ and a 10 ms main-thread interval keeps ticking during it.
    - Add `export const SCHEMA_LIMIT_MS = 5_000;`,
      `export type SchemaMatch = "match" | "mismatch" | "timeout";` and
      `schemaMatch`, after `schemaCheck` (`src/policy.ts:455-474`).
-     - Settle the promise once, through a `done(answer)` closure that
-       clears the timer, calls `void worker.terminate()` and resolves.
+     - Wrap `new Worker(...)` in try/catch: a throw resolves `timeout`.
+     - Settle once, through a `done(answer)` closure guarded by a
+       `settled` flag. It clears the timer, `await`s
+       `worker.terminate().catch(() => {})`, and then resolves.
      - Listeners: `message` → `done(m === true ? "match" : "mismatch")`;
-       `error` → `done("timeout")`; `exit` → `done("timeout")`, a no-op if
-       already settled.
+       `error` → `done("timeout")`; `exit` → `done("timeout")`. A second
+       call is a no-op.
    - `verdict` (`src/policy.ts:476-503`): rename the fifth parameter to
      `schema?: SchemaMatch`. Line 501 becomes
      `if (schema === "mismatch") return failed("schema_mismatch");` plus
      `if (schema === "timeout") return failed("schema_timeout");`.
    - **Tests, `test/schema-check.test.ts`:** a new test, `schemaMatch
-     matches like schemaCheck and ends a slow match (#82)`:
+     matches like schemaCheck and ends a slow match (#82)`, with the
+     `node:test` option `{ timeout: 30_000 }` as the hang ceiling:
      - For each existing case (the findings schema, `required`,
-       `ownProperties`, `{ $ref: "#" }`), `schemaMatch` agrees with
-       `schemaCheck` (`match` iff `true`).
+       `ownProperties`, `{ $ref: "#" }`), `schemaMatch` with the default
+       limit agrees with `schemaCheck` (`match` iff `true`).
      - `undefined` gives `mismatch`.
-     - `{ type: "string", pattern: "^(a+)+$" }` against
-       `"a".repeat(40) + "b"` with a 500 ms limit gives `timeout` in under
-       2 s, while a 10 ms `setInterval` ticks at least 10 times.
-     - The same with `patternProperties`.
+     - **Startup versus validation** (finding 5): first, an ordinary
+       `{ type: "string", pattern: "^a" }` against `"ab"` with a 1000 ms
+       limit gives `match`, so startup fits in the limit. Then
+       `{ type: "string", pattern: "^(a+)+$" }` against
+       `"a".repeat(40) + "b"` with the same 1000 ms limit gives `timeout`.
+     - While that call is outstanding, a 10 ms `setInterval` ticks at least
+       3 times. This proves the main thread made progress; it doesn't
+       measure scheduling.
+     - The same `timeout` with `patternProperties`.
+     - **Process exit** (finding 5): spawn `process.execPath` with
+       `--input-type=module -e`, importing `src/policy.ts` by absolute URL.
+       It runs the slow `schemaMatch` with a 300 ms limit and prints the
+       answer. Assert stdout `timeout` and exit code 0 within 10 s
+       (`execFile` `timeout`). This proves no worker or timer keeps the
+       process alive, which is what the CLI `agent-mcp run` relies on.
    - **Tests, `test/policy.test.ts:199-211`:** change the typed `check`
      helper and its calls to pass `"mismatch"`, `"match"` or `undefined`
      instead of a schema. Add a `"timeout"` → `schema_timeout` assertion,
@@ -114,15 +144,20 @@ and a 10 ms main-thread interval keeps ticking during it.
      the process exit early.
 2. **`src/runs.ts`: wire it into `finish()`; regression test in
    `test/runs.test.ts`.**
-   - Options (`src/runs.ts:486-494`): add `schemaLimitMs?: number;`, a
-     private readonly field, and `this.schemaLimitMs =
-     options.schemaLimitMs ?? SCHEMA_LIMIT_MS;` next to `killAfterMs`.
+   - Options: add `schemaLimitMs?: number;` to the options type
+     (`src/runs.ts:486-494`). Add a private readonly field beside
+     `killAfterMs` (`:464`), and `this.schemaLimitMs =
+     options.schemaLimitMs ?? SCHEMA_LIMIT_MS;` beside its assignment
+     (`:501`).
      Import `schemaMatch` and `SCHEMA_LIMIT_MS` from `./policy.ts`.
-   - `finish()` (`src/runs.ts:1126-1133`): before `verdict`, add
-     `const schema = run.spec.output_schema && await
-     schemaMatch(run.spec.output_schema, outcome.structured_output,
-     this.schemaLimitMs);` and pass `schema || undefined` as the fifth
-     argument.
+   - `finish()` (`src/runs.ts:1126-1133`): before `verdict`, add:
+     ```ts
+     const stop = run.stop;
+     const schema = run.spec.output_schema && await schemaMatch(run.spec.output_schema, outcome.structured_output, this.schemaLimitMs);
+     // abandon() (shutdown) set run.stop during the check and owns the record now.
+     if (run.stop !== stop) return;
+     ```
+     Then pass `schema || undefined` as `verdict`'s fifth argument.
    - **Test:** `setup` (`test/runs.test.ts:35-41`) gets an optional third
      parameter, `options: { schemaLimitMs?: number } = {}`, spread into the
      `RunManager` options. Add `schema_timeout: a run whose schema is too
@@ -131,20 +166,38 @@ and a 10 ms main-thread interval keeps ticking during it.
      - `schemaLimitMs: 300`;
      - `output_schema: { type: "object", properties: { s: { type:
        "string", pattern: "^(a+)+$" } } }`;
-     - a replay fixture with `structured_output: { s: "a".repeat(40) +
-       "b" }`;
-     - `wait_s: 5`;
+     - a replay fixture with a non-empty `response` (so
+       `empty_response` can't win first) and `structured_output: { s:
+       "a".repeat(40) + "b" }`;
+     - `wait_s: 8` and `deadline(10_000)`, longer than the wait
+       (finding 4);
      - assert `["failed", "schema_timeout"]`, and that `final_text` and
        `structured_output` are kept.
+   - **Test:** `shutdown during a slow schema check leaves the run
+     cancelled (#82)` (finding 2):
+     - `schemaLimitMs: 3000`, with the same slow schema and fixture, and
+       `wait_s: 0`.
+     - Poll the run's events until the fixture's result event is logged,
+       then wait 800 ms so `finish()` is in the check.
+     - Call `manager.shutdown(deadline(100))`. Wait 3.5 s, past the
+       check's limit.
+     - Read `meta.json` from disk: assert `state: "cancelled"` and
+       `reason: "cancelled"`, and no `review` field.
+     - The red for this test: delete the `if (run.stop !== stop) return;`
+       line, and the test fails with `failed` / `schema_timeout`
+       overwriting the record.
    - Check: `node --test test/runs.test.ts`, then `npm run check`.
-   - Red: run the new runs test with `src/runs.ts` and `src/policy.ts` from
-     0846dfc. It must fail: it hangs past `wait_s` with no result, or ends
-     `schema_mismatch` only after the full backtrack.
+   - Red (finding 4): with `src/runs.ts` and `src/policy.ts` from
+     0846dfc, run
+     `timeout 60 node --test --test-name-pattern='schema_timeout' test/runs.test.ts`
+     and record the exit status. The old synchronous match blocks every
+     timer, so expect 124 (killed by `timeout`) or a failure. Restore the
+     branch files after.
    - Traps: the existing #64 runs test and the batch `schema_mismatch` test
      (`:1793`) must stay green unchanged. `run_batch` members reach
      `finish()` the same way.
 3. **`docs/tools.md` and `CHANGELOG.md`.**
-   - `docs/tools.md:133-136`: replace "The check runs on the server thread,
+   - `docs/tools.md:135-137`: replace "The check runs on the server thread,
      so a slow `pattern` regex blocks the server while it matches (#82)."
      with "The check runs in a worker thread with a 5 s limit; a check that
      doesn't finish in time is `failed` / `schema_timeout`, and the output
@@ -166,14 +219,22 @@ and a 10 ms main-thread interval keeps ticking during it.
    4. Bus `read_new`, then a heads-up on `#agents`. Switch p620, then razer
       and p510 (`nix copy`, then ssh). `systemctl --failed` on each. Bus
       "Done".
-   5. Live check, after the owner reconnects agent-mcp (`/mcp`):
-      - In a scratch git repo, run a codex `ask` whose `output_schema` is
-        `{ type: "object", required: ["s"], properties: { s: { type:
-        "string", pattern: "^(a+)+$" } } }`. Prompt it to answer with
-        `s` = 40 `a`s then `b`.
-      - Expect `failed` / `schema_timeout` about 5 s after the answer.
-      - During those 5 s, `runs_list` answers promptly.
-      - A normal `ask` with a matching schema still succeeds.
+   5. Live check on the deployed build (finding 3: controlled output,
+      not a provider asked for output its own schema forbids):
+      - **Timeout path:** run `node --input-type=module -e` importing
+        `dist/policy.js` from the installed agent-mcp store path. It calls
+        `schemaMatch` on `{ type: "string", pattern: "^(a+)+$" }` with 40
+        `a`s then `b` and the default limit, while a 10 ms interval
+        counts ticks. Expect `timeout` after about 5 s, ticks above 0, and
+        a prompt exit. This exercises the packaged worker and the ajv
+        resolution from `dist/`.
+      - **Match path,** after the owner reconnects agent-mcp (`/mcp`): in a
+        scratch git repo, a codex `ask` with a strict schema
+        (`{ type: "object", required: ["answer"], additionalProperties:
+        false, properties: { answer: { type: "string", pattern: "^ok$" } }
+        }`) and the prompt "answer ok" ends `succeeded`. A worker error
+        would show as `schema_timeout`, so a success proves the packaged
+        worker resolved ajv and validated.
    - Traps: subscription logins only (strip the API-key variables, and
      `-c forced_login_method=chatgpt` for Codex). Never work in
      `~/.config/nixos` directly. Announce before switching.
@@ -181,7 +242,7 @@ and a 10 ms main-thread interval keeps ticking during it.
 ## Tests
 
 - `node --test test/schema-check.test.ts test/policy.test.ts
-  test/runs.test.ts`: all pass, including the three new or changed tests.
+  test/runs.test.ts`: all pass, including the four new or changed tests.
 - `npm run check`: 0 failures (the type checks and the full suite).
 - `nix build` in the nixos worktree for p620, razer and p510: exit 0.
 
