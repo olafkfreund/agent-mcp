@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 65
 intent: intent/2026-12-08-65-dry-run-check.md
 ---
@@ -59,8 +59,12 @@ move into an exported `checkWorktreeBase(source, base, config)` in
 
 What the dry run does not predict: failures that depend on the run's own
 id or on git at creation time (the target path or `agent/<kind>-<id>`
-branch already existing, `git worktree add` failing). The real run can
-still refuse those as `worktree_create_failed`. `docs/tools.md` says so.
+branch already existing, `git worktree add` failing), and failures of the
+configured `worktrees.copy` and `worktrees.symlink` entries, which are
+checked only once the worktree exists (an entry missing in the source, or
+not ignored by git there). For `worktree: "new"`, the dry run checks the
+base and the placement only. The real run can still refuse the rest as
+`worktree_create_failed`. `docs/tools.md` says so.
 
 A dry run with `worktree` set skips `checkWorkspace`. The new worktree would
 be on a fresh `agent/…` branch with an empty index, so that check can't fail
@@ -75,10 +79,14 @@ which mirrors when `acquireLock` would refuse, read-only:
 - an entry whose owner can't be read (a symlink, a directory, a full
   buffer, bad JSON: what `removeStaleLock` declines to reap) → held;
 - a readable owner that is not gone (`ownerGone`) → held;
-- a gone owner while another server's recovery is running (a `<lock>.reap`
-  directory younger than 60 s, the age `removeStaleLock` uses) → held,
-  because `acquireLock` refuses then too;
-- a gone owner otherwise → free: a real run would reap it.
+- a gone owner with any entry at `<lock>.reap` (checked with `lstat`) other
+  than an empty directory older than 60 s → held. `removeStaleLock` can
+  only take recovery when it can make that directory, or remove an old
+  empty one (the age it uses), so `acquireLock` refuses in every other
+  case: a fresh directory (another server's recovery is running), an old
+  directory with something in it, or a file or symlink there;
+- a gone owner with no `.reap` entry, or an old empty `.reap` directory →
+  free: a real run would reap it.
 
 Nothing is unlinked, created or reaped. The owner read moves into a shared
 `readLockOwner(lock)`, which `removeStaleLock` also uses. A held lock gives
@@ -161,6 +169,12 @@ The usage text gains the flag.
 - **The worktree prediction is partial.** Collisions on the run's own
   target path or branch, and `git worktree add` failures, are only found by
   a real run. They depend on the run id or on git at that moment.
+- **A config reload can start queued runs.** Every `run_start`, like
+  `agents_list`, reloads a changed config first (`src/server.ts:364`), and
+  the reload drains the queue, so a raised cap can start runs that were
+  already queued. That is today's behaviour of any of those calls. The
+  no-turn promise covers the dry run itself: it never starts a run of its
+  own. `docs/tools.md` says so.
 - **A "would be admitted" answer is a moment in time.** A run can take the
   lock or a slot right after. This is documented in `docs/tools.md`.
 - **A dry `implement` run spawns the backend binary for its version.** That
@@ -186,13 +200,19 @@ The usage text gains the flag.
     - no lock file;
     - no worktree or `agent/…` branch, with `worktree: "new"`;
     - the backend fake with no turn started.
+  - **Documented gap.** A `worktrees.copy` entry that git doesn't ignore
+    (the existing `worktrees.test` fixture) is admitted by the dry run and
+    refused by the real run as `worktree_create_failed`. The test pins that
+    the gap is the documented one.
   - **Worktree parity.** A symlink at `<root>/<repo>` (the existing
     `worktrees.test` case) gives `worktree_create_failed` for both the dry
     and the real run, and the dry run leaves the symlink's target empty.
   - **Lock state, dry against real.** Each gives the same reason for the
     dry and the real run: a live owner (`worktree_locked`), a dangling
     symlink at the lock path (`worktree_locked`), a gone owner with a fresh
-    `.reap` directory (`worktree_locked`), a gone owner alone (admitted).
+    `.reap` directory, an old non-empty `.reap` directory or a `.reap` file
+    (each `worktree_locked`), a gone owner with an old empty `.reap`
+    directory, and a gone owner alone (both admitted).
     After the dry run the lock entry and any `.reap` directory are
     unchanged.
   - **`would_queue`.** True when `max_concurrent_runs` is reached, false
