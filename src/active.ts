@@ -69,6 +69,7 @@ const states = new Set<unknown>([...ORDER, ...finalStates]);
 const modelName = /^[A-Za-z0-9._:\/-]{1,64}$/;
 const eventType = /^[a-z_]{1,32}$/;
 const toolName = /^[\w.:@\/-]{1,64}$/;
+const waitingOn = new Set<unknown>(["global", "backend", "role", "project"]);
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
 type FollowMeta = {
@@ -77,13 +78,15 @@ type FollowMeta = {
   owner: ProcessOwner;
   request?: { backend?: string; kind?: string };
   model?: string;
+  /** Why a queued run waits (#66); shown only when it is one of the four names. */
+  waiting_on?: string;
   created_at: number;
   started_at?: number;
   finished_at?: number;
   result?: { usage?: { total_tokens?: number } };
   review?: { backend?: string; state?: string };
 };
-type Cursor = { offset: number; partial: Buffer; state?: string };
+type Cursor = { offset: number; partial: Buffer; state?: string; waiting?: string };
 type FollowOptions = { tickMs?: number; now?: () => number; out?: (line: string) => void; stateDir?: string };
 type FollowLine = (text: string, time?: number) => void;
 
@@ -198,14 +201,16 @@ export async function followCommand(args: string[], {
             // nothing will move it forward, so say so and stop following it.
             line("gone");
           } else {
-            if (state !== cursor.state) {
+            const waiting = state === "queued" && waitingOn.has(meta.waiting_on) ? meta.waiting_on : undefined;
+            if (state !== cursor.state || waiting !== cursor.waiting) {
               const { backend, kind } = meta.request ?? {};
               const model = typeof meta.model === "string" && modelName.test(meta.model) ? meta.model : "?";
               line(state === "queued"
-                ? `queued ${allowed(backend, backends)} ${allowed(kind, kinds)} (model ${model})`
+                ? `queued ${allowed(backend, backends)} ${allowed(kind, kinds)} (model ${model})${waiting ? `, waiting on ${waiting}` : ""}`
                 : state);
             }
             cursor.state = state;
+            cursor.waiting = waiting;
             await followEvents(join(dir, "events.ndjson"), cursor, line, signal);
             continue;
           }
