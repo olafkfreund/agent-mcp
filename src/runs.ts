@@ -156,8 +156,50 @@ type Status = {
   elapsed_s: number;
   review?: { run_id: string };
   project_policy?: "applied" | "invalid";
+  waiting_on?: WaitingOn;
+  progress?: Progress;
 };
+/** The limit a queued run waits on (#66). */
+export type WaitingOn = "global" | "backend" | "role" | "project";
+const WAITING = new Set<unknown>(["global", "backend", "role", "project"]);
+/** A stored reason is shown only when it is one of the four names: meta.json is read unchecked. */
+const validWaiting = (value: unknown): WaitingOn | undefined => WAITING.has(value) ? value as WaitingOn : undefined;
+/** What a running run is doing, from its events log (#66). */
+type Progress = { tool_calls: number; last_event_at?: number; last_event?: string; last_tool?: string };
+const eventType = /^[a-z_]{1,32}$/;
+const parsed = (line: string): Record<string, unknown> | undefined => {
+  try {
+    const value: unknown = JSON.parse(line);
+    return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Parses only the lines that can count: those naming a tool call, and the last line. */
+function progressOf(lines: string[]): Progress {
+  let tool_calls = 0;
+  for (const line of lines) if (line.includes('"tool_call"') && parsed(line)?.type === "tool_call") tool_calls++;
+  const last = lines.length ? parsed(lines[lines.length - 1]!) : undefined;
+  let last_tool: string | undefined;
+  for (let i = lines.length - 1; i >= 0 && !last_tool; i--) {
+    if (!lines[i]!.includes('"tool_')) continue;
+    const event = parsed(lines[i]!);
+    if ((event?.type === "tool_call" || event?.type === "tool_result") && typeof event.name === "string" && toolName.test(event.name)) {
+      last_tool = event.name;
+    }
+  }
+  return {
+    tool_calls,
+    ...(last && typeof last.t === "number" && Number.isFinite(last.t) && { last_event_at: last.t }),
+    ...(last && { last_event: typeof last.type === "string" && eventType.test(last.type) ? last.type : "?" }),
+    ...(last_tool && { last_tool }),
+  };
+}
+
 export type Meta = RunLabels & Refusal & {
+  /** Why this queued run waits; cleared when it leaves the queue (#66). */
+  waiting_on?: WaitingOn;
   prompt_ignored?: true;
   worktree?: CreatedWorktree;
   review?: Review;
@@ -227,6 +269,8 @@ const terminal = (state: RunState): state is Verdict["status"] =>
   state !== "queued" && state !== "running" && state !== "cancelling" && state !== "reviewing";
 /** The persisted terminal states; unlike terminal(), anything else (missing, unknown) is not finished. */
 const finished = new Set<unknown>(["succeeded", "failed", "cancelled", "timed_out"]);
+/** The states a run has a process or a review for, so its log can say what it does (#66). */
+const ACTIVE = new Set<unknown>(["running", "cancelling", "reviewing"]);
 const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 const VERSION_TTL_MS = 30_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
@@ -381,8 +425,10 @@ function errorCode(error: string, transient: string[]): string {
 }
 
 /** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
-function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused, review_of, review, project_policy }: Meta) {
+function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused, review_of, review, project_policy, waiting_on }: Meta) {
+  const waiting = state === "queued" ? validWaiting(waiting_on) : undefined;
   return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried,
+    ...(waiting && { waiting_on: waiting }),
     ...(refused && { refused }), ...(project_policy && { project_policy }), ...(review_of && { review_of }), ...(review?.run_id && { review_run: review.run_id }) };
 }
 
@@ -500,7 +546,7 @@ export class RunManager {
     }
   }
 
-  async start(input: unknown, options: Deadline) {
+  async start(input: unknown, options: Deadline & { onAdmitted?: (run_id: string) => void }) {
     const at = this.deadline(options);
     if (this.now() >= at) return { state: "failed" as const, reason: "deadline_exceeded" };
     const request = runRequestSchema.safeParse(input);
@@ -515,10 +561,12 @@ export class RunManager {
     if ("dry_run" in prepared) return prepared;
     if ("reason" in prepared) return { state: "failed" as const, ...prepared };
     const run = prepared;
+    options.onAdmitted?.(run.meta.run_id);
     const wait_s = request.data.wait_s ?? this.setup.config.defaults.wait_s;
     await this.within(run.done, Math.min(at, this.now() + wait_s * 1000), () => undefined);
     const { run_id, state, reason, worktree, review, project_policy } = run.meta;
-    return { run_id, state, reason, ...(project_policy && { project_policy }), ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
+    const waiting = state === "queued" ? validWaiting(run.meta.waiting_on) : undefined;
+    return { run_id, state, reason, ...(waiting && { waiting_on: waiting }), ...(project_policy && { project_policy }), ...(worktree && { worktree }), ...(review && { review }), ...(run.result && { result: run.result }) };
   }
 
   async startBatch(input: unknown, options: Deadline) {
@@ -900,14 +948,20 @@ export class RunManager {
    */
   /** Whether a run of this backend, role and project is under its own caps (#38). */
   private fits(backend: string, role: string | undefined, project?: Run["project"]): boolean {
+    return !this.blockedBy(backend, role, project);
+  }
+
+  /** The first of the run's own caps that is reached, in a fixed order (#66). */
+  private blockedBy(backend: string, role: string | undefined, project?: Run["project"]): Exclude<WaitingOn, "global"> | undefined {
     const { policy } = this.setup.config;
     const count = (key: string) => this.runningBy.get(key) ?? 0;
     const backendCap = policy.max_concurrent_per_backend[backend];
     const roleCap = policy.max_concurrent_per_role[role as keyof typeof policy.max_concurrent_per_role];
     const projectCap = project?.cap;
-    return (backendCap === undefined || count(`backend:${backend}`) < backendCap)
-      && (roleCap === undefined || count(`role:${role}`) < roleCap)
-      && (projectCap === undefined || count(`project:${project!.key}`) < projectCap);
+    if (backendCap !== undefined && count(`backend:${backend}`) >= backendCap) return "backend";
+    if (roleCap !== undefined && count(`role:${role}`) >= roleCap) return "role";
+    if (projectCap !== undefined && count(`project:${project!.key}`) >= projectCap) return "project";
+    return undefined;
   }
 
   /** Whether a run admitted now would wait in this server's queue (#65). Other servers' runs are not seen. */
@@ -922,7 +976,7 @@ export class RunManager {
     while (this.running < policy.max_concurrent_runs) {
       for (let i = this.queue.length - 1; i >= 0; i--) if (this.queue[i]!.stop) this.queue.splice(i, 1);
       const index = this.queue.findIndex(free);
-      if (index === -1) return;
+      if (index === -1) break;
       const [run] = this.queue.splice(index, 1) as [Run];
       run.transientErrors = [...policy.transient_errors];
       // Every run in a git work tree counts for its project, capped or not, so a cap added later sees it (#38).
@@ -939,6 +993,22 @@ export class RunManager {
         this.drain();
       }).catch(() => {});
     }
+    // Each run still queued records why, written only on a change (#66). A run that fits waits for a slot.
+    for (const run of this.queue) {
+      if (run.stop) continue;
+      const waiting = this.running >= policy.max_concurrent_runs ? "global"
+        : this.blockedBy(run.meta.request.backend, run.spec.role, run.project) ?? "global";
+      if (waiting !== run.meta.waiting_on) this.advise(run, waiting);
+    }
+  }
+
+  /** A bookkeeping write: a failure is retried by the next drain() and never breaks the run's later writes. */
+  private advise(run: Run, waiting: WaitingOn): void {
+    run.meta.waiting_on = waiting;
+    const meta = { ...run.meta };
+    run.writes = run.writes.then(() => atomicMeta(run.spec.runDir, meta).catch(() => {
+      if (run.meta.waiting_on === waiting) run.meta.waiting_on = undefined;
+    }));
   }
 
   private persist(run: Run, changes: Partial<Meta>): Promise<void> {
@@ -951,7 +1021,7 @@ export class RunManager {
   private async execute(run: Run): Promise<void> {
     const timer = setTimeout(() => this.requestStop(run, "timed_out"), run.spec.timeout_s * 1000).unref();
     try {
-      await this.persist(run, { state: "running", started_at: this.now() });
+      await this.persist(run, { state: "running", started_at: this.now(), waiting_on: undefined });
       let outcome = emptyOutcome("failed");
       const record = (event: RunEvent) => {
         if (run.finishing) return;
@@ -1026,7 +1096,7 @@ export class RunManager {
     if (run.stop || run.finishing || run.settled || terminal(run.meta.state)) return;
     run.stop = status;
     const queued = run.meta.state === "queued";
-    void this.persist(run, { state: "cancelling" }).catch(() => {});
+    void this.persist(run, { state: "cancelling", waiting_on: undefined }).catch(() => {});
     if (queued) {
       this.queue.splice(this.queue.indexOf(run), 1);
       void this.finish(run, emptyOutcome(status)).finally(() => this.dispose(run)).catch(() => {});
@@ -1330,6 +1400,17 @@ export class RunManager {
     return this.within(poll, at, () => latest);
   }
 
+  /** One line for a progress notification (#66): fixed words, counts and checked names only. */
+  async describe(id: string): Promise<string | undefined> {
+    const meta = await this.meta(id);
+    if (!meta || typeof meta.state !== "string" || !eventType.test(meta.state)) return;
+    const waiting = meta.state === "queued" ? validWaiting(meta.waiting_on) : undefined;
+    if (waiting) return `queued, waiting on ${waiting}`;
+    if (!ACTIVE.has(meta.state)) return meta.state;
+    const { tool_calls, last_tool } = progressOf(await this.log(id));
+    return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}`;
+  }
+
   private async poll(id: string, cursor: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
     let initial: RunState | undefined;
     do {
@@ -1340,6 +1421,7 @@ export class RunManager {
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
         ...(meta.review?.run_id && { review: { run_id: meta.review.run_id } }),
         ...(meta.project_policy && { project_policy: meta.project_policy }),
+        ...(meta.state === "queued" && validWaiting(meta.waiting_on) && { waiting_on: meta.waiting_on }),
       };
       if (mode === "terminal") update(status);
       if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
@@ -1356,6 +1438,7 @@ export class RunManager {
         });
         status.events = events;
         status.after_event += events.length;
+        if (ACTIVE.has(meta.state)) status.progress = progressOf(lines);
         update(status);
         if (terminal(meta.state) || performance.now() >= stop ||
           (mode === "event" && (events.length || (initial && initial !== meta.state)))) return status;
@@ -1691,7 +1774,7 @@ export class RunManager {
     }
     const decision: Verdict = { status: "failed", reason: "server_exited", workspace_unverified: true };
     await atomicMeta(this.dir(run_id), {
-      ...current, state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
+      ...current, waiting_on: undefined, state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
     });
   }
 }
