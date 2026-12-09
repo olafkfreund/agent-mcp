@@ -18,7 +18,7 @@ read their cause:
   Nothing on disk says what went wrong. The next incident leaves no
   evidence, as with the `backend_unavailable` mystery in the roadmap
   research.
-- **`backend_error`.** `errorCode` (`src/runs.ts:433`) maps every
+- **`backend_error`.** `errorCode` (`src/runs.ts:434`) maps every
   unclassified adapter error to the fixed `backend_error`, by design,
   because backend text can name accounts. The raw text survives only
   inside that run's event log, mixed with transcript events. Finding it
