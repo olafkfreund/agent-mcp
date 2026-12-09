@@ -301,7 +301,7 @@ export function claudeAdapter(config: Config): Adapter {
     version,
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
-      mcp_allowlist: "enforced",
+      mcp_allowlist: "enforced", credential_paths: "partial",
     }),
     async probe() {
       const found = await version();

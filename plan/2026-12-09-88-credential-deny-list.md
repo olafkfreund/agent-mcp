@@ -328,6 +328,11 @@ rollback reverts the merge and bumps nixos_config back.
   for src and tests clean (this also caught step 4's test typing,
   fixed here).
 
+- 6 red: the new assertions in `test/server.test.ts`,
+  `test/cli.test.ts`, `test/agy-acp.test.ts` and `test/codex.test.ts`
+  against step 5's `src`: 24 of 133 fail. Green: full suite 423/423;
+  `tsc` for src and tests clean.
+
 ## Deviations
 
 - Step 1 → Codex: the read is blocked but unsignalled, which is the
@@ -351,3 +356,10 @@ rollback reverts the merge and bumps nixos_config back.
 - Step 5: an implement `run_command` is allowed only when its
   `CommandLine` is a string that names no credential path; a
   `run_command` without one is now denied (agy always sends one).
+- Step 6: `doctor` reports `partial` as `ok` with a message naming
+  the gap and `docs/security.md#credential-paths`, `unenforced` as
+  `warn`, so a healthy setup doesn't warn on every run. A capability
+  read that throws gives a `warn` line instead of failing `doctor`
+  (caught by the existing #62 test). The test fake
+  (`test/fake-adapter.ts`) and `test/cli.test.ts` gained the new
+  field and assertions.

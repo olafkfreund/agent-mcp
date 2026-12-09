@@ -106,6 +106,11 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.ok(argv.includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="2"'));
   assert.ok(argv.includes('mcp_servers.wrapper.env.AGENT_MCP_DEPTH="2"'));
   assert.equal(fake.adapter.capabilities().mcp_allowlist, "enforced");
+  // #88: blocked but unsignalled, except full access, which can't carry the deny profile.
+  assert.equal(fake.adapter.capabilities().credential_paths, "partial");
+  assert.equal(fake.adapter.capabilities({ ...fake.spec, kind: "ask", sandbox: "danger-full-access" }).credential_paths, "partial");
+  assert.equal(fake.adapter.capabilities({ ...fake.spec, kind: "implement", sandbox: "danger-full-access" }).credential_paths,
+    "unenforced");
   const messages = await fake.messages();
   assert.deepEqual(messages[0].params, { clientInfo: { name: "agent-mcp", version: "0.0.0" }, capabilities: null });
   assert.deepEqual(messages.find(({ method }) => method === "turn/start")?.params?.outputSchema, schema);

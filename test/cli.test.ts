@@ -152,6 +152,8 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   assert.equal(passing["version-gate"].message, "tested version");
   assert.equal(passing.login.message, "subscription login (ChatGPT)");
   assert.equal(passing.models.message, "1 listed");
+  assert.deepEqual([passing["credential-paths"].status, passing["credential-paths"].message],
+    ["ok", "partial; see docs/security.md#credential-paths"]);
   assert.deepEqual([passing.terms.status, passing.terms.message],
     ["ok", "ChatGPT login: personal use on your own machine; see README#vendor-terms"]);
 
@@ -333,6 +335,7 @@ test("doctor's probe stays within the owner's policy, and a policy refusal recor
   const failed = await doctor({ config: config({}), adapters: new Map([["agy", broken]]), stateDir, probe: true, env });
   const line = failed.find(({ check }) => check === "version-gate");
   assert.deepEqual([line?.status, line?.message], ["warn", "not probed: the probe did not start (preflight_failed)"], JSON.stringify(failed));
+  assert.deepEqual(failed.find(({ check }) => check === "credential-paths")?.status, "warn");
   assert.equal((await recorded())?.ok, undefined);
 });
 

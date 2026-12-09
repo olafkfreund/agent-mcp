@@ -33,6 +33,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     output_schema: true,
     interrupt: false,
     mcp_allowlist: "enforced",
+    credential_paths: "partial",
     ...options.capabilities,
   };
   return {

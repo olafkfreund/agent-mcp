@@ -806,6 +806,7 @@ test("agents_list reports delegation and drops listings that are not names", { t
   assert.deepEqual(listed.backends[0].models, ["ok-model:1", "user@host/x"]);
   assert.deepEqual(listed.backends.map((b: Output) => [b.id, b.delegation_allowed, b.mcp_allowlist]),
     [["claude", true, "enforced"], ["codex", false, "enforced"]]);
+  assert.deepEqual(listed.backends.map((b: Output) => [b.id, b.capabilities.credential_paths]), [["claude", "partial"], ["codex", "partial"]]);
   assert.equal(server.text(),
     "depth 0 of 2; claude available=true delegation_allowed=true; codex available=false delegation_allowed=false");
 

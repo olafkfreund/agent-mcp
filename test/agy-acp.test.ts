@@ -230,7 +230,22 @@ test("doctor on ACP reports the handshake instead of the version gate and sends 
     const mine = checks.filter((check) => check.backend === "agy");
     assert.equal(mine.find((check) => check.check === "acp-handshake")?.status, status, JSON.stringify(mine));
     assert.ok(!mine.some((check) => check.check === "version-gate"));
+    assert.equal(mine.find((check) => check.check === "credential-paths")?.message, "partial; see docs/security.md#credential-paths");
     assert.ok(!(await fake.transcript()).some((line) => line.method === "session/prompt"), "doctor sends no prompt");
+  }
+});
+
+test("agy reports credential paths partial on ACP and unenforced on print, in capabilities and doctor (#88)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, {});
+  for (const [transport, level, status] of [["acp", "partial", "ok"], ["print", "unenforced", "warn"]] as const) {
+    const config = configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport, enabled: true } },
+      roles: { explorer: { agy: { model: "gemini-4-hydrogen-low" } } } });
+    const adapter = agyAdapter(config);
+    assert.equal(adapter.capabilities().credential_paths, level);
+    const checks = await doctor({ config, adapters: new Map([["agy", adapter]]), stateDir: join(fake.cwd, "state"),
+      env: { PATH: process.env.PATH ?? "", HOME: fake.cwd } });
+    const check = checks.find((item) => item.backend === "agy" && item.check === "credential-paths");
+    assert.deepEqual([check?.status, check?.message], [status, `${level}; see docs/security.md#credential-paths`]);
   }
 });
 

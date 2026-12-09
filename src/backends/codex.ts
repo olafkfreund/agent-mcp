@@ -636,6 +636,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       return {
         steer: app, interrupt: app, follow_up: app, resume: true, native_review: true, output_schema: true,
         mcp_allowlist: "enforced",
+        // Full access can't carry the deny profile; every other run is blocked but unsignalled.
+        credential_paths: spec?.kind === "implement" && spec.sandbox === "danger-full-access" ? "unenforced" : "partial",
       };
     },
     async probe() {

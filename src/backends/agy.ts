@@ -269,7 +269,7 @@ export function agyAdapter(config: Config): Adapter {
     }),
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
-      mcp_allowlist: "enforced",
+      mcp_allowlist: "enforced", credential_paths: config.backends.agy.transport === "acp" ? "partial" : "unenforced",
     }),
     async probe() {
       const found = await version();
