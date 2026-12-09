@@ -202,8 +202,16 @@ data changes shape; `hint` and `failure` are optional.
 
 ## Evidence
 
-None yet.
+- 1: Claude CLI 2.1.339 (native bundle) has one error family `api_error:<value>` that holds `authentication_failed`, `billing_error` and `rate_limit` (also `invalid_request`, `server_error`, `unknown`, `max_output_tokens`). A signed-out run (empty `CLAUDE_CONFIG_DIR`) emitted an assistant message with `error: "authentication_failed"`. No model turn; no auth file read.
+- 2: `codex exec --json` with an empty `CODEX_HOME` ends with `turn.failed` `error.message` "unexpected status 401 Unauthorized: …", after `error` events "Reconnecting... n/5 (unexpected status 401 …)".
+- 2 green: `node --test --test-name-pattern="#89" test/claude.test.ts test/codex.test.ts`: 3/3 pass (each Codex handler, each mapped value, object members, `willRetry: true` then success, exec final 401, 403 near-match, literal text, reconnect then success; each Claude value, literal text, success after an assistant error).
+- 3 green: `test/runs.test.ts` (both codes: one spawn, exact hint, empty `final_text`, no `final.md`, `SENTINEL_ACCOUNT` absent) and `test/server.test.ts` (hint in `run_start`, `run_status`, `run_result`, a batch member, and the text fallback): 3/3 pass.
+- 2–3 red: the seven new tests against `origin/main` e45a0ea's source (temporary worktree): 6 fail; the guard test "an error message that reads like a class stays backend_error" passes there, as it should.
+- 4: both `skills/agent-mcp-delegate/SKILL.md` and `skills/agent-mcp-review/SKILL.md` name `auth_required` and `quota_exhausted` (grep counts 1/2 and 1/1).
+- `npm run check`: 400/400.
 
 ## Deviations
 
-None yet.
+- Step 2, Codex `exec` path: classified from the final `turn.failed` event's message (`/^unexpected status 401 Unauthorized\b/`), not from a stderr line. Step 2's evidence shows `codex exec --json` reports the 401 there; reconnect attempts arrive as `error` events starting "Reconnecting...", so they can't match. No stderr buffer is needed.
+- Step 4: the skill text lives in `skills/agent-mcp-delegate/SKILL.md` and `skills/agent-mcp-review/SKILL.md`; `scripts/plugin-skills.mjs` only copies them into the plugin. Those two files were edited instead.
+- Step 3: `failureHint` gives backends without a login command (agy, which is never classified) the text "sign in again".

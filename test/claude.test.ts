@@ -336,3 +336,27 @@ test("Claude probe reads the version; describe runs nothing", { timeout: 20_000 
   assert.deepEqual(await broken.probe(), { available: false, problems: ["Claude version check failed"] });
   assert.ok((await broken.describe()).modes.includes("plan"));
 });
+
+test("Claude classifies sign-in and quota failures from the assistant error field only (#89)", { timeout: 30_000 }, async (t) => {
+  const signedOut = ndjson<any>(readFileSync(new URL("fixtures/claude/signed-out.ndjson", import.meta.url), "utf8"));
+  const out = await (await (await harness(t, signedOut)).start()).done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.failure, "auth_required");
+
+  const assistant = (error: unknown) => ({ type: "assistant", error, message: { content: [{ type: "text", text: "x" }] } });
+  for (const [error, failure] of [["rate_limit", "quota_exhausted"], ["billing_error", "quota_exhausted"],
+    ["server_error", undefined], [{ type: "authentication_failed" }, undefined]] as const) {
+    const fake = await harness(t, [init(), assistant(error), answer("x", { is_error: true }), { note: { exit: 1 } }]);
+    assert.equal((await (await fake.start()).done).failure, failure, String(error));
+  }
+
+  // Free text that names a class is not a class.
+  const text = await harness(t, [init(), answer("auth_required", { subtype: "error_during_execution", is_error: true }), { note: { exit: 1 } }]);
+  assert.equal((await (await text.start()).done).failure, undefined);
+
+  // A run that succeeds keeps no class, even after an assistant error.
+  const ok = await harness(t, [init(), assistant("rate_limit"), answer("fine")]);
+  const done = await (await ok.start()).done;
+  assert.equal(done.status, "succeeded");
+  assert.equal(done.failure, undefined);
+});

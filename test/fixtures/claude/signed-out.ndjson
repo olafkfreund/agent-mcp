@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"s-signed-out","permissionMode":"plan","cwd":"/tmp/x","tools":["Read"]}
+{"type":"assistant","error":"authentication_failed","message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in · Please run /login SENTINEL_ACCOUNT"}]},"session_id":"s-signed-out"}
+{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login SENTINEL_ACCOUNT","session_id":"s-signed-out","duration_api_ms":0,"total_cost_usd":0}
+{"note":{"exit":1}}

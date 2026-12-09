@@ -65,7 +65,9 @@ Not checked: <what was not looked at, and why>
 Poll `run_status` with `until: "terminal"`. A terminal status carries `result`;
 call `run_result` only when `result` is missing. If the
 run failed, report the `reason` and `error` as they are. A review that did
-not run is not a passing review.
+not run is not a passing review. On `error: auth_required` or
+`error: quota_exhausted`, report the run's `hint` and carry on without that
+provider: don't retry it.
 
 ## 5. Verify the claims yourself
 

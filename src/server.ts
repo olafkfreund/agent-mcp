@@ -49,6 +49,7 @@ const runResult = {
   structured_output: z.unknown().optional(),
   verdict: verdict.optional(),
   error: maybe,
+  hint: maybe,
   usage: z.strictObject({ input_tokens: count, output_tokens: count, total_tokens: count }).optional(),
   session_id: maybe,
   tier: maybe,
@@ -786,7 +787,12 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "");
   const head = [state, waiting, doing, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
-  const hint = reason === "project_policy_invalid" ? PROJECT_HINT : reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
+  // A classified failure's hint is fixed text from failureHint (#89).
+  const classified = [error, output.result?.error].find((code) => code === "auth_required" || code === "quota_exhausted");
+  const fixedHint = classified && [output.hint, output.result?.hint].find((value) => typeof value === "string");
+  const failureHint = fixedHint ? `\nhint: ${fixedHint}` : "";
+  const hint = reason === "project_policy_invalid" ? PROJECT_HINT : failureHint ? failureHint
+    : reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
     ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
     : "\nhint: run `agent-mcp doctor --probe` for this backend";
   // A text-only client must see the chained review too, not only the implementer's answer (#35).

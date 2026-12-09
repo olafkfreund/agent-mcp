@@ -9,7 +9,8 @@ import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
 import { childEnv, stripSecrets } from "../policy.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunHandle, type RunSpec } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunHandle, type RunSpec } from "./types.ts";
+import type { CodexErrorInfo } from "./codex-protocol/0.172/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.172/ApplyPatchApprovalResponse.ts";
 import type { ExecCommandApprovalResponse } from "./codex-protocol/0.172/ExecCommandApprovalResponse.ts";
 import type { InitializeParams } from "./codex-protocol/0.172/InitializeParams.ts";
@@ -41,6 +42,16 @@ const exec = promisify(execFile);
 const login = ["-c", "forced_login_method=chatgpt"];
 const input = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+/** Sign-in and quota failures, from Codex's structured error code only (#89). Object members carry no class. */
+export function failureOf(info: CodexErrorInfo | null | undefined): Failure | undefined {
+  if (info === "unauthorized") return "auth_required";
+  if (info === "usageLimitExceeded" || info === "sessionBudgetExceeded" || info === "rateLimitExceeded") return "quota_exhausted";
+  return undefined;
+}
+
+/** The final `turn.failed` message of `codex exec --json` when the login is missing or rejected (#89). */
+export const execUnauthorized = /^unexpected status 401 Unauthorized\b/;
 
 /** `herdr` is set for runs only: they may be spawned through the herdr wrapper. */
 export type Launch = { cwd?: string; env: Record<string, string>; herdr?: { config: Config; label: string } };
@@ -253,9 +264,10 @@ async function startAppServer(
     }
   });
 
-  function finish(status: BackendOutcome["status"], error?: string) {
+  function finish(status: BackendOutcome["status"], error?: string, failure?: Failure) {
     if (terminal) return;
     terminal = true;
+    if (status === "failed" && failure) outcome.failure = failure;
     clearTimeout(interruptTimer);
     for (const timer of approvalTimers) clearTimeout(timer);
     if (error) sink({ t: Date.now(), type: "error", text: error });
@@ -281,7 +293,7 @@ async function startAppServer(
   function completeTurn(turn: TurnCompletedNotification["turn"]) {
     completedTurn = undefined;
     active = undefined;
-    if (turn.error) finish(cancelled ? "cancelled" : "failed", turn.error.message);
+    if (turn.error) finish(cancelled ? "cancelled" : "failed", turn.error.message, failureOf(turn.error.codexErrorInfo));
     else if (cancelled || turn.status === "interrupted") finish("cancelled");
     else if (turn.status !== "completed") finish("failed", `Codex turn status: ${turn.status}`);
     else if (queued.length) startTurn(queued.shift()!);
@@ -335,7 +347,7 @@ async function startAppServer(
       }
       case "error": {
         const { error, willRetry } = msg.params as ErrorNotification;
-        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message);
+        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
         break;
       }
       case "turn/completed": {
@@ -466,6 +478,7 @@ async function startExec(
   let completed = false;
   let cancelled = false;
   let error: string | undefined;
+  let turnFailed: string | undefined;
   let usage: BackendOutcome["usage"];
   const child = await launch<ExecEvent>(binary, argv, { ...launchOptions, herdr }, sink, (event) => {
     const t = Date.now();
@@ -498,6 +511,7 @@ async function startExec(
       case "turn.failed":
       case "error":
         error = event.type === "error" ? event.message : event.error?.message;
+        if (event.type === "turn.failed") turnFailed = event.error?.message;
         if (error) sink({ t, type: "error", text: error });
         break;
     }
@@ -506,8 +520,12 @@ async function startExec(
   const done = child.closed.then(async (exit): Promise<BackendOutcome> => {
     const status = cancelled ? "cancelled" : completed && exit.exit_code === 0 ? "succeeded" : "failed";
     if (status === "succeeded" && !finalText) finalText = await readFile(last, "utf8").catch(() => "");
+    // Reconnect attempts arrive as `error` events ("Reconnecting... (unexpected status 401 …)"); only the final failure counts.
+    const failure = status === "failed" && typeof turnFailed === "string" && execUnauthorized.test(turnFailed)
+      ? "auth_required" as const : undefined;
     return {
       ...exit, status, error, usage, final_text: finalText, session_id: sessionId, denied_actions: [],
+      ...(failure && { failure }),
       structured_output: status === "succeeded" ? parseStructured(finalText, spec.output_schema, sink) : undefined,
     };
   });

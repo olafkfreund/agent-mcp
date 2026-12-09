@@ -6,7 +6,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { Adapter, BackendOutcome, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
+import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
@@ -104,6 +104,8 @@ type ResultFields = {
   /** tool_call events the backend reported (#59). */
   tool_calls?: number;
   error?: string;
+  /** Fixed text for a classified failure (#89); never backend text. */
+  hint?: string;
 };
 type TokenTotal = { sum: number | null; observed_runs: number };
 type UsageGroup = {
@@ -417,6 +419,13 @@ async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Pro
     files.push(/^[RC]/.test(status) ? { status, from: path, path: fields[i++] } : { status, path });
   }
   return files;
+}
+
+/** What the caller can do about a classified failure (#89). Fixed text only; the backend name is a config key. */
+export function failureHint(failure: Failure, backend: string): string {
+  if (failure === "quota_exhausted") return `the ${backend} subscription is out of quota; try later or use another backend`;
+  const how = backend === "codex" ? "run `codex login`" : backend === "claude" ? "run /login in claude" : "sign in again";
+  return `log in to ${backend} again: ${how}`;
 }
 
 /** A result carries a fixed code only: backend error text can name accounts. The text stays in the event log. */
@@ -1073,7 +1082,8 @@ export class RunManager {
         }
         const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
         const error = outcome.error;
-        if (run.stop || run.meta.retried || !failure || !error ||
+        // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
+        if (run.stop || run.meta.retried || !failure || !error || outcome.failure ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;
@@ -1138,11 +1148,14 @@ export class RunManager {
     run.finishing = true;
     await run.stopping;
     if (run.stop) outcome = { ...outcome, status: run.stop };
+    // A classified failure returns no answer: a signed-out reply can carry account text (#89).
+    const failure = outcome.status === "failed" ? outcome.failure : undefined;
+    if (failure) outcome = { ...outcome, final_text: "", structured_output: undefined };
     const decision = verdict(run.before, after, outcome, run.spec.kind, schema);
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.spec.prompt;
     await run.writes;
-    await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
+    if (!failure) await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
     const before = run.before;
     const has_diff = files.length > 0 && !before.workspace_unverified && !after.workspace_unverified
       && await captureDiff(["git", "-C", run.spec.cwd, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
@@ -1152,7 +1165,8 @@ export class RunManager {
     // A chained review keeps the lock, so no other implement changes the tree it reads.
     if (!chained) await run.release?.();
     const result: ResultFields = {
-      ...(outcome.error && { error: errorCode(outcome.error, run.transientErrors) }),
+      ...(failure ? { error: failure, hint: failureHint(failure, run.meta.request.backend) }
+        : outcome.error && { error: errorCode(outcome.error, run.transientErrors) }),
       // A short prompt is common text: redacting it would mangle answers that merely contain it (#59).
       structured_output: [...prompt].length >= 32 ? redactPrompt(outcome.structured_output, prompt) : outcome.structured_output,
       usage: outcome.usage && Object.fromEntries(

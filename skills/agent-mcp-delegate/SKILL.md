@@ -115,6 +115,10 @@ is missing.
 - `error` is a short code such as `owner_action` (the user must approve
   something in their own session), `approval_unanswered`, `agent_selection`
   or `backend_error`. Details are in the event log named by `log`.
+- `error: auth_required` (the backend is signed out) and
+  `error: quota_exhausted` (its subscription is out of quota) come with a
+  fixed `hint` and no answer. Neither is retried. Report the hint to the
+  user; on `quota_exhausted`, give the task to another backend.
 - `final_text` and `structured_output` hold the answer. With
   `truncated: true`, `final_text` was cut; read the `final` resource for all
   of it.

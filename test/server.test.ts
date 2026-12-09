@@ -1322,3 +1322,19 @@ test("run_status says what a run waits on and does (#66)", async (t) => {
   assert.ok(held.some(({ message }) => message === "run_status: running, 1 tool calls, last Bash"), JSON.stringify(held));
   assert.ok(admitted.some(({ message }) => message === "run_start: queued, waiting on global"), JSON.stringify(admitted));
 });
+
+test("a classified failure's hint survives every result envelope and the text fallback (#89)", () => {
+  const hint = "log in to codex again: run `codex login`";
+  const result = { run_id: "r1", state: "failed", reason: "backend_failed", error: "auth_required", hint, final_text: "" };
+  const nested = { error: "auth_required", hint, final_text: "" };
+  assert.equal(outputSchemas.run_result.parse(result).hint, hint);
+  assert.equal((outputSchemas.run_start.parse({ run_id: "r1", state: "failed", result: nested }) as Output).result.hint, hint);
+  assert.equal((outputSchemas.run_status.parse({ run_id: "r1", state: "failed", result: nested }) as Output).result.hint, hint);
+  const batch = outputSchemas.run_batch.parse({ batch_id: "b", state: "done",
+    members: [{ backend: "codex", run_id: "r1", state: "failed", reason: "backend_failed", result }] }) as Output;
+  assert.equal(batch.members[0].result.hint, hint);
+  assert.match(fallbackText("run_result", result), /\nhint: log in to codex again: run `codex login`/);
+  assert.match(fallbackText("run_status", { run_id: "r1", state: "failed", result: nested }), /\nhint: log in to codex again/);
+  // Only the two classes print a hint; a stray field on another error does not.
+  assert.doesNotMatch(fallbackText("run_result", { ...result, error: "backend_error" }), /hint:/);
+});
