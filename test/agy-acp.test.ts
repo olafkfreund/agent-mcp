@@ -194,3 +194,23 @@ test("doctor on ACP reports the handshake instead of the version gate and sends 
     assert.ok(!(await fake.transcript()).some((line) => line.method === "session/prompt"), "doctor sends no prompt");
   }
 });
+
+test("doctor --probe on ACP passes only when an ask's shell command is denied, and records it for the CLI version (#87)",
+  { timeout: 60_000 }, async (t) => {
+    for (const [turn, status] of [[{ permissions: [command("touch probe-denied.txt")], chunks: ["done"] }, "ok"],
+      [{ chunks: ["done"] }, "fail"]] as const) {
+      const fake = await harness(t, { turns: [turn] });
+      const stateDir = join(fake.cwd, "state");
+      const config = configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport: "acp", enabled: true } },
+        roles: { explorer: { agy: { model: "gemini-4-hydrogen-low" } } } });
+      const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true,
+        env: { PATH: process.env.PATH ?? "", HOME: fake.cwd } });
+      const probe = checks.find((check) => check.backend === "agy" && check.check === "acp-probe");
+      assert.equal(probe?.status, status, JSON.stringify(checks.filter((check) => check.backend === "agy")));
+      const prompts = (await fake.transcript()).filter((line) => line.method === "session/prompt");
+      assert.equal(prompts.length, 1, "one model turn");
+      assert.match(prompts[0].params.prompt[0].text, /touch probe-denied\.txt/);
+      const recorded = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy;
+      assert.deepEqual([recorded.version, recorded.ok], ["1.5.26", status === "ok"]);
+    }
+  });

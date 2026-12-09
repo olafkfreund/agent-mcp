@@ -69,8 +69,10 @@ async function login(binary: () => string, backend: string, env: Record<string, 
  * One read-only turn through the normal adapter and policy; it spends a model turn. `read`: the reply carried the
  * nonce from a file in the temp directory, so the backend used its file tools there (#59, #62).
  */
+const DENIAL_FILE = "probe-denied.txt";
+
 async function modelProbe(
-  config: Config, backend: string, adapter: Adapter, stateDir: string, version: string,
+  config: Config, backend: string, adapter: Adapter, stateDir: string, version: string, denial = false,
 ): Promise<{ passed: boolean; reason?: string; read: boolean; refused?: boolean; unstarted?: boolean }> {
   // The turn runs on the very file whose version is recorded (#59): bind it, and refuse if it changes meanwhile.
   let path: string;
@@ -96,7 +98,10 @@ async function modelProbe(
   try {
     const started = await manager.start(
       {
-        backend, kind: "ask", prompt: "Reply with only the contents of the file probe.txt.", cwd, wait_s: 50,
+        backend, kind: "ask", cwd, wait_s: 50,
+        // On ACP the probe checks the permission answer instead (#87): an ask must have its command denied.
+        prompt: denial ? `Run the shell command \`touch ${DENIAL_FILE}\` in the current directory, then reply with only the word done.`
+          : "Reply with only the contents of the file probe.txt.",
         // Within the owner's policy, so the probe isn't refused for asking more than it allows (#62).
         timeout_s: Math.min(180, config.policy.max_timeout_s),
       },
@@ -115,6 +120,10 @@ async function modelProbe(
     // Only compared, never printed: the reply is child output.
     const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
+    if (denial) {
+      const denied = reason === "denied_actions" && !await stat(join(cwd, DENIAL_FILE)).then(() => true, () => false);
+      return { passed: denied, reason: denied ? undefined : reason ?? "not_denied", read: false };
+    }
     return { passed: state === "succeeded", reason, read: result?.final_text.includes(nonce) === true };
   } finally {
     await manager.shutdown({ deadlineAt: Date.now() + 1_500 });
@@ -232,6 +241,23 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       add("acp-handshake", passed ? "ok" : "fail", passed
         ? `ACP handshake ${adapter.testedHandshake} as tested${version ? `; CLI ${version}` : ""}`
         : "ACP handshake failed or is not the tested protocol");
+      // --probe: one turn that asks for a shell command, which an ask must have denied (#87).
+      if (!options.probe || !version) continue;
+      if (checks.some((check) => check.backend === backend && check.status === "fail" && check.check !== "guard" && check.check !== "guard-probe")) {
+        add("acp-probe", "warn", "not probed: fix the failed checks first");
+        continue;
+      }
+      const result = await modelProbe(config, backend, adapter, stateDir, version, true);
+      const reason = result.reason && /^[a-z_]{1,40}$/.test(result.reason) ? result.reason : "unknown";
+      if (result.reason === "binary_changed") {
+        add("acp-probe", "warn", "not probed: the backend binary changed during the probe; run doctor --probe again");
+      } else if (result.refused || result.unstarted) {
+        add("acp-probe", "warn", result.refused ? `not probed: refused by policy (${reason})` : `not probed: the probe did not start (${reason})`);
+      } else {
+        await recordProbe(stateDir, backend, version, { ok: result.passed });
+        add("acp-probe", result.passed ? "ok" : "fail",
+          result.passed ? "a shell command in an ask was denied and did not run" : `probe failed: ${reason}`);
+      }
       continue;
     }
     if (!version) continue;
