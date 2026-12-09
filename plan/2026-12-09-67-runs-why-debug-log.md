@@ -313,6 +313,9 @@ Revert the merge and bump nixos_config back. `debug.log` and
   on the base by design. Green: 7/7; `npm run check` 444/444.
 - 4 (manager): red on the base `src` (5b7cceb): the test fails at
   "the admission failure was logged". Green: 1/1, `tsc` clean.
+- 5 (manager): `npm run check` 445/445; `runs why` appears in
+  `docs/tools.md` (2 matches) and `debug.log` in `docs/security.md`
+  (3 matches).
 
 ## Deviations
 
