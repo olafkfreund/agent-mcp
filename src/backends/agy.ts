@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
+import { startAcp } from "./agy-acp.ts";
 import { launch, type Launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
 
@@ -108,6 +109,8 @@ export function agyAdapter(config: Config): Adapter {
       // agy silently ignores an unknown name.
       if (!agents.includes(spec.agent)) throw new Error(`unknown agy agent: ${spec.agent}`);
     }
+    // ACP: agent-mcp answers each permission request, including MCP calls (#87); --settings rules don't apply there.
+    if (config.backends.agy.transport === "acp") return startAcp(spec, sink, config, spec.binary ?? binary());
     const deny = await denyRules(spec);
     const implement = spec.kind === "implement";
     const role = spec.role as keyof Config["roles"] | undefined;

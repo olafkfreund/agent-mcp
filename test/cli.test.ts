@@ -222,7 +222,7 @@ test("doctor --probe records the result of one read-only turn", { timeout: 30_00
   const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
 export FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
-  const config = configSchema.parse({ backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } } });
+  const config = configSchema.parse({ backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } } });
   const checks = await doctor({
     config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true, env,
   });
@@ -381,7 +381,7 @@ export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", failing]))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   const gate = async (policy: object) => {
     const config = configSchema.parse({
-      backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m", sandbox: false } } }, policy,
+      backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m", sandbox: false } } }, policy,
     });
     const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true, env });
     return checks.find(({ check }) => check === "version-gate")!;
@@ -420,7 +420,7 @@ test("doctor runs the model probe when only the guard probe fails", { timeout: 3
 export FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   const config = configSchema.parse({
-    backends: { agy: { binary, enabled: true } },
+    backends: { agy: { transport: "print", binary, enabled: true } },
     roles: { explorer: { agy: { model: "m" } } },
     policy: { guard_probe: { agy: ["false"] } },
   });
@@ -458,7 +458,7 @@ esac`);
   assert.equal(result.code, 0, result.stderr);
 
   const agy = await script("agy", `[ "$1" = --version ] && echo ${agyTestedVersion}`);
-  const config = configSchema.parse({ backends: { agy: { binary: agy } } });
+  const config = configSchema.parse({ backends: { agy: { transport: "print", binary: agy } } });
   const found = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir: join(root, "state"), env });
   const terms = found.find(({ check }) => check === "terms")!;
   assert.deepEqual([terms.status, terms.message],
@@ -592,7 +592,7 @@ test("the herdr probe passes only when stdio passes through, and launch uses the
 
     const config = configSchema.parse({ herdr: { enabled: true, wrapper: through } });
     const checks = await doctor({
-      config: configSchema.parse({ herdr: { enabled: true, wrapper: holding }, backends: { agy: { binary: "absent", enabled: true } } }),
+      config: configSchema.parse({ herdr: { enabled: true, wrapper: holding }, backends: { agy: { transport: "print", binary: "absent", enabled: true } } }),
       adapters: new Map([["agy", agyAdapter(config)]]), stateDir, env, herdrTimeoutMs: 500,
     });
     assert.equal(checks.find(({ check }) => check === "herdr")?.message, "herdr stdio not interactive, spawning directly");
@@ -600,7 +600,7 @@ test("the herdr probe passes only when stdio passes through, and launch uses the
     const capture = join(root, "capture");
     await mkdir(capture);
     const binary = await realpath(await shim("agy", ["--capture", capture, "--agy", replay]));
-    const adapter = agyAdapter(configSchema.parse({ herdr: { enabled: true, wrapper: through }, backends: { agy: { binary, enabled: true } } }));
+    const adapter = agyAdapter(configSchema.parse({ herdr: { enabled: true, wrapper: through }, backends: { agy: { transport: "print", binary, enabled: true } } }));
     const spec: RunSpec = {
       kind: "ask", cwd: root, runDir: root, prompt: "p", model: "m", timeout_s: 7, env: { PATH: env.PATH },
       child_mcp: "inherit", depth: 1,
@@ -640,7 +640,7 @@ test("the herdr probe passes only when stdio passes through, and launch uses the
     const gone = await script("gone", 'shift\nexec "$@"');
     await recordHerdr(stateDir, gone, "agy", true);
     await rm(gone);
-    const without = agyAdapter(configSchema.parse({ herdr: { enabled: true, wrapper: gone }, backends: { agy: { binary, enabled: true } } }));
+    const without = agyAdapter(configSchema.parse({ herdr: { enabled: true, wrapper: gone }, backends: { agy: { transport: "print", binary, enabled: true } } }));
     const fallback = t.mock.method(process.stderr, "write", () => true);
     assert.equal((await (await without.start(spec, () => {})).done).status, "succeeded");
     assert.equal((await (await without.start(spec, () => {})).done).status, "succeeded");
@@ -858,7 +858,7 @@ export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", trace]))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
       await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
       await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
-        backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+        backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
       }));
     };
     const ask = ["run", "--backend", "agy", "--kind", "ask", "--prompt", "SENTINEL-PROMPT", "--cwd", root];
@@ -1010,7 +1010,7 @@ export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--capture", capture, "--sleep"
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
   await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
-    backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
   }));
   const child = execFile(process.execPath,
     [cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "p", "--cwd", root], { env });
@@ -1039,7 +1039,7 @@ test("run without --backend uses the configured default, and its probe hint name
   const binary = await script("agy", '[ "$1" = --version ] && { echo 9.9.9; exit 0; }\nexit 1');
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
   await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
-    backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
     defaults: { kinds: { ask: "agy" } },
   }));
   const ran = await exec([cli, "run", "--kind", "ask", "--prompt", "x", "--cwd", root], env, root);
@@ -1134,7 +1134,7 @@ async function dryHome(t: TestContext) {
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   await mkdir(join(context.env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
   await writeFile(join(context.env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
-    backends: { agy: { binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
   }));
   const dry = (...extra: string[]) => exec([cli, "run", "--backend", "agy", "--kind", "ask", "--dry-run", "--cwd", context.root, ...extra], context.env, context.root);
   return { ...context, dry };

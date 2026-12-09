@@ -157,6 +157,13 @@ Lets `review` and `ask` run on an unverified backend version. Defaults to
 Codex only. Defaults to `"app-server"` and can be set to `"exec"`.
 Changes are **loosening**.
 
+### `transport`
+
+agy only. Defaults to `"acp"`, which runs `agy acp` and answers each of
+agy's permission requests by the run's policy. `"print"` runs the older
+`agy --print` path, which enforces the policy with `--settings` deny rules.
+Changes are **loosening**.
+
 ## `policy`
 
 ### `protected_paths`
