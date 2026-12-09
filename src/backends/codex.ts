@@ -479,10 +479,10 @@ async function startExec(
   if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });
 
   const { sandbox, profile } = permissionsFor(spec);
-  // JSON string escapes are valid TOML basic strings, so each path key reads back unchanged.
+  // JSON string escapes are valid TOML basic strings, so each path key reads back unchanged; TOML also needs DEL escaped.
   const permissions = profile && ["-c", 'default_permissions="agent-mcp"', "-c",
     `permissions.agent-mcp={extends=${JSON.stringify(profile.extends)},filesystem={${
-      Object.keys(profile.filesystem).map((path) => `${JSON.stringify(path)}="deny"`).join(",")}}}`];
+      Object.keys(profile.filesystem).map((path) => `${JSON.stringify(path).replaceAll("\x7f", "\\u007f")}="deny"`).join(",")}}}`];
   const argv = [...login, ...overrides, ...(permissions || ["-c", `sandbox_mode=${JSON.stringify(sandbox)}`]),
     "-c", 'approval_policy="never"'];
   if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);

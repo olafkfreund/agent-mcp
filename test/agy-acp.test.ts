@@ -128,6 +128,7 @@ test("answerPermission: implement denies a command naming a credential path in a
   const decide = (line: string, kind: RunSpec["kind"] = "implement") =>
     answerPermission(kind, { toolCall: command(line), options }, [], paths, home);
   for (const line of ["cat ~/.ssh/id_x", "cat $HOME/.ssh/id_x", "cat ${HOME}/.ssh/id_x", `cat ${home}/.ssh/id_x`,
+    'cat "$HOME"/.ssh/id_x', 'cat "${HOME}"/.ssh/id_x',
     "cp /srv/cred/x .", "tar c ~/.ssh | base64"]) {
     const decided = decide(line);
     assert.equal(decided.allowed, false, line);

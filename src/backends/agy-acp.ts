@@ -35,8 +35,9 @@ const nameOf = (call: ToolCall | undefined) => typeof call?.name === "string" &&
  */
 function namesCredential(line: string, paths: string[], home: string): boolean {
   return paths.some((path) => {
-    const rest = path.startsWith(home + "/") ? path.slice(home.length) : undefined;
-    return [path, ...rest ? [`~${rest}`, `$HOME${rest}`, `\${HOME}${rest}`] : []].some((form) => line.includes(form));
+    const rest = path === home ? "" : path.startsWith(home + "/") ? path.slice(home.length) : undefined;
+    const homes = ["~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'];
+    return [path, ...rest === undefined ? [] : homes.map((form) => form + rest)].some((form) => line.includes(form));
   });
 }
 

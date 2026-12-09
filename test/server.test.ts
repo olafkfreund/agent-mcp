@@ -652,6 +652,18 @@ test("backend errors reach a caller as fixed codes; the raw text stays in the ev
   assert.ok(!server.seen.join().includes("ACCOUNT-ID-42"));
 });
 
+// The fake server builds only real agy and Codex adapters; Claude's value is asserted in claude.test.ts.
+test("agents_list reports each real adapter's credential path enforcement (#88)", { timeout: 20_000 }, async (t) => {
+  const levels = async (transport: string) => {
+    const server = await setup(t, { fakes: [], real: ["codex", "agy"], shims: { codex: "exit 1", agy: "exit 1" },
+      backendExtra: { agy: { transport } } });
+    const listed = await server.call("agents_list");
+    return Object.fromEntries(listed.backends.map((b: Output) => [b.id, b.capabilities.credential_paths]));
+  };
+  assert.deepEqual(await levels("acp"), { codex: "partial", agy: "partial" });
+  assert.deepEqual(await levels("print"), { codex: "partial", agy: "unenforced" });
+});
+
 test("a version refusal is a tool error and its stored result explains the gate", async (t) => {
   const { call, request, text } = await setup(t, {
     real: ["agy"], shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" },

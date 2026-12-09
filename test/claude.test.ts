@@ -139,6 +139,7 @@ test("Claude denies Read, Edit and Write on each credential path in absolute // 
   const defaults = configSchema.parse({}).policy.credential_paths.map((path) => path.replace(/^~/, home));
   await (await fake.start({ credential_paths: defaults })).done;
   const rules: string[] = JSON.parse(await fake.read("settings.json")).permissions.deny;
+  assert.equal(fake.adapter.capabilities().credential_paths, "partial");
   assert.equal(rules.length, 17 * 6);
   assert.ok(!rules.some((rule) => /\(\/\/home\/u\/\.claude(\/\*\*)?\)$/.test(rule)));
 });

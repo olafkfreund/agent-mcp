@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
-import { absolutePath, expandHome, type Config } from "./config.ts";
+import { absolutePath, credentialPath, type Config } from "./config.ts";
 import { git, PolicyError } from "./policy.ts";
 
 const name = z.string().min(1);
@@ -31,7 +31,7 @@ export function effectiveConfig(config: Config, value: Value, top: string): Conf
     policy.protected_paths.push(isAbsolute(path) ? path : resolve(top, path));
   }
   policy.protected_branches.push(...(value.protected_branches ?? []));
-  policy.extra_credential_paths.push(...(value.credential_paths ?? []).map((path) => expandHome(path)));
+  policy.extra_credential_paths.push(...(value.credential_paths ?? []).map((path) => credentialPath(path)));
   policy.max_depth = Math.min(policy.max_depth, value.max_depth ?? policy.max_depth);
   policy.max_timeout_s = Math.min(policy.max_timeout_s, value.max_timeout_s ?? policy.max_timeout_s);
   policy.default_timeout_s = Math.min(policy.default_timeout_s, policy.max_timeout_s);

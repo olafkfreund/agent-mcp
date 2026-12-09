@@ -31,7 +31,9 @@ owner-only directory. Treat each answer as advice that needs verification.
 - `.agent-mcp.json` is repository content, so it can only tighten: it adds
   protected paths and branches and credential paths, lowers limits and
   disables backends.
-  Nothing from it reaches a child's argv, environment or model choice.
+  Only its credential paths reach a child, as deny rules (Claude's settings
+  file, Codex's permission profile in argv or the app-server config);
+  nothing else from it reaches a child's argv, environment or model choice.
 - It is opened without following symlinks and without blocking (a FIFO
   can't hang the server), checked to be a regular file, and read through
   the same handle up to 64 KiB.

@@ -186,6 +186,11 @@ export const configDir = (env: Env = process.env): string => xdg(env, "XDG_CONFI
 export const stateDir = (env: Env = process.env): string => xdg(env, "XDG_STATE_HOME", ".local/state");
 export const worktreeRoot = (env: Env = process.env): string => join(xdg(env, "XDG_DATA_HOME", ".local/share"), "worktrees");
 
+/** A credential path, expanded and without a trailing slash, so `~/.ssh/` matches like `~/.ssh` (#88). */
+export function credentialPath(path: string, env: Env = process.env): string {
+  return expandHome(path, env).replace(/(?<=.)\/+$/, "");
+}
+
 export function expandHome(path: string, env: Env = process.env): string {
   return path === "~" || path.startsWith("~/") ? home(env) + path.slice(1) : path;
 }
@@ -271,8 +276,8 @@ export function loadConfig(env: Env = process.env): Config {
   const expand = (path: string) => expandHome(path, env);
   const { policy } = config;
   policy.protected_paths = policy.protected_paths.map(expand);
-  policy.credential_paths = policy.credential_paths.map(expand);
-  policy.extra_credential_paths = policy.extra_credential_paths.map(expand);
+  policy.credential_paths = policy.credential_paths.map((path) => credentialPath(path, env));
+  policy.extra_credential_paths = policy.extra_credential_paths.map((path) => credentialPath(path, env));
   for (const guard of Object.values(policy.required_guards).flat()) guard.path = expand(guard.path);
   for (const [id, command] of Object.entries(policy.guard_probe)) policy.guard_probe[id] = command.map(expand);
   for (const entry of Object.values(config.backends) as Config["backends"]["claude"][]) {

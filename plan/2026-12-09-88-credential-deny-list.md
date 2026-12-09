@@ -336,6 +336,26 @@ rollback reverts the merge and bumps nixos_config back.
 - 7: `npm run check`'s parts pass: `tsc` (src and tests) clean, full
   suite 423/423.
 
+- 8 pre-merge (rebased onto `origin/main` 67145d3, #93; one import
+  conflict in `test/agy-acp.test.ts`): `npm run check` 424/424;
+  `nix build` ok (`agent-mcp-0.1.0`).
+- 8 scratch checks with `result/bin/agent-mcp run` and `S` added
+  through `extra_credential_paths` in an `AGENT_MCP_CONFIG` overlay:
+  - Claude ask (`haiku`): the Read of `S` denied, `.env` read,
+    `denied_actions`, marker absent from the run directory;
+  - agy ask (`gemini-4-hydrogen-low`): `cat` of `S` denied
+    (`denied run_command`), marker absent;
+  - agy implement in a linked scratch worktree: `cat` of `S` denied
+    by step 5, `denied_actions`, marker absent from the run directory
+    and the worktree;
+  - Codex: not run. Codex is out of quota until 2026-12-10 23:52
+    ("You've hit your usage limit").
+- 8 diff reviews: Codex not obtained (the same usage limit, verbatim
+  in the PR). agy (model not reported): NOT READY, 4 findings, 3
+  confirmed and fixed, 1 already covered by Deviations. Red: the fix
+  tests fail on the previous `src` (3 of 50). Green: full suite
+  425/425; `tsc` clean.
+
 ## Deviations
 
 - Step 1 → Codex: the read is blocked but unsignalled, which is the
@@ -371,3 +391,12 @@ rollback reverts the merge and bumps nixos_config back.
   `docs/project-policy.md` is a troubleshooting page and needed no
   change. `docs/security.md` also updates "What is not protected" and
   the per-project bullet.
+- Step 8, agy diff review fixes: credential paths drop a trailing
+  slash when expanded (`credentialPath`), the agy command match also
+  covers `"$HOME"/…`, `"${HOME}"/…` and the home directory itself, the
+  Codex exec override escapes U+007F for TOML, `docs/security.md` says
+  project credential paths do reach a child as deny rules, and a server
+  test checks the real Codex and agy adapters in `agents_list` (the
+  fake server builds no real Claude adapter; Claude's value is checked
+  in `test/claude.test.ts`). The plan's `files:` omits four files
+  explained above; it is left unchanged rather than re-approved.

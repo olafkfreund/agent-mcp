@@ -236,8 +236,8 @@ test("Codex resumes with the current sandbox and warns about malformed structure
   });
 });
 
-const credentials = ["/c/a", '/c/q"b\\'];
-const denyAll = { "/c/a": "deny", '/c/q"b\\': "deny" };
+const credentials = ["/c/a", '/c/q"b\\', "/c/del\x7f"];
+const denyAll = { "/c/a": "deny", '/c/q"b\\': "deny", "/c/del\x7f": "deny" };
 
 test("Codex app-server replaces the sandbox with a credential profile, read-only for a review (#88)", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [...setup, ...recorded.slice(review)]);
@@ -290,7 +290,9 @@ test("Codex exec passes the credential profile instead of sandbox_mode; full acc
     assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
     assert.ok(argv.includes('default_permissions="agent-mcp"'));
     const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="));
-    assert.equal(profile, `permissions.agent-mcp={extends="${expected}",filesystem={"/c/a"="deny","/c/q\\"b\\\\"="deny"}}`);
+    assert.equal(profile, `permissions.agent-mcp={extends="${expected}",filesystem={"/c/a"="deny","/c/q\\"b\\\\"="deny","/c/del\\u007f"="deny"}}`);
+    // TOML needs DEL escaped; JSON.stringify leaves it raw (#88 review).
+    assert.ok(!profile!.includes("\x7f"));
     // The quoted keys are TOML basic strings: JSON's escaping reads them back to the same paths.
     assert.deepEqual([...profile!.matchAll(/("(?:[^"\\]|\\.)*")="deny"/g)].map((m) => JSON.parse(m[1])), credentials);
   }

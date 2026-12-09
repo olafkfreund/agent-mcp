@@ -120,10 +120,11 @@ test("credential paths: defaults, additions and replacement expand ~; relative p
   assert.ok(policy.credential_paths.includes(join(home, ".gemini/oauth_creds.json")));
   assert.ok(policy.credential_paths.every((path) => path.startsWith(home + "/")));
   assert.deepEqual(policy.extra_credential_paths, []);
-  const extra = setup(t, example, { policy: { extra_credential_paths: ["~/cred", "/srv/cred"] } });
+  const extra = setup(t, example, { policy: { extra_credential_paths: ["~/cred/", "/srv/cred//", "/"] } });
   const added = loadConfig(extra.env).policy;
   assert.equal(added.credential_paths.length, 17);
-  assert.deepEqual(added.extra_credential_paths, [join(extra.home, "cred"), "/srv/cred"]);
+  // A trailing slash is dropped, so a command naming the bare path still matches (#88 review).
+  assert.deepEqual(added.extra_credential_paths, [join(extra.home, "cred"), "/srv/cred", "/"]);
   const replaced = loadConfig(setup(t, example, { policy: { credential_paths: [] } }).env).policy;
   assert.deepEqual(replaced.credential_paths, []);
   for (const key of ["credential_paths", "extra_credential_paths"]) {
