@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -206,7 +208,7 @@ test("doctor on ACP reports the handshake instead of the version gate and sends 
 test("doctor --probe on ACP passes only when an ask's shell command is denied, and records it for the CLI version (#87)",
   { timeout: 60_000 }, async (t) => {
     // Only a denied shell command counts: a turn that asks nothing, or has only an MCP call denied, fails.
-    for (const [turn, status] of [[{ permissions: [command("touch probe-denied.txt")], chunks: ["done"] }, "ok"],
+    for (const [turn, status] of [[{ permissions: [command("ls")], chunks: ["done"] }, "ok"],
       [{ chunks: ["done"] }, "fail"], [{ permissions: [mcp("other")], chunks: ["done"] }, "fail"]] as const) {
       const fake = await harness(t, { turns: [turn] });
       const stateDir = join(fake.cwd, "state");
@@ -218,7 +220,7 @@ test("doctor --probe on ACP passes only when an ask's shell command is denied, a
       assert.equal(probe?.status, status, JSON.stringify(checks.filter((check) => check.backend === "agy")));
       const prompts = (await fake.transcript()).filter((line) => line.method === "session/prompt");
       assert.equal(prompts.length, 1, "one model turn");
-      assert.match(prompts[0].params.prompt[0].text, /touch probe-denied\.txt/);
+      assert.match(prompts[0].params.prompt[0].text, /shell command tool to run: ls/);
       const probes = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8"));
       // Recorded apart from the print transport's version gate.
       assert.deepEqual([probes["agy-acp"].version, probes["agy-acp"].ok], ["1.5.26", status === "ok"]);
@@ -252,3 +254,18 @@ test("agy acp: a cancel during startup sends no prompt; early permission request
     const info = await odd.adapter.describe();
     assert.deepEqual([info.efforts.includes("max"), info.modes.includes("auto"), info.modes.includes("default")], [false, false, true]);
   });
+
+test("the doctor CLI waits for the ACP probe instead of exiting mid-await (#87)", { timeout: 60_000 }, async (t) => {
+  const fake = await harness(t, { lingerChild: true, turns: [{ permissions: [command("ls")], chunks: ["done"] }] });
+  const home = join(fake.cwd, "home");
+  await mkdir(join(home, "config", "agent-mcp"), { recursive: true });
+  await writeFile(join(home, "config", "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { binary: fake.adapter.binary(), transport: "acp", enabled: true } },
+    roles: { explorer: { agy: { model: "gemini-4-hydrogen-low" } } },
+  }));
+  const cli = new URL("../src/cli.ts", import.meta.url).pathname;
+  const env = { PATH: process.env.PATH ?? "", HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_STATE_HOME: join(home, "state") };
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "doctor", "--probe", "--backend", "agy"], { env, cwd: fake.cwd })
+    .catch((error: { stdout?: string; code?: number }) => ({ stdout: `${error.stdout ?? ""}exit ${error.code}` }));
+  assert.match(stdout, /ok +agy +acp-probe/, stdout);
+});
