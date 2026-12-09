@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Changed: agy runs over the Agent Client Protocol (`agy acp`) by default.
+  agent-mcp answers each of agy's permission requests by the run's policy:
+  `review` and `ask` runs have every shell command denied and may call MCP
+  tools only from servers on their `child_mcp` list; `implement` runs may
+  run commands. ACP runs are gated by the protocol handshake (`acp-1`)
+  instead of the CLI version, and a mismatch is refused even with
+  `allow_unverified`. `doctor` reports `acp-handshake`, and `doctor --probe`
+  checks that an ask's shell command is denied. Because agy reviewers can no
+  longer run `git diff`, pass the diff in the prompt. Set
+  `backends.agy.transport: "print"` for the old behaviour (#87).
+
 - A run that fails because its backend is signed out or out of quota says
   so: `error: auth_required` or `error: quota_exhausted`, with a fixed
   `hint`. They are read from Codex's and Claude's structured error fields,

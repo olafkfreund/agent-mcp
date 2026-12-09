@@ -42,7 +42,8 @@ async function setup(
     const script = typeof args === "string" ? args
       : `export FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`;
     await writeFile(binary, `#!/bin/sh\n${script}\n`, { mode: 0o700 });
-    backends[id] = { binary, enabled: true, ...backendExtra[id] };
+  // The fake backend replays stream-json, so agy runs on the print transport here.
+    backends[id] = { binary, enabled: true, ...(id === "agy" && { transport: "print" }), ...backendExtra[id] };
   }
   const model = { claude: { model: "m" }, codex: { model: "m" }, agy: { model: "m" } };
   await writeFile(join(configDir, "config.json"), JSON.stringify({

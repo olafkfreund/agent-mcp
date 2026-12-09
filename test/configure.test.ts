@@ -68,6 +68,7 @@ test("the loosening table covers every config schema path", () => {
     add(`${prefix}.allow_unverified`, true, false, true);
   }
   add("backends.codex.profile_mode", "app-server", "exec");
+  add("backends.agy.transport", "acp", "print");
   add("policy", { protected_paths: ["/safe"] }, undefined);
   add("policy.protected_paths", ["/safe"], ["/more", "/safe"], true);
   add("policy.protected_branches", ["main"], ["main", "release"], true);

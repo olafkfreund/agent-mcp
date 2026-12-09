@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
+import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, startAcp } from "./agy-acp.ts";
 import { launch, type Launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
 
@@ -108,6 +109,8 @@ export function agyAdapter(config: Config): Adapter {
       // agy silently ignores an unknown name.
       if (!agents.includes(spec.agent)) throw new Error(`unknown agy agent: ${spec.agent}`);
     }
+    // ACP: agent-mcp answers each permission request, including MCP calls (#87); --settings rules don't apply there.
+    if (config.backends.agy.transport === "acp") return startAcp(spec, sink, config, spec.binary ?? binary());
     const deny = await denyRules(spec);
     const implement = spec.kind === "implement";
     const role = spec.role as keyof Config["roles"] | undefined;
@@ -254,6 +257,16 @@ export function agyAdapter(config: Config): Adapter {
     testedVersion: agyTestedVersion,
     binary,
     version,
+    ...(config.backends.agy.transport === "acp" && {
+      testedHandshake: acpTestedHandshake,
+      async handshake(path?: string) {
+        try {
+          return await acpHandshake(path ?? binary(), probeOptions().env);
+        } catch {
+          return undefined;
+        }
+      },
+    }),
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
       mcp_allowlist: "enforced",
@@ -273,9 +286,10 @@ export function agyAdapter(config: Config): Adapter {
       return {
         // Rows are "<id>\t<label>"; progress text has no tab.
         models: lines(models).filter((line) => line.includes("\t")).map((line) => line.split("\t")[0]),
-        // From `agy --help`.
-        efforts: ["low", "medium", "high", "xhigh", "max"],
-        modes: ["accept-edits", "auto", "plan"],
+        // ACP accepts only what it can enforce; print's lists are from `agy --help`.
+        ...(config.backends.agy.transport === "acp"
+          ? { efforts: [...ACP_EFFORTS], modes: [...ACP_IMPLEMENT_MODES, "plan"] }
+          : { efforts: ["low", "medium", "high", "xhigh", "max"], modes: ["accept-edits", "auto", "plan"] }),
         agents: lines(agents),
       };
     },

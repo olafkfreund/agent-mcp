@@ -64,6 +64,23 @@ run, `start()` must reject.
 Set `testedVersion` to the exact version your fixtures were recorded on. Other
 versions are refused until `agent-mcp doctor --probe` passes for them.
 
+A transport with its own protocol handshake can gate on that instead: set
+`testedHandshake` and implement `handshake()`, which starts the CLI, makes no
+model turn and returns the handshake value or `undefined`. A mismatch is
+refused even with `allow_unverified`, and `implement` repeats it before each
+start. The guards and `doctor --probe` stay keyed by the CLI version.
+
+### agy over ACP
+
+agy runs as `agy acp` by default (`backends.agy.transport: "acp"`), speaking
+the Agent Client Protocol over stdio. The handshake is `acp-1`: protocol
+version 1 from the "Antigravity ACP Server". agy asks before shell commands
+(`run_command`) and MCP tool calls (`call_mcp_tool`), and agent-mcp answers
+each request by the run's policy. agy does **not** ask before editing files in
+the workspace, so `review` and `ask` run in `plan` mode and still rely on the
+workspace checks for edits. `--settings` deny rules don't apply on ACP, so
+they are not passed. `transport: "print"` keeps the older `agy --print` path.
+
 ## Tests
 
 Tests never call a real model. `test/fake-backend.ts` stands in for the CLI:

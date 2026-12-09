@@ -25,6 +25,8 @@ Call `run_start` with `cwd` set to the repository, the `reviewer` role, and:
 - **A diff:** `kind: review`. Name what to review in the prompt (uncommitted
   changes, a base branch or a commit) and the plan it should match, if there
   is one.
+  An agy reviewer can't run shell commands such as `git diff`, so paste the
+  diff into the prompt.
 - **A plan or a design question:** `kind: ask`, with the file's path in the
   prompt.
 

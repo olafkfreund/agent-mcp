@@ -169,15 +169,21 @@ overrides.
 | Backend | `review` and `ask` | `implement` (default) |
 | --- | --- | --- |
 | Codex | sandbox `read-only` | sandbox `workspace-write` |
-| agy | `--mode plan`, permission prompts skipped | `--mode accept-edits` |
+| agy (ACP, default) | `plan` mode; every shell command denied | `accept-edits` mode; commands allowed |
+| agy (`transport: "print"`) | `--mode plan`, permission prompts skipped | `--mode accept-edits` |
 | Claude | `--permission-mode plan` | `--permission-mode acceptEdits` (role default) |
 
 A role may set a stronger or weaker permission for `implement`. A request can
 only lower it. Codex approval requests are declined without asking anyone.
-agy skips permission prompts on every `review` and `ask` run, and on
-`implement` only when the role sets `permission_mode: "bypassPermissions"`.
-A read-only agy run relies on plan mode and the after-the-fact workspace
-checks, not on permission prompts. Those checks detect, but do not prevent,
+On ACP, agy asks before each shell command and MCP tool call, and agent-mcp
+answers: a `review` or `ask` run has every command denied, and an `implement`
+run has them allowed. agy does not ask before workspace edits on ACP, so those
+still rely on plan mode and the workspace checks. Because commands are denied,
+an agy reviewer can't run `git diff`: pass the diff in the prompt.
+On the print transport, agy skips permission prompts on every `review` and
+`ask` run, and on `implement` only when the role sets
+`permission_mode: "bypassPermissions"`. A read-only agy run there relies on
+plan mode and the after-the-fact workspace checks, not on permission prompts. Those checks detect, but do not prevent,
 net changes to tracked or non-ignored files, the index, HEAD or the branch in
 a Git worktree.
 
@@ -190,7 +196,8 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 | Backend | How |
 | --- | --- |
 | Codex | every other configured server is disabled with a config override, as is the built-in apps server |
-| agy | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
+| agy (ACP, default) | each `call_mcp_tool` permission request is allowed only when its server is on the list (any server for `"inherit"`); every other request is denied |
+| agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
 | Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
 
 ### 6. Delegation depth
@@ -252,8 +259,10 @@ records (#59).
 - **A3.** Tool deadlines count from the request: 45 s of work plus a reserve.
 - **A4.** `run_start` is always annotated as destructive.
 - **A5.** The kind caps permissions, and a resumed session gets the current
-  policy, not the one it started with. For agy, a read-only kind means plan
-  mode with permission prompts skipped, backed by the workspace checks (#23).
+  policy, not the one it started with. For agy on ACP, a read-only kind means
+  plan mode with every shell command denied by permission answer (#87); on
+  the print transport, plan mode with permission prompts skipped, backed by
+  the workspace checks (#23).
 - **A6.** Runs belong to the server that started them. Only runs whose owner
   process is gone are reaped.
 
@@ -308,7 +317,7 @@ only.
   HEAD or an edited workspace after the fact. It doesn't undo them, and it
   doesn't see ignored files, files outside the repository, pushes or network
   calls.
-- **Read-only agy runs can run any command.** They skip permission prompts,
+- **Read-only agy runs on the print transport can run any command.** They skip permission prompts,
   so a `review` or `ask` run on agy can write ignored files, files outside
   the repository, or anything when `cwd` is not a Git worktree, push, or call
   the network, without agent-mcp noticing. Edits to tracked or non-ignored
