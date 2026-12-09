@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 89
 intent: intent/2026-12-09-89-auth-quota-errors.md
 ---
@@ -44,10 +44,13 @@ intent: intent/2026-12-09-89-auth-quota-errors.md
   assistant-error type. Plan step 1 confirms them in the installed
   Claude CLI before they are matched.
 
-- **`errorCode` passes them through.** In `src/runs.ts`, `errorCode`
-  passes both sentinels through, ahead of the `transient_errors`
-  patterns. Neither is ever retried. `cleanup_failed` still wins, as
-  today.
+- **Classified, not string-matched.** Adapters report the class in a
+  separate outcome field, so a free-form error message that happens to
+  read `auth_required` stays `backend_error`.
+  - Neither class is retried, and `cleanup_failed` still wins.
+  - A classified failure returns no `final_text` or
+    `structured_output`, so account text in a signed-out reply can't
+    reach the result. *Revised 2026-12-09 after the plan review.*
 - **The run result gains a fixed `hint`** when `error` is one of the
   two codes:
   - `auth_required`: `log in to <backend> again` (`codex login`, or
@@ -56,9 +59,11 @@ intent: intent/2026-12-09-89-auth-quota-errors.md
     later or use another backend`.
 
   The hint never contains backend text.
-- **`doctor`** adds a `login` check for Codex (`codex login status`,
-  exit code only) and for Claude (`claude auth status`, exit code only;
-  step 1 confirms the command). agy gets none.
+- **`doctor` is unchanged.** It already has a `login` check for Codex
+  and Claude (`src/doctor.ts:43` and `:188`). That check fails on a
+  signed-out CLI or an API-key login and blocks the model probe.
+  *Revised 2026-12-09 after the plan review: the earlier draft added a
+  duplicate check.*
 - **`run_batch` is unchanged.** Each run reports its own error, and the
   caller decides.
 - **Docs and callers:**
@@ -100,5 +105,4 @@ intent: intent/2026-12-09-89-auth-quota-errors.md
   - a Claude ask with an empty `CLAUDE_CONFIG_DIR` ends `error:
     auth_required` with the hint;
   - the same for Codex with an empty `CODEX_HOME`, through agent-mcp;
-  - `doctor` shows the `login` check.
 - `npm run check` passes, and `nix build` succeeds.
