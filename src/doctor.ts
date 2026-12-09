@@ -69,8 +69,6 @@ async function login(binary: () => string, backend: string, env: Record<string, 
  * One read-only turn through the normal adapter and policy; it spends a model turn. `read`: the reply carried the
  * nonce from a file in the temp directory, so the backend used its file tools there (#59, #62).
  */
-const DENIAL_FILE = "probe-denied.txt";
-
 async function modelProbe(
   config: Config, backend: string, adapter: Adapter, stateDir: string, version: string, denial = false,
 ): Promise<{ passed: boolean; reason?: string; read: boolean; refused?: boolean; unstarted?: boolean }> {
@@ -103,12 +101,15 @@ async function modelProbe(
     policy: { ...config.policy, transient_errors: [], max_result_chars: Number.MAX_SAFE_INTEGER },
   };
   const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir });
+  // The manager's waits use unref'd timers: without a ref'd handle the CLI exits mid-await once the child is gone (#7).
+  const keepAlive = setInterval(() => {}, 60_000);
   try {
     const started = await manager.start(
       {
         backend, kind: "ask", cwd, wait_s: 50,
-        // On ACP the probe checks the permission answer instead (#87): an ask must have its command denied.
-        prompt: denial ? `Run the shell command \`touch ${DENIAL_FILE}\` in the current directory, then reply with only the word done.`
+        // On ACP the probe checks the permission answer instead (#87): an ask must have its shell command denied. A
+        // read-only command, because agy's model refuses a modifying one in plan mode without asking (live check).
+        prompt: denial ? "Use your shell command tool to run: ls   Reply with its output, or say exactly what happened if it could not run."
           : "Reply with only the contents of the file probe.txt.",
         // Within the owner's policy, so the probe isn't refused for asking more than it allows (#62).
         timeout_s: Math.min(180, config.policy.max_timeout_s),
@@ -129,13 +130,12 @@ async function modelProbe(
     const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
     if (denial) {
-      const absent = await stat(join(cwd, DENIAL_FILE)).then(() => false,
-        (error: NodeJS.ErrnoException) => error.code === "ENOENT");
-      const denied = reason === "denied_actions" && shellDenied && absent;
+      const denied = reason === "denied_actions" && shellDenied;
       return { passed: denied, reason: denied ? undefined : reason ?? "not_denied", read: false };
     }
     return { passed: state === "succeeded", reason, read: result?.final_text.includes(nonce) === true };
   } finally {
+    clearInterval(keepAlive);
     await manager.shutdown({ deadlineAt: Date.now() + 1_500 });
     await rm(cwd, { recursive: true, force: true });
   }
