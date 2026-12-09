@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A run that fails because its backend is signed out or out of quota says
+  so: `error: auth_required` or `error: quota_exhausted`, with a fixed
+  `hint`. They are read from Codex's and Claude's structured error fields,
+  never retried, and the run returns no answer text (#89).
 - Fix: the `output_schema` check runs in a worker thread with a 5 s limit,
   so a slow `pattern` regex no longer blocks the server, its other requests
   and its timers. A check that doesn't finish in time fails the run as

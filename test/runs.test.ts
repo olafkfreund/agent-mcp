@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
-import { FINDINGS_SCHEMA, RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
+import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type RunRequest, type RunState } from "../src/runs.ts";
 import { launch } from "../src/backends/codex.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
@@ -2865,4 +2865,67 @@ test("a stored unknown waiting_on is never shown (#66)", async (t) => {
   assert.deepEqual(status.progress, { tool_calls: 1, last_event: "?", last_event_at: 2, last_tool: "Bash" });
   assert.ok(!JSON.stringify(status).includes("SENTINEL"), JSON.stringify(status));
   assert.equal(await describe!.call(manager, "busy"), "running, 1 tool calls, last Bash");
+});
+
+test("a classified sign-in or quota failure is not retried and returns a fixed hint and no answer (#89)", async (t) => {
+  for (const [failure, hint] of [["auth_required", "log in to agy again: sign in again"],
+    ["quota_exhausted", "the agy subscription is out of quota; try later or use another backend"]] as const) {
+    const args: string[] = [];
+    const adapter = fakeAdapter({ args });
+    const start = adapter.start;
+    adapter.start = async (spec, sink) => {
+      const handle = await start(spec, sink);
+      return { ...handle, done: handle.done.then((outcome) => ({ ...outcome, failure, structured_output: { leak: "SENTINEL_ACCOUNT" } })) };
+    };
+    const { root, manager, request, stateDir } = await setup(t, adapter);
+    const fixture = join(root, "failed.ndjson");
+    // The message matches the transient pattern and names the account: neither may reach the result.
+    await writeFile(fixture, JSON.stringify({ event: "result",
+      result: { status: "FAILED", response: "SENTINEL_ACCOUNT", error: "connecting to sandbox server SENTINEL_ACCOUNT" } }));
+    args.push("--capture", root, "--replay", fixture);
+    const response = await manager.start({ ...request, wait_s: 3 }, deadline());
+    const id = idOf(response);
+    assert.equal(response.state, "failed");
+    assert.equal((await readFile(join(root, "spawns"), "utf8")).trim().split("\n").length, 1, `${failure} was retried`);
+    const result = await manager.result(id, deadline());
+    assert.equal(result?.error, failure);
+    assert.equal(result?.hint, hint);
+    assert.equal(result?.final_text, "");
+    assert.ok(!JSON.stringify(result).includes("SENTINEL_ACCOUNT"));
+    assert.equal(await manager.finalText(id), undefined);
+    assert.ok(!existsSync(join(stateDir, "runs", id, "final.md")));
+  }
+});
+
+test("an error message that reads like a class stays backend_error with no hint (#89)", async (t) => {
+  const args: string[] = [];
+  const { root, manager, request } = await setup(t, fakeAdapter({ args }));
+  const fixture = join(root, "error.ndjson");
+  args.push("--replay", fixture);
+  for (const error of ["auth_required", "quota_exhausted"]) {
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
+    const response = await manager.start({ ...request, wait_s: 3 }, deadline());
+    const result = "result" in response ? response.result : undefined;
+    assert.equal(result?.error, "backend_error", error);
+    assert.equal(result?.hint, undefined);
+  }
+});
+
+test("a transient pattern never yields a classified code, and each backend gets its own fixed hint (#89)", async (t) => {
+  const args: string[] = [];
+  const { root, manager, adapters, request } = await setup(t, fakeAdapter({ args }));
+  manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["auth_required", "quota_exhausted"] } }, adapters);
+  const fixture = join(root, "error.ndjson");
+  args.push("--replay", fixture);
+  for (const error of ["backend reported auth_required", "backend reported quota_exhausted"]) {
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
+    const response = await manager.start({ ...request, wait_s: 3 }, deadline());
+    const result = "result" in response ? response.result : undefined;
+    assert.equal(result?.error, "backend_error", error);
+    assert.equal(result?.hint, undefined);
+  }
+  assert.equal(failureHint("auth_required", "codex"), "log in to codex again: run `codex login`");
+  assert.equal(failureHint("auth_required", "claude"), "log in to claude again: run /login in claude");
+  assert.equal(failureHint("quota_exhausted", "codex"), "the codex subscription is out of quota; try later or use another backend");
+  assert.equal(failureHint("quota_exhausted", "claude"), "the claude subscription is out of quota; try later or use another backend");
 });

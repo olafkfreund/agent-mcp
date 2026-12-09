@@ -1322,3 +1322,41 @@ test("run_status says what a run waits on and does (#66)", async (t) => {
   assert.ok(held.some(({ message }) => message === "run_status: running, 1 tool calls, last Bash"), JSON.stringify(held));
   assert.ok(admitted.some(({ message }) => message === "run_start: queued, waiting on global"), JSON.stringify(admitted));
 });
+
+test("a classified failure's hint survives every result envelope and the text fallback (#89)", () => {
+  const hint = "log in to codex again: run `codex login`";
+  const result = { run_id: "r1", state: "failed", reason: "backend_failed", error: "auth_required", hint, final_text: "" };
+  const nested = { error: "auth_required", hint, final_text: "" };
+  assert.equal(outputSchemas.run_result.parse(result).hint, hint);
+  assert.equal((outputSchemas.run_start.parse({ run_id: "r1", state: "failed", result: nested }) as Output).result.hint, hint);
+  assert.equal((outputSchemas.run_status.parse({ run_id: "r1", state: "failed", result: nested }) as Output).result.hint, hint);
+  const batch = outputSchemas.run_batch.parse({ batch_id: "b", state: "done",
+    members: [{ backend: "codex", run_id: "r1", state: "failed", reason: "backend_failed", result }] }) as Output;
+  assert.equal(batch.members[0].result.hint, hint);
+  assert.match(fallbackText("run_result", result), /\nhint: log in to codex again: run `codex login`/);
+  assert.match(fallbackText("run_status", { run_id: "r1", state: "failed", result: nested }), /\nhint: log in to codex again/);
+  // Only the two classes print a hint; a stray field on another error does not.
+  assert.doesNotMatch(fallbackText("run_result", { ...result, error: "backend_error" }), /hint:/);
+});
+
+test("text fallbacks show a classified code and hint for batch members, nested results and a chained review (#89)", () => {
+  const hint = "log in to claude again: run /login in claude";
+  const nested = { error: "auth_required", hint, final_text: "" };
+  for (const name of ["run_batch", "batch_status"] as const) {
+    const text = fallbackText(name, { batch_id: "b", state: "done",
+      members: [{ backend: "claude", run_id: "r1", state: "failed", reason: "backend_failed", result: nested }] });
+    assert.match(text, /claude failed \(backend_failed\), error: auth_required\nhint: log in to claude again/);
+  }
+  for (const name of ["run_start", "run_status"] as const) {
+    const text = fallbackText(name, { run_id: "r1", state: "failed", reason: "backend_failed", result: nested });
+    assert.match(text, /error: auth_required/);
+    assert.match(text, /\nhint: log in to claude again/);
+  }
+  // Other nested codes keep today's text.
+  assert.doesNotMatch(fallbackText("run_status", { run_id: "r1", state: "failed", result: { error: "backend_error" } }), /error:/);
+  const review = { run_id: "r2", backend: "claude", state: "failed", reason: "backend_failed", final_text: "", error: "quota_exhausted",
+    hint: "the claude subscription is out of quota; try later or use another backend" };
+  assert.equal(outputSchemas.run_result.parse({ run_id: "r1", state: "succeeded", review }).review?.hint, review.hint);
+  assert.match(fallbackText("run_result", { run_id: "r1", state: "succeeded", final_text: "done", review }),
+    /review failed: backend_failed, error: quota_exhausted\nhint: the claude subscription is out of quota/);
+});

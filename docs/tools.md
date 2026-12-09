@@ -387,8 +387,17 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 
 **`error` on a result** is always a code, never free text:
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
-`owner_action`, `interrupted`, `agent_selection`, a configured transient
-pattern, or `backend_error`. The backend's own words are only in the event log.
+`owner_action`, `interrupted`, `agent_selection`, `auth_required`,
+`quota_exhausted`, a configured transient pattern, or `backend_error`. The
+backend's own words are only in the event log.
+
+`auth_required` (signed out) and `quota_exhausted` (out of quota or usage
+limit) are read from the backend's structured error fields only: Codex
+`codexErrorInfo`, the final `turn.failed` 401 of `codex exec`, and Claude's
+assistant `error`. agy is not classified. Such a run is never retried,
+returns no `final_text` or `structured_output`, and carries a fixed `hint`:
+`log in to <backend> again: …` or `the <backend> subscription is out of
+quota; try later or use another backend`.
 
 ## Refusals
 

@@ -7,7 +7,7 @@ import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
 import { launch } from "./codex.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunSpec, type Usage } from "./types.ts";
 
 export const claudeTestedVersion = "2.1.332";
 
@@ -33,8 +33,17 @@ type ClaudeEvent = Partial<Result> & {
   session_id?: string;
   permissionMode?: string;
   agents?: string[];
+  /** On an assistant message: the CLI's API error class (`api_error:<value>` in the CLI, #89). */
+  error?: unknown;
   message?: { content?: Block[] | string };
 };
+
+/** Sign-in and quota failures, from the assistant message's structured `error` only (#89). */
+export function claudeFailure(error: unknown): Failure | undefined {
+  if (error === "authentication_failed") return "auth_required";
+  if (error === "rate_limit" || error === "billing_error") return "quota_exhausted";
+  return undefined;
+}
 
 /** `-p` silently ignores an invalid file, so each one is read back before it is used. */
 async function writeJson(path: string, value: object): Promise<string> {
@@ -114,6 +123,7 @@ export function claudeAdapter(config: Config): Adapter {
     let stderr = "";
     let transient: string | undefined;
     let usage: Usage | undefined;
+    let apiError: Failure | undefined;
     let interruptTimer: NodeJS.Timeout | undefined;
     const denied: string[] = [];
     const queued: string[] = [];
@@ -151,6 +161,7 @@ export function claudeAdapter(config: Config): Adapter {
       pending = true;
       // A turn that never answers must not report the previous turn's answer.
       result = undefined;
+      apiError = undefined;
       send({ type: "user", message: { role: "user", content } });
     }
 
@@ -172,6 +183,8 @@ export function claudeAdapter(config: Config): Adapter {
         if (spec.agent && !event.agents!.includes(spec.agent)) return abort(`unknown claude agent: ${spec.agent}`);
         sink({ t, type: "status", status: "init" });
       } else if (event.type === "assistant") {
+        // The last assistant message decides: a later one without a recognised class clears it (#89).
+        apiError = claudeFailure(event.error);
         for (const block of content) {
           if (block.type === "text" && block.text) sink({ t, type: "message_delta", text: block.text });
           if (block.type === "tool_use" && block.id && block.name) {
@@ -221,8 +234,10 @@ export function claudeAdapter(config: Config): Adapter {
       // Only our own signal counts; an exit code the child chose is kept.
       const exit_code = answered && running.terminated() && exit.signal ? 0 : exit.exit_code;
       const status = cancelled ? "cancelled" : removed && answered && exit_code === 0 ? "succeeded" : "failed";
-      const final_text = result?.result ?? "";
-      let structured_output = result?.structured_output;
+      // A signed-out or out-of-quota reply may carry account text: never returned, even when cleanup also failed (#89).
+      const withheld = status === "failed" && apiError !== undefined;
+      const final_text = withheld ? "" : result?.result ?? "";
+      let structured_output = withheld ? undefined : result?.structured_output;
       if (spec.output_schema && structured_output === undefined && status === "succeeded") {
         try {
           structured_output = JSON.parse(final_text);
@@ -235,7 +250,12 @@ export function claudeAdapter(config: Config): Adapter {
         ?? (answered ? "claude exited with an error"
           : result ? `claude result: ${result.subtype}` : "claude exited before the turn completed");
       if (error) sink({ t: Date.now(), type: "error", text: error });
-      return { ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied, usage, session_id: sessionId };
+      // cleanup_failed and our own aborts outrank the backend's class.
+      const failure = status === "failed" && removed && !fatal ? apiError : undefined;
+      return {
+        ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied, usage, session_id: sessionId,
+        ...(failure && { failure }),
+      };
     });
 
     return {

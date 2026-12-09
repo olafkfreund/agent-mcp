@@ -437,3 +437,52 @@ test("launch adds no warning when the output closes with the process (#63)", { t
   assert.deepEqual(received, [{ a: 1 }]);
   assert.equal(events.some((event) => "text" in event && event.text === "output_held_open"), false);
 });
+
+test("Codex classifies sign-in and quota failures from codexErrorInfo, in each handler (#89)", { timeout: 60_000 }, async (t) => {
+  const started = first.slice(0, 8);
+  const completed = first[20].msg as Message & { params: { threadId: string; turn: Record<string, unknown> } };
+  const ids = { threadId: completed.params.threadId, turnId: completed.params.turn.id as string };
+  const line = (msg: object): RecordLine => ({ t: 0, dir: "in", msg: msg as Message });
+  const turnFailed = (codexErrorInfo: unknown) => line({ method: "turn/completed", params: {
+    threadId: ids.threadId, turn: { ...completed.params.turn, status: "failed",
+      error: { message: "auth_required SENTINEL_ACCOUNT", codexErrorInfo, additionalDetails: null } } } });
+  const errorNote = (codexErrorInfo: unknown, willRetry: boolean) => line({ method: "error", params: {
+    ...ids, willRetry, error: { message: "auth_required SENTINEL_ACCOUNT", codexErrorInfo, additionalDetails: null } } });
+  const run = async (records: RecordLine[]) => (await (await (await harness(t, [...setup, ...records])).start()).done);
+
+  for (const [info, failure] of [["unauthorized", "auth_required"], ["usageLimitExceeded", "quota_exhausted"],
+    ["sessionBudgetExceeded", "quota_exhausted"], ["rateLimitExceeded", "quota_exhausted"],
+    ["serverOverloaded", undefined], [{ httpConnectionFailed: { httpStatusCode: 401 } }, undefined], [null, undefined]] as const) {
+    const viaTurn = await run([...started, turnFailed(info)]);
+    assert.equal(viaTurn.status, "failed");
+    assert.equal(viaTurn.failure, failure, `turn/completed ${JSON.stringify(info)}`);
+    const viaError = await run([...started, errorNote(info, false)]);
+    assert.equal(viaError.status, "failed");
+    assert.equal(viaError.failure, failure, `error ${JSON.stringify(info)}`);
+  }
+
+  // A retried rate limit that then succeeds is no failure at all.
+  const retried = await run([...started, errorNote("rateLimitExceeded", true), ...first.slice(8)]);
+  assert.equal(retried.status, "succeeded");
+  assert.equal(retried.failure, undefined);
+});
+
+test("Codex exec classifies only the final 401 turn failure (#89)", { timeout: 30_000 }, async (t) => {
+  const reconnect = { type: "error", message: "Reconnecting... 1/5 (unexpected status 401 Unauthorized: Missing bearer)" };
+  const failed = (message: string) => [{ type: "thread.started", thread_id: "x" }, reconnect,
+    { type: "error", message }, { type: "turn.failed", error: { message } }];
+  const run = async (events: object[], flags: string[] = []) =>
+    (await (await (await harness(t, [], { mode: "exec", execEvents: events, fakeFlags: flags })).start()).done);
+
+  const unauthorized = await run(failed("unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"), ["--exit", "1"]);
+  assert.equal(unauthorized.status, "failed");
+  assert.equal(unauthorized.failure, "auth_required");
+  const forbidden = await run(failed("unexpected status 403 Forbidden: nope"), ["--exit", "1"]);
+  assert.equal(forbidden.failure, undefined);
+  const literal = await run(failed("auth_required"), ["--exit", "1"]);
+  assert.equal(literal.failure, undefined);
+  // Reconnects that end in success.
+  const recovered = await run([{ type: "thread.started", thread_id: "x" }, reconnect, ...execEvents.slice(1)]);
+  assert.equal(recovered.status, "succeeded");
+  assert.equal(recovered.failure, undefined);
+});
