@@ -860,6 +860,7 @@ export class RunManager {
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         depth: depth + 1, runDir, binary: path,
+        credential_paths: [...new Set([...config.policy.credential_paths, ...config.policy.extra_credential_paths])],
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });

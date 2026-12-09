@@ -90,10 +90,16 @@ const shellQuote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 export function claudeAdapter(config: Config): Adapter {
   const binary = pinnedBinary(config.backends.claude.binary ?? "claude");
 
-  function settings(): object {
+  function settings(spec: RunSpec): object {
     const hooks = (config.policy.required_guards.claude ?? []).filter((guard) => guard.kind === "executable")
       .map((guard) => ({ type: "command", command: shellQuote(guard.path), timeout: 5, onFailure: "block" }));
-    return hooks.length ? { hooks: { PreToolUse: [{ matcher: "Bash", hooks }] } } : {};
+    // "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
+    const deny = (spec.credential_paths ?? []).flatMap((path) => ["Read", "Edit", "Write"]
+      .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]));
+    return {
+      ...(deny.length && { permissions: { deny } }),
+      ...(hooks.length && { hooks: { PreToolUse: [{ matcher: "Bash", hooks }] } }),
+    };
   }
 
   async function start(spec: RunSpec, sink: EventSink) {
@@ -104,7 +110,7 @@ export function claudeAdapter(config: Config): Adapter {
     const mode = spec.permission_mode ?? "plan";
     const argv = [
       "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,
-      "--permission-mode", mode, "--settings", await writeJson(join(spec.runDir, "settings.json"), settings()),
+      "--permission-mode", mode, "--settings", await writeJson(join(spec.runDir, "settings.json"), settings(spec)),
     ];
     if (servers) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
     if (spec.effort) argv.push("--effort", spec.effort);
@@ -295,7 +301,7 @@ export function claudeAdapter(config: Config): Adapter {
     version,
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
-      mcp_allowlist: "enforced",
+      mcp_allowlist: "enforced", credential_paths: "partial",
     }),
     async probe() {
       const found = await version();

@@ -122,6 +122,28 @@ test("Claude adds the guard hook only for configured executable guards", { timeo
   ] }] } });
 });
 
+test("Claude denies Read, Edit and Write on each credential path in absolute // form, keeping the guard hook (#88)",
+  { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, ask, { policy: { required_guards: { claude: [{ path: "/opt/guard", kind: "executable" }] } } });
+  await (await fake.start({ credential_paths: ["/tmp/cred", "/home/u/.claude.json"] })).done;
+  const deny = ["/tmp/cred", "/home/u/.claude.json"].flatMap((path) => ["Read", "Edit", "Write"]
+    .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]));
+  assert.deepEqual(deny.slice(0, 6), ["Read(//tmp/cred)", "Read(//tmp/cred/**)", "Edit(//tmp/cred)", "Edit(//tmp/cred/**)",
+    "Write(//tmp/cred)", "Write(//tmp/cred/**)"]);
+  assert.deepEqual(JSON.parse(await fake.read("settings.json")), {
+    permissions: { deny },
+    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "'/opt/guard'", timeout: 5, onFailure: "block" }] }] },
+  });
+  // The default list names Claude's credential files, never ~/.claude itself, which the CLI needs.
+  const home = "/home/u";
+  const defaults = configSchema.parse({}).policy.credential_paths.map((path) => path.replace(/^~/, home));
+  await (await fake.start({ credential_paths: defaults })).done;
+  const rules: string[] = JSON.parse(await fake.read("settings.json")).permissions.deny;
+  assert.equal(fake.adapter.capabilities().credential_paths, "partial");
+  assert.equal(rules.length, 17 * 6);
+  assert.ok(!rules.some((rule) => /\(\/\/home\/u\/\.claude(\/\*\*)?\)$/.test(rule)));
+});
+
 const sentinel = "SENTINEL-account@example.invalid";
 const server = (arg: string) => ({ type: "stdio", command: "/bin/server", args: ["-c", arg], env: { TOKEN: "t" } });
 async function claudeJson(directory: string, cwd: string, value: { mcpServers?: object; local?: object }) {

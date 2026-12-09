@@ -112,6 +112,7 @@ export const outputSchemas = {
       capabilities: z.strictObject({
         steer: capability, follow_up: capability, resume: capability, native_review: capability,
         output_schema: capability, interrupt: capability, mcp_allowlist: z.enum(["enforced", "unenforced"]),
+        credential_paths: z.enum(["enforced", "partial", "unenforced"]),
       }),
     })),
     depth: z.number(),

@@ -72,6 +72,8 @@ test("the loosening table covers every config schema path", () => {
   add("policy", { protected_paths: ["/safe"] }, undefined);
   add("policy.protected_paths", ["/safe"], ["/more", "/safe"], true);
   add("policy.protected_branches", ["main"], ["main", "release"], true);
+  add("policy.credential_paths", ["/a"], ["/a", "/b"], true);
+  add("policy.extra_credential_paths", ["/a"], ["/a", "/b"], true);
   add("policy.max_depth", 2, 1, true);
   add("policy.default_timeout_s", 1200, 600);
   add("policy.max_timeout_s", 3600, 1800, true);
@@ -151,6 +153,10 @@ test("loosening compares only the safe lists by set and refuses removals and inh
     ["policy.protected_branches", undefined, ["release"], true],
     ["policy.protected_branches", ["main"], [], true],
     ["policy.protected_branches", ["main"], undefined, true],
+    ["policy.credential_paths", undefined, [], true],
+    ["policy.credential_paths", undefined, ["~/.ssh"], true],
+    ["policy.extra_credential_paths", undefined, ["/x"], false],
+    ["policy.extra_credential_paths", ["/x"], [], true],
     ["policy.max_depth", 1, 2, true],
     ["backends.custom.enabled", false, true, true],
     ["backends.custom.allow_unverified", false, true, true],

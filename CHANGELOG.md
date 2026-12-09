@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Added: children are kept from credential files by default
+  (`policy.credential_paths`, 17 entries such as `~/.ssh`, `~/.aws` and the
+  agents' own logins), with `policy.extra_credential_paths` and a project
+  `credential_paths` to add more. Claude gets `permissions.deny` rules,
+  Codex a permission profile that denies the paths, and agy on ACP denies
+  outside reads and implement commands that name them. Each is `partial`,
+  reported in `agents_list` and `doctor`; the gaps are in
+  `docs/security.md#credential-paths` (#88).
+
 - Changed: agy runs over the Agent Client Protocol (`agy acp`) by default.
   agent-mcp answers each of agy's permission requests by the run's policy:
   `review` and `ask` runs have every shell command denied and may call MCP

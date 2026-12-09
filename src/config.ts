@@ -5,7 +5,7 @@ import { z } from "zod";
 
 const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
-const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolute path or start with ~/");
+export const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolute path or start with ~/");
 
 const roleBackend = z.strictObject({
   model: name,
@@ -53,8 +53,18 @@ const backends = z
 // A Node timer holds at most 2^31 - 1 ms.
 const seconds = z.int().positive().max(2_147_483);
 
+// Credential files a child must not read (#88); `credential_paths: []` turns the default off.
+const credentialDefaults = [
+  "~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.git-credentials", "~/.kube/config",
+  "~/.docker/config.json", "~/.config/gh/hosts.yml", "~/.config/gcloud", "~/.azure",
+  "~/.npmrc", "~/.pypirc", "~/.vault-token",
+  "~/.codex/auth.json", "~/.claude.json", "~/.claude/.credentials.json", "~/.gemini/oauth_creds.json",
+];
+
 const policy = z.strictObject({
   protected_paths: z.array(absolutePath).default([]),
+  credential_paths: z.array(absolutePath).default(credentialDefaults),
+  extra_credential_paths: z.array(absolutePath).default([]),
   protected_branches: z.array(name).default(["main", "master"]),
   max_depth: z.int().nonnegative().default(2),
   default_timeout_s: seconds.default(1200),
@@ -176,6 +186,11 @@ export const configDir = (env: Env = process.env): string => xdg(env, "XDG_CONFI
 export const stateDir = (env: Env = process.env): string => xdg(env, "XDG_STATE_HOME", ".local/state");
 export const worktreeRoot = (env: Env = process.env): string => join(xdg(env, "XDG_DATA_HOME", ".local/share"), "worktrees");
 
+/** A credential path, expanded and without a trailing slash, so `~/.ssh/` matches like `~/.ssh` (#88). */
+export function credentialPath(path: string, env: Env = process.env): string {
+  return expandHome(path, env).replace(/(?<=.)\/+$/, "");
+}
+
 export function expandHome(path: string, env: Env = process.env): string {
   return path === "~" || path.startsWith("~/") ? home(env) + path.slice(1) : path;
 }
@@ -261,6 +276,8 @@ export function loadConfig(env: Env = process.env): Config {
   const expand = (path: string) => expandHome(path, env);
   const { policy } = config;
   policy.protected_paths = policy.protected_paths.map(expand);
+  policy.credential_paths = policy.credential_paths.map((path) => credentialPath(path, env));
+  policy.extra_credential_paths = policy.extra_credential_paths.map((path) => credentialPath(path, env));
   for (const guard of Object.values(policy.required_guards).flat()) guard.path = expand(guard.path);
   for (const [id, command] of Object.entries(policy.guard_probe)) policy.guard_probe[id] = command.map(expand);
   for (const entry of Object.values(config.backends) as Config["backends"]["claude"][]) {

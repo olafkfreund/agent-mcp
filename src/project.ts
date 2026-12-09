@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
-import type { Config } from "./config.ts";
+import { absolutePath, credentialPath, type Config } from "./config.ts";
 import { git, PolicyError } from "./policy.ts";
 
 const name = z.string().min(1);
@@ -11,6 +11,8 @@ const schema = z.strictObject({
   $schema: z.string().optional(),
   protected_paths: z.array(z.string()).max(64).optional(),
   protected_branches: z.array(name).max(64).optional(),
+  // Appends only: a project can't remove a credential path (#88).
+  credential_paths: z.array(absolutePath).max(64).optional(),
   max_timeout_s: positive.optional(),
   max_concurrent_runs: positive.optional(),
   max_depth: z.int().nonnegative().optional(),
@@ -29,6 +31,7 @@ export function effectiveConfig(config: Config, value: Value, top: string): Conf
     policy.protected_paths.push(isAbsolute(path) ? path : resolve(top, path));
   }
   policy.protected_branches.push(...(value.protected_branches ?? []));
+  policy.extra_credential_paths.push(...(value.credential_paths ?? []).map((path) => credentialPath(path)));
   policy.max_depth = Math.min(policy.max_depth, value.max_depth ?? policy.max_depth);
   policy.max_timeout_s = Math.min(policy.max_timeout_s, value.max_timeout_s ?? policy.max_timeout_s);
   policy.default_timeout_s = Math.min(policy.default_timeout_s, policy.max_timeout_s);
@@ -76,6 +79,7 @@ function diagnostics(issue: z.core.$ZodIssue, raw: unknown): string[] {
   else if (issue.code === "too_big") rule = "must have at most 64 entries";
   else if (issue.code === "too_small" || issue.code === "invalid_key") rule = "must be a nonempty string";
   else if (issue.code === "invalid_value") rule = "must be false";
+  else if (issue.code === "invalid_format") rule = "must be an absolute path or start with ~/";
   else if (issue.code === "invalid_type") rule = `must be ${issue.expected === "array" || issue.expected === "object" ? "an" : "a"} ${issue.expected}`;
   else rule = "invalid field";
   return [problem(path, rule)];

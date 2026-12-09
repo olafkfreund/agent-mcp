@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
-import type { Adapter } from "./backends/types.ts";
+import type { Adapter, Capabilities } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
@@ -206,6 +206,13 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (version) {
       add("login", ...await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars));
     }
+    let credentials: Capabilities["credential_paths"] | undefined;
+    try {
+      credentials = adapter.capabilities().credential_paths;
+    } catch {}
+    if (!credentials) add("credential-paths", "warn", "cannot be read from the adapter");
+    else add("credential-paths", credentials === "unenforced" ? "warn" : "ok",
+      credentials === "enforced" ? "enforced" : `${credentials}; see docs/security.md#credential-paths`);
     const note = terms.get(backend);
     if (note) add("terms", ...note);
 

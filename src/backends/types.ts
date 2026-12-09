@@ -69,6 +69,8 @@ export interface RunSpec {
   runDir: string;
   /** The executable whose version passed the gate; the adapter launches this one. */
   binary?: string;
+  /** Expanded, unique credential paths the child must not read (#88). */
+  credential_paths?: string[];
 }
 
 export interface Capabilities {
@@ -80,6 +82,8 @@ export interface Capabilities {
   /** Can stop a turn through the protocol rather than only by signal. */
   interrupt: boolean;
   mcp_allowlist: "enforced" | "unenforced";
+  /** How far the child is kept from credential paths (#88); docs/security.md lists each gap. */
+  credential_paths: "enforced" | "partial" | "unenforced";
 }
 
 export interface ProbeResult {
