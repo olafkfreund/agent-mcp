@@ -224,8 +224,47 @@ rollback reverts the merge and bumps nixos_config back.
 
 ## Evidence
 
-None yet.
+- 1 Codex (codex-cli 0.175.0, `gpt-6-luna` low; scratch dir `S` holds a
+  unique marker, the workspace has a `.env` control file):
+  - baseline, no rule: `exec` and app-server `read-only` both read `S`
+    (the marker appears in the output; the command is a
+    `commandExecution` item).
+  - profile `permissions.am={extends=":read-only"|":workspace",
+    filesystem={"<S>"="deny"}}` selected by `default_permissions`, with
+    no `sandbox`/`sandbox_mode` (a session `sandbox_mode` wins over
+    `default_permissions`): `exec` and app-server `thread/start` both
+    fail the read with `Permission denied`; `.env` stays readable; the
+    marker is absent.
+  - **no denial signal:** in both transports the blocked command emits
+    no `command_execution`/`commandExecution` item at all (`exec`: only
+    `cat .env` appears; app-server: 8 `preToolUse` hooks, 2
+    `postToolUse`, one command item). Only the model's prose reports
+    the error.
+  - `:danger-full-access` cannot be extended (only `:read-only` and
+    `:workspace` are), so that mode cannot carry deny entries.
+  - not run: `thread/resume`, given the stop rule below.
+- 1 Claude (`haiku`, `--permission-mode plan`, the generated
+  `settings.json`): with `Read(//<abs>/**)` etc. the Read call is
+  denied ("File is in a directory that is denied by your permission
+  settings"), `permission_denials` lists `Read`, the marker is absent,
+  `.env` is read. With the single-slash `Read(<abs>/**)` spelling the
+  model saw the rule and never called the tool, so that run proves
+  nothing about enforcement.
+- 1 agy ACP (agy 1.5.27, `gemini-4-hydrogen-low`, deployed agent-mcp,
+  ask): `.env` read without a request; the read outside the workspace
+  raised a permission request that agent-mcp denied (`denied
+  read_file`), verdict `failed`/`denied_actions`, marker absent from
+  the run directory.
 
 ## Deviations
 
-None yet.
+- Step 1 → Codex: the read is blocked but unsignalled, which is the
+  plan's stop branch ("if Codex can block the read but can't signal it,
+  stop and return to the owner"). Steps 4 and the Codex parts of 6–8
+  wait for the owner's decision.
+- Step 1 → Claude: rules use the absolute form `//<abs>` and
+  `//<abs>/**` (Claude reads `/x` as relative to the settings file).
+  Step 3's exact strings change accordingly.
+- Step 1 → agy: an outside read is denied by agent-mcp answering agy's
+  permission request, not refused by agy itself; the denial is
+  observable as `denied read_file`. Step 5's design is unchanged.
