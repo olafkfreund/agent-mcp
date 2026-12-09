@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -557,3 +557,19 @@ test("Codex exec classifies only the final 401 turn failure (#89)", { timeout: 3
   assert.equal(recovered.status, "succeeded");
   assert.equal(recovered.failure, undefined);
 });
+
+test("Codex denies a symlinked credential path at its real target; bwrap can't mount on a symlink (#96)", { timeout: 20_000 },
+  async (t) => {
+    const fake = await harness(t, [], { mode: "exec", execEvents });
+    const real = join(fake.cwd, "real-npmrc");
+    await writeFile(real, "token");
+    await symlink(real, join(fake.cwd, "npmrc"));
+    await symlink(join(fake.cwd, "gone"), join(fake.cwd, "dangling"));
+    const paths = [join(fake.cwd, "npmrc"), join(fake.cwd, "absent"), join(fake.cwd, "dangling"), real];
+    assert.equal((await (await fake.start({ kind: "ask", credential_paths: paths })).done).status, "succeeded");
+    const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
+    const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="))!;
+    const denied = [...profile.matchAll(/("(?:[^"\\]|\\.)*")="deny"/g)].map((m) => JSON.parse(m[1]));
+    // The symlink resolves to its target (listed once), an absent path stays, and a dangling symlink is dropped.
+    assert.deepEqual(denied, [await realpath(real), join(fake.cwd, "absent")]);
+  });
