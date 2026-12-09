@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 88
 intent: intent/2026-12-09-88-credential-deny-list.md
 ---
@@ -38,13 +38,13 @@ the model's tools, not to the CLI that runs them.
 
 | Backend | How | Gap |
 |---|---|---|
-| Claude | `permissions.deny` in the generated `settings.json` (`src/backends/claude.ts`, `settings()`): `Read(<path>)` and `Read(<path>/**)`, and the same for `Edit` and `Write` | A `Bash` command such as `cat ~/.ssh/id` is not covered by `Read` rules. For review and ask (`plan` mode), the docs say so |
-| Codex | thread/start `config` override with sandbox file-system entries `{ path, access: "deny" }` (`FileSystemSandboxEntry` in the 0.172 protocol). Plan step 1 checks that the app-server accepts it and that a denied read fails | If step 1 shows no way to apply it, Codex reports `credential_paths: unenforced` in `doctor` and `agents_list`, and runs continue |
+| Claude | `permissions.deny` in the generated `settings.json` (`src/backends/claude.ts`, `settings()`): `Read(//<abs>)` and `Read(//<abs>/**)` (Claude reads a single leading `/` as relative to the settings file), and the same for `Edit` and `Write` | A `Bash` command such as `cat ~/.ssh/id` is not covered by `Read` rules. For review and ask (`plan` mode), the docs say so |
+| Codex | A named permission profile in place of the sandbox mode: `default_permissions = "agent-mcp"` and `permissions.agent-mcp = { extends = ":read-only" or ":workspace", filesystem = { "<abs>" = "deny", … } }`, through the app-server `config` and the `exec` `-c` overrides. The plan's step 1 showed a denied read fails while workspace reads work | `partial`: Codex emits no event for a blocked read, so it never reaches `denied_actions`. `danger-full-access` can't be extended and stays unenforced |
 | agy, ACP transport (#87) | Permission answers: an `execute` request whose `CommandLine` names a credential path is denied, in every run kind, implement included. Reads outside the workspace were already refused by agy in the #87 probes; step 1 confirms that for `~/.ssh` | Workspace-relative symlinks to a credential path are not resolved |
 | agy, `--print` transport | Not enforced | `doctor` and `agents_list` report `unenforced` |
 
 A run whose child hit a deny rule reports it through `denied_actions`,
-as today. Events log the tool name only, never the path.
+as today, except on Codex, which gives no signal (above). Events log the tool name only, never the path.
 
 ### Order
 
@@ -69,9 +69,10 @@ the Claude and Codex parts don't block on it.
 - **Claude:** a deny rule that is too broad could block the Claude CLI
   from its own config. The rules name exact credential files, not
   `~/.claude` as a whole.
-- **Codex:** if the deny entries replace rather than add to the sandbox
-  profile, read-only runs could lose workspace access. Step 1 checks
-  that a workspace read still works.
+- **Codex:** the profile replaces the `sandbox` parameter, so a wrong
+  base profile changes what a run may write. Tests pin read-only to
+  `:read-only` and workspace-write to `:workspace`; the spike showed
+  workspace reads still work.
 - **False sense of safety:** the gaps above are listed in
   `docs/security.md`.
 - **Hosts:** deployed through nixos_config. p510 needs the owner's OK.
@@ -82,12 +83,13 @@ the Claude and Codex parts don't block on it.
   - the config default, a user addition, and a project addition;
   - a project file that removes a default is refused;
   - Claude `settings.json` contains the deny rules;
-  - the Codex `thread/start` params contain the entries;
+  - the Codex `thread/start` params and `exec` overrides carry the
+    profile and no `sandbox`;
   - an agy ACP command naming `~/.ssh/x` is denied in implement.
 - **Live, with a scratch file in a test credential directory** that the
   owner adds through config, never a real key:
   - a Claude ask to read it ends `denied_actions`;
-  - a Codex ask to read it fails the read (or `doctor` reports
-    `unenforced`);
+  - a Codex ask to read it fails the read, and `doctor` reports
+    `partial`;
   - an agy ask to `cat` it is denied.
 - `npm run check` passes, and `nix build` succeeds.
