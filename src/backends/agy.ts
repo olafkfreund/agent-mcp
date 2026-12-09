@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
-import { startAcp } from "./agy-acp.ts";
+import { acpHandshake, acpTestedHandshake, startAcp } from "./agy-acp.ts";
 import { launch, type Launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
 
@@ -257,6 +257,16 @@ export function agyAdapter(config: Config): Adapter {
     testedVersion: agyTestedVersion,
     binary,
     version,
+    ...(config.backends.agy.transport === "acp" && {
+      testedHandshake: acpTestedHandshake,
+      async handshake(path?: string) {
+        try {
+          return await acpHandshake(path ?? binary(), probeOptions().env);
+        } catch {
+          return undefined;
+        }
+      },
+    }),
     capabilities: () => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
       mcp_allowlist: "enforced",

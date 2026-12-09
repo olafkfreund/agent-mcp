@@ -6,15 +6,18 @@ import { createInterface } from "node:readline";
 const [scenarioPath, transcript] = process.argv.slice(2);
 const scenario = JSON.parse(readFileSync(scenarioPath, "utf8"));
 // `agy agents`, which the adapter runs to check an agent name before either transport starts.
-if (process.argv[4] === "agents") {
-  process.stdout.write("nix-check\nsecurity-patrol\n");
+// The plain CLI subcommands the adapter and doctor run before or beside a transport.
+const plain = { agents: "nix-check\nsecurity-patrol\n", "--version": "1.5.26\n",
+  models: "Fetching available models...\ngemini-4-hydrogen-low\tHydrogen\n", mcp: "NAME TYPE STATUS COMMAND/URL\n" };
+if (Object.hasOwn(plain, process.argv[4] ?? "")) {
+  process.stdout.write(plain[process.argv[4]]);
   process.exit(0);
 }
 const record = (entry) => appendFileSync(transcript, `${JSON.stringify(entry)}\n`);
 const send = (msg) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
 const SENTINEL = "SENTINEL_SECRET";
 if (scenario.stderrSentinel) process.stderr.write(`${SENTINEL} on stderr\n`);
-record({ argv: process.argv.slice(4) });
+record({ argv: process.argv.slice(4), pid: process.pid });
 
 let modeSet = false;
 let turn = 0;
@@ -66,6 +69,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   const { id, method, params } = msg;
   if (method === "initialize") {
+    if (scenario.silent) continue;
     send({ id, result: { protocolVersion: scenario.protocolVersion ?? 1,
       agentInfo: { name: scenario.agentName ?? "Antigravity ACP Server", version: "1.5.26" }, agentCapabilities: { loadSession: true } } });
   } else if (method === "session/new" || method === "session/load") {

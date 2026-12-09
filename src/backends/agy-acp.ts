@@ -1,5 +1,6 @@
 // agy over the Agent Client Protocol (#87): `agy acp` speaks JSON-RPC 2.0 on stdio, and agent-mcp answers every
 // permission request agy sends. Probed on agy 1.5.26: shell commands and MCP tool calls ask; workspace edits don't.
+import { tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { launch } from "./codex.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type Usage } from "./types.ts";
@@ -64,6 +65,30 @@ export const INITIALIZE_PARAMS = {
   // agy ignores these, but it is told the truth: agent-mcp serves no files or terminals.
   clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 };
+
+/**
+ * The gate's no-turn handshake (#87): `initialize` only, no session. Returns `acp-1` when agy answers as tested, else
+ * undefined. The process group is killed after the answer or after `limitMs`.
+ */
+export async function acpHandshake(binary: string, env: Record<string, string>, limitMs = 10_000): Promise<string | undefined> {
+  let answer: (result: unknown) => void = () => {};
+  const reply = new Promise<unknown>((resolve) => { answer = resolve; });
+  let child: Awaited<ReturnType<typeof launch<Message>>>;
+  try {
+    child = await launch<Message>(binary, ["acp"], { cwd: tmpdir(), env }, () => {}, (message) => {
+      if (message.id === 1 && message.method === undefined) answer(message.error === undefined ? message.result : undefined);
+    });
+  } catch {
+    return undefined;
+  }
+  const timer = setTimeout(() => answer(undefined), limitMs);
+  void child.closed.then(() => answer(undefined));
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: INITIALIZE_PARAMS })}\n`);
+  const result = await reply;
+  clearTimeout(timer);
+  child.signalGroup("SIGKILL");
+  return handshakeOf(result);
+}
 
 export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, binary: string): Promise<RunHandle> {
   const implement = spec.kind === "implement";

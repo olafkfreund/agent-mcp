@@ -32,7 +32,7 @@ const live = (pid: number) => {
   return !!identity && identity.state !== "Z";
 };
 
-async function setup(t: TestContext, adapter: Adapter, options: { schemaLimitMs?: number } = {}) {
+async function setup(t: TestContext, adapter: Adapter, options: { schemaLimitMs?: number; config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
   const cwd = join(root, "workspace");
@@ -386,6 +386,56 @@ test("an implement run is refused when the version changes before its first star
     assert.equal(started, spawns);
   }
 });
+
+test("a transport handshake gates instead of the CLI version, and allow_unverified does not cover a mismatch (#87)",
+  { skip: !linux }, async (t) => {
+    const loose = configSchema.parse({ ...config, backends: { agy: { enabled: true, allow_unverified: true } } });
+    const gated = (handshakes: (string | undefined)[], args = ["--replay", replay]) => {
+      const adapter = fakeAdapter({ args });
+      // An untested CLI version with no probe: only the handshake can admit it.
+      adapter.version = async () => "9.9.9";
+      const answers = [...handshakes];
+      Object.assign(adapter, {
+        testedHandshake: "acp-1",
+        handshake: async () => answers.length > 1 ? answers.shift() : answers[0],
+      });
+      let started = 0;
+      const start = adapter.start;
+      adapter.start = async (spec, sink) => { started++; return start(spec, sink); };
+      return { adapter, started: () => started };
+    };
+
+    for (const mismatch of [undefined, "acp-2"]) {
+      const { adapter, started } = gated([mismatch]);
+      const { manager, request } = await setup(t, adapter, { config: loose });
+      const refused = await manager.start(request, deadline());
+      assert.deepEqual([refused.reason, (refused as { gate?: { state?: string } }).gate?.state], ["backend_unverified", "failed"]);
+      assert.equal(started(), 0, "no prompt is sent");
+    }
+
+    const { adapter, started } = gated(["acp-1"]);
+    const { manager, request } = await setup(t, adapter);
+    assert.equal((await manager.start({ ...request, wait_s: 3 }, deadline())).state, "succeeded");
+    assert.equal(started(), 1);
+
+    // implement asks again before its first start and before a retry.
+    for (const [handshakes, spawns] of [[["acp-1", undefined], 0], [["acp-1", "acp-1", undefined], 1]] as const) {
+      const args: string[] = [];
+      const { adapter, started } = gated([...handshakes], args);
+      const { root, cwd, manager, request } = await setup(t, adapter);
+      const fixture = join(root, "transient.ndjson");
+      await writeFile(fixture, JSON.stringify(
+        { event: "result", result: { status: "FAILED", error: "connecting to sandbox server" } }));
+      args.push("--replay", fixture);
+      const linked = join(root, "linked");
+      await git(cwd, "init", "-b", "base");
+      await git(cwd, "commit", "--allow-empty", "-m", "base");
+      await git(cwd, "worktree", "add", "-b", "worker", linked);
+      const response = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
+      assert.deepEqual([response.state, response.reason], ["failed", "backend_unverified"]);
+      assert.equal(started(), spawns);
+    }
+  });
 
 test("an unsupported request fails as unsupported and keeps the raw error in the event log only", async (t) => {
   const adapter = fakeAdapter();

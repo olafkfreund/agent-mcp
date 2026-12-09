@@ -226,6 +226,14 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     const exists = await stat(skillDirectory(backend, env)).then((found) => found.isDirectory(), () => false);
     add("skills", exists ? "ok" : "warn", exists ? "skill directory exists" : "no skill directory; install will skip skills");
 
+    if (adapter.handshake) {
+      // Gated by the protocol handshake instead of the CLI version (#87); it sends no prompt.
+      const passed = await adapter.handshake() === adapter.testedHandshake;
+      add("acp-handshake", passed ? "ok" : "fail", passed
+        ? `ACP handshake ${adapter.testedHandshake} as tested${version ? `; CLI ${version}` : ""}`
+        : "ACP handshake failed or is not the tested protocol");
+      continue;
+    }
     if (!version) continue;
     // Last, so that a version is only cleared when everything else about the backend holds.
     const state = gateState(version, adapter.testedVersion, record(backend));

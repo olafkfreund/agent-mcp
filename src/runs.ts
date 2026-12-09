@@ -821,7 +821,15 @@ export class RunManager {
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
       const probes = readProbesOrEmpty(this.stateDir)[backend] as BackendProbe | undefined;
-      const state = gateState(installed, adapter.testedVersion, probes);
+      // A transport with a protocol handshake (agy on ACP) is gated by it, not by the CLI version, and allow_unverified
+      // does not cover a mismatch: an unknown protocol cannot be trusted to ask before acting (#87).
+      const handshake = adapter.handshake && await this.within(adapter.handshake(path).catch(() => undefined), at, () => null);
+      if (handshake === null) return;
+      if (adapter.handshake && handshake !== adapter.testedHandshake) {
+        gate = { ...(installed && validVersion.test(installed) && { installed_version: installed }), state: "failed" };
+        throw new PolicyError("backend_unverified", "backend handshake did not pass the gate");
+      }
+      const state = adapter.handshake ? "verified" : gateState(installed, adapter.testedVersion, probes);
       if (state !== "verified" && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
         gate = {
           ...(installed && validVersion.test(installed) && { installed_version: installed }),
@@ -1060,7 +1068,9 @@ export class RunManager {
           // The binary may have changed while the run was queued, or before a retry: a file replaced at the same path
           // is another program (#59).
           if ((run.spec.binary && fileIdentity(run.spec.binary) !== run.binaryIdentity) || (run.spec.kind === "implement"
-            && await run.adapter.version(run.spec.binary).catch(() => undefined) !== run.version)) {
+            && (await run.adapter.version(run.spec.binary).catch(() => undefined) !== run.version
+              || (run.adapter.handshake && await run.adapter.handshake(run.spec.binary).catch(() => undefined)
+                !== run.adapter.testedHandshake)))) {
             outcome = emptyOutcome("failed", "backend_unverified");
             break;
           }

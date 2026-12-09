@@ -498,7 +498,10 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         }
         return {
           ...described,
-          doctor: gateState(described.version, adapter.testedVersion, record),
+          // A transport with a handshake (agy on ACP) is gated by it, not by the CLI version (#87).
+          doctor: adapter.handshake && enabled
+            ? await within(adapter.handshake().catch(() => undefined), at, undefined) === adapter.testedHandshake ? "verified" : "failed"
+            : gateState(described.version, adapter.testedVersion, record),
           delegation_allowed: described.available && enabled && depth < config.policy.max_depth,
           mcp_allowlist: described.capabilities.mcp_allowlist,
         };

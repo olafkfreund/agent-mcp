@@ -12,6 +12,10 @@ export interface Adapter {
   binary(): string;
   /** The version of `binary` (default: the current one), without any handshake; undefined when it cannot be read. */
   version(binary?: string): Promise<string | undefined>;
+  /** The transport's protocol handshake, when it has one (agy on ACP); undefined when it fails. Gates instead of the version. */
+  handshake?(binary?: string): Promise<string | undefined>;
+  /** The handshake this adapter was tested with. */
+  readonly testedHandshake?: string;
   /** Binary, version and login, for doctor and version gating. */
   probe(): Promise<ProbeResult>;
   /** What a caller may ask for. */

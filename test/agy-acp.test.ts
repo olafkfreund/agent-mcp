@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
-import { answerPermission, handshakeOf } from "../src/backends/agy-acp.ts";
+import { acpHandshake, answerPermission, handshakeOf } from "../src/backends/agy-acp.ts";
 import type { RunEvent, RunHandle, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
+import { doctor } from "../src/doctor.ts";
 
 const fakeAcp = new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname;
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
@@ -154,4 +155,42 @@ test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_
   const gone = await (await exited.start()).done;
   assert.equal(gone.status, "failed");
   assert.match(gone.error ?? "", /^agy (acp request failed: session\/prompt|exited before the turn completed)$/);
+});
+
+test("the gate's handshake sends initialize only, refuses another protocol or name, and kills agy (#87)", { timeout: 30_000 }, async (t) => {
+  const gone = async (pid: number) => {
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(pid, 0); } catch { return true; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return false;
+  };
+  for (const [scenario, expected] of [[{}, "acp-1"], [{ protocolVersion: 2 }, undefined], [{ agentName: "Other" }, undefined],
+    [{ silent: true }, undefined]] as const) {
+    const fake = await harness(t, scenario);
+    const binary = fake.adapter.binary();
+    const started = Date.now();
+    assert.equal(await acpHandshake(binary, { PATH: process.env.PATH ?? "" }, 1_000), expected, JSON.stringify(scenario));
+    assert.ok(Date.now() - started < 5_000);
+    const lines = await fake.transcript();
+    assert.deepEqual(lines.map((line) => line.method).filter(Boolean), ["initialize"], "no session and no prompt");
+    assert.ok(await gone(lines[0].pid), "the handshake child is killed");
+  }
+  // Only the ACP transport has a handshake; print keeps the CLI version gate.
+  assert.equal(typeof (await harness(t, {})).adapter.handshake, "function");
+  assert.equal(agyAdapter(configSchema.parse({ backends: { agy: { transport: "print" } } })).handshake, undefined);
+});
+
+test("doctor on ACP reports the handshake instead of the version gate and sends no prompt (#87)", { timeout: 30_000 }, async (t) => {
+  for (const [scenario, status] of [[{}, "ok"], [{ protocolVersion: 2 }, "fail"]] as const) {
+    const fake = await harness(t, scenario);
+    const config = configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport: "acp", enabled: true } },
+      roles: { explorer: { agy: { model: "gemini-4-hydrogen-low" } } } });
+    const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir: join(fake.cwd, "state"),
+      env: { PATH: process.env.PATH ?? "", HOME: fake.cwd } });
+    const mine = checks.filter((check) => check.backend === "agy");
+    assert.equal(mine.find((check) => check.check === "acp-handshake")?.status, status, JSON.stringify(mine));
+    assert.ok(!mine.some((check) => check.check === "version-gate"));
+    assert.ok(!(await fake.transcript()).some((line) => line.method === "session/prompt"), "doctor sends no prompt");
+  }
 });
