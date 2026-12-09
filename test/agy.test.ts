@@ -33,7 +33,8 @@ async function harness(
   await writeFile(binary, `#!/bin/sh\nprintf %s "$AGY_WORKTREE" > ${quote(join(cwd, "worktree"))}\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
     { mode: 0o700 });
   const config = configSchema.parse({
-    backends: { agy: { binary } },
+    // The stream-json fixtures here exercise the print transport (#87).
+    backends: { agy: { binary, transport: "print" } },
     roles: { worker: { agy: { model: "fake-model", ...role } } },
   });
   const adapter = agyAdapter(config);

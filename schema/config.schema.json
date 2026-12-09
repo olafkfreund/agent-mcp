@@ -857,6 +857,14 @@
             "allow_unverified": {
               "default": false,
               "type": "boolean"
+            },
+            "transport": {
+              "default": "acp",
+              "type": "string",
+              "enum": [
+                "acp",
+                "print"
+              ]
             }
           },
           "additionalProperties": false

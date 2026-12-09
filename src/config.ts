@@ -43,7 +43,10 @@ const backends = z
     codex: backend.extend({
       profile_mode: z.enum(["app-server", "exec"]).default("app-server"),
     }).prefault({}),
-    agy: backend.prefault({}),
+    // #87: "acp" runs `agy acp`, where agent-mcp answers each permission request; "print" is the earlier stream-json path.
+    agy: backend.extend({
+      transport: z.enum(["acp", "print"]).default("acp"),
+    }).prefault({}),
   })
   .catchall(backend);
 
