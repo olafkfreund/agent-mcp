@@ -3035,6 +3035,19 @@ test("a refusal record that can't be written is logged as refusal_record (#67)",
   const entries = await debugEntries(stateDir, "refusal_record");
   assert.equal(entries.length, 1);
   assert.match(entries[0]!.error, /^Error: /);
+  assert.match(entries[0]!.run_id ?? "", /^[0-9a-f-]{36}$/);
+  assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
+});
+
+test("a long prompt inside an exception is redacted from the debug log (#67 review)", async (t) => {
+  const prompt = "SENTINEL-PROMPT-" + "x".repeat(40);
+  const adapter = fakeAdapter();
+  adapter.start = async (spec) => { throw new Error(`could not send: ${spec.prompt}`); };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, prompt }, deadline()));
+  await statusIs(manager, id, "failed");
+  const [entry] = await debugEntries(stateDir, "adapter");
+  assert.equal(entry?.error, "Error: could not send: [redacted]");
   assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
 });
 
@@ -3060,11 +3073,12 @@ test("lost event lines are logged once per run as event_append (#67)", { skip: !
   };
   const { manager, request, stateDir } = await setup(t, adapter);
   // Status reads the event log, which is now a directory: wait through run_start instead.
-  const ok = await manager.start({ ...request, wait_s: 3 }, deadline());
+  const ok = await manager.start({ ...request, prompt: "SENTINEL-PROMPT-" + "y".repeat(40), wait_s: 3 }, deadline());
   assert.equal(ok.state, "succeeded", JSON.stringify(ok));
   const id = idOf(ok);
   const entries = await debugEntries(stateDir, "event_append");
   assert.deepEqual(entries.map(({ run_id }) => run_id), [id]);
+  assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
 });
 
 test("a debug log that can't be written leaves the run's outcome unchanged (#67)", async (t) => {
@@ -3083,7 +3097,7 @@ test("a debug log that can't be written leaves the run's outcome unchanged (#67)
 test("a queued run whose record can't be written logs meta_write, then run_execution when it can't start (#67)",
   { skip: !linux || process.getuid?.() === 0 }, async (t) => {
     const context = await queuedBehind(t, { max_concurrent_runs: 1 });
-    const { manager, adapters, stateDir, first, second } = context;
+    const { manager, adapters, stateDir, first, second, request } = context;
     await waitsOn(context, second, "global");
     const runDir = join(stateDir, "runs", second);
     await chmod(runDir, 0o500);
@@ -3096,7 +3110,9 @@ test("a queued run whose record can't be written logs meta_write, then run_execu
       await manager.cancel(first, deadline());
       const entries = await until(() => debugEntries(stateDir, "run_execution"), (found) => found.length > 0);
       assert.deepEqual(entries.map(({ run_id }) => run_id), [second]);
+      // Each waiting_on change is one failed write, so several entries are possible; all name the queued run.
       assert.ok((await debugEntries(stateDir, "meta_write")).every(({ run_id }) => run_id === second));
+      assert.ok(!(await debugText(stateDir)).includes(request.prompt));
     } finally {
       await chmod(runDir, 0o700);
     }
@@ -3125,6 +3141,7 @@ test("a failing chained review logs review_chain, and a lost final record logs f
       const chain = await debugEntries(stateDir, "review_chain");
       assert.deepEqual(chain.map(({ run_id, error }) => [run_id, error]), [[parentId, "Error: SENTINEL-REVIEW"]]);
       assert.deepEqual((await debugEntries(stateDir, "follow_review")).map(({ run_id }) => run_id), [parentId]);
+      assert.ok(!(await debugText(stateDir)).includes(input.prompt!));
     } finally {
       manager.result = result;
       await chmod(parentDir, 0o700).catch(() => {});

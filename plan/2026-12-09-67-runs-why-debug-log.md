@@ -316,6 +316,21 @@ Revert the merge and bump nixos_config back. `debug.log` and
 - 5 (manager): `npm run check` 445/445; `runs why` appears in
   `docs/tools.md` (2 matches) and `debug.log` in `docs/security.md`
   (3 matches).
+- 6 pre-merge: `nix build` ok (`agent-mcp-0.1.0`).
+  - Scratch check 1 (built package; a scratch `XDG_STATE_HOME` with a
+    regular file at `active`): the reply is `{"state":"failed",
+    "reason":"preflight_failed"}`. A separate `runs why --last 1`
+    prints `admission run_id=…: Error: EEXIST: file already exists,
+    mkdir '…/active'`. The prompt sentinel is absent from the log, and
+    the log is mode 600.
+  - Scratch check 2 (an overlay pointing Claude at a failing script):
+    the run ends `exit_nonzero` with error `backend_error`.
+    `runs why <id>` prints the record and `error: claude result:
+    error_during_execution`. The log has no debug entry for the run.
+- 6 diff reviews: Codex (`gpt-6.2-astra`) NOT READY, 9 findings; agy
+  (model not reported) NOT READY, 4 findings, all among Codex's. 8 were
+  fixed and 1 accepted (see Deviations). Red: the 5 new review tests
+  fail on the previous `src`. Green: `npm run check` 450/450.
 
 ## Deviations
 
@@ -335,3 +350,22 @@ Revert the merge and bump nixos_config back. `debug.log` and
   failure (a regular file at `<stateDir>/active`) also gets logged, and
   its cause must be absent from replies. `doctor` is checked in-process
   with a fake adapter, and the positive control runs the CLI.
+- Step 6, diff review fixes:
+  - a rotated log is made `0600` before it is archived;
+  - a run's prompt of 32 characters or more is replaced with
+    `[redacted]` in a logged message, as for structured output (#59); a
+    shorter prompt is common text and kept;
+  - the `adapter` site's log write is chained into `run.writes`, which
+    `finish` awaits after the run timer is cleared, so a slow log can't
+    turn a failure into a timeout (structural, no timing test);
+  - `runs why` prints `events: unavailable` and still prints the debug
+    entries when the event log can't be read;
+  - entries whose time isn't a valid date are skipped;
+  - CLI errors are escaped at the output boundary in `src/cli.ts`;
+  - the no-leak test captures real progress and checks the bare cause
+    message;
+  - more per-site assertions (run id, prompt sentinel).
+- Accepted, not fixed: two servers rotating at the same moment can
+  replace a populated `debug.log.1` with a nearly empty file, losing up
+  to one generation. Coordinating writers needs a lock; for a debug aid
+  the loss is accepted, and it is stated here.

@@ -1263,3 +1263,24 @@ test("run --dry-run writes no state and reaps nothing (#65)", { timeout: 30_000,
   assert.equal(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"), meta);
   assert.ok(existsSync(join(stateDir, "active", id)));
 });
+
+test("runs why still prints debug entries when the event log can't be read; usage errors are escaped (#67 review)",
+  { timeout: 30_000 }, async (t) => {
+    const { root, env, stateDir } = await home(t);
+    const id = "5c0ffee0-0000-4000-8000-000000000067";
+    const dir = join(stateDir, "runs", id);
+    await mkdir(join(dir, "events.ndjson"), { recursive: true });
+    await writeFile(join(dir, "meta.json"), JSON.stringify({
+      run_id: id, request: { backend: "agy", kind: "ask" }, state: "failed", reason: "backend_error", created_at: 1, finished_at: 2,
+    }));
+    await writeFile(join(stateDir, "debug.log"),
+      JSON.stringify({ t: 0, site: "event_append", run_id: id, error: "Error: EISDIR" }) + "\n", { mode: 0o600 });
+    const why = await exec([cli, "runs", "why", id], env, root);
+    assert.equal(why.code, 0, why.stderr);
+    assert.equal(why.stdout, "state: failed  reason: backend_error\nevents: unavailable\n" +
+      `1970-01-01T00:00:00.000Z event_append run_id=${id}: Error: EISDIR\n`);
+    const usage = await exec([cli, "runs", "why", "--\u001bbad"], env, root);
+    assert.equal(usage.code, 2);
+    assert.ok(!usage.stderr.includes("\u001b"), JSON.stringify(usage.stderr));
+    assert.match(usage.stderr, /\\u001bbad/);
+  });

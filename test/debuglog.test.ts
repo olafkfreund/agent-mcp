@@ -255,3 +255,32 @@ test("readDebugLog orders rotated before current, filters invalid lines, and ret
 
   assert.deepEqual(await readDebugLog(dir), [e1, e2, e3]);
 });
+
+test("a rotated 0644 log is made owner-only before it is archived (#67 review)", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "debuglog-review-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "debug.log"), "x".repeat(DEBUG_LOG_LIMIT), { mode: 0o644 });
+  await chmod(join(dir, "debug.log"), 0o644);
+  await debugLog(dir, "adapter", new Error("rotate"));
+  assert.equal((await stat(join(dir, "debug.log.1"))).mode & 0o777, 0o600);
+  assert.equal((await stat(join(dir, "debug.log"))).mode & 0o777, 0o600);
+});
+
+test("a prompt of 32 characters or more is redacted from the message; a shorter one is kept (#67 review)", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "debuglog-review-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const long = "p".repeat(32);
+  await debugLog(dir, "adapter", new Error(`a ${long} b ${long}`), "r1", long);
+  await debugLog(dir, "adapter", new Error("short ok"), "r2", "ok");
+  assert.deepEqual((await readDebugLog(dir)).map(({ error }) => error), ["Error: a [redacted] b [redacted]", "Error: short ok"]);
+});
+
+test("readDebugLog skips an entry whose time is not a valid date (#67 review)", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "debuglog-review-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "debug.log"), [
+    JSON.stringify({ t: 1e20, site: "adapter", error: "bad time" }),
+    JSON.stringify({ t: 1, site: "adapter", error: "good" }),
+  ].join("\n") + "\n", { mode: 0o600 });
+  assert.deepEqual((await readDebugLog(dir)).map(({ error }) => error), ["good"]);
+});

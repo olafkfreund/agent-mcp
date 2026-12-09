@@ -40,6 +40,8 @@ Options:
 
 /** A parse error's own message can quote the file; such errors carry a fixed one to print instead. */
 const printable = (error: Error & { publicMessage?: string }) => error.publicMessage ?? error.message;
+const terminalSafe = (text: string) =>
+  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 
 export function main(argv: string[]): number | Promise<number> {
   const [command = "serve"] = argv;
@@ -75,7 +77,8 @@ export function main(argv: string[]): number | Promise<number> {
         try {
           return await commands[command]!(argv.slice(1));
         } catch (error) {
-          process.stderr.write(`agent-mcp ${command}: ${printable(error as Error)}\n`);
+          // Escaped: a usage error can quote an argument the caller typed.
+          process.stderr.write(`agent-mcp ${command}: ${terminalSafe(printable(error as Error))}\n`);
           return error instanceof UsageError ? 2 : 1;
         }
       });

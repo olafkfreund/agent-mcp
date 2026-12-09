@@ -1378,7 +1378,8 @@ test("text fallbacks show a classified code and hint for batch members, nested r
 });
 
 test("the debug log never reaches a tool reply, progress, resource or doctor; the CLI reads it (#67)", { timeout: 30_000 }, async (t) => {
-  const server = await setup(t);
+  // A slow listing makes agents_list send progress while the sentinel is in the log.
+  const server = await setup(t, { fakes: [fake("claude", { describeDelayMs: 300 })] });
   const { call, client, request, root } = server;
   const state = join(root, "state", "agent-mcp");
   const sentinel = "SENTINEL-DEBUG";
@@ -1403,7 +1404,8 @@ test("the debug log never reaches a tool reply, progress, resource or doctor; th
   // A real admission failure: the index path is a file. Its cause goes to the debug log only.
   await rm(join(state, "active"), { recursive: true, force: true });
   await writeFile(join(state, "active"), "not a directory");
-  const refused = await call("run_start", request("claude", { wait_s: 4 }), undefined, true);
+  const progress: Output[] = [];
+  const refused = await call("run_start", request("claude", { wait_s: 4 }), progress, true);
   assert.equal(refused.reason, "preflight_failed");
   const admission = (await readFile(join(state, "debug.log"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line))
     .find((entry) => entry.site === "admission");
@@ -1421,13 +1423,17 @@ test("the debug log never reaches a tool reply, progress, resource or doctor; th
       shown.push(JSON.stringify(read));
     }
   }
-  shown.push(JSON.stringify(await call("runs_list")), JSON.stringify(await call("agents_list")), ...server.seen);
+  shown.push(JSON.stringify(await call("runs_list")), JSON.stringify(await call("agents_list", {}, progress)), ...server.seen);
+  assert.ok(progress.length > 0, "progress was sent and captured");
+  shown.push(JSON.stringify(progress));
   const checks = await doctor({ config: configSchema.parse({ backends: { claude: { enabled: true } } }),
     adapters: new Map([["claude", fakeAdapter()]]), stateDir: state, env: { PATH: process.env.PATH ?? "", HOME: root } });
   shown.push(JSON.stringify(checks));
   const all = shown.join("\n");
   assert.ok(!all.includes(sentinel), "no MCP path or doctor line reads the debug log");
-  assert.ok(!all.includes(admission.error), "the admission cause stays out of replies");
+  // The bare message too, not only the logged "<class>: <message>" form.
+  const message = admission.error.slice(admission.error.indexOf(": ") + 2);
+  assert.ok(message.length > 8 && !all.includes(message), "the admission cause stays out of replies");
 
   // Positive control: the owner's CLI reads the same log.
   const cli = spawn(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "runs", "why", "--last", "5"], {

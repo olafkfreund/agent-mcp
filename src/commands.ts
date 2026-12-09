@@ -321,7 +321,11 @@ async function runsWhy(args: string[]): Promise<number> {
     process.stdout.write(fields.flatMap(([key, value]) => value === undefined ? [] : `${key}: ${displayText(value)}`)
       .join("  ") + "\n");
     for (let after: number | undefined = 0; after !== undefined;) {
-      const page = await manager.events(id, after, 500);
+      // An unreadable event log is itself a diagnosis: the debug entries below may explain it (#67 review).
+      const page: Awaited<ReturnType<typeof manager.events>> = await manager.events(id, after, 500).catch(() => {
+        process.stdout.write("events: unavailable\n");
+        return undefined;
+      });
       if (!page) break;
       for (const event of page.events) {
         if (event.type === "error" || event.type === "warning") {
