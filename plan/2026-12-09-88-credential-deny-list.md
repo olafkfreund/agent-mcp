@@ -3,34 +3,38 @@ status: draft
 issue: 88
 spec: spec/2026-12-09-88-credential-deny-list.md
 tiers:
-  1: light    # read-only spike: Codex deny entries, Claude rule syntax, agy ACP read refusal
-  2: standard # config and project policy, with tests
-  3: heavy    # Claude deny rules (security; a wrong rule can block the CLI's own login)
-  4: heavy    # Codex sandbox deny entries, or the reported gap (security)
-  5: heavy    # agy ACP command denial (security)
-  6: standard # doctor and agents_list report per-backend enforcement
+  1: light    # spike: Codex deny entries per transport and sandbox, Claude rule spelling, agy outside read
+  2: standard # config, project policy and RunSpec plumbing, with tests
+  3: heavy    # Claude deny rules (security)
+  4: heavy    # Codex deny entries or the reported gap (security)
+  5: heavy    # agy ACP implement-mode denial (security)
+  6: standard # doctor and agents_list report enforcement
   7: light    # docs and changelog
-  8: heavy    # deployment and live checks
+  8: heavy    # pre-merge scratch checks and build, deployment, live checks
 reviewers:
   - codex     # plan review (team policy: steps above light)
   - codex     # diff review: a provider other than the implementer (the manager, Claude)
 files:
   - plan/2026-12-09-88-credential-deny-list.md
-  - src/config.ts              # policy.credential_paths
-  - src/project.ts             # project may add, never remove
+  - src/config.ts              # policy.credential_paths, extra_credential_paths
+  - src/project.ts             # project credential_paths (append only)
+  - src/runs.ts                # RunSpec.credential_paths from the effective config
+  - src/backends/types.ts      # RunSpec field; capabilities().credential_paths
   - src/backends/claude.ts     # permissions.deny in settings()
-  - src/backends/codex.ts      # thread/start config deny entries
-  - src/backends/agy-acp.ts    # deny commands naming a credential path (from #87)
-  - src/backends/types.ts      # capabilities: credential_paths
+  - src/backends/codex.ts      # deny entries, if step 1 allows
+  - src/backends/agy.ts        # capabilities
+  - src/backends/agy-acp.ts    # implement-mode denial (from #87)
   - src/doctor.ts
-  - src/server.ts
+  - src/server.ts              # agents_list output schema
+  - schema/config.schema.json
+  - schema/project.schema.json
   - test/config.test.ts
   - test/project.test.ts
+  - test/runs.test.ts
   - test/claude.test.ts
   - test/codex.test.ts
   - test/agy-acp.test.ts
   - test/server.test.ts
-  - test/fixtures/tool-input-schemas.json
   - docs/security.md
   - docs/config.md
   - docs/project-policy.md
@@ -43,14 +47,24 @@ dependencies: []
 - **Where:** worktree `/mnt/code/Source-home/GitHub/agent-mcp-88`, branch
   `feat/88-credential-deny-list`.
 - **When:** starts after #87 merges. Rebase onto `origin/main` first,
-  so `src/backends/agy-acp.ts` exists.
+  then confirm where #87 put `answerPermission` and agy's
+  `capabilities()`.
 - **Who:** the manager does every step. The steps are sequential, so
   there is no `coders:` handoff.
+- **History:** the first draft (c5d612c) had a Codex plan review: NOT
+  READY, 8 findings, all confirmed. This draft:
+  - carries project paths to the child through `RunSpec`;
+  - requires an observable denial signal before claiming Codex
+    enforcement;
+  - tests the shipped Claude spelling before merge;
+  - fixes config layering and path validation;
+  - covers every agy spelling;
+  - adds the two schema files;
+  - moves the build before merge.
 
 ## Decisions carried over from the approved spec
 
-- **The setting:** `policy.credential_paths`, a list of paths written
-  relative to `~` and expanded with `expandHome`. The default:
+- **Default list** (17 entries, written relative to `~`):
 
   ```text
   ~/.ssh  ~/.aws  ~/.gnupg  ~/.netrc  ~/.git-credentials  ~/.kube/config
@@ -59,125 +73,154 @@ dependencies: []
   ~/.codex/auth.json  ~/.claude.json  ~/.claude/.credentials.json  ~/.gemini/oauth_creds.json
   ```
 
-- **Who may change the list:**
-  - **user config** may add to it or replace it;
-  - **a project file** may only add, and a project list that removes a
-    default is refused;
+- **Who may change it:**
+  - **User config.** `policy.credential_paths` replaces the default (an
+    empty list turns the feature off), and
+    `policy.extra_credential_paths` adds to it. Both use the existing
+    `absolutePath` rule, an absolute path or one starting with `~/`
+    (`src/config.ts:8`), and are expanded with `expandHome`.
+  - **A project file.** `credential_paths` adds, using the same rule.
+    The key appends by construction, so a project can't express a
+    removal. `credential_paths: []` in a project leaves the list
+    unchanged, and a test proves it. That satisfies the spec's "a
+    project list that would remove a default is refused".
   - **`.env` files in the workspace** stay readable.
+- **The effective list reaches the child through
+  `RunSpec.credential_paths`**, computed at admission from the
+  effective, project-merged config. Adapters read it from the spec,
+  never from their own config snapshot.
 - **Per backend:**
-  - **Claude:** `permissions.deny` in the generated `settings.json`,
-    with `Read`, `Edit` and `Write` for `<path>` and `<path>/**`.
-    Known gap: `Bash` reads.
-  - **Codex:** sandbox file-system entries `{ path, access: "deny" }`
-    through `thread/start` `config`, if step 1 shows it works.
-    Otherwise `credential_paths: "unenforced"` and runs continue.
-  - **agy on ACP:** an `execute` request whose command line names a
-    credential path, written as `~/…` or expanded, is denied in every
-    run kind. Reads outside the workspace are refused by agy itself
-    (step 1 confirms this for `~/.ssh`).
-  - **agy on `--print`:** `unenforced`.
-- **Denials** go into `denied_actions`, and events carry the tool name
-  only.
-- **Reporting:** `doctor` and `agents_list` report each backend as
-  `enforced`, `partial` (Claude, because of `Bash`) or `unenforced`.
+  - **Claude:** `permissions.deny` gets `Read`, `Edit` and `Write`,
+    each for `<abs>` and `<abs>/**`. This is `partial`: `Bash` isn't
+    covered.
+  - **Codex:** sandbox file-system entries with `access: "deny"`, only
+    where step 1 shows, for that transport and sandbox mode, both a
+    failed read and an observable denial signal. Everything else is
+    `unenforced`. **If Codex can block the read but can't signal it,
+    stop and return to the owner** (the spec requires `denied_actions`).
+  - **agy on ACP:** in implement, an `execute` request whose command
+    line names a credential path (as `~/…`, `$HOME/…`, `${HOME}/…` or
+    expanded) is denied. Review and ask already deny every command
+    (#87). Reads outside the workspace are refused by agy itself, as
+    step 1 confirms. If the read succeeds, agy is `partial`.
+  - **agy on `print`:** `unenforced`.
+- **Reporting:** `capabilities().credential_paths` is `enforced`,
+  `partial` or `unenforced`, shown by `doctor` and `agents_list`.
+  Denials go into `denied_actions` as tool names only.
 
 ## Steps
 
-1. **Spike, read-only:**
-   - **Codex:**
-     - find the config key that carries `FileSystemSandboxEntry` with
-       `access: "deny"` (search the 0.172 protocol types and `codex
-       --help`, and `strings` the binary for `"deny"` near `filesystem`);
-     - try it on a `thread/start` with a scratch deny path, and check
-       that a read of the denied file fails while a workspace read
-       works. One turn on `gpt-6-luna`.
-   - **Claude:** confirm `Read(~/x/**)` syntax against `claude --help` or
-     the settings docs in the installed bundle.
-   - **agy:** one ACP ask to `read_file` a scratch file under a test
-     directory outside the workspace; it is refused by agy itself.
-   - Record each result in `## Evidence`, and the design branch taken
-     in `## Deviations`.
+1. **Spike,** with a scratch directory `S` holding a file whose content
+   is a unique marker, never a real credential. Strip the API-key
+   variables.
+   - **Codex** (one `gpt-6-luna` turn per case): confirm `S` is readable
+     with no rule. Then, with deny entries for `S` (find the config key
+     that carries `FileSystemSandboxEntry`; search the 0.172 protocol
+     and the binary), check each of:
+     - app-server `read-only`, `workspace-write` and
+       `danger-full-access`;
+     - `thread/resume`;
+     - `exec`.
+
+     For each, record whether the read fails, a workspace read still
+     works, and which event shows the denial. The marker must be absent
+     from the result.
+   - **Claude:** run one ask with the exact generated `settings.json`
+     (absolute paths, `Read`/`Edit`/`Write`, `<abs>` and `<abs>/**`)
+     against `S`. Expect it denied, while a workspace `.env` control
+     file stays readable.
+   - **agy ACP:** one ask to read a file in `S` (outside the workspace).
+     Expect it refused by agy.
+   - Record each result in `## Evidence`, and each branch taken in
+     `## Deviations`.
    - → verify by the Evidence lines.
-   - Traps: only scratch files, never a real credential. Strip the
-     API-key variables.
-2. **Config and project policy:**
-   - `src/config.ts`: add `credential_paths: z.array(name).default([...])`
-     to `policy`, expanded in `loadConfig`, as `protected_paths` is at
-     line 260.
-   - `src/project.ts`: add `credential_paths: z.array(z.string()).max(64)
-     .optional()` to the project schema. Merge it by appending.
-     Absolute paths and `~` paths only; anything else is refused as
-     `project_policy_invalid`.
-   - **Tests:** the default; a user addition; a user replacement; a
-     project addition; a relative project path is refused.
-   - Regenerate the project JSON schema fixture if one exists.
-   - → verify by `npm test -- test/config.test.ts test/project.test.ts`.
-   - Traps: `policy` is a `z.strictObject`. A project can only append
-     by construction, so "removal" means a replacement attempt, which
-     the schema does not offer.
-3. **Claude:** in `src/backends/claude.ts`, `settings()` (line 84)
-   returns `permissions: { deny: [...] }` built from the expanded list,
-   merged with the existing `hooks` key.
-   - **Test:** the generated `settings.json` contains `Read(<home>/.ssh)`
-     and `Read(<home>/.ssh/**)`, and the hooks are still present.
+2. **Config, project policy and plumbing:**
+   - `src/config.ts`: in `policy`, `credential_paths:
+     z.array(absolutePath).default([...])` and `extra_credential_paths:
+     z.array(absolutePath).default([])`, both expanded in `loadConfig`
+     next to line 260.
+   - `src/project.ts`: `credential_paths: z.array(absolutePath-like)
+     .max(64).optional()`, appended in the merge at line 28.
+   - `src/runs.ts`: `spec.credential_paths = [...credential_paths,
+     ...extra]` from the effective config at admission (next to line
+     840).
+   - Regenerate `schema/config.schema.json` and
+     `schema/project.schema.json`.
+   - **Tests:**
+     - the default; a user addition through `extra_credential_paths`
+       (the defaults stay); a user replacement; a relative user path is
+       refused;
+     - a project addition; a project `[]` changes nothing; a relative
+       project path gives `project_policy_invalid`;
+     - **a run-start test** with a path present only in
+       `.agent-mcp.json`: the launched spec carries it, and a run from
+       another project doesn't.
+   - → verify by `npm test -- test/config.test.ts test/project.test.ts
+     test/runs.test.ts`.
+3. **Claude:** `settings()` (`src/backends/claude.ts:84`) takes the spec
+   and returns `permissions.deny` built from `spec.credential_paths`,
+   merged with `hooks`.
+   - **Test:** exact strings for all three tools, for `<abs>` and
+     `<abs>/**`, for each path; the hooks are kept; no rule names the
+     `~/.claude` directory itself.
    - → verify by `npm test -- test/claude.test.ts`.
-   - Traps: never deny the whole `~/.claude` directory, because the CLI
-     reads its config there. Paths are absolute after expansion.
 4. **Codex,** following step 1's branch:
-   - **If it works:** add the entries to `params.config` at
-     `src/backends/codex.ts:381-382`, and the matching `-c` override in
-     `startExec` (line 446). Test that the params contain them.
-   - **If not:** the capability says `credential_paths: "unenforced"`,
-     and there is no code in the run path.
+   - add deny entries only to the transport and sandbox combinations
+     step 1 proved, in `params.config` (lines 381–382, merged with the
+     reviewer keys), in the `thread/resume` params, and in the exec `-c`
+     overrides (line 446);
+   - the capability is `enforced` only if every advertised combination
+     is proved; otherwise `partial` or `unenforced`.
+   - **Tests:** params contain the entries for each proved combination
+     (as at `test/codex.test.ts:228` and `:358`), and none for the
+     others.
    - → verify by `npm test -- test/codex.test.ts`.
-   - Traps: the reviewer role already sets `config` keys; merge, don't
-     replace.
-5. **agy ACP:** in `answerPermission` (`src/backends/agy-acp.ts`, from
-   #87), deny any `execute` request whose `CommandLine` contains a
-   credential path in `~/` form or expanded, for every run kind.
-   - **Tests:** implement `cat ~/.ssh/id_x` is denied; review
-     `cat ~/.ssh/id_x` is denied (it was already); implement
-     `cat README.md` is allowed.
+5. **agy ACP:** `answerPermission` denies an implement `execute` request
+   naming a credential path.
+   - **Tests:** `cat ~/.ssh/id_x`, `cat $HOME/.ssh/id_x`,
+     `cat ${HOME}/.ssh/id_x` and `cat <home>/.ssh/id_x` are each denied;
+     `cat README.md` is allowed; `denied_actions` holds the tool name
+     only, and the marker is absent.
    - → verify by `npm test -- test/agy-acp.test.ts`.
-   - Traps: compare after expanding `~` and `$HOME` text forms. A
-     command that uses another variable or a symlink is not caught;
-     the docs say so.
-6. **Reporting:** add `credential_paths: "enforced" | "partial" |
-   "unenforced"` to the `capabilities()` of each adapter, shown by
-   `agents_list` (`src/server.ts`) and by a `doctor` check.
-   - **Test:** the `agents_list` output contains the field for every
-     backend. Regenerate `tool-input-schemas.json` if the output schema
-     snapshot covers it.
+   - Traps: a symlink or another variable is not caught; the docs say
+     so.
+6. **Reporting:** each adapter's `capabilities()` gains
+   `credential_paths`; `src/server.ts` (the strict output at line 111)
+   and a `doctor` check show it.
+   - **Tests:** the exact value per backend in **both** `agents_list`
+     and `doctor`, including agy on `print` (`unenforced`).
    - → verify by `npm test`.
 7. **Docs:**
-   - `docs/security.md`: a new "Credential paths" section with the
-     per-backend table and gaps.
-   - `docs/config.md` and `docs/project-policy.md`: the setting.
+   - `docs/security.md`: a "Credential paths" section with the
+     per-backend table and gaps;
+   - `docs/config.md` and `docs/project-policy.md`: both keys;
    - `CHANGELOG.md`: an Unreleased "Added" entry.
    - → verify by `npm run check`.
-8. **Ship:** PR, CI, merge. Then bump nixos_config, check the herdr
-   patch, build the three hosts, and switch them (p510 with the owner's
-   OK). Announce on the bus first.
-   - **Live checks:** add a test path to user config (a scratch
-     directory with a dummy file), then:
-     - a Claude ask to read it ends `denied_actions`;
-     - a Codex ask fails the read, or `doctor` shows `unenforced`;
-     - an agy ask to `cat` it is denied.
-
-     Remove the test path afterwards.
+8. **Ship:**
+   - **Before merge:**
+     - `npm run check` and `nix build` pass;
+     - step 1's scratch checks are repeated with the built package (a
+       local `agent-mcp` from `result/`) for Claude, Codex and agy;
+     - the PR goes green.
+   - **After merge:**
+     - bump nixos_config and check the herdr patch;
+     - build p620 and razer, and p510 only after the owner's OK;
+     - announce on the bus, then switch.
+   - **Live smoke check:** add `S` through `extra_credential_paths`, so
+     the defaults stay. One ask per backend shows the status `doctor`
+     reports. Restore the config afterwards, even if a check fails.
    - → verify by run results and `systemctl --failed`.
-   - Traps: never point a check at a real credential file.
 
 ## Tests
 
-`npm run check` passes. The red runs: the Claude settings test and the
-agy implement-deny test fail on the base before steps 3 and 5.
+`npm run check` passes, and `nix build` succeeds. The red runs: the
+project-only run-start test, the Claude settings test and the agy
+implement-deny tests fail on the base.
 
 ## Rollback
 
-Set `policy.credential_paths: []` in user config to turn it off without
-a release. A full rollback reverts the merge and bumps nixos_config
-back.
+Set `policy.credential_paths: []` in user config to turn it off. A full
+rollback reverts the merge and bumps nixos_config back.
 
 ## Evidence
 
