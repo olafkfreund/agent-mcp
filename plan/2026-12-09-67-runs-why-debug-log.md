@@ -311,6 +311,8 @@ Revert the merge and bump nixos_config back. `debug.log` and
   test/runs.test.ts` on the base `src/runs.ts` fails 6 of 7. The
   seventh, the log-failure test, asserts an unchanged outcome and passes
   on the base by design. Green: 7/7; `npm run check` 444/444.
+- 4 (manager): red on the base `src` (5b7cceb): the test fails at
+  "the admission failure was logged". Green: 1/1, `tsc` clean.
 
 ## Deviations
 
@@ -324,3 +326,9 @@ Revert the merge and bump nixos_config back. `debug.log` and
     writable log, rather than naming a reason.
   - The `event_append` test waits through `run_start`, because status
     reads the broken event log.
+- Step 4: the server runs its adapters in a separate process, so the
+  sentinel is planted as debug entries for a real finished run, a
+  planted finished run with a diff, and no run. A real admission
+  failure (a regular file at `<stateDir>/active`) also gets logged, and
+  its cause must be absent from replies. `doctor` is checked in-process
+  with a fake adapter, and the positive control runs the CLI.
