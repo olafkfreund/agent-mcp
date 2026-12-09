@@ -315,10 +315,13 @@ rollback reverts the merge and bumps nixos_config back.
 - 2 green: the same 3 pass; `node --test test/config.test.ts
   test/project.test.ts test/runs.test.ts` 150/150; `tsc` (src and
   tests) clean; full suite 416/416.
-
 - 3 red: `node --test --test-name-pattern="#88" test/claude.test.ts` on
   step 2: 1 of 1 fails. Green: `node --test test/claude.test.ts` 19/19;
   `tsc` clean.
+- 4 red: `node --test --test-name-pattern="#88" test/codex.test.ts`
+  on step 3: 3 of 3 fail on the `sandbox` assertions. Green:
+  `node --test test/codex.test.ts` 24/24; `tsc` clean.
+
 ## Deviations
 
 - Step 1 → Codex: the read is blocked but unsignalled, which is the

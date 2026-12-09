@@ -79,6 +79,19 @@ function sandboxFor(spec: RunSpec): NonNullable<ThreadStartParams["sandbox"]> {
   throw new Error("invalid Codex sandbox");
 }
 
+/**
+ * A named permission profile denying the credential paths (#88). A session sandbox mode wins over
+ * default_permissions, so the profile replaces it. Only :read-only and :workspace can be extended,
+ * so full access and an empty list keep the plain sandbox mode.
+ */
+function permissionsFor(spec: RunSpec) {
+  const sandbox = sandboxFor(spec);
+  const paths = spec.credential_paths ?? [];
+  if (!paths.length || sandbox === "danger-full-access") return { sandbox };
+  const filesystem = Object.fromEntries(paths.map((path) => [path, "deny" as const]));
+  return { sandbox, profile: { extends: sandbox === "read-only" ? ":read-only" : ":workspace", filesystem } };
+}
+
 function reviewTarget(spec: RunSpec): ReviewStartParams["target"] {
   const target = spec.review_target;
   if (!target) return { type: "custom", instructions: spec.prompt };
@@ -250,7 +263,7 @@ async function startAppServer(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
   herdr: Launch["herdr"],
 ): Promise<RunHandle> {
-  const sandbox = sandboxFor(spec);
+  const { sandbox, profile } = permissionsFor(spec);
   let sessionId: string | undefined;
   let active: ActiveTurn | undefined;
   let cancelled = false;
@@ -397,8 +410,11 @@ async function startAppServer(
     await rpc.initialize();
     if (terminal) return;
     const params: ThreadStartParams = {
-      model: spec.model, cwd: spec.cwd, sandbox, approvalPolicy: "never", developerInstructions: spec.instructions,
-      config: spec.role === "reviewer" ? { "memories.use_memories": false, "memories.generate_memories": false } : {},
+      model: spec.model, cwd: spec.cwd, ...(!profile && { sandbox }), approvalPolicy: "never", developerInstructions: spec.instructions,
+      config: {
+        ...(spec.role === "reviewer" && { "memories.use_memories": false, "memories.generate_memories": false }),
+        ...(profile && { default_permissions: "agent-mcp", permissions: { "agent-mcp": profile } }),
+      },
     };
     const resume: ThreadResumeParams | undefined = spec.resume_session
       ? { ...params, threadId: spec.resume_session, excludeTurns: true } : undefined;
@@ -462,7 +478,13 @@ async function startExec(
   const schema = join(spec.runDir, "schema.json");
   if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });
 
-  const argv = [...login, ...overrides, "-c", `sandbox_mode=${JSON.stringify(sandboxFor(spec))}`, "-c", 'approval_policy="never"'];
+  const { sandbox, profile } = permissionsFor(spec);
+  // JSON string escapes are valid TOML basic strings, so each path key reads back unchanged.
+  const permissions = profile && ["-c", 'default_permissions="agent-mcp"', "-c",
+    `permissions.agent-mcp={extends=${JSON.stringify(profile.extends)},filesystem={${
+      Object.keys(profile.filesystem).map((path) => `${JSON.stringify(path)}="deny"`).join(",")}}}`];
+  const argv = [...login, ...overrides, ...(permissions || ["-c", `sandbox_mode=${JSON.stringify(sandbox)}`]),
+    "-c", 'approval_policy="never"'];
   if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);
   if (spec.effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(spec.effort)}`);
   if (spec.role === "reviewer") argv.push("-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");

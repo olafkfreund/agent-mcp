@@ -231,6 +231,66 @@ test("Codex resumes with the current sandbox and warns about malformed structure
   });
 });
 
+const credentials = ["/c/a", '/c/q"b\\'];
+const denyAll = { "/c/a": "deny", '/c/q"b\\': "deny" };
+
+test("Codex app-server replaces the sandbox with a credential profile, read-only for a review (#88)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...recorded.slice(review)]);
+  const result = await (await fake.start({
+    kind: "review", review_target: "uncommitted", role: "reviewer", sandbox: "workspace-write", credential_paths: credentials,
+  })).done;
+  assert.equal(result.status, "succeeded");
+  const params = (await fake.messages()).find(({ method }) => method === "thread/start")?.params;
+  assert.ok(params && !Object.hasOwn(params, "sandbox"));
+  assert.deepEqual(params.config, {
+    "memories.use_memories": false, "memories.generate_memories": false,
+    default_permissions: "agent-mcp", permissions: { "agent-mcp": { extends: ":read-only", filesystem: denyAll } },
+  });
+});
+
+test("Codex app-server resume carries the same credential profile, :workspace for workspace-write (#88)", { timeout: 20_000 }, async (t) => {
+  const lines = [...setup, ...second].map((record) => {
+    if (record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start") {
+      return { ...record, msg: { ...record.msg, method: "thread/resume" } };
+    }
+    return record;
+  });
+  const fake = await harness(t, lines);
+  const session = "01a22c96-5d43-7732-b8f8-e96864819707";
+  await (await fake.start({ kind: "implement", resume_session: session, sandbox: "workspace-write", credential_paths: credentials })).done;
+  const resume = (await fake.messages()).find(({ method }) => method === "thread/resume")!;
+  assert.ok(!Object.hasOwn(resume.params, "sandbox"));
+  assert.deepEqual(resume.params.config, {
+    default_permissions: "agent-mcp", permissions: { "agent-mcp": { extends: ":workspace", filesystem: denyAll } },
+  });
+});
+
+test("Codex exec passes the credential profile instead of sandbox_mode; full access and an empty list keep it (#88)",
+  { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [], { mode: "exec", execEvents });
+  const cases = [
+    [{ kind: "ask", sandbox: "danger-full-access", credential_paths: credentials }, ":read-only"],
+    [{ kind: "implement", sandbox: "workspace-write", credential_paths: credentials }, ":workspace"],
+    [{ kind: "implement", sandbox: "danger-full-access", credential_paths: credentials }, 'sandbox_mode="danger-full-access"'],
+    [{ kind: "implement", sandbox: "workspace-write", credential_paths: [] }, 'sandbox_mode="workspace-write"'],
+  ] as const;
+  for (const [spec, expected] of cases) {
+    assert.equal((await (await fake.start(spec)).done).status, "succeeded");
+    const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
+    if (expected.startsWith("sandbox_mode=")) {
+      assert.ok(argv.includes(expected));
+      assert.ok(!argv.some((arg) => arg.startsWith("default_permissions") || arg.startsWith("permissions.")));
+      continue;
+    }
+    assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
+    assert.ok(argv.includes('default_permissions="agent-mcp"'));
+    const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="));
+    assert.equal(profile, `permissions.agent-mcp={extends="${expected}",filesystem={"/c/a"="deny","/c/q\\"b\\\\"="deny"}}`);
+    // The quoted keys are TOML basic strings: JSON's escaping reads them back to the same paths.
+    assert.deepEqual([...profile!.matchAll(/("(?:[^"\\]|\\.)*")="deny"/g)].map((m) => JSON.parse(m[1])), credentials);
+  }
+});
+
 test("Codex declines each approval and rejects unsupported server methods", { timeout: 20_000 }, async (t) => {
   const lines = [...approvals];
   lines.splice(14, 0,
