@@ -295,7 +295,11 @@ Revert the merge and bump nixos_config back. `debug.log` and
 
 ## Evidence
 
-None yet.
+- 1 (agy, `gemini-4-neon-high`, tier heavy, run 6225342d, verdict
+  `succeeded`, 96 020 tokens, 16 tool calls): the manager reviewed the
+  diff and reran the checks. Red: with `src/debuglog.ts` moved aside,
+  `node --test test/debuglog.test.ts` fails. Green: 10/10; `tsc` for
+  src and tests clean.
 
 ## Deviations
 
