@@ -254,6 +254,21 @@ gone, and config previews more than an hour old. It reads those only from
 real directories in the store, and deletes only files that parse as its own
 records (#59).
 
+The debug log (#67), `debug.log` in the state directory, holds the cause of
+each exception a run drops: admission and refusal-record failures (the
+`preflight_failed` reply), lost record writes and event lines, adapter
+throws and chained-review failures. Each entry has a time, a fixed site
+name, the run id and the exception's class and message, cut at 4096
+characters. A value that isn't an `Error` is logged by type only. It never
+holds a stack, an answer or the request; a run's prompt of 32 characters or
+more is replaced with `[redacted]` wherever an exception message repeats
+it, and a shorter one is kept, as for structured output. Two servers
+rotating the log at the same moment can lose one older generation. The file is `0600` and is
+created without following a symlink or writing into a FIFO. At 1 MiB it is
+rotated to `debug.log.1`, so at most about 2 MiB is kept. No tool reply,
+resource or `doctor` line reads it. Only `agent-mcp runs why`, run by the
+owner, prints it.
+
 ## Credential paths
 
 Children are kept from the files in `policy.credential_paths` (17 defaults:
@@ -352,6 +367,8 @@ only.
   list (a non-empty allowlist would miss them; an empty one is covered); how
   Claude keys local-scope servers in linked worktrees (a miss refuses the
   run); whether headless Claude denies allowlisted MCP tools.
+- **The debug log** holds exception messages, which can name accounts or
+  paths. It is private to your user and read only through the CLI.
 - **Event logs** hold transcript and backend error text, which may include
   anything the child saw. They are private to your user.
 - **Crashes.** If the server is killed outright, children keep running until

@@ -520,6 +520,14 @@ agent-mcp worktree clean --dry-run
 - `agent-mcp runs result <id>` prints a finished run's result as one JSON
   object, the same as the `run_result` tool, answer included. An unfinished
   run prints `reason: not_finished`.
+- `agent-mcp runs why <id>` says why a run failed, for the owner only
+  (#67). It prints the run's state, reason, error and hint, then every
+  `error` and `warning` event with its time, then the run's entries from
+  the debug log. `agent-mcp runs why --last [n]` prints the newest `n`
+  debug entries (default 10), for a failure whose reply carried no run id,
+  such as `preflight_failed`. Text is printed with control characters
+  escaped. It reads the store without creating it, and exits 1 for an id
+  with no record and no entries.
 - `agent-mcp runs news --project <dir>` lists, at most five, the runs in
   that project (by `cwd`, or a worktree agent-mcp created from it) that
   finished since the previous call for the same project, with their id,

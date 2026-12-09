@@ -10,7 +10,7 @@ Commands:
   install   Register agent-mcp with a client
   config    Show, preview or apply agent-mcp settings
   run       Run one agent and print a JSON verdict
-  runs      List, show, report on or prune runs
+  runs      List, show, diagnose, report on or prune runs
   worktree  Remove worktrees agent-mcp created, once merged or abandoned
   project   Check a repository's .agent-mcp.json
 
@@ -29,6 +29,7 @@ Commands:
   runs    --follow [<id>]
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
   runs    prune [--dry-run]
+  runs    why <id> | --last [n]
   worktree clean [--dry-run]
   project check [dir]
 
@@ -39,6 +40,8 @@ Options:
 
 /** A parse error's own message can quote the file; such errors carry a fixed one to print instead. */
 const printable = (error: Error & { publicMessage?: string }) => error.publicMessage ?? error.message;
+const terminalSafe = (text: string) =>
+  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 
 export function main(argv: string[]): number | Promise<number> {
   const [command = "serve"] = argv;
@@ -59,8 +62,10 @@ export function main(argv: string[]): number | Promise<number> {
       });
     case "runs":
       // Read-only views skip configuration and the run manager.
-      if (argv.includes("--follow")) return import("./active.ts").then(({ followCommand }) => followCommand(argv.slice(1)));
-      if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));
+      if (argv[1] !== "why") {
+        if (argv.includes("--follow")) return import("./active.ts").then(({ followCommand }) => followCommand(argv.slice(1)));
+        if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));
+      }
     // falls through
     case "doctor":
     case "install":
@@ -72,7 +77,8 @@ export function main(argv: string[]): number | Promise<number> {
         try {
           return await commands[command]!(argv.slice(1));
         } catch (error) {
-          process.stderr.write(`agent-mcp ${command}: ${printable(error as Error)}\n`);
+          // Escaped: a usage error can quote an argument the caller typed.
+          process.stderr.write(`agent-mcp ${command}: ${terminalSafe(printable(error as Error))}\n`);
           return error instanceof UsageError ? 2 : 1;
         }
       });

@@ -10,10 +10,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client, isInputRequiredResult, type ElicitResult } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { configSchema } from "../src/config.ts";
+import { doctor } from "../src/doctor.ts";
 import { processIdentity } from "../src/policy.ts";
 import { fallbackText, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
-import { fakeBackend } from "./fake-adapter.ts";
+import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const replay = file("fixtures/agy/ask.ndjson");
@@ -1373,4 +1375,74 @@ test("text fallbacks show a classified code and hint for batch members, nested r
   assert.equal(outputSchemas.run_result.parse({ run_id: "r1", state: "succeeded", review }).review?.hint, review.hint);
   assert.match(fallbackText("run_result", { run_id: "r1", state: "succeeded", final_text: "done", review }),
     /review failed: backend_failed, error: quota_exhausted\nhint: the claude subscription is out of quota/);
+});
+
+test("the debug log never reaches a tool reply, progress, resource or doctor; the CLI reads it (#67)", { timeout: 30_000 }, async (t) => {
+  // A slow listing makes agents_list send progress while the sentinel is in the log.
+  const server = await setup(t, { fakes: [fake("claude", { describeDelayMs: 300 })] });
+  const { call, client, request, root } = server;
+  const state = join(root, "state", "agent-mcp");
+  const sentinel = "SENTINEL-DEBUG";
+  const plain = await call("run_start", request("claude", { wait_s: 4 }));
+  assert.equal(plain.state, "succeeded");
+  // A finished implement run with a diff, so every resource template resolves.
+  const dir = join(state, "runs", "with-diff");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: "with-diff", state: "succeeded", verdict: { status: "succeeded", workspace_unverified: false }, created_at: 1,
+    finished_at: 2, has_diff: true, model: "m", request: { backend: "claude", kind: "implement", cwd: "/x", timeout_s: 60 },
+    result: { changed_files: [{ status: "A", path: "a" }] },
+  }));
+  await writeFile(join(dir, "final.md"), "done");
+  await writeFile(join(dir, "events.ndjson"), JSON.stringify({ t: 1, type: "status" }) + "\n");
+  await writeFile(join(dir, "diff.patch"), "diff --git a/a b/a\n+x\n", { mode: 0o600 });
+  const ids = [plain.run_id, "with-diff"];
+  await writeFile(join(state, "debug.log"), [...ids, undefined].map((run_id) =>
+    JSON.stringify({ t: Date.now(), site: "adapter", ...(run_id && { run_id }), error: `Error: ${sentinel}` }) + "\n").join(""),
+    { mode: 0o600 });
+
+  // A real admission failure: the index path is a file. Its cause goes to the debug log only.
+  await rm(join(state, "active"), { recursive: true, force: true });
+  await writeFile(join(state, "active"), "not a directory");
+  const progress: Output[] = [];
+  const refused = await call("run_start", request("claude", { wait_s: 4 }), progress, true);
+  assert.equal(refused.reason, "preflight_failed");
+  const admission = (await readFile(join(state, "debug.log"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    .find((entry) => entry.site === "admission");
+  assert.ok(admission, "the admission failure was logged");
+  await rm(join(state, "active"));
+  await mkdir(join(state, "active"));
+
+  const shown: string[] = [...server.seen];
+  for (const run_id of ids) {
+    shown.push(JSON.stringify(await call("run_status", { run_id, wait_s: 0 })), JSON.stringify(await call("run_result", { run_id })));
+    for (const suffix of ["", "/final", "/diff", "/events", "/events?after=0"]) {
+      const uri = `agent-mcp://runs/${run_id}${suffix}`;
+      const read = await client.readResource({ uri }).catch((error: Error) => ({ error: error.message }));
+      if (!(run_id === plain.run_id && suffix === "/diff")) assert.ok(!("error" in read), `${uri} resolves`);
+      shown.push(JSON.stringify(read));
+    }
+  }
+  shown.push(JSON.stringify(await call("runs_list")), JSON.stringify(await call("agents_list", {}, progress)), ...server.seen);
+  assert.ok(progress.length > 0, "progress was sent and captured");
+  shown.push(JSON.stringify(progress));
+  const checks = await doctor({ config: configSchema.parse({ backends: { claude: { enabled: true } } }),
+    adapters: new Map([["claude", fakeAdapter()]]), stateDir: state, env: { PATH: process.env.PATH ?? "", HOME: root } });
+  shown.push(JSON.stringify(checks));
+  const all = shown.join("\n");
+  assert.ok(!all.includes(sentinel), "no MCP path or doctor line reads the debug log");
+  // The bare message too, not only the logged "<class>: <message>" form.
+  const message = admission.error.slice(admission.error.indexOf(": ") + 2);
+  assert.ok(message.length > 8 && !all.includes(message), "the admission cause stays out of replies");
+
+  // Positive control: the owner's CLI reads the same log.
+  const cli = spawn(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "runs", "why", "--last", "5"], {
+    env: { PATH: process.env.PATH ?? "", HOME: root, XDG_STATE_HOME: join(root, "state"), XDG_CONFIG_HOME: join(root, "config") },
+  });
+  let out = "";
+  cli.stdout.on("data", (chunk) => { out += chunk; });
+  const [code] = await once(cli, "close");
+  assert.equal(code, 0);
+  assert.match(out, new RegExp(sentinel));
+  assert.match(out, / admission run_id=/);
 });

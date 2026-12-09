@@ -17,6 +17,7 @@ import {
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
+import { debugLog } from "./debuglog.ts";
 import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
@@ -235,6 +236,8 @@ export type Meta = RunLabels & Refusal & {
 };
 type Run = {
   meta: Meta;
+  /** A lost event line was logged once already (#67). */
+  eventLost?: boolean;
   adapter: Adapter;
   transientErrors: string[];
   toolCalls: number;
@@ -912,7 +915,11 @@ export class RunManager {
     } catch (error) {
       if (expired()) return;
       if (this.closed) return { reason: "server_exiting" };
-      if (!(error instanceof PolicyError)) return { reason: "preflight_failed" };
+      if (!(error instanceof PolicyError)) {
+        // The cause goes to the owner's debug log only; the reply keeps its fixed code (#67).
+        await debugLog(this.stateDir, "admission", error, run_id, request.prompt);
+        return { reason: "preflight_failed" };
+      }
       reason = error.reason;
     } finally {
       if (!accepted) {
@@ -937,7 +944,8 @@ export class RunManager {
         created_at: now, finished_at: now,
         owner: this.owner, server_id: this.serverId,
       });
-    } catch {
+    } catch (error) {
+      await debugLog(this.stateDir, "refusal_record", error, run_id, request.prompt);
       return { reason: "preflight_failed" };
     }
     if (expired() || this.closed) {
@@ -1022,7 +1030,7 @@ export class RunManager {
         }
         this.running--;
         this.drain();
-      }).catch(() => {});
+      }).catch((error) => debugLog(this.stateDir, "run_execution", error, run.meta.run_id, run.spec.prompt));
     }
     // Each run still queued records why, written only on a change (#66). A run that fits waits for a slot.
     for (const run of this.queue) {
@@ -1039,8 +1047,9 @@ export class RunManager {
     const meta = { ...run.meta };
     // Only the newest reason's failure resets it: an older one failing must not erase a newer value.
     const n = run.advised = (run.advised ?? 0) + 1;
-    run.writes = run.writes.then(() => atomicMeta(run.spec.runDir, meta).catch(() => {
+    run.writes = run.writes.then(() => atomicMeta(run.spec.runDir, meta).catch((error) => {
       if (run.advised === n && run.meta.waiting_on === waiting) run.meta.waiting_on = undefined;
+      return debugLog(this.stateDir, "meta_write", error, run.meta.run_id, run.spec.prompt);
     }));
   }
 
@@ -1061,7 +1070,12 @@ export class RunManager {
         if (event.type === "tool_call") run.toolCalls++;
         // A lost event line is not worth the run; a failed meta write before it still rejects the chain.
         run.writes = run.writes.then(() =>
-          appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`).catch(() => {}));
+          appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`).catch((error) => {
+            // Once per run: a full disk must not flood the debug log.
+            if (run.eventLost) return;
+            run.eventLost = true;
+            return debugLog(this.stateDir, "event_append", error, run.meta.run_id, run.spec.prompt);
+          }));
         void run.writes.catch(() => {});
       };
       while (!run.stop) {
@@ -1091,6 +1105,8 @@ export class RunManager {
             run.stopStarted.then(() => run.stopping!).then(() => emptyOutcome(run.stop!)),
           ]));
         } catch (error) {
+          // Chained into the run's writes, which finish awaits: a slow log must not run into the run's timeout.
+          run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", error, run.meta.run_id, run.spec.prompt));
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
             ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
@@ -1117,7 +1133,7 @@ export class RunManager {
     } finally {
       clearTimeout(timer);
       // Not awaited: the review needs a slot of its own, and this run would hold one while it waits (#35).
-      if (run.reviewing) void this.followReview(run).catch(() => {});
+      if (run.reviewing) void this.followReview(run).catch((error) => debugLog(this.stateDir, "follow_review", error, run.meta.run_id, run.spec.prompt));
       else await this.dispose(run);
     }
   }
@@ -1250,7 +1266,8 @@ export class RunManager {
           };
         }
       }
-    } catch {
+    } catch (error) {
+      await debugLog(this.stateDir, "review_chain", error, run.meta.run_id, run.spec.prompt);
       if (child) {
         this.requestStop(child, "cancelled");
         await child.done;

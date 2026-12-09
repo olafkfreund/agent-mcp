@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added: `agent-mcp runs why <id>` and `runs why --last [n]` show the owner
+  why a run failed. They read the run's record, its error and warning
+  events, and a new private debug log (`debug.log` in the state directory)
+  that records the cause of every exception a run used to drop, such as
+  the one behind `preflight_failed`. The log never reaches an MCP reply or
+  resource (#67).
+
 - Added: children are kept from credential files by default
   (`policy.credential_paths`, 17 entries such as `~/.ssh`, `~/.aws` and the
   agents' own logins), with `policy.extra_credential_paths` and a project

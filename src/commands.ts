@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
+import { readDebugLog, type DebugEntry } from "./debuglog.ts";
 import { doctor } from "./doctor.ts";
 import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
@@ -292,6 +293,52 @@ async function news(args: string[]): Promise<number> {
   }
 }
 
+async function runsWhy(args: string[]): Promise<number> {
+  const { values, positionals: [id] } = parse(args, { last: { type: "boolean" } }, 1);
+  const printDebug = ({ t, site, run_id, error }: DebugEntry) => {
+    const run = run_id === undefined ? "" : ` run_id=${displayText(run_id)}`;
+    process.stdout.write(`${new Date(t).toISOString()} ${displayText(site)}${run}: ${displayText(error)}\n`);
+  };
+  if (values.last) {
+    if (args[0] !== "--last") throw new UsageError("runs why takes a run id or --last [n]");
+    const count = integer(id, "last") ?? 10;
+    const entries = await readDebugLog(stateDir());
+    for (const entry of entries.reverse().slice(0, count)) printDebug(entry);
+    return 0;
+  }
+  if (!id) throw new UsageError("runs why needs a run id or --last [n]");
+
+  const { manager } = manage({ reconcileOnStart: false, createStore: false });
+  const record = await manager.get(id);
+  const entries = (await readDebugLog(stateDir())).filter((entry) => entry.run_id === id);
+  if (!record && !entries.length) {
+    process.stderr.write("no record and no debug entries for this run\n");
+    return 1;
+  }
+  if (record) {
+    const result = await manager.result(id).catch(() => undefined);
+    const fields = Object.entries({ state: record.state, reason: record.reason, error: result?.error, hint: result?.hint });
+    process.stdout.write(fields.flatMap(([key, value]) => value === undefined ? [] : `${key}: ${displayText(value)}`)
+      .join("  ") + "\n");
+    for (let after: number | undefined = 0; after !== undefined;) {
+      // An unreadable event log is itself a diagnosis: the debug entries below may explain it (#67 review).
+      const page: Awaited<ReturnType<typeof manager.events>> = await manager.events(id, after, 500).catch(() => {
+        process.stdout.write("events: unavailable\n");
+        return undefined;
+      });
+      if (!page) break;
+      for (const event of page.events) {
+        if (event.type === "error" || event.type === "warning") {
+          process.stdout.write(`${new Date(event.t).toISOString()} ${event.type}: ${displayText(event.text)}\n`);
+        }
+      }
+      after = page.next;
+    }
+  }
+  for (const entry of entries) printDebug(entry);
+  return 0;
+}
+
 async function runsCommand(args: string[]): Promise<number> {
   const [action = "list", ...rest] = args[0]?.startsWith("-") ? ["list", ...args] : args;
   if (action === "list") {
@@ -341,7 +388,8 @@ async function runsCommand(args: string[]): Promise<number> {
     // A SessionStart hook must never break a session: any failure prints nothing.
     return news(rest).catch(() => 0);
   }
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, news, report or prune");
+  if (action === "why") return runsWhy(rest);
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, news, report, prune or why");
   const [id] = parse(rest, {}, 1).positionals;
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {
