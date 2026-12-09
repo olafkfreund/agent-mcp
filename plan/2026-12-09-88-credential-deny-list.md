@@ -333,6 +333,9 @@ rollback reverts the merge and bumps nixos_config back.
   against step 5's `src`: 24 of 133 fail. Green: full suite 423/423;
   `tsc` for src and tests clean.
 
+- 7: `npm run check`'s parts pass: `tsc` (src and tests) clean, full
+  suite 423/423.
+
 ## Deviations
 
 - Step 1 → Codex: the read is blocked but unsignalled, which is the
@@ -363,3 +366,8 @@ rollback reverts the merge and bumps nixos_config back.
   (caught by the existing #62 test). The test fake
   (`test/fake-adapter.ts`) and `test/cli.test.ts` gained the new
   field and assertions.
+- Step 7: the project key is documented in the per-project table in
+  `docs/config.md`, where every other project key lives;
+  `docs/project-policy.md` is a troubleshooting page and needed no
+  change. `docs/security.md` also updates "What is not protected" and
+  the per-project bullet.

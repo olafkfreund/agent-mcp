@@ -29,7 +29,8 @@ owner-only directory. Treat each answer as advice that needs verification.
 ### Per-project policy (#38)
 
 - `.agent-mcp.json` is repository content, so it can only tighten: it adds
-  protected paths and branches, lowers limits and disables backends.
+  protected paths and branches and credential paths, lowers limits and
+  disables backends.
   Nothing from it reaches a child's argv, environment or model choice.
 - It is opened without following symlinks and without blocking (a FIFO
   can't hang the server), checked to be a regular file, and read through
@@ -251,6 +252,24 @@ gone, and config previews more than an hour old. It reads those only from
 real directories in the store, and deletes only files that parse as its own
 records (#59).
 
+## Credential paths
+
+Children are kept from the files in `policy.credential_paths` (17 defaults:
+SSH, cloud, Git, registry and the three agents' own logins) plus
+`policy.extra_credential_paths` and any project `credential_paths` (#88).
+How far depends on the backend, and `agents_list` and `doctor` report it:
+
+| Backend | How | Reported | Gap |
+| --- | --- | --- | --- |
+| Claude | `permissions.deny` in the generated settings: `Read`, `Edit` and `Write` on `//<path>` and `//<path>/**` | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
+| Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
+| agy (ACP) | a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied; `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
+| agy (`transport: "print"`) | none | `unenforced` | everything |
+
+Denials go into `denied_actions` by tool name only; no event names a path.
+`.env` files in the workspace stay readable. `credential_paths: []` turns
+the feature off.
+
 ## Amendments from review
 
 - **A1.** The MCP allowlist is enforced or the run is refused.
@@ -311,8 +330,10 @@ only.
 
 - **Your own global setup applies to children.** They load your global
   instructions, hooks, skills and user settings, as any session of yours would.
-- **Reading.** A child, read-only or not, can read any file your user can.
-  `protected_paths` limits where a run starts, not what it can access.
+- **Reading.** Apart from [credential paths](#credential-paths), within
+  each backend's gaps, a child, read-only or not, can read any file your
+  user can. `protected_paths` limits where a run starts, not what it can
+  access.
 - **Detection, not prevention.** The verdict notices staged changes, a moved
   HEAD or an edited workspace after the fact. It doesn't undo them, and it
   doesn't see ignored files, files outside the repository, pushes or network
