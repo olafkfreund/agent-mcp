@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 88
 intent: intent/2026-12-09-88-credential-deny-list.md
 ---
