@@ -400,3 +400,8 @@ rollback reverts the merge and bumps nixos_config back.
   fake server builds no real Claude adapter; Claude's value is checked
   in `test/claude.test.ts`). The plan's `files:` omits four files
   explained above; it is left unchanged rather than re-approved.
+- Step 8: the owner chose to merge without the Codex scratch checks
+  (ask, resume and a user `-p` profile) while Codex was out of quota.
+  The Codex profile is verified live only by the step 1 spike on
+  codex-cli 0.175 and by unit tests; the post-merge live smoke check
+  covers Claude and agy, and Codex when quota returns.
