@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -52,6 +52,29 @@ test("discovers the project from below and merges only the specified restriction
   await rm(join(other.top, ".git"), { recursive: true });
   assert.equal(await inspectProject(other.top, owner), undefined);
   assert.deepEqual(await loadProjectPolicy(other.top, owner), { config: owner });
+});
+
+test("project credential paths only append, expand ~ and can't replace the list (#88)", async (t) => {
+  const { top, file } = await setup(t);
+  const base = configSchema.parse({ policy: { credential_paths: ["/home/u/.ssh"] } });
+  await writeFile(file, JSON.stringify({ credential_paths: ["/proj/cred", "~/proj-cred"] }));
+  const { policy } = (await loadProjectPolicy(top, base)).config;
+  assert.deepEqual(policy.credential_paths, ["/home/u/.ssh"]);
+  assert.deepEqual(policy.extra_credential_paths, ["/proj/cred", join(homedir(), "proj-cred")]);
+  await writeFile(file, JSON.stringify({ credential_paths: [] }));
+  assert.deepEqual((await loadProjectPolicy(top, base)).config.policy, base.policy);
+  for (const [value, path] of [
+    [{ credential_paths: ["relative"] }, "/credential_paths/0"],
+    [{ credential_paths: Array(65).fill("/x") }, "/credential_paths"],
+    [{ extra_credential_paths: ["/x"] }, "/extra_credential_paths"],
+    [{ policy: { credential_paths: [] } }, "/policy"],
+  ] as const) {
+    await writeFile(file, JSON.stringify(value));
+    const result = await inspectProject(top, base);
+    assert.ok(result?.state === "invalid");
+    assert.equal(result.problems[0].split(": ")[0], path);
+    await assert.rejects(loadProjectPolicy(top, base), { reason: "project_policy_invalid" });
+  }
 });
 
 test("rejects a git top outside cwd", async (t) => {

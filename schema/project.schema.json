@@ -20,6 +20,14 @@
         "minLength": 1
       }
     },
+    "credential_paths": {
+      "maxItems": 64,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(\\/|~(\\/|$))"
+      }
+    },
     "max_timeout_s": {
       "type": "integer",
       "exclusiveMinimum": 0,

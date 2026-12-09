@@ -471,6 +471,28 @@ test("every run carries the role contract for its role and kind", async (t) => {
   assert.match(seen[0] ?? "", /Do not modify any file/);
 });
 
+test("a run carries the effective credential paths, project additions included and repeats removed (#88)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  const seen: (string[] | undefined)[] = [];
+  adapter.start = async (spec, sink) => {
+    seen.push(spec.credential_paths);
+    return start(spec, sink);
+  };
+  const credentials = configSchema.parse({ ...config, policy: { credential_paths: ["/u/.ssh"], extra_credential_paths: ["/u/x"] } });
+  const { root, manager, request } = await setup(t, adapter, { config: credentials });
+  const project = join(root, "project");
+  const other = join(root, "other");
+  for (const dir of [project, other]) {
+    await mkdir(dir);
+    await git(dir, "init", "-q");
+  }
+  await writeFile(join(project, ".agent-mcp.json"), JSON.stringify({ credential_paths: ["/proj/only", "/u/.ssh"] }));
+  await statusIs(manager, idOf(await manager.start({ ...request, cwd: project }, deadline())), "succeeded");
+  await statusIs(manager, idOf(await manager.start({ ...request, cwd: other }, deadline())), "succeeded");
+  assert.deepEqual(seen, [["/u/.ssh", "/u/x", "/proj/only"], ["/u/.ssh", "/u/x"]]);
+});
+
 test("a full queue returns promptly and drains in FIFO order", async (t) => {
   const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
   const { manager, request } = await setup(t, adapter);

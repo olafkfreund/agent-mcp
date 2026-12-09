@@ -112,6 +112,26 @@ test("bad configs are rejected, naming the file and path", (t) => {
   assert.throws(() => loadConfig(setup(t, { nope: 1 }, overlay).env), /config\.json: invalid config/);
 });
 
+test("credential paths: defaults, additions and replacement expand ~; relative paths are refused (#88)", (t) => {
+  const { home, env } = setup(t, example);
+  const policy = loadConfig(env).policy;
+  assert.equal(policy.credential_paths.length, 17);
+  assert.ok(policy.credential_paths.includes(join(home, ".ssh")));
+  assert.ok(policy.credential_paths.includes(join(home, ".gemini/oauth_creds.json")));
+  assert.ok(policy.credential_paths.every((path) => path.startsWith(home + "/")));
+  assert.deepEqual(policy.extra_credential_paths, []);
+  const extra = setup(t, example, { policy: { extra_credential_paths: ["~/cred", "/srv/cred"] } });
+  const added = loadConfig(extra.env).policy;
+  assert.equal(added.credential_paths.length, 17);
+  assert.deepEqual(added.extra_credential_paths, [join(extra.home, "cred"), "/srv/cred"]);
+  const replaced = loadConfig(setup(t, example, { policy: { credential_paths: [] } }).env).policy;
+  assert.deepEqual(replaced.credential_paths, []);
+  for (const key of ["credential_paths", "extra_credential_paths"]) {
+    const { env: bad } = setup(t, example, { policy: { [key]: ["relative"] } });
+    assert.throws(() => loadConfig(bad), new RegExp(`policy\\.${key}`));
+  }
+});
+
 test("the committed JSON Schema is current", () => {
   assert.equal(read("schema/config.schema.json"), renderSchema());
 });

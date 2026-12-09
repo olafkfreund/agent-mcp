@@ -909,6 +909,40 @@
             "pattern": "^(\\/|~(\\/|$))"
           }
         },
+        "credential_paths": {
+          "default": [
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.netrc",
+            "~/.git-credentials",
+            "~/.kube/config",
+            "~/.docker/config.json",
+            "~/.config/gh/hosts.yml",
+            "~/.config/gcloud",
+            "~/.azure",
+            "~/.npmrc",
+            "~/.pypirc",
+            "~/.vault-token",
+            "~/.codex/auth.json",
+            "~/.claude.json",
+            "~/.claude/.credentials.json",
+            "~/.gemini/oauth_creds.json"
+          ],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(\\/|~(\\/|$))"
+          }
+        },
+        "extra_credential_paths": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(\\/|~(\\/|$))"
+          }
+        },
         "protected_branches": {
           "default": [
             "main",

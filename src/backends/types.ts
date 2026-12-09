@@ -69,6 +69,8 @@ export interface RunSpec {
   runDir: string;
   /** The executable whose version passed the gate; the adapter launches this one. */
   binary?: string;
+  /** Expanded, unique credential paths the child must not read (#88). */
+  credential_paths?: string[];
 }
 
 export interface Capabilities {

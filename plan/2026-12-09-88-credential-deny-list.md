@@ -310,6 +310,12 @@ rollback reverts the merge and bumps nixos_config back.
   read_file`), verdict `failed`/`denied_actions`, marker absent from
   the run directory.
 
+- 2 red: `node --test --test-name-pattern="#88" test/config.test.ts
+  test/project.test.ts test/runs.test.ts` on the base: 3 of 3 fail.
+- 2 green: the same 3 pass; `node --test test/config.test.ts
+  test/project.test.ts test/runs.test.ts` 150/150; `tsc` (src and
+  tests) clean; full suite 416/416.
+
 ## Deviations
 
 - Step 1 → Codex: the read is blocked but unsignalled, which is the
@@ -323,3 +329,10 @@ rollback reverts the merge and bumps nixos_config back.
 - Step 1 → agy: an outside read is denied by agent-mcp answering agy's
   permission request, not refused by agy itself; the denial is
   observable as `denied read_file`. Step 5's design is unchanged.
+- Step 2: the two new keys also needed the config-coverage tests'
+  entries: `src/configure.ts` treats them like `protected_paths`
+  (adding is safe, removing loosens), with rows in
+  `test/configure.test.ts`, and `docs/config.md` documents both keys
+  now rather than in step 7. `absolutePath` is exported from
+  `src/config.ts` so the project schema shares the rule, and a project
+  path error reads "must be an absolute path or start with ~/".

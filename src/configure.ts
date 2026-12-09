@@ -40,7 +40,8 @@ const roleShape = configSchema.shape.roles.unwrap().shape;
 function safeChange(path: string[], before: unknown, after: unknown, resulting: unknown): boolean {
   const [section, key, field, leaf] = path;
   if (section === "policy" && path.length === 2) {
-    if (key === "protected_paths" || key === "protected_branches") {
+    if (key === "protected_paths" || key === "protected_branches" || key === "credential_paths"
+      || key === "extra_credential_paths") {
       return includesAll(after, before === undefined ? defaults[key] : before, isString);
     }
     if (key === "max_depth" || key === "max_timeout_s") {

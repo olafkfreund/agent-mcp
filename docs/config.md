@@ -174,6 +174,26 @@ Defaults to `[]`. An unresolved path blocks every run with
 protections is **safe**. Removing protections or deleting the setting is
 **loosening**.
 
+### `credential_paths`
+
+Credential files and directories a child must not read, specified as
+absolute or `~/` paths (#88). Defaults to 17 entries: `~/.ssh`, `~/.aws`,
+`~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`,
+`~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
+`~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
+`~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json` and
+`~/.gemini/oauth_creds.json`. Setting it replaces the default; `[]` turns
+the feature off. How each backend enforces it is in
+[security](security.md#credential-paths). Adding entries while retaining
+existing ones is **safe**. Removing entries or deleting the setting is
+**loosening**.
+
+### `extra_credential_paths`
+
+Credential paths added to `credential_paths`, which keeps its default.
+Defaults to `[]`. Adding entries is **safe**; removing them is
+**loosening**.
+
 ### `protected_branches`
 
 Branches where `implement` is refused. Defaults to `["main", "master"]`.
