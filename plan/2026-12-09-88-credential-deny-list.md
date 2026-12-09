@@ -85,9 +85,12 @@ dependencies: []
     (`src/config.ts:8`), and are expanded with `expandHome`.
   - **A project file.** `credential_paths` adds, using the same rule.
     The key appends by construction, so a project can't express a
-    removal. `credential_paths: []` in a project leaves the list
-    unchanged, and a test proves it. That satisfies the spec's "a
-    project list that would remove a default is refused".
+    removal: `credential_paths: []` leaves the list unchanged. A
+    project that tries to replace the list (a `policy` table or an
+    `extra_credential_paths` key) is refused by the strict project
+    schema with `project_policy_invalid`, which is the spec's "a project
+    file that removes a default is refused". A project `~/…` path is
+    expanded before it reaches the spec.
   - **`.env` files in the workspace** stay readable.
 - **The effective list reaches the child through
   `RunSpec.credential_paths`**, computed at admission from the
@@ -111,8 +114,10 @@ dependencies: []
   - **agy on ACP:** in implement, an `execute` request whose command
     line names a credential path (as `~/…`, `$HOME/…`, `${HOME}/…` or
     expanded) is denied. Review and ask already deny every command
-    (#87). Reads outside the workspace are refused by agy itself, as
-    step 1 confirms. If the read succeeds, agy is `partial`.
+    (#87). A read outside the workspace raises a permission request
+    that agent-mcp denies (step 1). A direct read of a credential path
+    **inside** the workspace raises no request, so agy on ACP is
+    `partial`.
   - **agy on `print`:** `unenforced`.
 - **Reporting:** `capabilities().credential_paths` is `enforced`,
   `partial` or `unenforced`, shown by `doctor` and `agents_list`.
@@ -151,23 +156,26 @@ dependencies: []
      next to line 260.
    - `src/project.ts`: `credential_paths: z.array(absolutePath-like)
      .max(64).optional()`, appended in the merge at line 28.
-   - `src/runs.ts`: `spec.credential_paths = [...credential_paths,
-     ...extra]` from the effective config at admission (next to line
-     840).
+   - `src/runs.ts`: `spec.credential_paths = [...new Set([...credential_paths,
+     ...extra])]` (unique, expanded) from the effective config at
+     admission (the `RunSpec` built at line 857).
    - Regenerate `schema/config.schema.json` and
      `schema/project.schema.json`.
    - **Tests:**
      - the default; a user addition through `extra_credential_paths`
        (the defaults stay); a user replacement; a relative user path is
        refused;
-     - a project addition; a project `[]` changes nothing; a relative
-       project path gives `project_policy_invalid`;
+     - a project addition; a project `~/x` reaches the spec expanded;
+       a project `[]` changes nothing; a project `policy` table or
+       `extra_credential_paths` key, and a relative project path, give
+       `project_policy_invalid`;
+     - a project path that repeats a default appears once in the spec;
      - **a run-start test** with a path present only in
        `.agent-mcp.json`: the launched spec carries it, and a run from
        another project doesn't.
    - → verify by `npm test -- test/config.test.ts test/project.test.ts
      test/runs.test.ts`.
-3. **Claude:** `settings()` (`src/backends/claude.ts:84`) takes the spec
+3. **Claude:** `settings()` (`src/backends/claude.ts:93`) takes the spec
    and returns `permissions.deny` built from `spec.credential_paths`,
    merged with `hooks`.
    - **Test:** exact strings for all three tools, for `//<abs>` and
@@ -175,8 +183,10 @@ dependencies: []
      `~/.claude` directory itself.
    - → verify by `npm test -- test/claude.test.ts`.
 4. **Codex** (`src/backends/codex.ts`): one helper turns
-   `(spec.sandbox, spec.credential_paths)` into either the legacy
-   sandbox or the profile.
+   `(sandboxFor(spec), spec.credential_paths)` into either the legacy
+   sandbox or the profile. It must start from `sandboxFor(spec)`
+   (line 75), which forces every non-implement run to `read-only`,
+   never from `spec.sandbox`.
    - app-server: `thread/start` and `thread/resume` params (built at
      lines 399–404) drop `sandbox` and add `default_permissions` and
      `permissions` to `params.config`, merged with the reviewer keys;
@@ -186,7 +196,11 @@ dependencies: []
      with each path key written by `JSON.stringify` (a TOML basic
      string);
    - `danger-full-access` and an empty list keep the current params.
-   - **Tests** (as at `test/codex.test.ts:228` and `:358`): read-only →
+   - **Tests** (as at `test/codex.test.ts:228`, `:311` and `:358`): a
+     review given `workspace-write` and an ask given
+     `danger-full-access` both get `extends: ":read-only"`, with the
+     reviewer memory keys kept; a path holding a quote or backslash
+     round-trips in the exec override; read-only →
      `extends: ":read-only"`, workspace-write → `":workspace"`, no
      `sandbox` key, every path denied; the resume params match the
      start params; the exec argv carries the profile and no
@@ -207,8 +221,9 @@ dependencies: []
    `credential_paths`; `src/server.ts` (the strict output at line 111)
    and a `doctor` check show it.
    - **Tests:** the exact value per backend in **both** `agents_list`
-     and `doctor`: Claude `partial`, Codex `partial`, agy on ACP
-     `enforced`, agy on `print` `unenforced`.
+     and `doctor`: Claude `partial`, Codex `partial` (and `unenforced`
+     for a `danger-full-access` implement spec), agy on ACP `partial`,
+     agy on `print` `unenforced`.
    - → verify by `npm test`.
 7. **Docs:**
    - `docs/security.md`: a "Credential paths" section with the
@@ -220,8 +235,19 @@ dependencies: []
    - **Before merge:**
      - `npm run check` and `nix build` pass;
      - step 1's scratch checks are repeated with the built package (a
-       local `agent-mcp` from `result/`) for Claude, Codex (including a
-       `resume_session` follow-up, not covered in step 1) and agy;
+       local `agent-mcp` from `result/`), recording each CLI version,
+       each with a pass condition:
+       - Claude: an ask to read `S` ends `denied_actions`, `.env` read;
+       - Codex: an ask's read of `S` fails and `.env` is read, also with
+         a user Codex profile (`-p`) that sets `sandbox_mode`; resume:
+         start a session with no rule (the read works), add `S`, resume,
+         and the read must fail;
+       - agy: an ask to `cat` a file in `S` is denied, and an implement
+         run's `cat` of it is denied by step 5;
+       - the marker is absent from every run directory;
+       - the installed Codex (0.175 at the spike) is newer than the
+         adapter's tested 0.172; the profile is only claimed for the
+         version checked, and the docs say so;
      - diff reviews: Codex and agy, each fresh and read-only, given the
        plan path, `git diff` and the reviewer contract; findings are
        reported as agreements, disagreements and unverified;
@@ -231,8 +257,10 @@ dependencies: []
      - build p620 and razer, and p510 only after the owner's OK;
      - announce on the bus, then switch.
    - **Live smoke check:** add `S` through `extra_credential_paths`, so
-     the defaults stay. One ask per backend shows the status `doctor`
-     reports. Restore the config afterwards, even if a check fails.
+     the defaults stay. One ask per backend meets the pass conditions
+     above, and `doctor` shows Claude `partial`, Codex `partial`, agy
+     ACP `partial`. Restore the config afterwards, even if a check
+     fails.
    - → verify by run results and `systemctl --failed`.
 
 ## Tests
@@ -243,7 +271,9 @@ profile tests and the agy implement-deny tests fail on the base.
 
 ## Rollback
 
-Set `policy.credential_paths: []` in user config to turn it off. A full
+Set `policy.credential_paths: []` in user config and remove any
+`extra_credential_paths` and project `credential_paths` to turn it
+off. A full
 rollback reverts the merge and bumps nixos_config back.
 
 ## Evidence
@@ -284,8 +314,9 @@ rollback reverts the merge and bumps nixos_config back.
 
 - Step 1 → Codex: the read is blocked but unsignalled, which is the
   plan's stop branch ("if Codex can block the read but can't signal it,
-  stop and return to the owner"). Steps 4 and the Codex parts of 6–8
-  wait for the owner's decision.
+  stop and return to the owner"). The owner chose to block and report
+  `partial`; the spec and plan were revised (45e113c, then this plan
+  revision).
 - Step 1 → Claude: rules use the absolute form `//<abs>` and
   `//<abs>/**` (Claude reads `/x` as relative to the settings file).
   Step 3's exact strings change accordingly.
