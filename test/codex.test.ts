@@ -452,7 +452,10 @@ test("Codex classifies sign-in and quota failures from codexErrorInfo, in each h
 
   for (const [info, failure] of [["unauthorized", "auth_required"], ["usageLimitExceeded", "quota_exhausted"],
     ["sessionBudgetExceeded", "quota_exhausted"], ["rateLimitExceeded", "quota_exhausted"],
-    ["serverOverloaded", undefined], [{ httpConnectionFailed: { httpStatusCode: 401 } }, undefined], [null, undefined]] as const) {
+    // The shape a signed-out app-server sends (live check, codex-cli 0.172).
+    [{ httpConnectionFailed: { httpStatusCode: 401 } }, "auth_required"],
+    [{ httpConnectionFailed: { httpStatusCode: 503 } }, undefined], [{ httpConnectionFailed: { httpStatusCode: null } }, undefined],
+    ["serverOverloaded", undefined], [null, undefined]] as const) {
     const viaTurn = await run([...started, turnFailed(info)]);
     assert.equal(viaTurn.status, "failed");
     assert.equal(viaTurn.failure, failure, `turn/completed ${JSON.stringify(info)}`);
@@ -462,7 +465,8 @@ test("Codex classifies sign-in and quota failures from codexErrorInfo, in each h
   }
 
   // A retried rate limit that then succeeds is no failure at all.
-  const retried = await run([...started, errorNote("rateLimitExceeded", true), ...first.slice(8)]);
+  const retried = await run([...started, errorNote("rateLimitExceeded", true),
+    errorNote({ responseStreamDisconnected: { httpStatusCode: 401 } }, true), ...first.slice(8)]);
   assert.equal(retried.status, "succeeded");
   assert.equal(retried.failure, undefined);
 });

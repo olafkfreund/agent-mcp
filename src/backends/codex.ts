@@ -43,9 +43,16 @@ const login = ["-c", "forced_login_method=chatgpt"];
 const input = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-/** Sign-in and quota failures, from Codex's structured error code only (#89). Object members carry no class. */
+/**
+ * Sign-in and quota failures, from Codex's structured error code only (#89). A signed-out app-server reports a 401 as
+ * an object member, `{ httpConnectionFailed: { httpStatusCode: 401 } }` (codex-cli 0.172, live check).
+ */
 export function failureOf(info: CodexErrorInfo | null | undefined): Failure | undefined {
   if (info === "unauthorized") return "auth_required";
+  if (info && typeof info === "object"
+    && Object.values(info).some((value) => (value as { httpStatusCode?: unknown } | null)?.httpStatusCode === 401)) {
+    return "auth_required";
+  }
   if (info === "usageLimitExceeded" || info === "sessionBudgetExceeded" || info === "rateLimitExceeded") return "quota_exhausted";
   return undefined;
 }
