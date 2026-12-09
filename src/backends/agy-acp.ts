@@ -13,6 +13,8 @@ export const ACP_AGENT_NAME = "Antigravity ACP Server";
 export const ACP_EFFORTS = ["low", "medium", "high", "xhigh"];
 /** Implement modes in which agy still asks before commands and MCP calls; `auto` may not ask, so it is refused. */
 export const ACP_IMPLEMENT_MODES = ["accept-edits", "default"];
+/** ACP's stop reasons; anything else is reported as "other", so agy's text never reaches an error. */
+const ACP_STOP_REASONS = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"];
 
 type Id = number | string;
 type Message = { jsonrpc?: string; id?: Id; method?: string; params?: any; result?: any; error?: unknown };
@@ -37,14 +39,16 @@ export function answerPermission(
   if (call?.name === "call_mcp_tool") {
     const server = call.rawInput?.ServerName;
     allowed = typeof server === "string" && safeName.test(server) && (childMcp === "inherit" || childMcp.includes(server));
-  } else if (kind === "implement" && call?.kind === "execute") {
+  } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     allowed = true;
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];
-  const option = options.find((item) => item?.kind === (allowed ? "allow_once" : "reject_once") && typeof item.optionId === "string");
-  // No matching option: cancelled, which agy treats as a refusal.
-  if (!option) return { answer: { outcome: { outcome: "cancelled" } }, allowed: false, name };
-  return { answer: { outcome: { outcome: "selected", optionId: option.optionId as string } }, allowed, name };
+  const offered = (kind: string) => options.find((item) => item?.kind === kind && typeof item.optionId === "string");
+  const allow = offered("allow_once");
+  const reject = offered("reject_once");
+  // A request agy does not let us refuse is not answered: cancelled, which agy treats as a refusal.
+  if (!reject || (allowed && !allow)) return { answer: { outcome: { outcome: "cancelled" } }, allowed: false, name };
+  return { answer: { outcome: { outcome: "selected", optionId: (allowed ? allow! : reject).optionId as string } }, allowed, name };
 }
 
 /** The handshake value for the gate: `acp-1` when agy answers `initialize` as tested, else undefined. */
@@ -105,6 +109,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let cancelled = false;
   let closing = false;
   let answered = false;
+  let prompting = false;
   let failure: string | undefined;
   let transient: string | undefined;
   let stderr = "";
@@ -142,9 +147,16 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     const t = Date.now();
     if (message.id !== undefined && typeof message.method === "string") {
       // A request from agy. Its text never reaches events: only the decision and the tool name.
-      if (message.method === "session/request_permission" && !closing) {
-        const { answer, allowed, name } = answerPermission(spec.kind, message.params, spec.child_mcp);
-        if (!allowed) denied.push(name);
+      if (message.method === "session/request_permission") {
+        // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
+        const live = prompting && !closing && !cancelled && message.params?.sessionId === sessionId;
+        const decided = answerPermission(spec.kind, message.params, spec.child_mcp);
+        const { answer, allowed, name } = live ? decided
+          : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name };
+        if (!allowed) {
+          denied.push(name);
+          sink({ t, type: "warning", text: `denied ${name}` });
+        }
         write({ id: message.id, result: answer });
       } else {
         write({ id: message.id, error: { code: -32601, message: "Method not supported" } });
@@ -156,7 +168,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (!waiter) return;
       pending.delete(message.id);
       // agy's error text is never kept: fixed text only.
-      if (message.error !== undefined) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
+      // A response with neither an error nor a result is not a success.
+      if (message.error !== undefined || !("result" in message)) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
       else waiter.resolve(message.result);
       return;
     }
@@ -189,7 +202,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
     sink({ t: Date.now(), type: "usage", usage });
     finalText = turnText;
-    const stop = typeof result?.stopReason === "string" && /^[a-z_]{1,32}$/.test(result.stopReason) ? result.stopReason : "other";
+    const stop = ACP_STOP_REASONS.find((reason) => reason === result?.stopReason) ?? "other";
     if (stop !== "end_turn") throw new Error(`agy acp turn ended: ${stop}`);
   }
 
@@ -206,6 +219,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     await request("session/set_mode", { sessionId, modeId: mode });
     await request("session/set_model", { sessionId, modelId: spec.model });
     if (spec.effort) await request("session/set_config_option", { sessionId, configId: "thought_level", value: spec.effort });
+    // A cancel during startup sends no prompt.
+    if (cancelled) return;
+    prompting = true;
     await prompt(firstPrompt(spec));
     while (!cancelled && queued.length) await prompt(queued.shift()!);
     answered = !cancelled;

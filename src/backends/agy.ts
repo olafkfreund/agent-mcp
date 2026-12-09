@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
-import { acpHandshake, acpTestedHandshake, startAcp } from "./agy-acp.ts";
+import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, startAcp } from "./agy-acp.ts";
 import { launch, type Launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
 
@@ -286,9 +286,10 @@ export function agyAdapter(config: Config): Adapter {
       return {
         // Rows are "<id>\t<label>"; progress text has no tab.
         models: lines(models).filter((line) => line.includes("\t")).map((line) => line.split("\t")[0]),
-        // From `agy --help`.
-        efforts: ["low", "medium", "high", "xhigh", "max"],
-        modes: ["accept-edits", "auto", "plan"],
+        // ACP accepts only what it can enforce; print's lists are from `agy --help`.
+        ...(config.backends.agy.transport === "acp"
+          ? { efforts: [...ACP_EFFORTS], modes: [...ACP_IMPLEMENT_MODES, "plan"] }
+          : { efforts: ["low", "medium", "high", "xhigh", "max"], modes: ["accept-edits", "auto", "plan"] }),
         agents: lines(agents),
       };
     },

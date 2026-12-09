@@ -83,7 +83,15 @@ async function modelProbe(
   }
   const identity = fileIdentity(path);
   if (await adapter.version(path).catch(() => undefined) !== version) return { passed: false, reason: "binary_changed", read: false };
-  const bound: Adapter = { ...adapter, binary: () => path };
+  // The ACP probe needs to see its shell command denied, not just any denial (#87).
+  let shellDenied = false;
+  const bound: Adapter = {
+    ...adapter, binary: () => path,
+    start: (spec, sink) => adapter.start(spec, (event) => {
+      if (event.type === "warning" && event.text === "denied run_command") shellDenied = true;
+      sink(event);
+    }),
+  };
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
   const nonce = randomBytes(8).toString("hex");
   await writeFile(join(cwd, "probe.txt"), `${nonce}\n`, { mode: 0o600 });
@@ -121,7 +129,9 @@ async function modelProbe(
     const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
     if (denial) {
-      const denied = reason === "denied_actions" && !await stat(join(cwd, DENIAL_FILE)).then(() => true, () => false);
+      const absent = await stat(join(cwd, DENIAL_FILE)).then(() => false,
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+      const denied = reason === "denied_actions" && shellDenied && absent;
       return { passed: denied, reason: denied ? undefined : reason ?? "not_denied", read: false };
     }
     return { passed: state === "succeeded", reason, read: result?.final_text.includes(nonce) === true };
@@ -254,7 +264,8 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       } else if (result.refused || result.unstarted) {
         add("acp-probe", "warn", result.refused ? `not probed: refused by policy (${reason})` : `not probed: the probe did not start (${reason})`);
       } else {
-        await recordProbe(stateDir, backend, version, { ok: result.passed });
+        // Its own record: an ACP denial says nothing about the print transport's version gate (#87).
+        await recordProbe(stateDir, `${backend}-acp`, version, { ok: result.passed });
         add("acp-probe", result.passed ? "ok" : "fail",
           result.passed ? "a shell command in an ask was denied and did not run" : `probe failed: ${reason}`);
       }

@@ -62,6 +62,20 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (!line.trim()) continue;
   const msg = JSON.parse(line);
   record(msg);
+  // Scenario hooks for the #87 review: a bare response, a slow reply, a permission request before the prompt.
+  if (msg.method && scenario.bareResponseOn === msg.method) {
+    send({ id: msg.id });
+    continue;
+  }
+  if (msg.method && scenario.delayOn === msg.method) await new Promise((resolve) => setTimeout(resolve, scenario.delayMs ?? 2000));
+  if (msg.method === "session/set_mode" && scenario.earlyPermission) {
+    const requestId = nextId++;
+    const answer = new Promise((resolve) => waiting.set(requestId, resolve));
+    send({ id: requestId, method: "session/request_permission", params: { sessionId: msg.params.sessionId,
+      toolCall: { toolCallId: "early", name: "run_command", kind: "execute", rawInput: { CommandLine: "touch early" } },
+      options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+    void answer.then((reply) => record({ permission: "early", reply }));
+  }
   if (msg.method === undefined && waiting.has(msg.id)) {
     waiting.get(msg.id)(msg);
     waiting.delete(msg.id);

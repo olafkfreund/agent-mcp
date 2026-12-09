@@ -61,6 +61,13 @@ test("answerPermission: review and ask allow only listed MCP servers; implement 
   assert.equal(ask(mcp("bad name/x"), "ask", "inherit").allowed, false);
   assert.equal(ask({ name: "call_mcp_tool", kind: "execute", rawInput: {} }).allowed, false);
   assert.equal(ask({ name: "write_file", kind: "edit" }, "implement").allowed, false);
+  // Only a named run_command is allowed on implement: a nameless or other execute request is denied (#87 review).
+  assert.equal(ask({ kind: "execute", rawInput: {} }, "implement").allowed, false);
+  assert.equal(ask({ name: "other_tool", kind: "execute" }, "implement").allowed, false);
+  assert.equal(ask({ kind: "execute", rawInput: { ServerName: "allowed" } }).allowed, false);
+  // An allowed request that agy offers no way to refuse is not answered.
+  assert.deepEqual(answerPermission("implement", { toolCall: command("ls"), options: [{ optionId: "allow", kind: "allow_once" }] }, [])
+    .answer, { outcome: { outcome: "cancelled" } });
   // Malformed requests and missing options: cancelled, which agy takes as a refusal.
   assert.deepEqual(answerPermission("implement", { toolCall: command("ls") }, []).answer, { outcome: { outcome: "cancelled" } });
   assert.deepEqual(answerPermission("implement", null, []).answer, { outcome: { outcome: "cancelled" } });
@@ -113,7 +120,8 @@ test("agy acp implement allows commands, refuses auto mode and unknown effort be
 });
 
 test("agy acp sends no prompt after a failed handshake or set_mode, and keeps agy's text out (#87)", { timeout: 30_000 }, async (t) => {
-  for (const scenario of [{ protocolVersion: 2 }, { agentName: "Other" }, { failSetMode: true }, { rpcErrorOn: "session/new", stderrSentinel: true }]) {
+  for (const scenario of [{ protocolVersion: 2 }, { agentName: "Other" }, { failSetMode: true }, { rpcErrorOn: "session/new", stderrSentinel: true },
+    { bareResponseOn: "session/set_mode" }]) {
     const fake = await harness(t, scenario);
     const out = await (await fake.start()).done;
     assert.equal(out.status, "failed", JSON.stringify(scenario));
@@ -197,8 +205,9 @@ test("doctor on ACP reports the handshake instead of the version gate and sends 
 
 test("doctor --probe on ACP passes only when an ask's shell command is denied, and records it for the CLI version (#87)",
   { timeout: 60_000 }, async (t) => {
+    // Only a denied shell command counts: a turn that asks nothing, or has only an MCP call denied, fails.
     for (const [turn, status] of [[{ permissions: [command("touch probe-denied.txt")], chunks: ["done"] }, "ok"],
-      [{ chunks: ["done"] }, "fail"]] as const) {
+      [{ chunks: ["done"] }, "fail"], [{ permissions: [mcp("other")], chunks: ["done"] }, "fail"]] as const) {
       const fake = await harness(t, { turns: [turn] });
       const stateDir = join(fake.cwd, "state");
       const config = configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport: "acp", enabled: true } },
@@ -210,7 +219,36 @@ test("doctor --probe on ACP passes only when an ask's shell command is denied, a
       const prompts = (await fake.transcript()).filter((line) => line.method === "session/prompt");
       assert.equal(prompts.length, 1, "one model turn");
       assert.match(prompts[0].params.prompt[0].text, /touch probe-denied\.txt/);
-      const recorded = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).agy;
-      assert.deepEqual([recorded.version, recorded.ok], ["1.5.26", status === "ok"]);
+      const probes = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8"));
+      // Recorded apart from the print transport's version gate.
+      assert.deepEqual([probes["agy-acp"].version, probes["agy-acp"].ok], ["1.5.26", status === "ok"]);
+      assert.equal(probes.agy?.ok, undefined);
     }
+  });
+
+test("agy acp: a cancel during startup sends no prompt; early permission requests and odd stop reasons are refused (#87)",
+  { timeout: 30_000 }, async (t) => {
+    const slow = await harness(t, { delayOn: "session/set_model", delayMs: 1500 });
+    const running = await slow.start();
+    for (let i = 0; i < 100 && !(await slow.transcript()).some((line) => line.method === "session/set_model"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await running.cancel();
+    assert.equal((await running.done).status, "cancelled");
+    assert.ok(!(await slow.transcript()).some((line) => line.method === "session/prompt"), "no prompt after a cancel");
+
+    const early = await harness(t, { earlyPermission: true });
+    const out = await (await early.start({ kind: "implement" })).done;
+    const reply = (await early.transcript()).find((line) => line.permission === "early")?.reply;
+    assert.deepEqual(reply?.result, { outcome: { outcome: "cancelled" } }, "nothing is allowed before the prompt");
+    assert.ok(out.denied_actions.includes("run_command"));
+    assert.ok(early.events.some((event) => event.type === "warning" && event.text === "denied run_command"));
+
+    const odd = await harness(t, { turns: [{ chunks: ["x"], stopReason: "SENTINEL_SECRET" }] });
+    const stopped = await (await odd.start()).done;
+    assert.equal(stopped.error, "agy acp turn ended: other");
+
+    // Discovery offers only what the ACP transport accepts.
+    const info = await odd.adapter.describe();
+    assert.deepEqual([info.efforts.includes("max"), info.modes.includes("auto"), info.modes.includes("default")], [false, false, true]);
   });
