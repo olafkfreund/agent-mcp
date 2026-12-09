@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 67
 spec: spec/2026-12-09-67-runs-why-debug-log.md
 tiers:
