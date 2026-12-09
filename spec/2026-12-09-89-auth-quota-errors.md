@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 89
 intent: intent/2026-12-09-89-auth-quota-errors.md
 ---
