@@ -322,6 +322,12 @@ rollback reverts the merge and bumps nixos_config back.
   on step 3: 3 of 3 fail on the `sandbox` assertions. Green:
   `node --test test/codex.test.ts` 24/24; `tsc` clean.
 
+- 5 red: `node --test --test-name-pattern="#88" test/agy-acp.test.ts`
+  on step 4: 2 of 2 fail (`cat ~/.ssh/id_x` allowed). Green:
+  `node --test test/agy-acp.test.ts test/codex.test.ts` 35/35; `tsc`
+  for src and tests clean (this also caught step 4's test typing,
+  fixed here).
+
 ## Deviations
 
 - Step 1 → Codex: the read is blocked but unsignalled, which is the
@@ -342,3 +348,6 @@ rollback reverts the merge and bumps nixos_config back.
   now rather than in step 7. `absolutePath` is exported from
   `src/config.ts` so the project schema shares the rule, and a project
   path error reads "must be an absolute path or start with ~/".
+- Step 5: an implement `run_command` is allowed only when its
+  `CommandLine` is a string that names no credential path; a
+  `run_command` without one is now denied (agy always sends one).

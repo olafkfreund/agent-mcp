@@ -1,6 +1,6 @@
 // agy over the Agent Client Protocol (#87): `agy acp` speaks JSON-RPC 2.0 on stdio, and agent-mcp answers every
 // permission request agy sends. Probed on agy 1.5.26: shell commands and MCP tool calls ask; workspace edits don't.
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { launch } from "./codex.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type Usage } from "./types.ts";
@@ -29,8 +29,19 @@ const nameOf = (call: ToolCall | undefined) => typeof call?.name === "string" &&
  * The answer to one `session/request_permission` (#87). review and ask: only MCP calls to a listed server are allowed.
  * implement: shell commands are allowed too. Anything unparsed, unlisted or without the needed option is denied.
  */
+/**
+ * True when a command line names a credential path, written expanded or from home as ~, $HOME or ${HOME} (#88).
+ * shortcut: a substring match; a symlink or another variable that reaches the path is not caught.
+ */
+function namesCredential(line: string, paths: string[], home: string): boolean {
+  return paths.some((path) => {
+    const rest = path.startsWith(home + "/") ? path.slice(home.length) : undefined;
+    return [path, ...rest ? [`~${rest}`, `$HOME${rest}`, `\${HOME}${rest}`] : []].some((form) => line.includes(form));
+  });
+}
+
 export function answerPermission(
-  kind: RunSpec["kind"], params: unknown, childMcp: RunSpec["child_mcp"],
+  kind: RunSpec["kind"], params: unknown, childMcp: RunSpec["child_mcp"], credentialPaths: string[] = [], home = homedir(),
 ): { answer: PermissionAnswer; allowed: boolean; name: string } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
@@ -40,7 +51,8 @@ export function answerPermission(
     const server = call.rawInput?.ServerName;
     allowed = typeof server === "string" && safeName.test(server) && (childMcp === "inherit" || childMcp.includes(server));
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
-    allowed = true;
+    const line = call.rawInput?.CommandLine;
+    allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home);
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];
   const offered = (kind: string) => options.find((item) => item?.kind === kind && typeof item.optionId === "string");
@@ -150,7 +162,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
         const live = prompting && !closing && !cancelled && message.params?.sessionId === sessionId;
-        const decided = answerPermission(spec.kind, message.params, spec.child_mcp);
+        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths);
         const { answer, allowed, name } = live ? decided
           : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name };
         if (!allowed) {

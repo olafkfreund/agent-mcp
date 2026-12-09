@@ -258,9 +258,9 @@ test("Codex app-server resume carries the same credential profile, :workspace fo
   const fake = await harness(t, lines);
   const session = "01a22c96-5d43-7732-b8f8-e96864819707";
   await (await fake.start({ kind: "implement", resume_session: session, sandbox: "workspace-write", credential_paths: credentials })).done;
-  const resume = (await fake.messages()).find(({ method }) => method === "thread/resume")!;
-  assert.ok(!Object.hasOwn(resume.params, "sandbox"));
-  assert.deepEqual(resume.params.config, {
+  const params = (await fake.messages()).find(({ method }) => method === "thread/resume")?.params;
+  assert.ok(params && !Object.hasOwn(params, "sandbox"));
+  assert.deepEqual(params.config, {
     default_permissions: "agent-mcp", permissions: { "agent-mcp": { extends: ":workspace", filesystem: denyAll } },
   });
 });
@@ -268,12 +268,12 @@ test("Codex app-server resume carries the same credential profile, :workspace fo
 test("Codex exec passes the credential profile instead of sandbox_mode; full access and an empty list keep it (#88)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });
-  const cases = [
+  const cases: [Partial<RunSpec>, string][] = [
     [{ kind: "ask", sandbox: "danger-full-access", credential_paths: credentials }, ":read-only"],
     [{ kind: "implement", sandbox: "workspace-write", credential_paths: credentials }, ":workspace"],
     [{ kind: "implement", sandbox: "danger-full-access", credential_paths: credentials }, 'sandbox_mode="danger-full-access"'],
     [{ kind: "implement", sandbox: "workspace-write", credential_paths: [] }, 'sandbox_mode="workspace-write"'],
-  ] as const;
+  ];
   for (const [spec, expected] of cases) {
     assert.equal((await (await fake.start(spec)).done).status, "succeeded");
     const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;

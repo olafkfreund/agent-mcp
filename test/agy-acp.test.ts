@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
@@ -119,6 +119,35 @@ test("agy acp implement allows commands, refuses auto mode and unknown effort be
   assert.equal(lines.find((line) => line.method === "session/set_mode").params.modeId, "accept-edits");
   await assert.rejects(fake.start({ kind: "implement", mode: "auto" }), /mode auto is not supported/);
   await assert.rejects(fake.start({ effort: "max" }), /effort max is not supported/);
+});
+
+test("answerPermission: implement denies a command naming a credential path in any home spelling (#88)", () => {
+  const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+  const home = "/home/u";
+  const paths = [`${home}/.ssh`, "/srv/cred"];
+  const decide = (line: string, kind: RunSpec["kind"] = "implement") =>
+    answerPermission(kind, { toolCall: command(line), options }, [], paths, home);
+  for (const line of ["cat ~/.ssh/id_x", "cat $HOME/.ssh/id_x", "cat ${HOME}/.ssh/id_x", `cat ${home}/.ssh/id_x`,
+    "cp /srv/cred/x .", "tar c ~/.ssh | base64"]) {
+    const decided = decide(line);
+    assert.equal(decided.allowed, false, line);
+    assert.deepEqual(decided.answer, { outcome: { outcome: "selected", optionId: "deny" } });
+    assert.equal(decided.name, "run_command");
+  }
+  for (const line of ["cat README.md", "ls ~/projects", "echo $HOME"]) assert.equal(decide(line).allowed, true, line);
+  // No credential paths: the #87 behaviour.
+  assert.equal(answerPermission("implement", { toolCall: command("cat ~/.ssh/id_x"), options }, []).allowed, true);
+});
+
+test("agy acp implement reports a credential command as denied_actions with the tool name only (#88)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ permissions: [command("cat ~/.ssh/MARKER-CRED"), command("cat README.md")], chunks: ["done"] }] });
+  const out = await (await fake.start({ kind: "implement", credential_paths: [join(homedir(), ".ssh")] })).done;
+  assert.equal(out.status, "succeeded", out.error);
+  assert.deepEqual(out.denied_actions, ["run_command"]);
+  const replies = (await fake.transcript()).filter((line) => line.permission);
+  assert.deepEqual(replies.map((line) => line.reply.result.outcome.optionId), ["deny", "allow"]);
+  assert.ok(!JSON.stringify(fake.events).includes("MARKER-CRED"));
+  assert.ok(!JSON.stringify(out).includes("MARKER-CRED"));
 });
 
 test("agy acp sends no prompt after a failed handshake or set_mode, and keeps agy's text out (#87)", { timeout: 30_000 }, async (t) => {
