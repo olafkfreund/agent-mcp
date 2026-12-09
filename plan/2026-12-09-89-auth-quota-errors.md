@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 89
 spec: spec/2026-12-09-89-auth-quota-errors.md
 tiers:
