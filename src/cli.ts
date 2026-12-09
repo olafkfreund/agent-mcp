@@ -10,7 +10,7 @@ Commands:
   install   Register agent-mcp with a client
   config    Show, preview or apply agent-mcp settings
   run       Run one agent and print a JSON verdict
-  runs      List, show, report on or prune runs
+  runs      List, show, diagnose, report on or prune runs
   worktree  Remove worktrees agent-mcp created, once merged or abandoned
   project   Check a repository's .agent-mcp.json
 
@@ -29,6 +29,7 @@ Commands:
   runs    --follow [<id>]
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
   runs    prune [--dry-run]
+  runs    why <id> | --last [n]
   worktree clean [--dry-run]
   project check [dir]
 
@@ -59,8 +60,10 @@ export function main(argv: string[]): number | Promise<number> {
       });
     case "runs":
       // Read-only views skip configuration and the run manager.
-      if (argv.includes("--follow")) return import("./active.ts").then(({ followCommand }) => followCommand(argv.slice(1)));
-      if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));
+      if (argv[1] !== "why") {
+        if (argv.includes("--follow")) return import("./active.ts").then(({ followCommand }) => followCommand(argv.slice(1)));
+        if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));
+      }
     // falls through
     case "doctor":
     case "install":

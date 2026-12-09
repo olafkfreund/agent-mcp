@@ -300,6 +300,13 @@ Revert the merge and bump nixos_config back. `debug.log` and
   diff and reran the checks. Red: with `src/debuglog.ts` moved aside,
   `node --test test/debuglog.test.ts` fails. Green: 10/10; `tsc` for
   src and tests clean.
+- 3 (Codex, `gpt-6.2-sol` medium, tier standard, run e835fc05,
+  verdict `succeeded`, 752 368 tokens, 18 tool calls; the scout ask on
+  `gpt-6-luna` answered "I can't inspect the repository in this turn",
+  so the manager mapped the step): the manager reviewed the diff and
+  reran the checks. Red: the new CLI tests on step 1's `src` fail (3 of
+  41). Green: `node --test test/cli.test.ts` 41/41; `tsc` for src and
+  tests clean.
 
 ## Deviations
 

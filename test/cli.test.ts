@@ -40,6 +40,7 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   assert.match(usage, /^Usage: agent-mcp/);
   assert.match(usage, /config +show \| preview <patch\.json> \| apply <preview_id> \[--yes\]/);
   assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
+  assert.match(usage, /runs +why <id> \| --last \[n\]/);
   assert.match(usage, /\[--tier T\] \[--escalated-from ID\]/);
   assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
 });
@@ -929,6 +930,89 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     });
     assert.ok(!reported.stdout.includes("SENTINEL-PROMPT"));
   });
+
+test("runs why shows a record, paged diagnostics and matching entries from both logs", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const id = "d8536527-9ff3-4b65-88ea-d3f398f8ab3b";
+  const dir = join(stateDir, "runs", id);
+  const at = Date.parse("2026-12-09T00:00:00Z");
+  const unsafe = "\u001b\u0085\u202e\n";
+  const escaped = "\\u001b\\u0085\\u202e\\n";
+  const lines = (entries: object[]) => entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  await mkdir(dir, { recursive: true });
+  await Promise.all([
+    writeFile(join(dir, "meta.json"), JSON.stringify({
+      run_id: id, request: { backend: "agy", kind: "ask", prompt: "SENTINEL-PROMPT" },
+      state: "failed", reason: "backend_error", created_at: at, finished_at: at,
+      result: { changed_files: [], error: "auth_required", hint: "sign in again" },
+    })),
+    writeFile(join(dir, "final.md"), "SENTINEL-FINAL"),
+    writeFile(join(dir, "events.ndjson"), lines([
+      { t: at, type: "error", text: `backend failed${unsafe}` },
+      ...Array.from({ length: 500 }, () => ({ t: at, type: "message", text: "SENTINEL-MESSAGE" })),
+      { t: at + 1, type: "warning", text: "after first page" },
+    ])),
+    writeFile(join(stateDir, "debug.log.1"), lines([
+      { t: at + 2, site: "adapter", run_id: id, error: `rotated entry${unsafe}` },
+    ]), { mode: 0o600 }),
+    writeFile(join(stateDir, "debug.log"), lines([
+      { t: at + 3, site: `meta_write${unsafe}`, run_id: id, error: "current entry" },
+      { t: at + 4, site: "adapter", run_id: "other-run", error: "SENTINEL-OTHER" },
+    ]), { mode: 0o600 }),
+  ]);
+
+  const why = () => exec([cli, "runs", "why", id], env, root);
+  const diagnostics = [
+    `2026-12-09T00:00:00.000Z error: backend failed${escaped}`,
+    "2026-12-09T00:00:00.001Z warning: after first page",
+    `2026-12-09T00:00:00.002Z adapter run_id=${id}: rotated entry${escaped}`,
+    `2026-12-09T00:00:00.003Z meta_write${escaped} run_id=${id}: current entry`,
+    "",
+  ];
+  assert.deepEqual(await why(), {
+    code: 0, stdout: ["state: failed  reason: backend_error  error: auth_required  hint: sign in again", ...diagnostics].join("\n"),
+    stderr: "",
+  });
+
+  await rm(join(dir, "final.md"));
+  await mkdir(join(dir, "final.md"));
+  assert.deepEqual(await why(), {
+    code: 0, stdout: ["state: failed  reason: backend_error", ...diagnostics].join("\n"), stderr: "",
+  });
+});
+
+test("runs why reads debug-only refusals and the latest entries without creating a run store", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const why = (...args: string[]) => exec([cli, "runs", "why", ...args], env, root);
+  await mkdir(stateDir, { recursive: true });
+  const missing = { code: 1, stdout: "", stderr: "no record and no debug entries for this run\n" };
+  assert.deepEqual(await why("unknown"), missing);
+  assert.deepEqual(await why("--last"), { code: 0, stdout: "", stderr: "" });
+
+  const at = Date.parse("2026-12-09T00:00:00Z");
+  const entries = Array.from({ length: 12 }, (_, i) => ({
+    t: at + i, site: "admission", run_id: i === 11 ? "refused" : undefined, error: `entry ${i}`,
+  }));
+  const writeEntries = (name: string, items: typeof entries) => writeFile(join(stateDir, name),
+    items.map((entry) => JSON.stringify(entry) + "\n").join(""), { mode: 0o600 });
+  await Promise.all([
+    writeEntries("debug.log.1", entries.slice(0, 9)),
+    writeEntries("debug.log", entries.slice(9)),
+  ]);
+  const output = entries.reverse().map(({ t, site, run_id, error }) =>
+    `${new Date(t).toISOString()} ${site}${run_id ? ` run_id=${run_id}` : ""}: ${error}\n`);
+  assert.deepEqual(await why("refused"), { code: 0, stdout: output[0], stderr: "" });
+  assert.deepEqual(await why("--last"), { code: 0, stdout: output.slice(0, 10).join(""), stderr: "" });
+  assert.deepEqual(await why("--last", "2"), { code: 0, stdout: output.slice(0, 2).join(""), stderr: "" });
+  assert.deepEqual(await why("unknown"), missing);
+  for (const args of [["refused", "--last"], ["2", "--last"], ["--last", "refused"], ["--last", "2.5"]]) {
+    const invalid = await why(...args);
+    assert.equal(invalid.code, 2, invalid.stderr);
+    assert.equal(invalid.stdout, "");
+    assert.match(invalid.stderr, /^agent-mcp runs:/);
+  }
+  assert.ok(!existsSync(join(stateDir, "runs")), "why must not create the store");
+});
 
 test("runs prune counts, deletes, and a dry run never touches an orphaned record", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
