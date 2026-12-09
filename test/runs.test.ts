@@ -14,6 +14,7 @@ import { configSchema } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type RunRequest, type RunState } from "../src/runs.ts";
 import { launch } from "../src/backends/codex.ts";
+import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
@@ -3001,3 +3002,131 @@ test("a transient pattern never yields a classified code, and each backend gets 
   assert.equal(failureHint("quota_exhausted", "codex"), "the codex subscription is out of quota; try later or use another backend");
   assert.equal(failureHint("quota_exhausted", "claude"), "the claude subscription is out of quota; try later or use another backend");
 });
+
+// #67: every dropped exception reaches the owner's debug log, with a fixed site, the run id, once.
+const debugEntries = async (stateDir: string, site?: string) =>
+  (await readDebugLog(stateDir)).filter((entry) => site === undefined || entry.site === site);
+const debugText = (stateDir: string) => readFile(join(stateDir, "debug.log"), "utf8").catch(() => "");
+
+test("an admission exception is logged as admission and the reply keeps preflight_failed (#67)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  adapter.capabilities = () => { throw new Error("SENTINEL-ADMISSION"); };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const started = await manager.start({ ...request, prompt: "SENTINEL-PROMPT" }, deadline());
+  assert.deepEqual(started, { state: "failed", reason: "preflight_failed" });
+  const [entry, ...rest] = await debugEntries(stateDir);
+  assert.deepEqual(rest, []);
+  assert.deepEqual([entry?.site, entry?.error], ["admission", "Error: SENTINEL-ADMISSION"]);
+  assert.match(entry?.run_id ?? "", /^[0-9a-f-]{36}$/);
+  assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
+});
+
+test("a refusal record that can't be written is logged as refusal_record (#67)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  adapter.binary = () => { throw new Error("no binary"); };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  await manager.list(deadline());
+  await rm(join(stateDir, "runs"), { recursive: true });
+  await writeFile(join(stateDir, "runs"), "not a directory");
+  const started = await manager.start({ ...request, prompt: "SENTINEL-PROMPT" }, deadline());
+  assert.deepEqual(started, { state: "failed", reason: "preflight_failed" });
+  await rm(join(stateDir, "runs"));
+  await mkdir(join(stateDir, "runs"));
+  const entries = await debugEntries(stateDir, "refusal_record");
+  assert.equal(entries.length, 1);
+  assert.match(entries[0]!.error, /^Error: /);
+  assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
+});
+
+test("an adapter that throws is logged as adapter and keeps its error event (#67)", async (t) => {
+  const adapter = fakeAdapter();
+  adapter.start = async () => { throw new Error("SENTINEL-ADAPTER"); };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, prompt: "SENTINEL-PROMPT" }, deadline()));
+  await statusIs(manager, id, "failed");
+  assert.deepEqual((await debugEntries(stateDir)).map(({ site, run_id, error }) => [site, run_id, error]),
+    [["adapter", id, "Error: SENTINEL-ADAPTER"]]);
+  assert.match(JSON.stringify((await manager.events(id, 0, 10))?.events), /SENTINEL-ADAPTER/);
+  assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
+});
+
+test("lost event lines are logged once per run as event_append (#67)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await rm(join(spec.runDir, "events.ndjson"));
+    await mkdir(join(spec.runDir, "events.ndjson"));
+    return start(spec, sink);
+  };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  // Status reads the event log, which is now a directory: wait through run_start instead.
+  const ok = await manager.start({ ...request, wait_s: 3 }, deadline());
+  assert.equal(ok.state, "succeeded", JSON.stringify(ok));
+  const id = idOf(ok);
+  const entries = await debugEntries(stateDir, "event_append");
+  assert.deepEqual(entries.map(({ run_id }) => run_id), [id]);
+});
+
+test("a debug log that can't be written leaves the run's outcome unchanged (#67)", async (t) => {
+  const outcome = async (broken: boolean) => {
+    const adapter = fakeAdapter();
+    adapter.start = async () => { throw new Error("SENTINEL-ADAPTER"); };
+    const { manager, request, stateDir } = await setup(t, adapter);
+    if (broken) await mkdir(join(stateDir, "debug.log"), { recursive: true });
+    const id = idOf(await manager.start(request, deadline()));
+    const done = await statusIs(manager, id, "failed");
+    return [done?.state, done?.reason, (await manager.result(id, deadline()))?.error];
+  };
+  assert.deepEqual(await outcome(true), await outcome(false));
+});
+
+test("a queued run whose record can't be written logs meta_write, then run_execution when it can't start (#67)",
+  { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+    const context = await queuedBehind(t, { max_concurrent_runs: 1 });
+    const { manager, adapters, stateDir, first, second } = context;
+    await waitsOn(context, second, "global");
+    const runDir = join(stateDir, "runs", second);
+    await chmod(runDir, 0o500);
+    try {
+      // A new limit changes waiting_on, whose record write now fails.
+      manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 4, max_concurrent_per_backend: { agy: 1 } } },
+        adapters);
+      await until(() => debugEntries(stateDir, "meta_write"), (entries) => entries.length > 0);
+      // When the first run ends, the second can't record that it is running.
+      await manager.cancel(first, deadline());
+      const entries = await until(() => debugEntries(stateDir, "run_execution"), (found) => found.length > 0);
+      assert.deepEqual(entries.map(({ run_id }) => run_id), [second]);
+      assert.ok((await debugEntries(stateDir, "meta_write")).every(({ run_id }) => run_id === second));
+    } finally {
+      await chmod(runDir, 0o700);
+    }
+  });
+
+test("a failing chained review logs review_chain, and a lost final record logs follow_review (#67)", { skip: !linux || process.getuid?.() === 0 },
+  async (t) => {
+    const { manager, input, reviewer, stateDir } = await chained(t);
+    let parentDir = "";
+    const start = reviewer.start;
+    reviewer.start = async (spec, sink) => {
+      // The parent's last record write, after the review, fails.
+      await chmod(parentDir, 0o500);
+      return start(spec, sink);
+    };
+    const result = manager.result.bind(manager);
+    // Reading the reviewer's result throws inside the chain.
+    manager.result = async (id, options) => {
+      if (id !== parentId) throw new Error("SENTINEL-REVIEW");
+      return result(id, options);
+    };
+    const parentId = idOf(await manager.start(input, deadline()));
+    parentDir = join(stateDir, "runs", parentId);
+    try {
+      await until(() => debugEntries(stateDir, "follow_review"), (found) => found.length > 0);
+      const chain = await debugEntries(stateDir, "review_chain");
+      assert.deepEqual(chain.map(({ run_id, error }) => [run_id, error]), [[parentId, "Error: SENTINEL-REVIEW"]]);
+      assert.deepEqual((await debugEntries(stateDir, "follow_review")).map(({ run_id }) => run_id), [parentId]);
+    } finally {
+      manager.result = result;
+      await chmod(parentDir, 0o700).catch(() => {});
+    }
+  });

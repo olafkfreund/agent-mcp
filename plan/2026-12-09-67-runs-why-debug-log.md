@@ -307,7 +307,20 @@ Revert the merge and bump nixos_config back. `debug.log` and
   reran the checks. Red: the new CLI tests on step 1's `src` fail (3 of
   41). Green: `node --test test/cli.test.ts` 41/41; `tsc` for src and
   tests clean.
+- 2 (manager): red: `node --test --test-name-pattern="#67"
+  test/runs.test.ts` on the base `src/runs.ts` fails 6 of 7. The
+  seventh, the log-failure test, asserts an unchanged outcome and passes
+  on the base by design. Green: 7/7; `npm run check` 444/444.
 
 ## Deviations
 
-None yet.
+- Step 2:
+  - Two tests cover two sites each. A queued run whose directory turns
+    read-only logs `meta_write`, then `run_execution` when it can't
+    start. A chained review covers `review_chain` and `follow_review`:
+    the test stubs `manager.result` for the reviewer's run to throw, and
+    the parent's final record write fails.
+  - The log-failure test compares the outcome with and without a
+    writable log, rather than naming a reason.
+  - The `event_append` test waits through `run_start`, because status
+    reads the broken event log.
