@@ -1,12 +1,12 @@
 ---
-status: approved
+status: draft
 issue: 88
 spec: spec/2026-12-09-88-credential-deny-list.md
 tiers:
   1: light    # spike: Codex deny entries per transport and sandbox, Claude rule spelling, agy outside read
   2: standard # config, project policy and RunSpec plumbing, with tests
   3: heavy    # Claude deny rules (security)
-  4: heavy    # Codex deny entries or the reported gap (security)
+  4: heavy    # Codex permission profile in place of the sandbox mode (security)
   5: heavy    # agy ACP implement-mode denial (security)
   6: standard # doctor and agents_list report enforcement
   7: light    # docs and changelog
@@ -14,6 +14,7 @@ tiers:
 reviewers:
   - codex     # plan review (team policy: steps above light)
   - codex     # diff review: a provider other than the implementer (the manager, Claude)
+  - agy       # diff review, independent of Codex (owner request after step 1)
 files:
   - plan/2026-12-09-88-credential-deny-list.md
   - src/config.ts              # policy.credential_paths, extra_credential_paths
@@ -51,6 +52,9 @@ dependencies: []
   `capabilities()`.
 - **Who:** the manager does every step. The steps are sequential, so
   there is no `coders:` handoff.
+- **Revision after step 1** (spec re-approved at 45e113c): Codex
+  blocks but can't signal, so it ships as `partial` (owner decision);
+  Claude rules use `//<abs>`; agy and Codex both review the diff.
 - **History:** the first draft (c5d612c) had a Codex plan review: NOT
   READY, 8 findings, all confirmed. This draft:
   - carries project paths to the child through `RunSpec`;
@@ -91,13 +95,19 @@ dependencies: []
   never from their own config snapshot.
 - **Per backend:**
   - **Claude:** `permissions.deny` gets `Read`, `Edit` and `Write`,
-    each for `<abs>` and `<abs>/**`. This is `partial`: `Bash` isn't
-    covered.
-  - **Codex:** sandbox file-system entries with `access: "deny"`, only
-    where step 1 shows, for that transport and sandbox mode, both a
-    failed read and an observable denial signal. Everything else is
-    `unenforced`. **If Codex can block the read but can't signal it,
-    stop and return to the owner** (the spec requires `denied_actions`).
+    each for `//<abs>` and `//<abs>/**` (that is, `"/" + abs`; Claude
+    reads a single leading `/` as relative to the settings file). This
+    is `partial`: `Bash` isn't covered.
+  - **Codex:** when the list is non-empty and the sandbox is
+    `read-only` or `workspace-write`, a named permission profile
+    replaces the sandbox mode: `default_permissions = "agent-mcp"` and
+    `permissions.agent-mcp = { extends = ":read-only" | ":workspace",
+    filesystem = { "<abs>" = "deny", … } }`. A session sandbox mode
+    wins over `default_permissions`, so `sandbox`/`sandbox_mode` must
+    be absent. `danger-full-access` can't be extended: it keeps the
+    sandbox mode, unenforced. An empty list keeps today's params
+    exactly. Codex emits no event for a blocked read, so the
+    capability is `partial` and denials never reach `denied_actions`.
   - **agy on ACP:** in implement, an `execute` request whose command
     line names a credential path (as `~/…`, `$HOME/…`, `${HOME}/…` or
     expanded) is denied. Review and ask already deny every command
@@ -160,21 +170,30 @@ dependencies: []
 3. **Claude:** `settings()` (`src/backends/claude.ts:84`) takes the spec
    and returns `permissions.deny` built from `spec.credential_paths`,
    merged with `hooks`.
-   - **Test:** exact strings for all three tools, for `<abs>` and
-     `<abs>/**`, for each path; the hooks are kept; no rule names the
+   - **Test:** exact strings for all three tools, for `//<abs>` and
+     `//<abs>/**`, for each path; the hooks are kept; no rule names the
      `~/.claude` directory itself.
    - → verify by `npm test -- test/claude.test.ts`.
-4. **Codex,** following step 1's branch:
-   - add deny entries only to the transport and sandbox combinations
-     step 1 proved, in `params.config` (lines 381–382, merged with the
-     reviewer keys), in the `thread/resume` params, and in the exec `-c`
-     overrides (line 446);
-   - the capability is `enforced` only if every advertised combination
-     is proved; otherwise `partial` or `unenforced`.
-   - **Tests:** params contain the entries for each proved combination
-     (as at `test/codex.test.ts:228` and `:358`), and none for the
-     others.
+4. **Codex** (`src/backends/codex.ts`): one helper turns
+   `(spec.sandbox, spec.credential_paths)` into either the legacy
+   sandbox or the profile.
+   - app-server: `thread/start` and `thread/resume` params (built at
+     lines 399–404) drop `sandbox` and add `default_permissions` and
+     `permissions` to `params.config`, merged with the reviewer keys;
+   - exec (line 465): `-c sandbox_mode=…` is replaced by
+     `-c default_permissions="agent-mcp"` and
+     `-c permissions.agent-mcp={extends=":read-only",filesystem={"<abs>"="deny"}}`,
+     with each path key written by `JSON.stringify` (a TOML basic
+     string);
+   - `danger-full-access` and an empty list keep the current params.
+   - **Tests** (as at `test/codex.test.ts:228` and `:358`): read-only →
+     `extends: ":read-only"`, workspace-write → `":workspace"`, no
+     `sandbox` key, every path denied; the resume params match the
+     start params; the exec argv carries the profile and no
+     `sandbox_mode`; danger-full-access and an empty list are
+     unchanged.
    - → verify by `npm test -- test/codex.test.ts`.
+   - Traps: never write a path into an error or event text.
 5. **agy ACP:** `answerPermission` denies an implement `execute` request
    naming a credential path.
    - **Tests:** `cat ~/.ssh/id_x`, `cat $HOME/.ssh/id_x`,
@@ -188,7 +207,8 @@ dependencies: []
    `credential_paths`; `src/server.ts` (the strict output at line 111)
    and a `doctor` check show it.
    - **Tests:** the exact value per backend in **both** `agents_list`
-     and `doctor`, including agy on `print` (`unenforced`).
+     and `doctor`: Claude `partial`, Codex `partial`, agy on ACP
+     `enforced`, agy on `print` `unenforced`.
    - → verify by `npm test`.
 7. **Docs:**
    - `docs/security.md`: a "Credential paths" section with the
@@ -200,7 +220,11 @@ dependencies: []
    - **Before merge:**
      - `npm run check` and `nix build` pass;
      - step 1's scratch checks are repeated with the built package (a
-       local `agent-mcp` from `result/`) for Claude, Codex and agy;
+       local `agent-mcp` from `result/`) for Claude, Codex (including a
+       `resume_session` follow-up, not covered in step 1) and agy;
+     - diff reviews: Codex and agy, each fresh and read-only, given the
+       plan path, `git diff` and the reviewer contract; findings are
+       reported as agreements, disagreements and unverified;
      - the PR goes green.
    - **After merge:**
      - bump nixos_config and check the herdr patch;
@@ -214,8 +238,8 @@ dependencies: []
 ## Tests
 
 `npm run check` passes, and `nix build` succeeds. The red runs: the
-project-only run-start test, the Claude settings test and the agy
-implement-deny tests fail on the base.
+project-only run-start test, the Claude settings test, the Codex
+profile tests and the agy implement-deny tests fail on the base.
 
 ## Rollback
 
