@@ -260,7 +260,10 @@ each exception a run drops: admission and refusal-record failures (the
 throws and chained-review failures. Each entry has a time, a fixed site
 name, the run id and the exception's class and message, cut at 4096
 characters. A value that isn't an `Error` is logged by type only. It never
-holds a stack, prompt, answer or request. The file is `0600` and is
+holds a stack, an answer or the request; a run's prompt of 32 characters or
+more is replaced with `[redacted]` wherever an exception message repeats
+it, and a shorter one is kept, as for structured output. Two servers
+rotating the log at the same moment can lose one older generation. The file is `0600` and is
 created without following a symlink or writing into a FIFO. At 1 MiB it is
 rotated to `debug.log.1`, so at most about 2 MiB is kept. No tool reply,
 resource or `doctor` line reads it. Only `agent-mcp runs why`, run by the
