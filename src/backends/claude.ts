@@ -183,7 +183,8 @@ export function claudeAdapter(config: Config): Adapter {
         if (spec.agent && !event.agents!.includes(spec.agent)) return abort(`unknown claude agent: ${spec.agent}`);
         sink({ t, type: "status", status: "init" });
       } else if (event.type === "assistant") {
-        apiError = claudeFailure(event.error) ?? apiError;
+        // The last assistant message decides: a later one without a recognised class clears it (#89).
+        apiError = claudeFailure(event.error);
         for (const block of content) {
           if (block.type === "text" && block.text) sink({ t, type: "message_delta", text: block.text });
           if (block.type === "tool_use" && block.id && block.name) {
@@ -233,8 +234,10 @@ export function claudeAdapter(config: Config): Adapter {
       // Only our own signal counts; an exit code the child chose is kept.
       const exit_code = answered && running.terminated() && exit.signal ? 0 : exit.exit_code;
       const status = cancelled ? "cancelled" : removed && answered && exit_code === 0 ? "succeeded" : "failed";
-      const final_text = result?.result ?? "";
-      let structured_output = result?.structured_output;
+      // A signed-out or out-of-quota reply may carry account text: never returned, even when cleanup also failed (#89).
+      const withheld = status === "failed" && apiError !== undefined;
+      const final_text = withheld ? "" : result?.result ?? "";
+      let structured_output = withheld ? undefined : result?.structured_output;
       if (spec.output_schema && structured_output === undefined && status === "succeeded") {
         try {
           structured_output = JSON.parse(final_text);

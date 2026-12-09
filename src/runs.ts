@@ -136,6 +136,8 @@ type DryReply = { dry_run: true; state?: undefined; project_policy?: Refusal["pr
 type Review = {
   run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;
   final_text?: string; truncated?: true; final?: string;
+  /** Only for a classified failure of the reviewer (#89). */
+  error?: string; hint?: string;
 };
 type RunResult = ResultFields & RunLabels & Refusal & {
   /** The worktree agent-mcp created for this run (#34). */
@@ -435,7 +437,9 @@ function errorCode(error: string, transient: string[]): string {
   if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
   if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
     || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
-  return transient.find((pattern) => error.includes(pattern)) ?? "backend_error";
+  // A transient pattern never yields a classified code: those come only from a structured field (#89).
+  const transientCode = transient.find((pattern) => error.includes(pattern));
+  return transientCode && transientCode !== "auth_required" && transientCode !== "quota_exhausted" ? transientCode : "backend_error";
 }
 
 /** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
@@ -1230,6 +1234,8 @@ export class RunManager {
             run_id, backend, state: child.meta.state, ...(child.meta.reason && { reason: child.meta.reason }),
             ...(result && { final_text: result.final_text }),
             ...(result?.truncated && { truncated: true as const, final: result.final }),
+            // A reviewer that is signed out or out of quota says so here too (#89).
+            ...(result?.hint && { error: result.error, hint: result.hint }),
           };
         }
       }

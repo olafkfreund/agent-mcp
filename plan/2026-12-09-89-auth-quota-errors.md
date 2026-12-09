@@ -209,6 +209,8 @@ data changes shape; `hint` and `failure` are optional.
 - 2–3 red: the seven new tests against `origin/main` e45a0ea's source (temporary worktree): 6 fail; the guard test "an error message that reads like a class stays backend_error" passes there, as it should.
 - 4: both `skills/agent-mcp-delegate/SKILL.md` and `skills/agent-mcp-review/SKILL.md` name `auth_required` and `quota_exhausted` (grep counts 1/2 and 1/1).
 - `npm run check`: 400/400.
+- Codex diff review (gpt-6.2-astra) of 33560bd: NOT READY, 6 findings, all confirmed and fixed. Claude withholds a classified reply even when cleanup fails, and only the last assistant error counts. A transient pattern can no longer produce a classified code. Batch members, nested results and a chained review show the code and hint in text. The review envelope carries `error` and `hint`. Exact Codex and Claude hints are tested. Each fix has a test.
+- After the fixes: `npm run check` 403/403; `nix build .#default` exit 0 (run before the fixes on 33560bd, and again before merge).
 
 ## Deviations
 

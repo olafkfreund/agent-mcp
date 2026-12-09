@@ -360,3 +360,26 @@ test("Claude classifies sign-in and quota failures from the assistant error fiel
   assert.equal(done.status, "succeeded");
   assert.equal(done.failure, undefined);
 });
+
+test("Claude withholds a classified reply even when cleanup also fails, and only the last assistant error counts (#89)", { timeout: 30_000 }, async (t) => {
+  const signedOut = ndjson<any>(readFileSync(new URL("fixtures/claude/signed-out.ndjson", import.meta.url), "utf8"));
+  const fake = await harness(t, signedOut);
+  // mcp.json becomes a directory, so removing it fails: cleanup_failed outranks the class, the reply is still withheld.
+  const binary = join(fake.cwd, "claude");
+  const script = readFileSync(binary, "utf8");
+  const mcp = quote(join(fake.cwd, "mcp.json"));
+  await writeFile(binary, script.replace("\nexport FAKE_BACKEND_ARGS", `\nrm -f ${mcp} && mkdir ${mcp}\nexport FAKE_BACKEND_ARGS`), { mode: 0o700 });
+  t.after(() => rm(join(fake.cwd, "mcp.json"), { recursive: true, force: true }));
+  const out = await (await fake.start()).done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "cleanup_failed");
+  assert.equal(out.failure, undefined);
+  assert.equal(out.final_text, "");
+  assert.ok(!JSON.stringify(out).includes("SENTINEL_ACCOUNT"));
+
+  const assistant = (error?: unknown) => ({ type: "assistant", ...(error !== undefined && { error }), message: { content: [{ type: "text", text: "x" }] } });
+  const later = await harness(t, [init(), assistant("rate_limit"), assistant("server_error"), answer("x", { is_error: true }), { note: { exit: 1 } }]);
+  assert.equal((await (await later.start()).done).failure, undefined);
+  const last = await harness(t, [init(), assistant("server_error"), assistant("rate_limit"), answer("x", { is_error: true }), { note: { exit: 1 } }]);
+  assert.equal((await (await last.start()).done).failure, "quota_exhausted");
+});

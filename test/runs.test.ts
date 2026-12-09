@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
-import { FINDINGS_SCHEMA, RunManager, captureDiff, type RunRequest, type RunState } from "../src/runs.ts";
+import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type RunRequest, type RunState } from "../src/runs.ts";
 import { launch } from "../src/backends/codex.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
@@ -2909,4 +2909,23 @@ test("an error message that reads like a class stays backend_error with no hint 
     assert.equal(result?.error, "backend_error", error);
     assert.equal(result?.hint, undefined);
   }
+});
+
+test("a transient pattern never yields a classified code, and each backend gets its own fixed hint (#89)", async (t) => {
+  const args: string[] = [];
+  const { root, manager, adapters, request } = await setup(t, fakeAdapter({ args }));
+  manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["auth_required", "quota_exhausted"] } }, adapters);
+  const fixture = join(root, "error.ndjson");
+  args.push("--replay", fixture);
+  for (const error of ["backend reported auth_required", "backend reported quota_exhausted"]) {
+    await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
+    const response = await manager.start({ ...request, wait_s: 3 }, deadline());
+    const result = "result" in response ? response.result : undefined;
+    assert.equal(result?.error, "backend_error", error);
+    assert.equal(result?.hint, undefined);
+  }
+  assert.equal(failureHint("auth_required", "codex"), "log in to codex again: run `codex login`");
+  assert.equal(failureHint("auth_required", "claude"), "log in to claude again: run /login in claude");
+  assert.equal(failureHint("quota_exhausted", "codex"), "the codex subscription is out of quota; try later or use another backend");
+  assert.equal(failureHint("quota_exhausted", "claude"), "the claude subscription is out of quota; try later or use another backend");
 });

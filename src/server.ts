@@ -42,7 +42,7 @@ const gate = z.strictObject({ installed_version: maybe, tested_version: maybe, s
 /** The review chained to an implement run (#35). */
 const review = z.strictObject({
   run_id: maybe, backend: maybe, state: z.union([state, z.literal("skipped")]), reason: maybe,
-  final_text: maybe, truncated: z.literal(true).optional(), final: maybe,
+  final_text: maybe, truncated: z.literal(true).optional(), final: maybe, error: maybe, hint: maybe,
 }).optional();
 const runResult = {
   final_text: maybe,
@@ -733,11 +733,19 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   return server;
 }
 
+/** The fixed hint of a classified failure (#89), or undefined. */
+function classifiedHint(result: Record<string, any> | undefined): string | undefined {
+  return (result?.error === "auth_required" || result?.error === "quota_exhausted") && typeof result.hint === "string"
+    ? result.hint : undefined;
+}
+
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
 export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
   if ((name === "run_batch" || name === "batch_status") && output.members) {
     const members: Record<string, any>[] = output.members;
-    const states = members.map(m => m.backend + " " + m.state + (m.reason ? " (" + m.reason + ")" : ""));
+    // A classified failure adds its code and fixed hint (#89).
+    const states = members.map(m => m.backend + " " + m.state + (m.reason ? " (" + m.reason + ")" : "")
+      + (classifiedHint(m.result) ? `, error: ${m.result.error}\nhint: ${m.result.hint}` : ""));
     const answers = members.flatMap(m => {
       const answer = m.result?.final_text || JSON.stringify(m.result?.structured_output);
       return answer ? ["## " + m.backend + "\n" + answer] : [];
@@ -776,7 +784,9 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       : "\nhint: run `agent-mcp doctor --probe` for this backend";
     return `${head}${hint}${reconnect}`;
   }
-  const { state, reason, error, run_id } = output;
+  const { state, reason, run_id } = output;
+  // The nested result's code shows only for the two classified failures, as before for every other code (#89).
+  const error = output.error ?? (classifiedHint(output.result) ? output.result.error : undefined);
   const answer = name === "run_result" ? output.final_text
     : name === "run_start" || name === "run_status" ? output.result?.final_text : undefined;
   const knownId = !["not_found", "deadline_exceeded", "internal_error"].includes(reason);
@@ -788,8 +798,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const head = [state, waiting, doing, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   // A classified failure's hint is fixed text from failureHint (#89).
-  const classified = [error, output.result?.error].find((code) => code === "auth_required" || code === "quota_exhausted");
-  const fixedHint = classified && [output.hint, output.result?.hint].find((value) => typeof value === "string");
+  const fixedHint = classifiedHint(output) ?? classifiedHint(output.result);
   const failureHint = fixedHint ? `\nhint: ${fixedHint}` : "";
   const hint = reason === "project_policy_invalid" ? PROJECT_HINT : failureHint ? failureHint
     : reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
@@ -797,7 +806,8 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     : "\nhint: run `agent-mcp doctor --probe` for this backend";
   // A text-only client must see the chained review too, not only the implementer's answer (#35).
   const chained = name === "run_result" ? output.review : output.result?.review;
-  const reviewed = chained && [`review ${chained.state}${chained.reason ? `: ${chained.reason}` : ""}`, chained.final_text]
+  const reviewed = chained && [`review ${chained.state}${chained.reason ? `: ${chained.reason}` : ""}`
+    + (classifiedHint(chained) ? `, error: ${chained.error}\nhint: ${classifiedHint(chained)}` : ""), chained.final_text]
     .filter(Boolean).join("\n");
   return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${reconnect}`;
 }
