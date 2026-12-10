@@ -5,8 +5,8 @@ import { stripSecrets } from "./policy.ts";
 import { readProbesOrEmpty } from "./probes.ts";
 
 const warned = new Set<string>();
-// What herdr-run reads to find its pane; the child environment allow-list drops them.
-const wrapperVariables = ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH"];
+// What herdr-run reads to find its pane or terminal; the child environment allow-list drops them.
+const wrapperVariables = ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH", "HC_TERMINAL_ID"];
 
 const herdrEnv = (env: NodeJS.ProcessEnv): Record<string, string> =>
   Object.fromEntries(wrapperVariables.flatMap((name) => env[name] === undefined ? [] : [[name, env[name]]]));
@@ -23,7 +23,9 @@ export function herdrWarn(label: string, why: string): void {
 export function herdrWrap(config: Config, label: string, env: NodeJS.ProcessEnv = process.env) {
   const { enabled, wrapper } = config.herdr;
   if (!enabled) return;
-  if (env.HERDR_ENV !== "1") return herdrWarn(label, "not running inside herdr");
+  if (env.HERDR_ENV !== "1" && !env.HC_TERMINAL_ID) {
+    return herdrWarn(label, "not running inside herdr or the Herdr app");
+  }
   const probe = readProbesOrEmpty(stateDir(env)).herdr;
   if (probe?.wrapper !== wrapper || probe.labels[label] !== true) {
     return herdrWarn(label, "the stdio probe has not passed (agent-mcp doctor)");
@@ -32,12 +34,12 @@ export function herdrWrap(config: Config, label: string, env: NodeJS.ProcessEnv 
 }
 
 const sentinel = "agent-mcp-herdr-probe";
-// Echoes the line back with the command's process group, using shell builtins only.
-const report = 'read -r line; read -r _ _ _ _ group _ </proc/$$/stat; printf "%s %s\\n" "$line" "$group"';
+const report = 'read -r line; command -v sleep >/dev/null || exit 1; printf "%s %s\\n" "$line" "$$"; exec sleep 60';
+const reply = new RegExp(`^${sentinel} ([1-9][0-9]*)\\n$`);
 
 /**
  * Passes only if a line written to the wrapped command comes back, undecorated, while stdin is still
- * open, and the command runs in the wrapper's process group: cancellation and reaping signal only that.
+ * open, and killing the wrapper's group ends the command within ten seconds.
  */
 export function probeHerdr(
   wrapper: string, label: string, env: Record<string, string>, timeoutMs = 20_000,
@@ -47,14 +49,18 @@ export function probeHerdr(
       env: stripSecrets({ ...env, ...herdrEnv(process.env) }), detached: true, stdio: ["pipe", "pipe", "ignore"],
     });
     let output = "";
+    let commandPid: number | undefined;
+    let gone = false;
+    let closed = false;
     let timedOut = false;
     const signal = (name: NodeJS.Signals) => {
       try {
-        if (child.pid) process.kill(-child.pid, name);
-      } catch {}
+        return child.pid !== undefined && process.kill(-child.pid, name);
+      } catch { return false; }
     };
     const timers = [setTimeout(() => {
       timedOut = true;
+      if (commandPid) return finish(false);
       signal("SIGTERM");
       timers.push(setTimeout(() => {
         signal("SIGKILL");
@@ -68,13 +74,40 @@ export function probeHerdr(
       done = true;
       for (const timer of timers) clearTimeout(timer);
       child.stdin.destroy();
+      child.stdout.destroy();
       resolve(passed);
     };
     child.on("error", () => finish(false));
-    // Waits for the exit, so no probe process is left behind.
-    child.on("close", (code) => finish(!timedOut && code === 0 && output === `${sentinel} ${child.pid}\n`));
+    const check = () => {
+      if (!commandPid || gone) return;
+      try {
+        process.kill(commandPid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return finish(false);
+        gone = true;
+        if (closed) finish(true);
+      }
+    };
+    child.on("close", () => {
+      closed = true;
+      if (!commandPid || timedOut) finish(false);
+      else if (gone) finish(true);
+      else check();
+    });
     child.stdin.on("error", () => {});
-    child.stdout.setEncoding("utf8").on("data", (text: string) => { output = (output + text).slice(0, 4096); });
+    child.stdout.setEncoding("utf8").on("data", (text: string) => {
+      if (timedOut || done) return;
+      output = (output + text).slice(0, 4096);
+      if (!output.includes("\n") && output.length < 4096) return;
+      if (commandPid) return finish(false);
+      const match = reply.exec(output);
+      if (!signal("SIGKILL") || !match || !Number.isSafeInteger(Number(match[1]))) return finish(false);
+      commandPid = Number(match[1]);
+      timers.push(setInterval(check, 200), setTimeout(() => {
+        check();
+        finish(false);
+      }, 10_000));
+    });
     child.stdin.write(`${sentinel}\n`);
   });
 }
