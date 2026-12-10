@@ -3,12 +3,12 @@
 ## Unreleased
 
 - Added: Herdr mode now also starts when the server runs in a Herdr app
-  terminal (`HC_TERMINAL_ID` set), across all backends (Codex, agy, Claude).
-  `HC_TERMINAL_ID` is passed on to the wrapper only, and one
+  terminal (`HC_TERMINAL_ID` non-empty), across all backends (Codex, agy,
+  Claude). `HC_TERMINAL_ID` is passed on to the wrapper only, and one
   `agent-mcp doctor --probe` record covers both herdr and the Herdr app. The
-  wrapper probe now checks that the child ends when the wrapper is killed, not
-  that it shares the wrapper's process group, so `herdr-run`'s separate pane or
-  terminal can pass (#98).
+  wrapper probe now checks that the child ends when the wrapper's process
+  group is killed, not that it shares that group, so `herdr-run`'s separate
+  pane or terminal can pass (#98).
 
 - Fix: Codex runs no longer fail at sandbox setup with `bwrap: Can't mount on
   symlink destination` when a credential path is a symlink, such as a Home

@@ -603,6 +603,8 @@ setsid -w sh -c '
       assert.equal(await probeHerdr(regrouping, "agy", env), false);
     } finally {
       const pid = Number(await readFile(escapedPid, "utf8"));
+      // A missing or empty pid file must never become kill(0), which signals the test's own group.
+      assert.ok(Number.isSafeInteger(pid) && pid > 1, "escaped pid");
       try { process.kill(pid, "SIGKILL"); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
       }

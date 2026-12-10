@@ -358,10 +358,11 @@ Setting or changing `on_finish` is **loosening** (it runs a program);
 ## `herdr`
 
 The wrapper is used only when the server runs inside herdr (`HERDR_ENV=1`)
-or the Herdr app (`HC_TERMINAL_ID` set), and `agent-mcp doctor --probe` has
-recorded that it passes stdin and stdout through unchanged and that the child
-ends within 10 s after the wrapper is killed (Linux). Otherwise children are
-spawned directly, with one warning on stderr. Run `agent-mcp doctor --probe`
+or the Herdr app (`HC_TERMINAL_ID` non-empty), and `agent-mcp doctor --probe`
+has recorded that it passes stdin and stdout through unchanged and that the
+child ends within 10 s after the wrapper's process group is killed (Linux).
+Otherwise, with `herdr.enabled` on, children are spawned directly and stderr
+gets one warning per backend and reason. Run `agent-mcp doctor --probe`
 from the context you use; one recorded result covers both. Only the `HERDR_*`
 variables the wrapper needs, plus `HC_TERMINAL_ID`, are passed to the
 wrapper; a child spawned directly gets neither.

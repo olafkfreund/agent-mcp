@@ -271,8 +271,20 @@ nothing breaks before #3564.
   - children of `t34` while running were `codex-nl3khq`, `agy-oqczga` and
     `claude-evxjgb`, with none after.
 
+- Diff reviews: agy (steps 1 and 5) READY, one low finding (guard the
+  escaped pid before `kill`), fixed; Codex (steps 2 and 6) NOT READY with
+  five findings (process group wording, non-empty, warning frequency, step 4
+  deviation, missing build result), all fixed. After the fixes:
+  `npm run check` 452 of 452 pass, and `nix build` builds.
+
 ## Deviations
 
 - Step 3's live check showed that the spec's same-group probe can't pass with
   `herdr-run`. The owner approved a probe that tests cleanup instead
   (2026-12-10): spec decision 6, plan steps 5 and 6.
+- Step 4 was not done: `herdr-run` already emits OSC 7501 `working` and
+  `done`/`error` on its hc path (nixos_config `home/development/herdr-run.sh`,
+  the runner's `finish` and start), so the follow-up issue had no work to ask
+  for.
+- Step 3 needed two `herdr-run` fixes in nixos_config #3564 (stream stdout
+  live, accept the `claude` label) before it could pass.
