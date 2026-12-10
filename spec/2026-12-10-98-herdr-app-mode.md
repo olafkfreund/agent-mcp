@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 98
 intent: intent/2026-12-10-98-herdr-app-mode.md
 ---
