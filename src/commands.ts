@@ -13,6 +13,7 @@ import { clients, install, type Client } from "./install.ts";
 import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import { backendAdapters } from "./server.ts";
+import { BACKENDS, FINAL_STATES, KINDS, UNFINISHED, validId } from "./states.ts";
 import { cleanWorktrees } from "./worktrees.ts";
 
 export class UsageError extends Error {}
@@ -142,6 +143,7 @@ async function runOnce(args: string[]): Promise<number> {
     const answer = await manager.start(request, deadline());
     print(answer);
     if (answer.reason === "backend_unverified") {
+      // Backend names in a hint, not run ids.
       const id = request.backend && /^[A-Za-z0-9_-]{1,64}$/.test(request.backend) ? ` --backend ${request.backend}` : "";
       process.stderr.write(`hint: run \`agent-mcp doctor --probe${id}\`\n`);
     }
@@ -163,6 +165,7 @@ async function runOnce(args: string[]): Promise<number> {
       if (started.reason === "backend_unverified") {
         // The backend may come from config.defaults (#38): the refusal record names the one used.
         const used = request.backend ?? ("run_id" in started ? (await manager.get(started.run_id))?.request.backend : undefined);
+        // Backend names in a hint, not run ids.
         const id = used && /^[A-Za-z0-9_-]{1,64}$/.test(used) ? ` --backend ${used}` : "";
         process.stderr.write(`hint: run \`agent-mcp doctor --probe${id}\`\n`);
       }
@@ -171,7 +174,7 @@ async function runOnce(args: string[]): Promise<number> {
     const { run_id } = started;
     for (;;) {
       const status = await manager.status(run_id, { ...deadline(), wait_s: 50, after_event: Number.MAX_SAFE_INTEGER });
-      if (status && !["queued", "running", "cancelling", "reviewing"].includes(status.state)) break;
+      if (status && !(UNFINISHED as readonly string[]).includes(status.state)) break;
     }
     const result = await manager.result(run_id, deadline());
     const run = await manager.get(run_id, deadline());
@@ -188,10 +191,7 @@ async function runOnce(args: string[]): Promise<number> {
 
 // Only values from these sets reach the SessionStart notice, which enters a model's context (#37).
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const BACKENDS = ["codex", "agy", "claude"];
-const KINDS = ["implement", "review", "ask"];
-const FINAL = ["succeeded", "failed", "cancelled", "timed_out"];
-const pick = (value: unknown, set: string[]) => typeof value === "string" && set.includes(value) ? value : "?";
+const pick = (value: unknown, set: readonly string[]) => typeof value === "string" && set.includes(value) ? value : "?";
 
 function age(ms: number): string {
   const minutes = Math.max(0, Math.floor(ms / 60_000));
@@ -202,10 +202,10 @@ function age(ms: number): string {
 
 function newsLine(meta: Meta, now: number): string {
   const review = meta.review
-    ? `, review ${meta.review.backend === undefined ? "" : `${pick(meta.review.backend, BACKENDS)} `}${pick(meta.review.state, [...FINAL, "skipped"])}`
+    ? `, review ${meta.review.backend === undefined ? "" : `${pick(meta.review.backend, BACKENDS)} `}${pick(meta.review.state, [...FINAL_STATES, "skipped"] as string[])}`
     : "";
   return `- ${UUID.test(meta.run_id) ? meta.run_id : "?"} ${pick(meta.request?.backend, BACKENDS)} ${pick(meta.request?.kind, KINDS)}`
-    + ` ${pick(meta.state, FINAL)}${review}, ${age(now - meta.finished_at!)} ago`;
+    + ` ${pick(meta.state, [...FINAL_STATES] as string[])}${review}, ${age(now - meta.finished_at!)} ago`;
 }
 
 /** `runs news --project <dir>`: what finished in this project since the last session started here (#37). */
@@ -251,7 +251,7 @@ async function news(args: string[]): Promise<number> {
       return rel === "" || (rel.split(sep)[0] !== ".." && !isAbsolute(rel));
     };
     const madeHere = async (meta: Meta) => {
-      if (!meta.worktree || !/^[A-Za-z0-9_-]{1,128}$/.test(meta.run_id)) return false;
+      if (!meta.worktree || !validId.test(meta.run_id)) return false;
       const text = await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch((error) => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return "{}";
         throw error;
@@ -405,7 +405,7 @@ async function runsCommand(args: string[]): Promise<number> {
       print(resultWire(run, id, result));
       return 0;
     }
-    const unfinished = ["queued", "running", "cancelling", "reviewing"].includes(run.state);
+    const unfinished = (UNFINISHED as readonly string[]).includes(run.state);
     print({ run_id: id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" });
     return unfinished ? 0 : 1;
   }

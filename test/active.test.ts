@@ -108,13 +108,20 @@ test("the JSON lines equal runs list for the same record", { skip: !linux }, asy
   const { stateDir, plant, run } = await store(t);
   await plant("parent", {
     state: "reviewing", created_at: 2, started_at: 3, tier: "standard", review: { run_id: "child", state: "queued" },
+    project_policy: "applied",
     request: { backend: "claude", kind: "implement", cwd: "/x", role: "worker", timeout_s: 60, review_by: "codex" },
+  });
+  await plant("queued-run", {
+    state: "queued", created_at: 4, waiting_on: "project", project_policy: "applied",
+    request: { backend: "codex", kind: "ask", cwd: "/x", role: "explorer", timeout_s: 60 },
   });
   const manager = new RunManager({ config: configSchema.parse({}), adapters: new Map(), stateDir, reconcileOnStart: false });
   const listed = await manager.list({ deadlineAt: Date.now() + 4000 });
-  const line = JSON.parse((await run(["runs", "--active"])).stdout);
-  assert.deepEqual(line, JSON.parse(JSON.stringify(listed[0])));
-  assert.equal(line.review_run, "child");
+  const lines = (await run(["runs", "--active"])).stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(lines, JSON.parse(JSON.stringify(listed)));
+  assert.equal(lines[0].waiting_on, "project");
+  assert.equal(lines[0].project_policy, "applied");
+  assert.equal(lines[1].review_run, "child");
 });
 
 /** A project directory and helpers for `runs news` (#37). */

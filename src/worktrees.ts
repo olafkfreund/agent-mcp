@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { RunKind } from "./backends/types.ts";
 import { worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, OFFLINE, PolicyError } from "./policy.ts";
+import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
 export type WorktreeRecord = {
@@ -252,8 +253,6 @@ export type CleanEntry = {
   outcome: "removed" | "would remove" | "kept" | "dropped" | "would drop";
   why?: string;
 };
-
-const validId = /^[A-Za-z0-9_-]{1,128}$/;
 
 async function readRecord(dir: string, name: string): Promise<WorktreeRecord | undefined> {
   const id = name.slice(0, -".json".length);

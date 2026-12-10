@@ -21,11 +21,16 @@ import { debugLog } from "./debuglog.ts";
 import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
+import { within } from "./deadline.ts";
+import { gitEnv } from "./git-env.ts";
+import { waitSeconds } from "./run-schemas.ts";
+import {
+  ACTIVE, eventType, FINAL_STATES, RUN_STATES, summary, terminal, toolName, validId, validWaiting, type WaitingOn,
+} from "./states.ts";
+
+export type { WaitingOn };
 
 const name = z.string().min(1);
-const toolName = /^[\w.:@\/-]{1,64}$/;
-const waitSeconds = z.number().min(0).max(50);
-const validId = /^[A-Za-z0-9_-]{1,128}$/;
 const validTier = /^[A-Za-z0-9._-]{1,64}$/;
 const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
 const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
@@ -87,7 +92,7 @@ type BatchRecord = {
 };
 const batchFailure = (reason: string) => ({ state: "failed" as const, reason });
 function batchReply(batch_id: string, members: BatchMember[]) {
-  return { batch_id, state: members.every(m => finished.has(m.state)) ? "done" as const : "running" as const, members };
+  return { batch_id, state: members.every(m => FINAL_STATES.has(m.state)) ? "done" as const : "running" as const, members };
 }
 
 export type RunRequest = z.input<typeof runRequestSchema>;
@@ -164,14 +169,8 @@ type Status = {
   waiting_on?: WaitingOn;
   progress?: Progress;
 };
-/** The limit a queued run waits on (#66). */
-export type WaitingOn = "global" | "backend" | "role" | "project";
-const WAITING = new Set<unknown>(["global", "backend", "role", "project"]);
-/** A stored reason is shown only when it is one of the four names: meta.json is read unchecked. */
-const validWaiting = (value: unknown): WaitingOn | undefined => WAITING.has(value) ? value as WaitingOn : undefined;
 /** What a running run is doing, from its events log (#66). */
 type Progress = { tool_calls: number; last_event_at?: number; last_event?: string; last_tool?: string };
-const eventType = /^[a-z_]{1,32}$/;
 const parsed = (line: string): Record<string, unknown> | undefined => {
   try {
     const value: unknown = JSON.parse(line);
@@ -276,13 +275,7 @@ type Run = {
   done: Promise<void>;
   resolveDone: () => void;
 };
-const terminal = (state: RunState): state is Verdict["status"] =>
-  state !== "queued" && state !== "running" && state !== "cancelling" && state !== "reviewing";
-/** The persisted terminal states; unlike terminal(), anything else (missing, unknown) is not finished. */
-const finished = new Set<unknown>(["succeeded", "failed", "cancelled", "timed_out"]);
-/** The states a run has a process or a review for, so its log can say what it does (#66). */
-const ACTIVE = new Set<unknown>(["running", "cancelling", "reviewing"]);
-const STATES = new Set<unknown>(["queued", ...ACTIVE, ...finished]);
+const STATES = new Set<unknown>(RUN_STATES);
 const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 const VERSION_TTL_MS = 30_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
@@ -368,8 +361,6 @@ async function stopGroup(pgid: number | undefined, startTime: string | undefined
   while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
 }
 
-const gitEnv = (): NodeJS.ProcessEnv => stripSecrets(Object.fromEntries(Object.entries(process.env)
-  .filter((entry): entry is [string, string] => !entry[0].startsWith("GIT_") && entry[1] !== undefined)));
 const DIFF_CAP = 1_048_576;
 
 /**
@@ -443,14 +434,6 @@ function errorCode(error: string, transient: string[]): string {
   // A transient pattern never yields a classified code: those come only from a structured field (#89).
   const transientCode = transient.find((pattern) => error.includes(pattern));
   return transientCode && transientCode !== "auth_required" && transientCode !== "quota_exhausted" ? transientCode : "backend_error";
-}
-
-/** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
-function summary({ run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried, refused, review_of, review, project_policy, waiting_on }: Meta) {
-  const waiting = state === "queued" ? validWaiting(waiting_on) : undefined;
-  return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried,
-    ...(waiting && { waiting_on: waiting }),
-    ...(refused && { refused }), ...(project_policy && { project_policy }), ...(review_of && { review_of }), ...(review?.run_id && { review_run: review.run_id }) };
 }
 
 /** The run_result wire shape, shared by the MCP tools and `agent-mcp runs result` (#37). */
@@ -555,20 +538,8 @@ export class RunManager {
     return Math.min(options?.deadlineAt ?? Infinity, this.now() + 50_000);
   }
 
-  private async within<T, F>(task: Promise<T>, at: number, fallback: () => F): Promise<T | F> {
-    const delay = at - this.now();
-    if (delay <= 0) {
-      void task.catch(() => {});
-      return fallback();
-    }
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([task, new Promise<F>((resolve) => {
-        timer = setTimeout(() => resolve(fallback()), delay).unref();
-      })]);
-    } finally {
-      clearTimeout(timer);
-    }
+  private within<T, F>(task: Promise<T>, at: number, fallback: () => F): Promise<T | F> {
+    return within(task, at, fallback, this.now);
   }
 
   async start(input: unknown, options: Deadline & { onAdmitted?: (run_id: string) => void }) {
@@ -1563,7 +1534,7 @@ export class RunManager {
       throw error;
     }
     const meta = await this.meta(id);
-    if (meta?.run_id !== id || !finished.has(meta.state)) return;
+    if (meta?.run_id !== id || !FINAL_STATES.has(meta.state)) return;
     return readFile(join(dir, name), "utf8").catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return undefined;
@@ -1581,9 +1552,9 @@ export class RunManager {
       throw error;
     })).filter((meta) => !meta.refused && !meta.review_of);
     return {
-      finished: records.filter((meta) => finished.has(meta.state) && typeof meta.finished_at === "number"
+      finished: records.filter((meta) => FINAL_STATES.has(meta.state) && typeof meta.finished_at === "number"
         && meta.finished_at > since).sort((a, b) => b.finished_at! - a.finished_at!),
-      pending: records.filter((meta) => !finished.has(meta.state)),
+      pending: records.filter((meta) => !FINAL_STATES.has(meta.state)),
     };
   }
 
@@ -1609,7 +1580,7 @@ export class RunManager {
         if (!terminal(meta.state)) continue;
         const { finished_at, model, state, tier, escalated_from } = meta;
         const backend = meta.request?.backend;
-        if (!["succeeded", "failed", "cancelled", "timed_out"].includes(state)
+        if (!FINAL_STATES.has(state)
           || finished_at === undefined || !Number.isInteger(finished_at)
           || !Number.isFinite(new Date(finished_at).getTime())
           || typeof backend !== "string" || !backend || typeof model !== "string" || !model
@@ -1695,7 +1666,7 @@ export class RunManager {
         if (member?.run_id === undefined) continue;
         if (typeof member.run_id !== "string" || !validId.test(member.run_id)) return false;
         const meta = await this.meta(member.run_id);
-        if (meta && !finished.has(meta.state)) return false;
+        if (meta && !FINAL_STATES.has(meta.state)) return false;
       }
       return true;
     });
@@ -1737,6 +1708,7 @@ export class RunManager {
       if (this.now() >= at) break;
       if (!entry.isDirectory()) continue;
       // A claim a crashed or failed pass left behind: finish removing it. It is never counted.
+      // Claim-name pattern, not a run id.
       if (/^\.pruning-[A-Za-z0-9_-]{1,128}-[0-9a-f-]{36}$/.test(entry.name)) {
         if (!dryRun) await rm(join(this.directory, entry.name), { recursive: true, force: true }).catch(() => {});
         continue;
@@ -1780,7 +1752,7 @@ export class RunManager {
       const info = await lstat(dir);
       if (!info.isDirectory() || !(await lstat(join(dir, "meta.json"))).isFile()) return;
       const meta = await readJson<Meta>(join(dir, "meta.json"));
-      if (meta?.run_id !== id || !finished.has(meta.state)) return;
+      if (meta?.run_id !== id || !FINAL_STATES.has(meta.state)) return;
       // Fall back to created_at only when finished_at is absent, not when it is null or malformed.
       const time = meta.finished_at === undefined ? meta.created_at : meta.finished_at;
       if (typeof time !== "number" || !Number.isFinite(time) || time >= cutoff) return;
@@ -1811,7 +1783,7 @@ export class RunManager {
     await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
       // A read error other than "missing" is no proof the run ended: keep the entry for the next sweep.
       const meta = await this.meta(name).then((found) => found ?? "missing" as const, () => undefined);
-      if (meta === "missing" || (meta && finished.has(meta.state))) await clearActive(this.stateDir, name).catch(() => {});
+      if (meta === "missing" || (meta && FINAL_STATES.has(meta.state))) await clearActive(this.stateDir, name).catch(() => {});
     }));
   }
 

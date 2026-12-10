@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { BackendOutcome, Capabilities, RunKind, RunSpec } from "./backends/types.ts";
 import type { Config } from "./config.ts";
+import { gitEnv } from "./git-env.ts";
 
 type Role = NonNullable<Config["roles"][keyof Config["roles"]]>;
 type PermissionSettings = Pick<RunSpec, "mode" | "sandbox" | "permission_mode">;
@@ -169,17 +170,18 @@ const exec = promisify(execFile);
 /** Hooks and fsmonitor off for every git command: a repository can point core.hooksPath at committed files (#34). */
 export const GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
 
-/** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */
 /** For a dry run (#65): a partial clone must not fetch a missing object, which writes a pack. Older git ignores it. */
 export const OFFLINE = { GIT_NO_LAZY_FETCH: "1" } as const;
 
+/** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */
 export async function git(cwd: string, args: string[], index?: string, extra?: Record<string, string>): Promise<string> {
-  const env: NodeJS.ProcessEnv = stripSecrets(Object.fromEntries(Object.entries(process.env)
-    .filter((entry): entry is [string, string] => !entry[0].startsWith("GIT_") && entry[1] !== undefined)));
-  env.LC_ALL = "C";
-  env.GIT_OPTIONAL_LOCKS = "0";
-  if (index !== undefined) env.GIT_INDEX_FILE = index;
-  Object.assign(env, extra);
+  const env: NodeJS.ProcessEnv = {
+    ...gitEnv(),
+    LC_ALL: "C",
+    GIT_OPTIONAL_LOCKS: "0",
+    ...(index !== undefined && { GIT_INDEX_FILE: index }),
+    ...extra,
+  };
   const { stdout } = await exec("git", ["-C", cwd, ...GIT_SAFE, ...args], { env });
   return stdout.replace(/\n$/, "");
 }

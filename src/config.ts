@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
+import { waitSeconds } from "./run-schemas.ts";
 
 const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
@@ -95,7 +96,7 @@ const defaults = z.strictObject({
   roles: z.strictObject({
     manager: name.optional(), reviewer: name.optional(), worker: name.optional(), explorer: name.optional(),
   }).prefault({}),
-  wait_s: z.number().min(0).max(50).default(20),
+  wait_s: waitSeconds.default(20),
 });
 
 // A path inside the checkout: relative, normalized, never above it, never git's own directory, never an option.

@@ -394,6 +394,11 @@ nixos_config PR if it fails.
 
 ## Evidence
 
+- 1: implemented by agy (`gemini-4-hydrogen-medium`, tier standard), run e791f0d3; reviewed and checked by the manager.
+- 1: `npm run check` → 452 pass, 0 fail (manager rerun), incl. follow.test.ts:237 (no zod on the status line).
+- 1: both step 1 greps → match only `src/states.ts`.
+- 1: `nix build` → builds.
+
 ## Review triage
 
 - codex-plan r1: 9 findings
