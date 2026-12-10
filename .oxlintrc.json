@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": { "correctness": "error" },
+  "rules": {
+    "typescript/no-floating-promises": "error",
+    "typescript/await-thenable": "error"
+  },
+  "ignorePatterns": ["src/backends/codex-protocol/**", "dist/**"],
+  "overrides": [
+    {
+      // Fake adapters save a method to wrap it: const start = adapter.start.
+      "files": ["test/**"],
+      "rules": { "typescript/unbound-method": "off" }
+    }
+  ]
+}

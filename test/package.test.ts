@@ -56,7 +56,7 @@ test("each skill has plain frontmatter, no client syntax and only registered too
     // These identifiers are fields.
     named.delete("batch_id");
     named.delete("run_id");
-    assert.deepEqual([...named].sort(), expectedTools, skill);
+    assert.deepEqual([...named].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), expectedTools, skill);
     assert.ok(expectedTools.every((name) => tools.includes(name)), skill);
   }
 });

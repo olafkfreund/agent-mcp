@@ -21,7 +21,8 @@
   ],
   "scripts": {
     "build": "tsc",
-    "check": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json && node --test \"test/**/*.test.ts\"",
+    "lint": "oxlint --type-aware --deny-warnings src test scripts",
+    "check": "npm run lint && tsc --noEmit && tsc --noEmit -p tsconfig.test.json && node --test \"test/**/*.test.ts\"",
     "schema": "node src/schema.ts",
     "prepack": "npm run build && node scripts/plugin-skills.mjs copy",
     "postpack": "node scripts/plugin-skills.mjs link",
@@ -35,6 +36,8 @@
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.4.0",
     "@types/node": "^22.20.7",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
     "typescript": "^7.0.2"
   }
 }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Changed: `npm run check` now lints with oxlint (type-aware), including
+  `no-floating-promises` (#101).
+
 - Changed: waits (`run_status` and `agent-mcp run`) read only new events and
   back off to 250 ms while nothing changes. Event lines are written
   in batches while a write is in flight. An `implement` start checks only the

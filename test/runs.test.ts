@@ -3063,7 +3063,7 @@ test("progress summarises a running run from its log (#66)", async (t) => {
   const lines = await until(async () => (await logOf(id)).split("\n").filter(Boolean), (found) => found.length === 6);
   const parsed = lines.map((line) => JSON.parse(line) as Wire);
   const named = parsed.filter((event) => ["tool_call", "tool_result"].includes(String(event.type))
-    && /^[\w.:@\/-]{1,64}$/.test(String(event.name)));
+    && /^[\w.:@/-]{1,64}$/.test(String(event.name)));
   const full = {
     tool_calls: parsed.filter((event) => event.type === "tool_call").length,
     last_event: parsed.at(-1)!.type, last_event_at: parsed.at(-1)!.t, last_tool: named.at(-1)?.name,

@@ -87,7 +87,7 @@ async function connect(extra: Record<string, string> = {}) {
   await client.connect(transport);
   const call = async (name: string, args: Record<string, unknown>): Promise<Record<string, any>> => {
     const result = await client.callTool({ name, arguments: args }, { timeout: 120_000 });
-    return { ...(result.structuredContent ?? {}), _text: JSON.stringify(result.content) };
+    return { ...result.structuredContent, _text: JSON.stringify(result.content) };
   };
   /** Polls past the 45 s tool budget until the run is terminal, then returns run_result. */
   const finish = async (run_id: string, limitMs = 600_000): Promise<Record<string, any>> => {

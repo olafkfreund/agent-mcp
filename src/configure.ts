@@ -187,6 +187,7 @@ export async function loadPreview(id: string, now = new Date(), env = process.en
 
 /** Text a config value controls, made safe for a form or terminal: no control characters (C0, DEL, C1). */
 export function printable(text: string): string {
+  // oxlint-disable-next-line no-control-regex -- this regex matches control characters so they can be escaped
   return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 

@@ -246,6 +246,7 @@ test("Claude maps tools and denials, and logs noise", { timeout: 20_000 }, async
   const result = await (await fake.start()).done;
   assert.deepEqual(result.denied_actions, ["Bash"]);
   assert.deepEqual(fake.events.filter((event) => event.type === "tool_call" || event.type === "tool_result")
+    // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
     .map(({ t: _, ...event }) => event), [
     { type: "tool_call", name: "Bash", id: "t1" },
     { type: "tool_result", name: "Bash", id: "t1", ok: false },
@@ -369,6 +370,7 @@ test("Claude classifies sign-in and quota failures from the assistant error fiel
   for (const [error, failure] of [["rate_limit", "quota_exhausted"], ["billing_error", "quota_exhausted"],
     ["server_error", undefined], [{ type: "authentication_failed" }, undefined]] as const) {
     const fake = await harness(t, [init(), assistant(error), answer("x", { is_error: true }), { note: { exit: 1 } }]);
+    // oxlint-disable-next-line typescript/no-base-to-string -- assertion label only
     assert.equal((await (await fake.start()).done).failure, failure, String(error));
   }
 

@@ -59,7 +59,7 @@ export async function activeCommand(args: string[]): Promise<number> {
 const backends = new Set<unknown>(BACKENDS);
 const kinds = new Set<unknown>(KINDS);
 const states = new Set<unknown>(RUN_STATES);
-const modelName = /^[A-Za-z0-9._:\/-]{1,64}$/;
+const modelName = /^[A-Za-z0-9._:/-]{1,64}$/;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
 type FollowMeta = {

@@ -30,7 +30,7 @@ const EVENTS_PER_PAGE = 100;
 const TOOL_BUDGET_MS = 45_000;
 // SDK clients kill the server about 4 s after closing stdin; children must be dead before then.
 const SHUTDOWN_BUDGET_MS = 1_500;
-const safeName = /^[\w.:@\/-]+$/;
+const safeName = /^[\w.:@/-]+$/;
 
 const state = z.enum(RUN_STATES);
 const text = z.string();
@@ -337,6 +337,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     } },
   });
   // Let the legacy shim re-enter the tool when the elicitation request fails or times out.
+  // oxlint-disable-next-line typescript/unbound-method -- the Proxy's apply trap calls the SDK request with its receiver
   server.server.request = new Proxy(server.server.request, {
     apply: async (request, receiver, args) => {
       if (args[0]?.method !== "elicitation/create" || args[0].params?.mode !== "form") {
@@ -770,7 +771,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     return [
       `depth ${output.depth} of ${output.max_depth}`, output.reason,
       ...output.backends.map((backend: Record<string, unknown>) =>
-        `${backend.id} available=${backend.available} delegation_allowed=${backend.delegation_allowed}`),
+        `${String(backend.id)} available=${String(backend.available)} delegation_allowed=${String(backend.delegation_allowed)}`),
     ].filter(Boolean).join("; ") + reconnect;
   }
   if (name === "run_start" && output.dry_run) {
