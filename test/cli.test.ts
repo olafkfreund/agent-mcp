@@ -588,7 +588,8 @@ test("the herdr probe passes only when stdio passes through, and launch uses the
 setsid -w sh -c 'echo $$ > "$0"; exec "$@"' ${quote(escapedPid)} "$@"`);
     const bridging = await script("bridging", `shift
 setsid -w sh -c '
-  "$@" <&0 &
+  exec 3<&0
+  "$@" <&3 3<&- &
   command_pid=$!
   while kill -0 "$command_pid" 2>/dev/null && kill -0 "$0" 2>/dev/null; do sleep 0.1; done
   kill "$command_pid" 2>/dev/null
