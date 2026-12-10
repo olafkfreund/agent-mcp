@@ -259,6 +259,18 @@ nothing breaks before #3564.
     until `herdr-run` streams stdout. The probe rejects it correctly.
   - Step 5's probe stays: it is what lets a streaming `herdr-run` pass.
 
+- 6: `npm run check`, 452 of 452 pass. Implemented by agy
+  (`gemini-4-hydrogen-low`, tier light), run f189cb6a; the manager reflowed
+  one line.
+- 3 (passed, after nixos_config #3564 made `herdr-run` stream stdout and
+  accept `claude`): from app terminal `t34` with that `herdr-run` first on
+  `PATH` and this branch's agent-mcp with `herdr.enabled`:
+  - `doctor --probe` reports `herdr passes stdio through` for codex, agy and
+    claude;
+  - one ask each ends `succeeded`;
+  - children of `t34` while running were `codex-nl3khq`, `agy-oqczga` and
+    `claude-evxjgb`, with none after.
+
 ## Deviations
 
 - Step 3's live check showed that the spec's same-group probe can't pass with
