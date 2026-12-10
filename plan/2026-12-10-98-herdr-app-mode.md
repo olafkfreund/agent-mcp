@@ -248,6 +248,17 @@ nothing breaks before #3564.
   different pair each run, and passed on the rerun. Implemented by Codex
   (`gpt-6.2-astra`, high, tier heavy), run b1b17154.
 
+- 3 rerun after step 5 (failed): the probe still records `herdr: false`
+  for all three backends.
+  - A trace shows no stdout at all while the command runs. `herdr-run`'s
+    helper writes the command's stdout to a file and prints it only after the
+    command exits (`cat "$dir/out"` near its end); stdin is live through a
+    FIFO.
+  - agent-mcp's backends speak live protocols over stdio (Codex app-server
+    JSON-RPC, agy ACP, Claude stream-json), so a wrapped run can't work
+    until `herdr-run` streams stdout. The probe rejects it correctly.
+  - Step 5's probe stays: it is what lets a streaming `herdr-run` pass.
+
 ## Deviations
 
 - Step 3's live check showed that the spec's same-group probe can't pass with
