@@ -279,3 +279,11 @@ None yet.
 - codex r1 F7 step 2 probes incomplete; documenting a hook bypass conflicts with O5 => fixed (82ad992; #3602 tests and live bypass check, stop on bypass)
 - codex r1 F8 O4 has no pre-merge proof; debug log has no env snapshot => fixed (82ad992; plan step 5 and fixture grep)
 - codex r1 F9 files list misses test/config.test.ts, test/agy-acp.test.ts, test/runs.test.ts; step 5 deps => fixed (82ad992; files list and step 6 deps)
+- codex r2: 7 findings (model not reported; verdict NOT READY)
+- codex r2 F1 [blocker] G2 has no stop when neither 3a nor every 3c prerequisite is shown; the scratch recorder must answer permissions with production rules; the bypass check must attribute the denial to the guard => pending: revise after G1/G2
+- codex r2 F2 [blocker] backends.agy.transient_errors also retries agy print results (confirmed src/backends/agy.ts:220); add a print regression or scope to ACP => pending: revise after G1
+- codex r2 F3 [blocker] step 3 manager success test needs the step 4 copy (empty_diff otherwise) => pending: plan revision
+- codex r2 F4 blocked-image reason, 403 and the 503 matcher text not covered; text-only fallback cannot meet O6 as approved => pending: revise after G1 (may reopen intent O6)
+- codex r2 F5 copy needs a completion barrier before done; a refusal in denied_actions fails the run (confirmed src/policy.ts:541) => pending: plan revision
+- codex r2 F6 O2/O3 post-merge proof must observe the manager-launched child, not a separate recorder run => pending: plan revision
+- codex r2 F7 O4 test can pass without exercising childEnv; needs the production launch path and a GEMINI_* sentinel => pending: plan revision
