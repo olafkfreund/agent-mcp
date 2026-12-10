@@ -314,3 +314,30 @@ test("the doctor CLI waits for the ACP probe instead of exiting mid-await (#87)"
     .catch((error: { stdout?: string; code?: number }) => ({ stdout: `${error.stdout ?? ""}exit ${error.code}` }));
   assert.match(stdout, /ok +agy +acp-probe/, stdout);
 });
+
+test("agy fixtures carry no session id, token or local path (#104)", async () => {
+  const dir = new URL("fixtures/agy/", import.meta.url).pathname;
+  const banned = [/ya29\./i, /oauth/i, /\/home\//, /\/tmp\/claude-/, /scratchpad/];
+  const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const { readdir } = await import("node:fs/promises");
+  for (const name of await readdir(dir)) {
+    const text = await readFile(join(dir, name), "utf8");
+    for (const pattern of banned) assert.ok(!pattern.test(text), `${name} matches ${pattern}`);
+    // shortcut: the #1 recordings (ask, mcp-*, multiturn-sigint) keep their session ids; sanitise them if they are re-recorded.
+    if (name === "image-ok.ndjson") assert.ok(!uuid.test(text), `${name} carries a session id`);
+  }
+});
+
+test("fake agy image scenario: frames and brain files are set separately (#104)", async (t) => {
+  const fake = await harness(t, { uuidSession: true, turns: [{
+    frames: [{ typeName: "image-generator" }, { session: "other" }, { completes: false }],
+    files: [{ name: "a.jpg" }, { name: "b.png", content: "png", folder: "other" }, { name: "c.jpg", mtime: "old" }] }] });
+  const out = await (await fake.start()).done;
+  assert.equal(out.status, "succeeded", out.error);
+  assert.match(out.session_id ?? "", /^[0-9a-f-]{36}$/);
+  const own = join(fake.cwd, ".gemini", "antigravity-cli", "brain", out.session_id!);
+  assert.deepEqual((await readFile(join(own, "a.jpg"))).subarray(0, 3), Buffer.from([0xff, 0xd8, 0xff]));
+  assert.ok(existsSync(join(own, "c.jpg")) && !existsSync(join(own, "b.png")));
+  const calls = fake.events.filter((event) => event.type === "tool_call" && event.name === "invoke_subagent");
+  assert.ok(calls.length >= 1, JSON.stringify(fake.events.map((event) => event.type)));
+});

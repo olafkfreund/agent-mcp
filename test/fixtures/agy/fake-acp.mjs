@@ -1,6 +1,9 @@
 // A scripted `agy acp` for the #87 tests. argv: <scenario.json> <transcript.ndjson>. Every message received is
 // appended to the transcript. Frames follow the agy 1.5.26 probe recordings (plan Evidence, steps 1a-1d).
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, linkSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const [scenarioPath, transcript] = process.argv.slice(2);
@@ -27,6 +30,60 @@ let nextId = 1000;
 const waiting = new Map();
 let wakePrompt;
 
+// #104: agy's image-generator subagent. Frames replay image-ok.ndjson; files land in the child's brain folder.
+const OTHER_SESSION = randomUUID();
+const IMAGE_BYTES = {
+  jpeg: () => Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]),
+  png: () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]),
+  text: () => Buffer.from("not an image\n"),
+  big: () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(21 * 1024 * 1024)]),
+};
+const brain = () => join(process.env.HOME ?? "/nonexistent", ".gemini", "antigravity-cli", "brain");
+
+function sendImageFrames(spec, sessionId) {
+  const [start, done] = readFileSync(new URL("image-ok.ndjson", import.meta.url), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const pick = (which) => (which === "other" ? OTHER_SESSION : sessionId);
+  for (const [i, frame] of (spec.frames ?? []).entries()) {
+    const callId = `call_img_${turn}_${i}`;
+    const typed = (msg, session, toolCallId) => {
+      const copy = structuredClone(msg);
+      copy.params.sessionId = pick(session);
+      Object.assign(copy.params.update, { toolCallId });
+      copy.params.update.args.TypeName = copy.params.update.rawInput.TypeName = frame.typeName ?? "image-generator";
+      return copy;
+    };
+    send(typed(start, frame.session, callId));
+    if (frame.completes !== false) {
+      send(typed(done, frame.completeSession ?? frame.session, frame.completeCallId === "other" ? `${callId}_x` : callId));
+    }
+  }
+}
+
+function writeImageFiles(spec, sessionId) {
+  const own = join(brain(), sessionId);
+  if (scenario.sessionLink) {
+    const target = join(process.env.HOME, "elsewhere-session");
+    mkdirSync(target, { recursive: true });
+    mkdirSync(brain(), { recursive: true });
+    try { symlinkSync(target, own); } catch (error) { if (error.code !== "EEXIST") throw error; }
+  }
+  for (const file of spec.files ?? []) {
+    const folder = { own, other: join(brain(), OTHER_SESSION), sub: join(own, "sub") }[file.folder ?? "own"];
+    mkdirSync(folder, { recursive: true });
+    const path = join(folder, file.name);
+    const content = file.content ?? "jpeg";
+    if (content === "fifo") { execFileSync("mkfifo", [path]); continue; }
+    const bytes = IMAGE_BYTES[content]();
+    if (file.link === "symlink" || file.link === "hard") {
+      const real = join(process.env.HOME, "elsewhere", file.name);
+      mkdirSync(join(process.env.HOME, "elsewhere"), { recursive: true });
+      writeFileSync(real, bytes);
+      (file.link === "symlink" ? symlinkSync : linkSync)(real, path);
+    } else writeFileSync(path, bytes);
+    if (file.mtime === "old") utimesSync(path, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  }
+}
+
 async function runPrompt(id, params) {
   const spec = scenario.turns?.[turn++] ?? { chunks: ["done"] };
   const sessionId = params.sessionId;
@@ -52,6 +109,8 @@ async function runPrompt(id, params) {
     return;
   }
   if (spec.exitEarly) process.exit(3);
+  writeImageFiles(spec, sessionId);
+  sendImageFrames(spec, sessionId);
   for (const text of spec.chunks ?? []) {
     send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
   }
@@ -89,7 +148,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       agentInfo: { name: scenario.agentName ?? "Antigravity ACP Server", version: "1.5.26" }, agentCapabilities: { loadSession: true } } });
   } else if (method === "session/new" || method === "session/load") {
     if (scenario.rpcErrorOn === method) send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
-    else send({ id, result: { sessionId: params?.sessionId ?? "s-acp" } });
+    else send({ id, result: { sessionId: params?.sessionId ?? (scenario.uuidSession ? randomUUID() : "s-acp") } });
   } else if (method === "session/set_mode") {
     if (scenario.failSetMode) send({ id, error: { code: -32602, message: "bad mode" } });
     else { modeSet = true; send({ id, result: {} }); }

@@ -324,9 +324,18 @@ Expected: lint, types and all tests are green, including the new
 
 ## Deviations
 
-None yet.
+- Step 1: the fixture scan's UUID check covers `image-ok.ndjson` only.
+  The #1 recordings (`ask`, `mcp-allowed`, `mcp-deny`,
+  `multiturn-sigint`) carry agy session ids and are used by six test
+  files; rewriting them is outside this plan's `files:`. The other
+  patterns apply to every fixture.
+- Step 1: the fake's `files` entries also take `content: "fifo"`
+  (made with `mkfifo`), which step 2's FIFO test needs.
 
 ## Evidence
+
+- 1: `npm run check` → lint, both tsc passes and 471 tests green
+- 1 red: `node --test --test-name-pattern="carry no session" test/agy-acp.test.ts` with a UUID planted in image-ok.ndjson → `AssertionError: image-ok.ndjson carries a session id`
 
 ## Review triage
 
