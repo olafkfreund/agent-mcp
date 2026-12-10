@@ -31,7 +31,7 @@ dependencies: []
 
 ## Approved decisions
 
-From the intent and spec approved at `414de30`.
+From the intent and spec approved at `50d315d`.
 
 - **No new backend, no config key, no API key.** An image handoff is an
   agy `implement` run. agy's `image-generator` subagent calls
@@ -78,22 +78,48 @@ From the intent and spec approved at `414de30`.
     - The brain root is opened with `O_DIRECTORY`, then the session
       folder through it with `O_DIRECTORY|O_NOFOLLOW`. A symlinked or
       swapped session folder fails here.
-    - Candidates are listed with `readdir` on the held session folder.
+    - The brain root's `realpath` is opened with
+      `O_DIRECTORY|O_NOFOLLOW`; `fstat` of that handle must match the
+      `dev`/`ino` that `stat` gave for the same path (codex r4 F2).
+    - Candidates are listed with `readdir` on the held session folder;
+      only entries whose dirent type is a regular file go on.
+  - **One run per session (codex r4 F1).** Two runs in different
+    worktrees can resume the same session. For the turn, the adapter
+    holds a lock file `agy-image-sessions/<sessionId>` in agent-mcp's
+    state directory (`activeStateDir`), created with
+    `O_CREAT|O_EXCL` and removed in `finally`. If it exists, nothing
+    is copied and a warning names the lock; a stale lock after a crash
+    gives the same warning until it is removed.
+  - **Correlation:** a completion matches only a start with the same
+    full (untruncated) `toolCallId` and the same `sessionId`; the
+    128-character truncation in event output does not apply here.
   - **Source:** opened through the held session folder with
-    `O_NOFOLLOW`. Then, through that handle: `fstat` shows a regular
+    `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`, so a FIFO cannot block the turn
+    (codex r4 F3). Then, through that handle: `fstat` shows a regular
     file with link count 1; PNG or JPEG magic bytes; at most 20 MB,
     enforced while reading. Validation and the copy use one handle.
-  - **Destination:** the worktree root is opened with `O_DIRECTORY`.
-    Through it, `agy-images/` is created if missing and opened with
+  - **Destination:** the worktree root is opened with
+    `O_DIRECTORY|O_NOFOLLOW`; its `fstat` must match the `dev`/`ino`
+    of `cwd` recorded before agy started (codex r4 F2). Through it,
+    `agy-images/` is created if missing and opened with
     `O_DIRECTORY|O_NOFOLLOW`. Through that, the file is created with
-    `O_CREAT|O_EXCL|O_NOFOLLOW`, and a partial file is unlinked on
-    error.
+    `O_CREAT|O_EXCL|O_NOFOLLOW`.
+    - After the write, `agy-images` reached by name through the
+      worktree handle must still have the held handle's `dev`/`ino`.
+    - On any error or mismatch, the file is unlinked through the held
+      `agy-images` handle, and only if that entry's `lstat` has the
+      written file's `dev`/`ino`; a replacement entry is left alone.
+  - **Ignored destination (codex r4 F5):** after a copy,
+    `git check-ignore -q -- agy-images/<file>` true gives a warning
+    that the image is ignored and will not appear in `changed_files`.
   - **When:** after the turn's `session/prompt` response, before `done`
     resolves.
   - **Errors:** a refusal or failed copy is a `warning` event only,
     never a `denied_actions` entry.
 - **Failures (O6).** There is no mapping, retry pattern or config key.
-  An image run that copies nothing ends `empty_diff`, with agy's text.
+  An image run that copies nothing and changes nothing else ends
+  `empty_diff`, with agy's text. If agy changed other files, the run
+  can succeed without an image.
   Session-level auth and quota errors keep today's handling.
 - **Follow-up edits** are a new `implement` run with `resume_session`,
   in the same worktree, with the earlier image (in `agy-images/`) as a
@@ -126,9 +152,14 @@ From the intent and spec approved at `414de30`.
      `{ typeName, file, content: "jpeg"|"png"|"text"|"big", session: "own"|"other", mtime: "now"|"old", link: "none"|"symlink"|"hard" }`.
      Frames and files are set separately (codex r3 F3):
      - `frames`: a list of `{ typeName, session: "own"|"other",
-       completes: true|false }`. Each sends the recorded `tool_call`,
-       and, if `completes`, the `completed` update, with that session's
-       id.
+       completes: true|false, completeSession: "own"|"other",
+       completeCallId: "same"|"other" }`. Each sends the recorded
+       `tool_call` with `session`'s id, and, if `completes`, the
+       `completed` update with `completeSession`'s id and the chosen
+       call id (codex r4 F4).
+     - `uuidSession: true`: `session/new` returns a fresh
+       `crypto.randomUUID()`; image scenarios set it. Without it the
+       fake keeps `s-acp`, so existing tests are unchanged.
      - `files`: a list of `{ name, content, folder: "own"|"other"|"sub",
        mtime, link }`. Each is written under
        `<HOME>/.gemini/antigravity-cli/brain/<folder>/` before the turn
@@ -159,14 +190,24 @@ From the intent and spec approved at `414de30`.
      - **Copies:** a JPEG and a PNG → `succeeded`, with both in
        `changed_files` under `agy-images/`.
      - **Copies nothing:** a call that never completes; a completion for
-       another session, with a valid file in the own folder; another
+       another session, with a valid file in the own folder; a start in
+       the own session whose completion carries another session or
+       another call id; another
        `TypeName`; a completion from the previous turn, with the file
        written this turn; a file in another session's folder; an old
        mtime; a file in a subfolder; a symlinked file; a hard-linked
        file; a symlinked session folder; text content with a `.jpg`
-       name; more than 20 MB; a symlinked `agy-images`; an existing
+       name; more than 20 MB; a FIFO named `x.jpg` (the run still
+       settles within the test timeout); a second run resuming the same
+       session while the first holds the lock; a worktree root that is
+       not the recorded `cwd`; a symlinked `agy-images`; an existing
        target (the earlier file stays unchanged); `ask` and `review`
        runs.
+     - **Swapped source:** a unit test of the exported source-open
+       helper: list the session folder, replace the listed file with a
+       symlink, then open → refused.
+     - **Ignored:** a worktree whose `.gitignore` has `agy-images/` →
+       the copy happens and a warning says it is ignored.
      - **O6:** a completed image-generator call, no file and no other
        change → `empty_diff`, with agy's text kept.
      - **Warnings only:** a refused file next to a good image still
@@ -177,9 +218,10 @@ From the intent and spec approved at `414de30`.
    - Deps: 1.
    - Traps:
      - no new npm dependency;
-     - a swapped session folder is tested as a symlinked session folder.
-       A file swapped between `readdir` and open is closed by the
-       `O_NOFOLLOW` open through the held folder plus the single handle;
+     - the swapped-source test calls the helper directly; the fake agent
+       cannot time a swap;
+     - Linux-only `/proc/self/fd`: on other hosts the tests assert the
+       no-copy warning instead;
      - never read files outside the session folder;
      - `final_text` is never parsed (#89).
 
@@ -211,12 +253,17 @@ From the intent and spec approved at `414de30`.
      - check `changed_files` for `agy-images/`: a run that also changed
        other files can succeed without an image;
 
-     - images arrive in `agy-images/` as JPEG or PNG;
+     - images arrive in `agy-images/` as JPEG or PNG; a worktree that
+       git-ignores `agy-images/` gets a warning and no `changed_files`
+       entry;
+     - an image run that copies nothing and changes nothing else ends
+       `empty_diff`; one that changed other files can succeed without
+       an image;
      - follow-up edits with `resume_session`, using the
        `agy-images/` file as the reference;
      - the limits: 7 ratios, no size, transparency or format;
-       subscription quota; busy-time failures end `empty_diff` with
-       agy's text;
+       subscription quota; busy-time failures with no other change end
+       `empty_diff` with agy's text;
      - the symptom of an agy tool rename (the guard denies, or no image
        arrives).
    - `docs/tools.md`: an agy image note.
@@ -238,9 +285,10 @@ That conversation's
 hook denial. `<sessionId>` is the manager run's `session_id`.
 
 1. Confirm nixos_config#3602 is merged and deployed, and that its guard
-   tests pass. They cover a valid and an outside `ImagePaths`, a
-   missing, duplicate or other `TypeName`, protected and hard-linked
-   references, an unsafe `ImageName`, and the reply tool. Then run the
+   tests pass, each case with a positive and a negative test: a valid
+   `generate_image`; the reply tool; a missing, duplicate or other
+   `TypeName`; `%`, outside, protected and hard-linked `ImagePaths`;
+   an `ImageName` with `/`, `..` or NUL. Then run the
    live bypass check: an `implement` image run with `ImagePaths` outside
    the worktree. The subagent transcript must show the call denied by
    the pre-tool hook with the guard's reason. If the call ran, stop and
@@ -251,7 +299,7 @@ hook denial. `<sessionId>` is the manager run's `session_id`.
    `AspectRatio: "16:9"` and one reference.
    - The result is `succeeded`, and its `changed_files` lists
      `agy-images/<file>`.
-   - `file` reports JPEG or PNG image data.
+   - `file` reports JPEG image data (the spec's live O1 check).
    - The subagent transcript shows `AspectRatio: "16:9"` and the
      reference in `ImagePaths`.
 4. Live O2: a new `implement` run with `resume_session`, "make it
@@ -306,3 +354,10 @@ None yet.
 - codex r3 F3 [blocker] fake cannot separate frames from files; warning not asserted => fixed (separate frames/files lists, wrong-session, prior-turn and incomplete cases, warning and empty denied_actions asserted)
 - codex r3 F4 O6 empty_diff holds only when the coder changed nothing else => fixed (d7b9884, approved 50d315d)
 - codex r3 F5 fixture scan misses oauth, both Prompt fields, live changed_files, #3602 case list, acp prerequisite, template "save it as" => fixed (plan steps 1, 3, 4 and post-merge; spec template wording d7b9884, approved 50d315d)
+- codex r4: 6 findings (model not reported; verdict NOT READY)
+- codex r4 F1 [blocker] two runs resuming one session can both accept the same image => fixed (per-session O_EXCL lock in the state directory; second-run test)
+- codex r4 F2 [blocker] brain and worktree roots opened by name without identity check; agy-images move; cleanup by name; swapped-source test substituted => fixed (dev/ino checks on both roots and agy-images, identity-checked unlink, direct swapped-source helper test)
+- codex r4 F3 [blocker] a FIFO candidate can block the open before fstat => fixed (O_NONBLOCK open, dirent regular-file filter, FIFO test)
+- codex r4 F4 fake ties completion session and call id to the start; full-id correlation; s-acp is not a UUID => fixed (completeSession/completeCallId, untruncated correlation, uuidSession)
+- codex r4 F5 git-ignored agy-images gives empty_diff after a copy => fixed (check-ignore warning, test, docs)
+- codex r4 F6 O6 condition missing in summary and skill; #3602 list misses % and ImageName cases; O1 live check must be JPEG; stale 414de30 => fixed (wording, full case list, JPEG, 50d315d)
