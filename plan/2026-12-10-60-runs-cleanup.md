@@ -413,6 +413,13 @@ nixos_config PR if it fails.
 - 5: `npm run check` → exit 0, 467 pass (manager rerun); `nix build` → exit 0.
 - 6: implemented by agy (`gemini-4-hydrogen-low`, tier light), run cefdb2ff.
 - 6: `npm run check` → 467 pass (agy); edited lines at most 80 characters (manager).
+- 7: `agent-mcp run --backend codex --kind ask --wait-s 0` (1779 events, under strace) → event-log reads: main 1308 opens, ~62.7 MB; branch 238 opens, ~108 KB
+- 7: `agent-mcp run --backend codex --kind ask --wait-s 0`, twice each, no strace → user+sys CPU main 5.67 s and 5.64 s, branch 4.80 s and 4.69 s; wall time unchanged (~37 s)
+- 7: event appends for the same 1779-event run (strace) → main 1779, branch 701
+- 7: `agent-mcp run --wait-s 50` → the run finishes inside `start()`'s wait, so the poll loop runs once on both; both read every run's meta once at startup (the full scan, by design)
+- 7: live, branch binary → ask succeeded on codex, agy and claude; implement succeeded on codex, agy and claude, each adding only LIVE60.txt with nothing staged
+- 7: `runs --follow <id>` and bare `runs --follow` → same output on main and branch (30/29 and 50/50 lines over the same window)
+- 7: `nix build` → exit 0 at f3fdb90
 
 ## Review triage
 
@@ -446,3 +453,9 @@ nixos_config PR if it fails.
 - Step 3: the unchanged-wake-up check compares the inode as well as mtime and
   size (manager): `atomicMeta` renames a new file in, so a same-size rewrite
   within one mtime tick is still seen.
+- Step 7: the CLI measurement uses `--wait-s 0`. With `--wait-s 50`, `start()`
+  holds until the run ends and the poll loop runs once, so the plan's command
+  measured startup and the backend's pipe, not waiting. `rchar` was dropped as
+  the metric because it counts the Codex pipe; event-log bytes come from an
+  strace of the log's file descriptors instead. The scratch `RunManager`
+  script was not needed: step 3's red test measures the idle wait.
