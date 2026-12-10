@@ -511,7 +511,7 @@ test("image source open does not block on a FIFO (agy-diff r1 F1)", { skip: !pro
   const session = await open(dir, "r");
   t.after(() => session.close());
   await promisify(execFile)("mkfifo", [join(dir, "x.jpg")]);
-  let timer: NodeJS.Timeout | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const opened = await Promise.race([openImageSource(session, "x.jpg"),
     new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("open blocked on a FIFO")), 2_000); })]);
   clearTimeout(timer);
