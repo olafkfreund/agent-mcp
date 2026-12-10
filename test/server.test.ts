@@ -1213,7 +1213,7 @@ test("a runs_list read that stalls answers deadline_exceeded and the server carr
   assert.deepEqual(await server.call("runs_list"), { runs: [] });
   for (const name of ["run_start", "run_batch"]) {
     const { inputSchema } = server.tools.find((tool) => tool.name === name)!;
-    assert.equal((inputSchema.properties?.timeout_s as { maximum?: number }).maximum, 2_147_483, name);
+    assert.equal((inputSchema.properties?.timeout_s as { maximum?: number } | undefined)?.maximum, 2_147_483, name);
   }
 });
 

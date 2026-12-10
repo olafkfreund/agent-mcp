@@ -23,7 +23,6 @@ record({ argv: process.argv.slice(4), pid: process.pid });
 
 let modeSet = false;
 let turn = 0;
-let cancelled = false;
 let nextId = 1000;
 const waiting = new Map();
 let wakePrompt;
@@ -102,10 +101,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id, error: { code: -32600, message: "no mode" } });
     } else void runPrompt(id, params);
   } else if (method === "session/cancel") {
-    cancelled = true;
     wakePrompt?.();
   } else if (id !== undefined) {
     send({ id, error: { code: -32601, message: "Method not found" } });
   }
 }
-void cancelled;

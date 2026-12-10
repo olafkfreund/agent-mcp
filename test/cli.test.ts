@@ -607,6 +607,7 @@ setsid -w sh -c '
       // A missing or empty pid file must never become kill(0), which signals the test's own group.
       assert.ok(Number.isSafeInteger(pid) && pid > 1, "escaped pid");
       try { process.kill(pid, "SIGKILL"); } catch (error) {
+        // oxlint-disable-next-line no-unsafe-finally -- an unexpected kill error must fail the test
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
       }
       for (let i = 0; i < 50 && existsSync(`/proc/${pid}`); i++) {

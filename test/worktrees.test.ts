@@ -270,7 +270,7 @@ test("clean keeps a worktree in use, takes a stale lock, and keeps one that no l
 });
 
 test("clean drops the record of a deleted worktree, ignores unrecorded worktrees and bad records", { skip: !linux }, async (t) => {
-  const { root, source, stateDir, create, outcome, branchExists, records, clean } = await cleaning(t);
+  const { root, source, stateDir, create, outcome, branchExists, clean } = await cleaning(t);
   const gone = await create();
   await rm(gone.path, { recursive: true });
   assert.equal(await outcome(gone.path), "kept (missing, still known to git)");

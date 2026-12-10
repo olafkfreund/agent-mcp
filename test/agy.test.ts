@@ -167,6 +167,7 @@ test("agy reports a denied MCP tool without failing the run, and logs noise", { 
   assert.equal(result.status, "succeeded");
   assert.deepEqual(result.denied_actions, []);
   assert.deepEqual(fake.events.filter((event) => event.type === "tool_call" || event.type === "tool_result")
+    // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
     .map(({ t: _, ...event }) => event), [
     { type: "tool_call", name: "llm-index/status", id: "2" },
     { type: "tool_result", name: "llm-index/status", id: "2", ok: false },
