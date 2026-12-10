@@ -347,6 +347,9 @@ Expected: lint, types and all tests are green, including the new
 - 1 red: `node --test --test-name-pattern="carry no session" test/agy-acp.test.ts` with a UUID planted in image-ok.ndjson → `AssertionError: image-ok.ndjson carries a session id`
 - 2: 837640f..HEAD diff by Codex (run 9e225806, gpt-6.2-astra high); `npm run check` (manager rerun) → lint, both tsc passes and 489 tests green
 - 2 red: `node --test test/agy-acp.test.ts` with O_NOFOLLOW removed from openImageSource → `image source open refuses a listed file replaced by a symlink`: `Missing expected rejection: a swapped source symlink must be refused`; with the frame session check removed → `image copy rejects foreign session` and `foreign completion`: `foreign session must not authorize an image copy`
+- 3: `npm run check` → lint, both tsc passes and 490 tests green (includes test/policy.test.ts secret filters)
+- O4: `node --test --test-name-pattern=O4 test/agy-acp.test.ts` → pass; every `agy acp` launch by the manager records `keyNames: []` with GEMINI_API_KEY, GOOGLE_API_KEY, X_API_KEY and GEMINI_SENTINEL in the server environment
+- 3 red: same test with childEnv made to pass GEMINI_SENTINEL → `AssertionError: {"argv":["acp"],...,"keyNames":["GEMINI_SENTINEL"]}`. Breaking stripSecrets in childEnv alone does not leak a *_API_KEY: the launcher strips again (src/backends/codex.ts:151)
 
 ## Review triage
 

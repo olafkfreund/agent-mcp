@@ -22,7 +22,9 @@ const SENTINEL = "SENTINEL_SECRET";
 if (scenario.stderrSentinel) process.stderr.write(`${SENTINEL} on stderr\n`);
 // Like real agy, leave a process in the group after exiting, which the run manager must stop.
 if (scenario.lingerChild && process.argv[4] === "acp") (await import("node:child_process")).spawn("sleep", ["30"], { stdio: "ignore" }).unref();
-record({ argv: process.argv.slice(4), pid: process.pid });
+// #104 O4: names only, never values, of the variables that could carry a key.
+record({ argv: process.argv.slice(4), pid: process.pid,
+  keyNames: Object.keys(process.env).filter((name) => /_API_KEY$|^GEMINI_|^GOOGLE_/.test(name)) });
 
 let modeSet = false;
 let turn = 0;

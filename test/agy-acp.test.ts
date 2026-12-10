@@ -541,3 +541,16 @@ test("a concurrent resume cannot copy while the first turn holds the session loc
   }
   assert.deepEqual(await readdir(join(h.fake.cwd, "state/agent-mcp/agy-image-sessions")), []);
 });
+
+test("an agy implement run started by the manager gets no API key or GEMINI_/GOOGLE_ variable (#104 O4)", async (t) => {
+  const planted = { GEMINI_API_KEY: "k1", GOOGLE_API_KEY: "k2", X_API_KEY: "k3", GEMINI_SENTINEL: "s" };
+  const saved = Object.fromEntries(Object.keys(planted).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, planted);
+  t.after(() => { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  const h = await imageManager(t, { turns: [{ chunks: ["done"] }] });
+  await h.run("implement");
+  const launches = (await h.fake.transcript()).filter((line) => line.argv?.[0] === "acp");
+  // The manager's handshake probes start `agy acp` too; every launch must be clean.
+  assert.ok(launches.length >= 1);
+  for (const launch of launches) assert.deepEqual(launch.keyNames, [], JSON.stringify(launch));
+});
