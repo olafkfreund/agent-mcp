@@ -241,6 +241,13 @@ nothing breaks before #3564.
 - 4 (not needed): `herdr-run` already emits OSC 7501 `working` and
   `done`/`error` on its hc path, so no follow-up issue is filed.
 
+- 5 red: with `src/herdr.ts` from before step 5, the probe test fails with
+  `bridging should pass` (manager rerun).
+- 5 green: `npm run check`, 452 of 452 pass (manager rerun). An earlier
+  parallel run under load failed two timing tests unrelated to herdr, a
+  different pair each run, and passed on the rerun. Implemented by Codex
+  (`gpt-6.2-astra`, high, tier heavy), run b1b17154.
+
 ## Deviations
 
 - Step 3's live check showed that the spec's same-group probe can't pass with

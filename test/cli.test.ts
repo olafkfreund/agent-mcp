@@ -583,11 +583,34 @@ test("the herdr probe passes only when stdio passes through, and launch uses the
     const through = await script("through", `printf '%s\\n' "$1 $2" >> ${quote(log)}\nshift\nexec "$@"`);
     const holding = await script("holding", 'shift\ninput=$(cat)\nprintf \'%s\\n\' "$input" | "$@"');
     const decorating = await script("decorating", 'shift\necho banner\nexec "$@"');
-    const regrouping = await script("regrouping", 'shift\nsetsid -w "$@"');
+    const escapedPid = join(root, "regrouping.pid");
+    const regrouping = await script("regrouping", `shift
+setsid -w sh -c 'echo $$ > "$0"; exec "$@"' ${quote(escapedPid)} "$@"`);
+    const bridging = await script("bridging", `shift
+setsid -w sh -c '
+  "$@" <&0 &
+  command_pid=$!
+  while kill -0 "$command_pid" 2>/dev/null && kill -0 "$0" 2>/dev/null; do sleep 0.1; done
+  kill "$command_pid" 2>/dev/null
+  wait "$command_pid"
+' "$$" "$@"`);
     const pidFile = join(root, "stubborn.pid");
     const stubborn = await script("stubborn", `trap '' TERM\necho $$ > ${quote(pidFile)}\nsleep 60`);
     assert.equal(await probeHerdr(through, "agy", env), true);
-    for (const wrapper of [decorating, regrouping]) assert.equal(await probeHerdr(wrapper, "agy", env), false, wrapper);
+    assert.equal(await probeHerdr(bridging, "agy", env), true, "bridging should pass");
+    assert.equal(await probeHerdr(decorating, "agy", env), false);
+    try {
+      assert.equal(await probeHerdr(regrouping, "agy", env), false);
+    } finally {
+      const pid = Number(await readFile(escapedPid, "utf8"));
+      try { process.kill(pid, "SIGKILL"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+      for (let i = 0; i < 50 && existsSync(`/proc/${pid}`); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
     assert.equal(await probeHerdr(holding, "agy", env, 500), false);
     assert.equal(await probeHerdr(join(root, "absent"), "agy", env), false);
     // Ignoring SIGTERM does not leave it behind.
