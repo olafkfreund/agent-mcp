@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 104
 intent: intent/2026-12-10-104-nanobanana-backend.md
 ---
@@ -26,7 +26,8 @@ sequenceDiagram
   G->>S: invoke_subagent (guard: type check)
   S->>S: generate_image (guard: paths)
   S-->>G: image saved
-  G->>G: place file in worktree
+  S-->>A: tool result (path, structured)
+  A->>A: copy into worktree (3c)
   A-->>M: changed_files
 ```
 
@@ -34,21 +35,33 @@ sequenceDiagram
 
 The work splits into four parts, in two repositories.
 
-**1. Live gate, run first.** Once `gemini-nano-banana-3` has capacity,
-one agy `ask` run in a throwaway worktree records three things. The
-results go in the plan's Evidence and fixtures.
+**1. Live gate, run first.** Reopened after codex r1 (F2, F3).
+agent-mcp's events drop tool arguments (`src/backends/agy-acp.ts:195-204`),
+and the guard logs only names, and only when `AGY_CODER=1`. So the gate
+does not use agent-mcp or the guard log. A small recorder runs
+`agy acp` directly in a throwaway worktree and saves every JSON-RPC
+message both ways. Before anything is committed, it replaces the home
+path, the session and conversation ids, and any token-shaped value with
+placeholders.
 
-- **(a)** The ACP `session/update` events agent-mcp receives for
-  `invoke_subagent`, and for the subagent's own calls, if any reach it.
-  Today's mapping is `src/backends/agy-acp.ts:195-204`.
-- **(b)** The hook payload of `invoke_subagent`, `generate_image` and
-  the reply. A logging hook records these, through the guard's existing
-  `AGY_GUARD_LOG`.
-- **(c)** The absolute path of the saved image, and whether it is under
-  `~/.gemini/antigravity-cli/brain/<conversation>/`.
+It records two runs.
 
-  The run is `ask` because the guard is not active there, so the gate
-  works before nixos_config#3602 ships.
+- **Failure run.** It can run now, while the model answers 503. It
+  shows whether a failed `generate_image` reaches the client as a
+  structured status, and if so the exact field.
+- **Success run.** Once the model has capacity, it shows:
+  - **(a)** the `session/update` messages for `invoke_subagent` and any
+    subagent calls, with their arguments, results and ids;
+  - **(b)** whether the subagent's calls reach the client at all. They
+    reach the hook if they reach `session/request_permission` or carry a
+    hook decision. Otherwise this is settled under part 2 by a live
+    deny test;
+  - **(c)** where the image is saved, and whether that path appears in a
+    structured tool result for this session and call id;
+  - **(d)** whether `generate_image` can save inside the worktree when
+    asked (3a).
+
+The recordings are the fixtures for parts 3 and 4.
 
 **2. nixos_config#3602, through that repo's own workflow.**
 `modules/programs/agy-guard-adapter.sh` gets three new cases. The
@@ -71,48 +84,82 @@ default branch stays `deny`.
 - The subagent's reply tool (its name comes from gate 1(b)): allowed.
   It writes nothing.
 
-If gate 1(b) shows the subagent's calls do not pass through the hook,
-the `generate_image` case is unnecessary. Its `ImagePaths` then cannot
-be checked by the guard, and the plan records that gap in
-`docs/security.md` instead of claiming it is enforced.
+Bypass check (reopened after codex r1, F7). After #3602 is deployed,
+one live `implement` run asks for an edit with an `ImagePaths` entry
+outside the worktree. The guard must deny it. If the subagent's calls
+bypass the hook, O5 cannot be met: the work stops and returns to the
+owner. A documented gap is not accepted.
 
-**3. Getting the image into the worktree.** Taken in this order; gate
-1(c) decides which one.
+Each guard case gets a positive and a negative test in #3602:
+- a valid `generate_image`;
+- the reply tool;
+- a missing, duplicate or other `TypeName`;
+- `%`, outside, protected and hard-linked `ImagePaths`;
+- an `ImageName` with `/`, `..` or NUL.
 
-- **3a.** The subagent can be told an output inside the worktree. Then
-  nothing more is needed.
-- **3b.** agy's main agent copies the artifact in with `run_command`.
-  This is used only if `claude-coder-guard` already allows a `cp` whose
-  source is agy's artifacts directory. No guard change is made for
-  this.
-- **3c.** Otherwise, agent-mcp copies it. After an agy `implement` run,
-  `src/backends/agy-acp.ts` takes image paths only from the structured
-  tool-result events of gate 1(a), never from model text. It copies
-  only files that are:
-  - under agy's artifacts directory for this run's session id;
-  - PNG or JPEG by their magic bytes;
-  - at most 20 MB.
+**3. Getting the image into the worktree.** Reopened after codex r1
+(F1, F2, F4).
 
-  They go into `<worktree>/agy-images/<name>`. Symlinks and existing
-  targets are refused. The copied files then appear in `changed_files`
-  through the existing diff (`src/diff.ts:52`).
+- **3a.** If gate 1(d) shows that `generate_image` saves inside the
+  worktree when asked, nothing more is needed.
+- **3b, rejected.** The guard denies any tool argument containing
+  `.gemini` (`coder-guard:52-54`), so agy can never copy its own
+  artifact in. For the same reason, a follow-up edit can only reference
+  an image already in the worktree.
+- **3c.** Otherwise, agent-mcp copies the image, in
+  `src/backends/agy-acp.ts`.
+  - **Provenance.** A copy is made only for a `tool_call_update` with
+    `status: "completed"` that matches all of these:
+    - this run's session id;
+    - the current `implement` turn;
+    - a call id first seen as the image tool (its name comes from gate
+      1(a)).
 
-**4. Failures (O6).** agy's `image-generator` already retries up to
-three times (agy changelog, 1.5.x). agent-mcp adds no second retry
-loop.
+    Updates for another session, an unrelated tool, a cancelled turn or
+    a duplicate are ignored. `review` and `ask` never copy.
+  - **Source.** Open the path with `O_NOFOLLOW`, then check through that
+    handle:
+    - `fstat` shows a regular file with link count 1;
+    - the real path of the opened handle (`/proc/self/fd`) lies inside
+      agy's artifacts directory for this session;
+    - the PNG or JPEG magic bytes;
+    - at most 20 MB, enforced while reading.
 
-- **Structured error:** if gate 1(a) shows a structured error code in
-  the tool result (`UNAVAILABLE` 503, `RESOURCE_EXHAUSTED`,
-  `UNAUTHENTICATED`), `agy-acp.ts` maps it:
-  - 503 → `BackendOutcome.error`, with `"No capacity available"` added
-    to the default `transient_errors` (`src/config.ts:81`), so the
-    existing one retry applies;
-  - 429 → `failure: "quota_exhausted"`;
-  - 401/403 → `failure: "auth_required"`.
-- **No structured error:** if the error is only in model text, nothing
-  is parsed (#89 forbids classifying text). The run fails with
-  `empty_diff`, and `final_text` carries agy's error. The docs then say
-  so plainly.
+    Validation and copying read from the same handle.
+  - **Destination.**
+    - Open the worktree root, and create or open `agy-images` relative
+      to it, with `O_NOFOLLOW` and `O_DIRECTORY`.
+    - Create the file in it exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`).
+    - Reject a basename with `/`, NUL or a leading `.`.
+    - Delete a partial file if the copy fails.
+
+    Every refusal becomes a `warning` event and a `denied_actions`
+    entry.
+  - The copied files appear in `changed_files` through the existing
+    diff (`src/diff.ts:52`).
+
+**4. Failures (O6).** Reopened after codex r1 (F3, F5). agy's
+`image-generator` retries up to three times on its own.
+
+- **The outcome.** An `implement` turn whose image tool result failed,
+  with no later successful image result in the same turn, ends as
+  `BackendOutcome.status: "failed"`. Its `error` is the structured
+  status text. A failed attempt followed by a successful one ends
+  `succeeded`.
+- **Structured error** (from the failure recording):
+  - 503 / `UNAVAILABLE` → a failed outcome. The one existing retry
+    (`src/runs.ts:811-818`) applies through a new **per-backend**
+    `backends.agy.transient_errors` entry, `"No capacity available"`.
+    The global `policy.transient_errors` default stays unchanged, so
+    Claude and agy-print matching is unaffected. The manager uses the
+    global list plus the backend's own.
+  - 429 / `RESOURCE_EXHAUSTED` → `failure: "quota_exhausted"`, never
+    retried.
+  - 401/403 / `UNAUTHENTICATED`, `PERMISSION_DENIED` →
+    `failure: "auth_required"`.
+- **Text only.** If the failure recording shows no structured status,
+  nothing is parsed (#89). The run ends `empty_diff` under the normal
+  verdict, with agy's text, and the docs say so.
 
 **5. Docs (O7).**
 
@@ -124,8 +171,9 @@ loop.
   <one of 7>, references <worktree paths>; save it as <path>.
   ```
 
-  It also covers follow-up edits by `run_send` with the earlier image
-  as a reference.
+  It also covers follow-up edits: a new `implement` run with
+  `resume_session`, in the same worktree, with the earlier image (now in
+  the worktree) as a reference.
 - An agy note in `docs/tools.md`.
 - A security note in `docs/security.md`.
 
@@ -139,6 +187,11 @@ loop.
   API, and breaks #88.
 - **Running image work as `ask` to avoid the guard.** `ask` must not
   write files, and the image could not reach the worktree.
+- **agy copying its own artifact in (3b).** The guard denies `.gemini`
+  in any argument (#2291).
+- **A global transient pattern.** It would also retry matching Claude
+  and agy-print errors.
+- **Documenting a hook bypass.** It contradicts O5.
 - **Turning the guard off (`AGY_CODER` unset) for image runs.** That
   removes every write and command check from the run.
 - **Allowing all subagents.** Other subagent types can run commands
@@ -163,30 +216,40 @@ loop.
 
 ## Verification
 
-- **O1:** an agy `implement` run in a worktree with the image prompt →
-  `state: succeeded`, and `changed_files` lists the PNG (`file` reports
-  PNG image data). Recorded in Evidence. Plus unit tests for 3c, if
-  used: a fixture event stream → the copied file; a symlink, an
-  oversize file or a path outside the artifacts directory → refused.
-- **O2:** `run_send` `follow_up` "make it blue" on the O1 run → a second
-  image changes, and its `ImagePaths` was the first image (event log).
-- **O3:** the run's tool-call event shows the requested `AspectRatio`
-  and `ImagePaths`. A reference outside the worktree → denied by the
-  guard (nixos_config test).
-- **O4:** `git grep -nE "GEMINI_API_KEY|oauth_creds"` on the diff →
-  only the existing #88 deny list. The child environment of an image
-  run (debug log) holds no new variable.
-- **O5:** nixos_config guard tests:
-  - `invoke_subagent` with another `TypeName`, two type keys, or none →
-    deny;
-  - `image-generator` → allow;
-  - `generate_image` with an outside path, a `%` path or a hard-linked
-    path → deny.
-- **O6:** unit tests with recorded ACP fixtures:
-  - a 503 → transient, one retry;
-  - a 429 → `quota_exhausted`;
-  - a 401 → `auth_required`;
-  - or, if gate 1(a) shows no structured error, a test that such a run
-    ends `empty_diff` with agy's text, plus the docs note.
-- **O7:** `npm test` (the skill-lint script `scripts/plugin-skills.mjs`)
-  passes, and the new skill section and docs are in the diff.
+- **O1:** before merge, the 3c unit tests in `test/agy-acp.test.ts`,
+  using the success recording:
+  - the copy happens;
+  - these are refused: a symlinked or swapped source, a hard-linked
+    source, a symlinked `agy-images` parent, an existing target, a
+    foreign session, an unrelated tool, a cancelled turn, a duplicate
+    update, oversize or non-image content, `ask` and `review`, and
+    cleanup after a failed copy.
+
+  After deploy: a live `implement` run → `succeeded`, the PNG is in
+  `changed_files`, and `file` reports PNG image data.
+- **O2:** after deploy, a new `implement` run with `resume_session` in
+  the same worktree → a second image changes. The recorder shows the
+  first image as `ImagePaths`.
+- **O3:** the recorder shows the requested `AspectRatio` and
+  `ImagePaths`. The #3602 tests deny an outside reference.
+- **O4:** before merge:
+  - a fake-child test in `test/agy-acp.test.ts` asserts that the
+    launched agy environment holds no `*_API_KEY` or `GEMINI_*`
+    variable;
+  - the existing secret-filter tests (`test/policy.test.ts`) still pass;
+  - `grep -rE "ya29\.|oauth|/home/" test/fixtures/agy/` finds nothing
+    in the committed recordings.
+- **O5:** the #3602 positive and negative guard tests, and the live
+  bypass check in part 2.
+- **O6:** before merge, manager-level tests in `test/runs.test.ts`
+  driving the fake ACP agent with the failure recording:
+  - persistent 503 → exactly two launches, then failed;
+  - 429 → one launch, `quota_exhausted`;
+  - 401/403 → one launch, `auth_required`;
+  - a failed attempt then success → `succeeded`;
+  - or, for the text-only branch, `empty_diff` with agy's text.
+
+  `test/config.test.ts:48` still asserts the unchanged global default.
+- **O7:** `npm run check` (lint, types, tests, skill frontmatter in
+  `test/package.test.ts`) passes, and the skill section and docs are in
+  the diff.
