@@ -168,6 +168,24 @@ nothing breaks before #3564.
 - 1 green: `npm run check`, 452 of 452 pass (manager rerun). Implemented by
   Codex (`gpt-6.2-sol`, medium, tier standard), run ee75d738.
 
+- 2: `npm run check`, 452 of 452 pass (manager rerun). Implemented by agy
+  (`gemini-4-hydrogen-low`, tier light), run 36ca6339; the manager reordered
+  one sentence in `docs/config.md`.
+- 3 (failed, blocks the outcome): from app terminal `t34` (`HERDR_ENV`
+  unset, listed by `herdr-app ls`), the gate now passes. The warning changed
+  to `the stdio probe has not passed`. But `doctor --probe` records
+  `herdr: false` for codex, agy and claude, so every ask ran headless (all
+  three `succeeded`, no child terminal).
+  - Cause: the probe's line comes back intact, but the command runs in its
+    own process group inside the hc terminal (wrapper pid 150190, command
+    group 150253). `herdr-run` runs the command in a separate pane or
+    terminal on both its TUI and hc paths. It ends the command through its
+    own traps (TERM: stop the group, close the pane) and a watchdog (wrapper
+    gone: stop the group within about 2 s), not a shared process group. The
+    spec's same-group probe requirement can't pass with `herdr-run`.
+- 4 (not needed): `herdr-run` already emits OSC 7501 `working` and
+  `done`/`error` on its hc path, so no follow-up issue is filed.
+
 ## Deviations
 
 None yet.
