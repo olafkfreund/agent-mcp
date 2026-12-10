@@ -4,8 +4,12 @@
 
 - Fix: Codex runs no longer fail at sandbox setup with `bwrap: Can't mount on
   symlink destination` when a credential path is a symlink, such as a Home
-  Manager `~/.npmrc`. Each path is denied at its real location, an absent
-  path under its real parent, and a dangling symlink not at all (#96).
+  Manager `~/.npmrc`. Each path is denied at its real location: an absent
+  path under its resolved ancestors, and a dangling symlink at its target, so
+  a target created mid-run stays unreadable. A path this user can't reach (a
+  symlink loop, `EACCES`) or one that resolves to a device such as `/dev/null`
+  is left out, and a list with nothing left keeps the plain sandbox mode. A
+  credential symlink repointed during a run is not followed (#96).
 
 - Added: `agent-mcp runs why <id>` and `runs why --last [n]` show the owner
   why a run failed. They read the run's record, its error and warning

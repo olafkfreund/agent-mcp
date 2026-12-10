@@ -1,8 +1,8 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { readlinkSync, realpathSync, statSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -81,36 +81,40 @@ function sandboxFor(spec: RunSpec): NonNullable<ThreadStartParams["sandbox"]> {
 }
 
 /**
+ * Where to deny a credential path in Codex's sandbox (#96). bwrap can't mount on a symlink, so the path is denied at
+ * its real location: an existing file or directory at its realpath, an absent path under its resolved ancestors, and a
+ * dangling symlink at its target, which may appear mid-run. A path this user can't reach (a loop, EACCES, ENOTDIR) or
+ * that resolves to a device such as /dev/null holds nothing Codex could read, so it is left out.
+ */
+function denyTarget(path: string, hops = 0): string | undefined {
+  if (hops > 40) return undefined;
+  try {
+    const real = realpathSync(path);
+    const stat = statSync(real);
+    return stat.isFile() || stat.isDirectory() ? real : undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+  }
+  let link: string | undefined;
+  try {
+    link = readlinkSync(path);
+  } catch {}
+  if (link !== undefined) return denyTarget(resolve(dirname(path), link), hops + 1);
+  const parent = dirname(path);
+  if (parent === path) return path;
+  const real = denyTarget(parent, hops + 1);
+  return real === undefined ? undefined : join(real, basename(path));
+}
+
+/**
  * A named permission profile denying the credential paths (#88). A session sandbox mode wins over
  * default_permissions, so the profile replaces it. Only :read-only and :workspace can be extended,
  * so full access and an empty list keep the plain sandbox mode.
  */
-/**
- * Where to deny a credential path in Codex's sandbox. bwrap can't mount on a symlink (#96), so an existing path is
- * denied at its real location; an absent one under its real parent; a dangling symlink, with nothing to read, not at all.
- */
-function denyTarget(path: string): string | undefined {
-  try {
-    return realpathSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return path;
-  }
-  try {
-    lstatSync(path);
-    return undefined;
-  } catch {}
-  try {
-    return join(realpathSync(dirname(path)), basename(path));
-  } catch {
-    return path;
-  }
-}
-
 function permissionsFor(spec: RunSpec) {
   const sandbox = sandboxFor(spec);
-  const paths = spec.credential_paths ?? [];
-  if (!paths.length || sandbox === "danger-full-access") return { sandbox };
-  const targets = paths.map(denyTarget).filter((path): path is string => path !== undefined);
+  const targets = (spec.credential_paths ?? []).map((path) => denyTarget(path)).filter((path) => path !== undefined);
+  if (!targets.length || sandbox === "danger-full-access") return { sandbox };
   const filesystem = Object.fromEntries(targets.map((path) => [path, "deny" as const]));
   return { sandbox, profile: { extends: sandbox === "read-only" ? ":read-only" : ":workspace", filesystem } };
 }
