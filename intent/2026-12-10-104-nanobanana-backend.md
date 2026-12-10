@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 104
 author: olafkfreund
 ---
@@ -70,8 +70,10 @@ busy at launch.
 - **O6.** Reduced 2026-12-10, after recording G1/G2. agy reports no
   structured error for the image subagent, and model text is never
   classified (#89).
-  - An image run that produces no image fails as `empty_diff`, with
-    agy's own explanation in the result.
+  - An image run that produces no image and changes nothing else fails
+    as `empty_diff`, with agy's own explanation in the result. If agy
+    also changed other files, the run can succeed without an image, so
+    callers check `changed_files` for `agy-images/`.
   - Auth and quota errors of the agy session itself keep today's
     handling.
   - There is no image-specific retry.

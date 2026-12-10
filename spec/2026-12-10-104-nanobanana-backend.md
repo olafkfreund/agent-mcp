@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 104
 intent: intent/2026-12-10-104-nanobanana-backend.md
 ---
@@ -125,8 +125,10 @@ Each guard case gets a positive and a negative test in #3602:
 image error, and #89 forbids classifying text. So agent-mcp adds no
 mapping, no retry pattern and no config key.
 
-- An image run that copies nothing ends `empty_diff`, with agy's text
-  in the result.
+- An image run that copies nothing and changes nothing else ends
+  `empty_diff`, with agy's text in the result. If agy changed other
+  files, the run can succeed without an image; the docs tell callers to
+  check `changed_files` for `agy-images/`.
 - Session-level auth and quota errors keep today's handling.
 
 The docs say this plainly.
@@ -138,8 +140,11 @@ The docs say this plainly.
 
   ```text
   Use your image-generator subagent to make <subject>, aspect ratio
-  <one of 7>, references <worktree paths>; save it as <path>.
+  <one of 7>, references <worktree paths>.
   ```
+
+  The template names no save location: agy cannot choose one, and
+  agent-mcp places the image in `agy-images/`.
 
   It also covers follow-up edits: a new `implement` run with
   `resume_session`, in the same worktree, with the earlier image (now in
