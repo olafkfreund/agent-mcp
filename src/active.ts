@@ -1,9 +1,10 @@
 // `agent-mcp runs --active [--short]` (#37): the active runs from the index, for a status line.
-// Node built-ins and ./policy.ts only: no config, no zod, no reconcile, no writes.
-import { open, readFile, readdir } from "node:fs/promises";
+// Lightweight imports only: no config, no zod, no reconcile, no writes.
+import { readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { readNewLines } from "./run-store.ts";
 import { ownerGone, type ProcessOwner } from "./policy.ts";
 import {
   BACKENDS, eventType, FINAL_STATES, KINDS, RUN_STATES, summary, toolName, UNFINISHED, validId, WAITING,
@@ -107,38 +108,18 @@ function finalLine(meta: FollowMeta): string {
 }
 
 async function followEvents(path: string, cursor: Cursor, line: FollowLine, signal: AbortSignal): Promise<void> {
-  const file = await open(path, "r");
-  try {
-    const { size } = await file.stat();
-    const buffer = Buffer.alloc(Math.min(64 * 1024, Math.max(0, size - cursor.offset)));
-    let partial = cursor.partial.length ? [cursor.partial] : [];
-    let previousDelta = false;
-    while (cursor.offset < size && !signal.aborted) {
-      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - cursor.offset), cursor.offset);
-      if (!bytesRead || signal.aborted) break;
-      cursor.offset += bytesRead;
-      const bytes = buffer.subarray(0, bytesRead);
-      let start = 0;
-      for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
-        const fragment = bytes.subarray(start, end);
-        const event = JSON.parse((partial.length ? Buffer.concat([...partial, fragment]) : fragment).toString("utf8"));
-        partial = [];
-        start = end + 1;
-        const type = typeof event?.type === "string" && eventType.test(event.type) ? event.type : "?";
-        const delta = type === "message_delta";
-        if (!delta || !previousDelta) {
-          const name = (type === "tool_call" || type === "tool_result") &&
-            typeof event.name === "string" && toolName.test(event.name) ? ` ${event.name}` : "";
-          line(delta ? "message" : type + name, Number.isFinite(event?.t) ? event.t : NaN);
-        }
-        previousDelta = delta;
-      }
-      if (start < bytesRead) partial.push(Buffer.from(bytes.subarray(start)));
+  let previousDelta = false;
+  await readNewLines(path, cursor, (raw) => {
+    const event = JSON.parse(raw);
+    const type = typeof event?.type === "string" && eventType.test(event.type) ? event.type : "?";
+    const delta = type === "message_delta";
+    if (!delta || !previousDelta) {
+      const name = (type === "tool_call" || type === "tool_result") &&
+        typeof event.name === "string" && toolName.test(event.name) ? ` ${event.name}` : "";
+      line(delta ? "message" : type + name, Number.isFinite(event?.t) ? event.t : NaN);
     }
-    cursor.partial = partial.length === 1 ? partial[0] : Buffer.concat(partial);
-  } finally {
-    await file.close();
-  }
+    previousDelta = delta;
+  }, signal);
 }
 
 /** Follow the published records without reconciling them or loading configuration. */

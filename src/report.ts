@@ -12,26 +12,30 @@ const parsed = (line: string): Record<string, unknown> | undefined => {
   }
 };
 
-/** Parses only the lines that can count: those naming a tool call, and the last line. */
-export function progressOf(lines: string[]): Progress {
+export function progress() {
   let tool_calls = 0;
-  // A line can name a tool only in plain text or through a \u escape; every other line is skipped unparsed.
-  const maybe = (line: string, word: string) => line.includes(word) || line.includes("\\u");
-  for (const line of lines) if (maybe(line, '"tool_call"') && parsed(line)?.type === "tool_call") tool_calls++;
-  const last = lines.length ? parsed(lines[lines.length - 1]!) : undefined;
   let last_tool: string | undefined;
-  for (let i = lines.length - 1; i >= 0 && !last_tool; i--) {
-    if (!maybe(lines[i]!, '"tool_')) continue;
-    const event = parsed(lines[i]!);
-    if ((event?.type === "tool_call" || event?.type === "tool_result") && typeof event.name === "string" && toolName.test(event.name)) {
-      last_tool = event.name;
-    }
-  }
+  let lastLine: string | undefined;
   return {
-    tool_calls,
-    ...(last && typeof last.t === "number" && Number.isFinite(last.t) && { last_event_at: last.t }),
-    ...(last && { last_event: typeof last.type === "string" && eventType.test(last.type) ? last.type : "?" }),
-    ...(last_tool && { last_tool }),
+    add(line: string) {
+      lastLine = line;
+      // Tool types can also be written with JSON unicode escapes.
+      if (!line.includes('"tool_') && !line.includes("\\u")) return;
+      const event = parsed(line);
+      if (event?.type === "tool_call") tool_calls++;
+      if ((event?.type === "tool_call" || event?.type === "tool_result") && typeof event.name === "string" && toolName.test(event.name)) {
+        last_tool = event.name;
+      }
+    },
+    value(): Progress {
+      const last = lastLine && parsed(lastLine);
+      return {
+        tool_calls,
+        ...(last && typeof last.t === "number" && Number.isFinite(last.t) && { last_event_at: last.t }),
+        ...(last && { last_event: typeof last.type === "string" && eventType.test(last.type) ? last.type : "?" }),
+        ...(last_tool && { last_tool }),
+      };
+    },
   };
 }
 

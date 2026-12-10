@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -1052,6 +1052,81 @@ async function pruneStore(t: TestContext) {
   const left = async () => (await readdir(runs)).sort();
   return { root, runs, at, plant, manage, left };
 }
+
+async function waitStore(t: TestContext) {
+  const { runs, plant, manage } = await pruneStore(t);
+  await plant("wait", { state: "running", created_at: 0 });
+  const dir = join(runs, "wait");
+  const finish = async () => {
+    await writeFile(join(dir, "terminal.tmp"), JSON.stringify({ run_id: "wait", state: "succeeded", created_at: 0 }));
+    await rename(join(dir, "terminal.tmp"), join(dir, "meta.json"));
+  };
+  const manager = manage();
+  const wait = (after_event: number, wait_s = 0, until: "event" | "terminal" = "event") =>
+    manager.status("wait", { after_event, wait_s, until, deadlineAt: Infinity });
+  return { wait, finish, log: join(dir, "events.ndjson") };
+}
+
+test("incremental wait reads an idle log less than twice", { skip: !linux }, async (t) => {
+  const { log, wait } = await waitStore(t);
+  const contents = (JSON.stringify({ t: 1, type: "text", text: "a".repeat(200) }) + "\n").repeat(2000);
+  await writeFile(log, contents);
+  const rchar = async () => Number(/^rchar: (\d+)/m.exec(await readFile("/proc/self/io", "utf8"))![1]);
+  const before = await rchar();
+  const keepAlive = setInterval(() => {}, 3000);
+  t.after(() => clearInterval(keepAlive));
+  const status = await wait(2000, 2);
+  const bytes = await rchar() - before;
+  assert.deepEqual(status?.events, []);
+  assert.ok(bytes < 2 * contents.length, `read ${bytes} bytes for a ${contents.length}-byte log`);
+});
+
+test("incremental wait doubles its delay to 250ms and resets on change", async () => {
+  const { nextDelay } = await import("../src/runs.ts");
+  let delay = 25;
+  for (const expected of [50, 100, 200, 250, 250]) {
+    delay = nextDelay(delay, false);
+    assert.equal(delay, expected);
+  }
+  assert.equal(nextDelay(delay, true), 25);
+});
+
+test("incremental wait returns the final append with the terminal state", async (t) => {
+  const { wait, log, finish } = await waitStore(t);
+  const status = wait(0, 3, "terminal");
+  await sleep(75);
+  const event = { t: 1, type: "tool_call", name: "read" };
+  await appendFile(log, JSON.stringify(event) + "\n");
+  await finish();
+  const result = await status;
+  assert.equal(result?.state, "succeeded");
+  assert.deepEqual(result.events, [event]);
+});
+
+test("incremental wait resumes by line across chunk and UTF-8 boundaries", async (t) => {
+  const { wait, log } = await waitStore(t);
+  const prefix = '{"text":"';
+  const large = prefix + "a".repeat(65535 - prefix.length) + '界","t":0,"type":"message"}\n';
+  const events = Array.from({ length: 104 }, (_, t) => ({ t, type: "message" }));
+  const lines = (from: number, to: number) => events.slice(from, to).map(e => JSON.stringify(e) + "\n").join("");
+  await writeFile(log, large + lines(1, 102));
+  const first = (await wait(0))!;
+  assert.deepEqual(first.events, events.slice(0, 100));
+  await appendFile(log, lines(102, 104));
+  const second = (await wait(first.after_event))!;
+  assert.deepEqual(second.events, events.slice(100));
+  assert.deepEqual((await wait(second.after_event))?.events, []);
+});
+
+test("incremental wait sees a terminal state within 400ms after two idle seconds", async (t) => {
+  const { wait, finish } = await waitStore(t);
+  const status = wait(0, 4, "terminal");
+  await sleep(2000);
+  await finish();
+  const published = performance.now();
+  assert.equal((await status)?.state, "succeeded");
+  assert.ok(performance.now() - published < 400);
+});
 
 test("prune removes only old runs in a persisted terminal state", async (t) => {
   const { root, runs, at, plant, manage, left } = await pruneStore(t);

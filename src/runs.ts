@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { z } from "zod";
@@ -21,13 +21,13 @@ import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./projec
 import { within } from "./deadline.ts";
 import { captureDiff, changedFiles } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
-import { aggregate, progressOf } from "./report.ts";
+import { aggregate, progress } from "./report.ts";
 import {
   batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema, tokenFields, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
   type RunRequest, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
-import { atomicMeta, clearActive, markActive, readJson } from "./run-store.ts";
+import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./run-store.ts";
 import {
   ACTIVE, eventType, FINAL_STATES, RUN_STATES, summary, terminal, toolName, validId, validWaiting,
 } from "./states.ts";
@@ -35,6 +35,14 @@ import {
 export { captureDiff } from "./diff.ts";
 export { batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema } from "./run-schemas.ts";
 export type { Meta, RunRequest, RunState, WaitingOn } from "./run-schemas.ts";
+
+export function nextDelay(previousMs: number, changed: boolean): number {
+  return changed ? 25 : Math.min(previousMs * 2, 250);
+}
+
+function missingFile(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== "ENOENT") throw error;
+}
 
 type Stopped = "cancelled" | "timed_out";
 type Deadline = { deadlineAt: number };
@@ -1113,27 +1121,57 @@ export class RunManager {
     const waiting = meta.state === "queued" ? validWaiting(meta.waiting_on) : undefined;
     if (waiting) return `queued, waiting on ${waiting}`;
     if (!ACTIVE.has(meta.state)) return meta.state;
-    const { tool_calls, last_tool } = progressOf(await this.log(id));
+    const activity = progress();
+    for (const line of await this.log(id)) activity.add(line);
+    const { tool_calls, last_tool } = activity.value();
     return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}`;
   }
 
-  private async poll(id: string, cursor: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
-    let initial: RunState | undefined;
+  private async poll(id: string, after: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
+    const dir = this.dir(id);
+    const metaPath = join(dir, "meta.json");
+    const logPath = join(dir, "events.ndjson");
+    const cursor = { offset: 0, partial: Buffer.alloc(0) };
+    const activity = progress();
+    const lines: string[] = [];
+    let count = 0;
+    let meta: Meta | undefined;
+    let previousMeta: Awaited<ReturnType<typeof stat>> | undefined;
+    let previousLog: typeof previousMeta;
+    let delay = 25;
     do {
-      const meta = await this.meta(id);
+      const stopped = performance.now() >= stop;
+      const [metaStat, logStat] = await Promise.all([stat(metaPath).catch(missingFile), stat(logPath).catch(missingFile)]);
+      if (!metaStat) return;
+      // atomicMeta renames a new file in, so the inode catches a same-size rewrite within one mtime tick.
+      const changed = metaStat.ino !== previousMeta?.ino || metaStat.mtimeMs !== previousMeta?.mtimeMs || metaStat.size !== previousMeta?.size ||
+        logStat?.mtimeMs !== previousLog?.mtimeMs || logStat?.size !== previousLog?.size;
+      const previousState: RunState | undefined = meta?.state;
+      if (!meta || changed) meta = await this.meta(id);
       if (!meta) return;
       const status: Status = {
-        run_id: id, state: meta.state, reason: meta.reason, after_event: cursor, events: [],
+        run_id: id, state: meta.state, reason: meta.reason, after_event: after, events: [],
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
         ...(meta.review?.run_id && { review: { run_id: meta.review.run_id } }),
         ...(meta.project_policy && { project_policy: meta.project_policy }),
         ...(meta.state === "queued" && validWaiting(meta.waiting_on) && { waiting_on: meta.waiting_on }),
       };
       if (mode === "terminal") update(status);
-      if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
-        const lines = await this.log(id);
-        // At most 100 per call; the cursor carries on from there.
-        const events = lines.slice(cursor, cursor + 100).map((line) => {
+      if (changed) {
+        // The writer appends its final events before publishing terminal metadata.
+        const snapshot = terminal(meta.state) ? await stat(logPath).catch(missingFile) : logStat;
+        if (snapshot && cursor.offset < snapshot.size) {
+          await readNewLines(logPath, cursor, (line) => {
+            activity.add(line);
+            if (count >= after && lines.length < 100) lines.push(line);
+            count++;
+          }, undefined, snapshot.size).catch(missingFile);
+        }
+        previousMeta = metaStat;
+        previousLog = logStat;
+      }
+      if (mode === "event" || terminal(meta.state) || stopped || performance.now() >= stop) {
+        const events = lines.map((line) => {
           const event = JSON.parse(line) as RunEvent;
           const { t } = event;
           // The type is shown only when it is a plain word, as in the follow view (#66).
@@ -1146,13 +1184,13 @@ export class RunManager {
         });
         status.events = events;
         status.after_event += events.length;
-        if (ACTIVE.has(meta.state)) status.progress = progressOf(lines);
+        if (ACTIVE.has(meta.state)) status.progress = activity.value();
         update(status);
         if (terminal(meta.state) || performance.now() >= stop ||
-          (mode === "event" && (events.length || (initial && initial !== meta.state)))) return status;
+          (mode === "event" && (events.length || (previousState && previousState !== meta.state)))) return status;
       }
-      initial = meta.state;
-      await sleep(Math.min(25, Math.max(0, stop - performance.now())), undefined, { ref: false });
+      delay = nextDelay(delay, changed);
+      await sleep(Math.min(delay, Math.max(0, stop - performance.now())), undefined, { ref: false });
     } while (true);
   }
 

@@ -402,6 +402,9 @@ nixos_config PR if it fails.
 - 2: `npm run check` → exit 0, 452 pass (manager rerun); `npm run schema` and `git status --porcelain schema test` → no change.
 - 2: `nix build` → exit 0 (new files staged first).
 - 2: `wc -l src/runs.ts` → 1444 (from 1845).
+- 3: implemented by Codex (`gpt-6.2-astra`, high, tier heavy), run 027a0d21; the manager added an inode comparison to the change check.
+- 3 red: `node --test --test-name-pattern='incremental wait' test/runs.test.ts` on 9749aa7 with the new tests → read 35267909 bytes for a 464000-byte log; nextDelay is not a function (manager rerun)
+- 3: `npm run check` → exit 0, 457 pass (manager rerun); `nix build` → exit 0.
 
 ## Review triage
 
@@ -428,3 +431,10 @@ nixos_config PR if it fails.
   `schemaCheck` from `policy.ts`, which `runRequestSchema`'s refinements use.
   The rule "only zod and states.ts" existed to keep the status line light;
   `active.ts` does not import `run-schemas.ts` (follow.test.ts:237 passes).
+- Step 3: red test (c), the final event published with the terminal meta,
+  passed on step 2's tree: the old poll re-read the whole log after reading
+  a terminal meta. It stays as a guard for the new incremental reader, which
+  would miss that event without the final drain.
+- Step 3: the unchanged-wake-up check compares the inode as well as mtime and
+  size (manager): `atomicMeta` renames a new file in, so a same-size rewrite
+  within one mtime tick is still seen.
