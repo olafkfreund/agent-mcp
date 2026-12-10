@@ -35,7 +35,8 @@ Approved decisions, carried over from the spec:
     don't change.
   - All three backends already pass `herdr` to `launch()`, so one gate covers
     them:
-    - Codex: `src/backends/codex.ts:159`;
+    - Codex: `src/backends/codex.ts:703` (its label), through both transport
+      paths (`:306` app-server, `:539` exec) into the shared gate at `:159`;
     - agy over ACP: `src/backends/agy-acp.ts:139`;
     - Claude: `src/backends/claude.ts:150`.
   - The ACP handshake (`agy-acp.ts:95`) stays unwrapped.
@@ -43,9 +44,10 @@ Approved decisions, carried over from the spec:
   the wrapper (`herdr-run`) only.
   - It is not added to the child environment allow-list, so a backend spawned
     directly never gets it.
-  - `herdr-run` picks its hc path from it: `hc run --bg --parent
-    "$HC_TERMINAL_ID"`. The app nests that terminal under the session as a
-    sub-agent.
+  - `herdr-run` picks its hc path when `HC_TERMINAL_ID` is non-empty and
+    `HERDR_ENV` is not `1`: `hc run --bg --parent "$HC_TERMINAL_ID"`. The app
+    nests that terminal under the session as a sub-agent. An hc terminal the
+    app doesn't know still runs headless (`herdr-run.sh:261`).
 - **The probe.** `probeHerdr()` already passes `herdrEnv(process.env)`. With
   the variable added, `doctor --probe` run from an app terminal tests the hc
   path.
@@ -67,21 +69,30 @@ Approved decisions, carried over from the spec:
      unset or empty. Reword the reason to `not running inside herdr or the
      Herdr app`.
    - Update the `herdrWrap` doc comment if it names `HERDR_ENV` only.
-   - In `test/cli.test.ts`, extend the herdr launch test (about lines
-     604-650), or add a test next to it modelled on it:
-     - with `HERDR_ENV` unset and `HC_TERMINAL_ID=""`: the run spawns
-       directly, and the warning says `not running inside herdr or the Herdr
-       app`;
-     - with `HERDR_ENV` unset, `HC_TERMINAL_ID="t2g"` and a passed probe: the
-       run goes through the wrapper (the wrapper log shows `agy <binary>`),
-       and the wrapper's captured environment names include
-       `HC_TERMINAL_ID`;
-     - a direct spawn's captured environment (probe not passed) does not
-       include `HC_TERMINAL_ID`.
-   - Save and restore `HC_TERMINAL_ID` in `t.after`, as the test does for
-     `HERDR_ENV`.
+   - In `test/cli.test.ts`, add a test next to the herdr launch test
+     (about lines 604-650), modelled on it, with a recorded **passed** probe
+     throughout:
+     - **TUI:** `HERDR_ENV=1` with `HC_TERMINAL_ID` explicitly deleted: the
+       run goes through the wrapper, so dropping TUI support fails the test
+       even when it runs in an app terminal.
+     - **App:** `HERDR_ENV` deleted and `HC_TERMINAL_ID="t2g"`: the run goes
+       through the wrapper. A wrapper script that writes its own environment
+       names to a file proves `HC_TERMINAL_ID` reaches the wrapper. The
+       backend shim's `env.json` shows only what the backend got.
+     - **Headless:** `HERDR_ENV` deleted, with `HC_TERMINAL_ID` first deleted
+       and then `""`: both runs spawn directly, and exactly one warning reads
+       `not running inside herdr or the Herdr app`. That count stays separate
+       from the existing failed-probe warning count.
+     - **No leak to the backend:** build the run's `spec.env` through the
+       production `childEnv()` (`src/policy.ts:384`) from a parent
+       environment containing `HC_TERMINAL_ID=t2g`, and assert that a direct
+       spawn's captured backend environment lacks it. That fails if anyone
+       adds the variable to the child allow-list.
+   - Save the original value of every variable the test sets or deletes
+     (`HERDR_ENV`, `HC_TERMINAL_ID`, `XDG_STATE_HOME`), and restore it in
+     `t.after`, deleting it only if it was unset.
 
-   → Red: the new hc case fails on `main` (no wrap). Then green:
+   → Red: the new app case fails on `main` (no wrap). Then green:
    `node --test --experimental-strip-types test/cli.test.ts` and
    `npm run check` pass.
 
@@ -108,7 +119,9 @@ Approved decisions, carried over from the spec:
 
    Traps: privacy, so no host names, user names or home paths; markdown lines
    under 80 characters, as in the surrounding text.
-3. **Live check (manager),** from a Herdr app terminal on p620, with the
+3. **Live check (manager),** before the merge, from a terminal the Herdr app
+   shows on p620: `HC_TERMINAL_ID` non-empty, `HERDR_ENV` not `1`, and the
+   terminal listed by `herdr-app ls`. Use the
    branch's build (`node --experimental-strip-types src/cli.ts`) and an
    `AGENT_MCP_CONFIG` overlay `{"herdr":{"enabled":true}}`:
    - `doctor --probe --backend codex` reports `herdr ok`, then the same for
@@ -121,9 +134,13 @@ Approved decisions, carried over from the spec:
 
    Deps: 1.
 
-   Traps: subscription logins only (`env -u` on the API-key variables). If
-   this session is not in an hc terminal, run the check from one through
-   `hc run`, and say so in the evidence.
+   Traps: subscription logins only (`env -u` on the API-key variables). A
+   bare `hc run` terminal that the app doesn't know runs headless by design,
+   so it can't prove this step. Use a terminal that `herdr-app ls` lists.
+
+   Post-deploy acceptance belongs to nixos_config #3564: after the deploy and
+   `herdr.enabled = true`, the owner sees the sub-agent row in the app. It is
+   recorded on #3564 and #98 before both close.
 4. **Follow-ups (manager):** file a nixos_config issue: `herdr-run` emits OSC
    7501 `working` at start and `done` at the end, so wrapped runs show their
    state in the app.
