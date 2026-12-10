@@ -53,6 +53,7 @@ export function displayText(text: string): string {
 // JSON Pointer segments, escaped and bounded for display on a terminal.
 function problem(path: PropertyKey[], rule: string): string {
   // Cut by code points before escaping, so an escape or a surrogate pair is never split.
+  // oxlint-disable-next-line typescript/no-misused-spread -- slicing by code point keeps surrogate pairs intact
   const parts = path.map((key) => displayText([...String(key)].slice(0, 64).join(""))
     .replaceAll("~", "~0").replaceAll("/", "~1"));
   return `/${parts.join("/")}: ${rule}`;

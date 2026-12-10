@@ -9,7 +9,7 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError, stripSecrets,
+  capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError,
   processIdentity, removeStaleLock, resolveCwd, resolveModel, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
@@ -25,7 +25,7 @@ import { aggregate, progress } from "./report.ts";
 import {
   batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema, tokenFields, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
-  type RunRequest, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
+  type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
 import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./run-store.ts";
 import {
@@ -57,7 +57,7 @@ async function settleAll(tasks: Promise<unknown>[]): Promise<void> {
 }
 
 async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R | undefined>): Promise<R[]> {
-  const results: (R | undefined)[] = new Array(items.length);
+  const results = Array.from<R | undefined>({ length: items.length });
   let next = 0;
   let failed = false;
   const worker = async () => {
@@ -896,6 +896,7 @@ export class RunManager {
       ...(failure ? { error: failure, hint: failureHint(failure, run.meta.request.backend) }
         : outcome.error && { error: errorCode(outcome.error, run.transientErrors) }),
       // A short prompt is common text: redacting it would mangle answers that merely contain it (#59).
+      // oxlint-disable-next-line typescript/no-misused-spread -- the threshold counts Unicode code points
       structured_output: [...prompt].length >= 32 ? redactPrompt(outcome.structured_output, prompt) : outcome.structured_output,
       usage: outcome.usage && Object.fromEntries(
         tokenFields
@@ -1188,7 +1189,7 @@ export class RunManager {
     let previousMeta: Awaited<ReturnType<typeof stat>> | undefined;
     let previousLog: typeof previousMeta;
     let delay = 25;
-    do {
+    for (;;) {
       const [metaStat, logStat] = await Promise.all([stat(metaPath).catch(missingFile), stat(logPath).catch(missingFile)]);
       if (!metaStat) return;
       // atomicMeta renames a new file in, so the inode catches a same-size rewrite within one mtime tick.
@@ -1239,7 +1240,7 @@ export class RunManager {
       }
       delay = nextDelay(delay, changed);
       await sleep(Math.min(delay, Math.max(0, stop - performance.now())), undefined, { ref: false });
-    } while (true);
+    }
   }
 
   private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy }:
