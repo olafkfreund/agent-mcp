@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 60
 intent: intent/2026-12-10-60-runs-cleanup.md
 ---
@@ -15,8 +15,10 @@ make each speed fix in the module it now lives in.
 
 ### 1. One home for shared names (O3)
 
-New `src/states.ts`, with no imports from other `src/` modules and no heavy
-dependencies (it is on the status-line path). It holds:
+New `src/states.ts`, with no imports at all, not even zod: it is on the
+status-line path, and `test/follow.test.ts:237` fails the status line if
+anything it loads resolves zod, `config.ts` or `runs.ts`. (active.ts keeps its
+own import of `ownerGone` from `policy.ts`.) It holds:
 
 - the run states and their groups:
   - `RUN_STATES`, the eight states (today `STATES` at runs.ts:285);
@@ -26,8 +28,10 @@ dependencies (it is on the status-line path). It holds:
   - `ACTIVE` and `terminal()`;
   - `WAITING`, the four waiting reasons;
 - `BACKENDS` and `KINDS`;
-- the regexes `validId`, `toolName` and `eventType`;
-- the zod `waitSeconds`.
+- the regexes `validId`, `toolName` and `eventType`.
+
+The zod `waitSeconds` goes to `src/run-schemas.ts` instead. That module holds
+the zod schemas and imports only zod and `states.ts`.
 
 It replaces the copies at:
 
@@ -39,7 +43,7 @@ It replaces the copies at:
 - **worktrees.ts:** 256;
 - **runs.ts:** 26-28, 169, 174, 279-285, and the inline array at 1612.
 
-`config.ts:98` keeps `.default(20)` on top of the shared `waitSeconds`. The
+`config.ts:98` imports `waitSeconds` from `run-schemas.ts` and keeps `.default(20)` on top. The
 `{1,64}` backend-name checks in commands.ts:145 and :166 are not run ids, so
 they stay. Each becomes a one-line comment saying why.
 
@@ -84,7 +88,11 @@ mean exposing that state. Only their schemas and types leave (to
 `run-schemas.ts`).
 
 `runs.ts` re-exports every name it exports today, so no importer changes in
-this step. Target: `runs.ts` under 1200 lines.
+this step.
+
+Target: `runs.ts` under 1400 lines, from 1845. `RunManager` alone is 1371
+lines (475-1845), so under 1200 would mean moving class methods. That is
+rejected below for batch and prune, and the same reason holds for the rest.
 
 ### 3. Polling (O1)
 
