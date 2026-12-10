@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 60
 author: olafkfreund
 ---
@@ -76,10 +76,8 @@ main (6b622a3):
 
 ## Open questions
 
-1. **Lint.** Add a linter to `npm run check` (a new dev dependency such as
-   ESLint, or Biome), or leave lint out of this issue? Recommendation: leave it
-   out and open its own issue. Adding a linter means a config and a round of
-   fixes across the whole repo, unrelated to the run store.
-2. **One PR or two.** Efficiency fixes (O1, O2) and the split (O3, O4) both
-   touch `src/runs.ts`. Recommendation: one branch, with the split as the first
-   step and the efficiency fixes after it, so each lands in its new module.
+None. Settled at approval (2026-12-10):
+
+1. **Lint:** out of scope; it gets its own issue.
+2. **One branch:** the split comes first, then the efficiency fixes land in
+   the new modules.
