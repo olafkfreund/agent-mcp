@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 104
 spec: spec/2026-12-10-104-nanobanana-backend.md
 tiers:
