@@ -240,3 +240,13 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex r1: 9 findings (model not reported; verdict NOT READY)
+- codex r1 F1 [blocker] step 3 copy not confined at point of use: destination parent symlink, check-then-copy race, no byte limit on the open file => pending: plan revision
+- codex r1 F2 [blocker] step 1 cannot observe what it must: hook logs nothing without AGY_CODER, AGY_GUARD_LOG has no args, ACP events drop args, ask denies run_command, guard denies any arg containing .gemini (confirmed coder-guard:52-54) => pending: spec reopen (gate method; 3b impossible)
+- codex r1 F3 [blocker] a successful run cannot select the error branch or prove a structured session-bound path => pending: plan revision
+- codex r1 F4 [blocker] step 3 trusts session/update without session, turn and tool provenance => pending: plan revision
+- codex r1 F5 [blocker] step 4 leaves the outcome undefined: retry needs a failed outcome (confirmed src/runs.ts:811-815); global transient default also matches claude and agy print => pending: spec reopen (default) and plan revision
+- codex r1 F6 O2 via follow_up on a finished run returns run_finished (confirmed src/runs.ts:1044); use resume_session; event log lacks args => pending: spec reopen
+- codex r1 F7 step 2 probes incomplete; documenting a hook bypass conflicts with O5 => pending: spec reopen
+- codex r1 F8 O4 has no pre-merge proof; debug log has no env snapshot => pending: plan revision
+- codex r1 F9 files list misses test/config.test.ts:48, test/agy-acp.test.ts, test/runs.test.ts; step 5 deps => pending: plan revision
