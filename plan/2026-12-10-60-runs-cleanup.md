@@ -420,6 +420,8 @@ nixos_config PR if it fails.
 - 7: live, branch binary → ask succeeded on codex, agy and claude; implement succeeded on codex, agy and claude, each adding only LIVE60.txt with nothing staged
 - 7: `runs --follow <id>` and bare `runs --follow` → same output on main and branch (30/29 and 50/50 lines over the same window)
 - 7: `nix build` → exit 0 at f3fdb90
+- review fixes: new tests fail before the fix (manager): sibling test "the pass must not fail while a sibling reap still runs"; sweep test `actual: []` (both markers cleared)
+- review fixes: `npm run check` → 469 pass; `nix build` → exit 0 (manager)
 
 ## Review triage
 
@@ -433,6 +435,14 @@ nixos_config PR if it fails.
 - codex-plan r1 F7 red tests already pass on main or use a seam main lacks => fixed (plan/2026-12-10-60-runs-cleanup.md)
 - codex-plan r1 F8 step 7 narrowed the spec's verification => fixed (plan/2026-12-10-60-runs-cleanup.md)
 - codex-plan r1 F9 line ranges, WaitingOn, the grep and the patch rebase => fixed (plan/2026-12-10-60-runs-cleanup.md)
+- codex-diff r1 (steps 1, 5, 6): NOT READY, 3 findings
+- codex-diff r1 F1 [high] a failed reap rejects the pass while sibling reaps still run => fixed (src/runs.ts settleAll; test "a failing reap waits for its sibling reaps")
+- codex-diff r1 F2 [medium] sweepActive clears markers without the index identity checks => fixed (src/runs.ts sweepActive; test "the index sweep keeps entries")
+- codex-diff r1 F3 [low] the coalescing test cannot see a redundant index pass => fixed (test/runs.test.ts sentinel run)
+- agy-diff r1 (steps 2, 3, 4): not obtained, `denied_actions` (it ran shell commands in a read-only ask); retried once with "do not run shell commands"
+- agy-diff r2: READY, 2 findings; run marked `modified_workspace` because the manager edited src/runs.ts during it
+- agy-diff r2 F1 [minor] dispose() can let events land after the terminal meta => fixed (src/runs.ts dispose drains run.writes again)
+- agy-diff r2 F2 [nit] redundant `stopped` in poll() => fixed (src/runs.ts)
 
 ## Deviations
 
@@ -459,3 +469,9 @@ nixos_config PR if it fails.
   the metric because it counts the Codex pipe; event-log bytes come from an
   strace of the log's file descriptors instead. The scratch `RunManager`
   script was not needed: step 3's red test measures the idle wait.
+- Review fixes: `dispose()` drains `run.writes` both first, as step 4
+  specified, and again before the terminal meta write, because the handle
+  can emit while it stops. No dedicated test: forcing a handle to emit
+  during `stopping` needs a new seam. `src/runs.ts` ends at 1574 lines; the
+  under-1400 check belonged to step 2 (1444), and steps 3 to 5 added the
+  new reader, coalescing and reconcile logic.

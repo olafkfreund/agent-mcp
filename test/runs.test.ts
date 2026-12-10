@@ -3530,11 +3530,16 @@ test("reconcile coalesces compatible queued passes and keeps tracking after a ca
   await plant("indexed", { state: "running", owner: gone, created_at: 1, request: { backend: "agy", kind: "ask", cwd: "/" } });
   await plant("unindexed", { state: "queued", owner: gone, created_at: 2, request: { backend: "agy", kind: "ask", cwd: "/" } });
   await writeFile(join(active, "indexed"), "");
+  // A live indexed run every pass reads (listing and sweep), so an extra index pass shows in its count (#60 review).
+  const self = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
+  await plant("sentinel", { state: "running", owner: self, created_at: 3, request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await writeFile(join(active, "sentinel"), "");
 
   const entered = deferred<void>();
   const release = deferred<void>();
   let heldOnce = false;
   let unindexedReads = 0;
+  let sentinelReads = 0;
   const manager = new RunManager({
     config, adapters: new Map(), stateDir, reconcileOnStart: false,
     async readMeta(id) {
@@ -3544,6 +3549,7 @@ test("reconcile coalesces compatible queued passes and keeps tracking after a ca
         await release.promise;
       }
       if (id === "unindexed") unindexedReads++;
+      if (id === "sentinel") sentinelReads++;
       return readJson<Meta>(join(runs, id, "meta.json"));
     },
   });
@@ -3563,4 +3569,59 @@ test("reconcile coalesces compatible queued passes and keeps tracking after a ca
   assert.equal((await readJson<Meta>(join(runs, "unindexed", "meta.json")))?.state, "failed");
   // Exactly one full pass ran: one listing read + one reapOne read.
   assert.equal(unindexedReads, 2);
+  // One index pass and one full pass, each a listing read and a sweep read: a third pass would add two.
+  assert.equal(sentinelReads, 4);
+});
+
+test("a failing reap waits for its sibling reaps before the pass fails (#60 review)", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const active = join(stateDir, "active");
+  await mkdir(active, { mode: 0o700 });
+  const gone = { pid: 2 ** 22 - 3, start_time: "1" };
+  for (const id of ["failing", "slow"]) {
+    await plant(id, { state: "running", owner: gone, created_at: 1, request: { backend: "agy", kind: "ask", cwd: "/" } });
+    await writeFile(join(active, id), "");
+  }
+  const release = deferred<void>();
+  const reads = new Map<string, number>();
+  const manager = new RunManager({
+    config, adapters: new Map(), stateDir, reconcileOnStart: false,
+    async readMeta(id) {
+      const n = (reads.get(id) ?? 0) + 1;
+      reads.set(id, n);
+      // The second read is reapOne's: one fails at once, the other is held.
+      if (n === 2 && id === "failing") throw new Error("read failed");
+      if (n === 2 && id === "slow") await release.promise;
+      return readJson<Meta>(join(runs, id, "meta.json"));
+    },
+  });
+  let settled = false;
+  const pass = manager.reconcile({ ...deadline(), scope: "index" }).then(() => { settled = true; }, (error: Error) => { settled = true; return error; });
+  await sleep(200);
+  assert.equal(settled, false, "the pass must not fail while a sibling reap still runs");
+  release.resolve();
+  const error = await pass;
+  assert.equal((error as Error | undefined)?.message, "read failed");
+  assert.equal((await readJson<Meta>(join(runs, "slow", "meta.json")))?.state, "failed");
+});
+
+test("the index sweep keeps entries whose run it cannot vouch for, and clears missing ones (#60 review)", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const active = join(stateDir, "active");
+  await mkdir(active, { mode: 0o700 });
+  const owner = { pid: 2 ** 22 - 3, start_time: "1" };
+  const done = { state: "succeeded", owner, created_at: 1, request: { backend: "agy", kind: "ask", cwd: "/" } };
+  await plant("elsewhere", done);
+  // An entry whose meta names another run, though final.
+  await plant("mismatched", done);
+  const mismatched = join(runs, "mismatched", "meta.json");
+  await writeFile(mismatched, JSON.stringify({ ...(await readJson<Meta>(mismatched)), run_id: "elsewhere" }));
+  // An entry whose run directory is a symlink to a final run.
+  await symlink(join(runs, "elsewhere"), join(runs, "linked"));
+  for (const id of ["mismatched", "linked", "vanished"]) await writeFile(join(active, id), "");
+  const manager = new RunManager({ config, adapters: new Map(), stateDir, reconcileOnStart: false });
+  await manager.reconcile({ ...deadline(), scope: "index" });
+  assert.deepEqual((await readdir(active)).sort(), ["linked", "mismatched"]);
 });

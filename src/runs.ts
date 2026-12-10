@@ -49,6 +49,13 @@ type Deadline = { deadlineAt: number };
 type ReconcileScope = "full" | "index";
 const READ_CONCURRENCY = 16;
 
+/** Waits for every task to settle, then rethrows the first failure: no reap or read is left running behind an error. */
+async function settleAll(tasks: Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(tasks);
+  const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
 async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R | undefined>): Promise<R[]> {
   const results: (R | undefined)[] = new Array(items.length);
   let next = 0;
@@ -65,7 +72,7 @@ async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T) =
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  await settleAll(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results.filter((item): item is R => item !== undefined);
 }
 type Run = {
@@ -985,6 +992,8 @@ export class RunManager {
         if (run.handle) this.stopHandle(run);
         await run.stopping;
         await run.release?.();
+        // The handle may have emitted while it stopped: its events land before the terminal meta (#60 review).
+        await run.writes.catch(() => {});
         const decision: Verdict = { status: "failed", reason: "run_store_failed", workspace_unverified: true };
         await atomicMeta(run.spec.runDir, Object.assign(run.meta, {
           state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
@@ -1180,7 +1189,6 @@ export class RunManager {
     let previousLog: typeof previousMeta;
     let delay = 25;
     do {
-      const stopped = performance.now() >= stop;
       const [metaStat, logStat] = await Promise.all([stat(metaPath).catch(missingFile), stat(logPath).catch(missingFile)]);
       if (!metaStat) return;
       // atomicMeta renames a new file in, so the inode catches a same-size rewrite within one mtime tick.
@@ -1210,7 +1218,7 @@ export class RunManager {
         previousMeta = metaStat;
         previousLog = logStat;
       }
-      if (mode === "event" || terminal(meta.state) || stopped || performance.now() >= stop) {
+      if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
         const events = lines.map((line) => {
           const event = JSON.parse(line) as RunEvent;
           const { t } = event;
@@ -1514,8 +1522,8 @@ export class RunManager {
     const listed = scope === "index" ? await this.indexedRecords() : await this.records();
     const orphans = listed.filter((meta) => !terminal(meta.state) && ownerGone(meta.owner));
     // Two passes: chained reviews are stopped before a reviewing parent's lock is removed (#35).
-    await Promise.all(orphans.filter((meta) => meta.state !== "reviewing").map((meta) => this.reapOne(meta, scope)));
-    await Promise.all(orphans.filter((meta) => meta.state === "reviewing").map((meta) => this.reapOne(meta, scope)));
+    await settleAll(orphans.filter((meta) => meta.state !== "reviewing").map((meta) => this.reapOne(meta, scope)));
+    await settleAll(orphans.filter((meta) => meta.state === "reviewing").map((meta) => this.reapOne(meta, scope)));
     await this.sweepActive();
   }
 
@@ -1524,8 +1532,14 @@ export class RunManager {
     const names = await readdir(join(this.stateDir, "active")).catch(() => [] as string[]);
     await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
       // A read error other than "missing" is no proof the run ended: keep the entry for the next sweep.
-      const meta = await this.readMeta(name).then((found) => found ?? "missing" as const, () => undefined);
-      if (meta === "missing" || (meta && FINAL_STATES.has(meta.state))) await clearActive(this.stateDir, name).catch(() => {});
+      const info = await lstat(join(this.directory, name)).catch((error) =>
+        (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" as const : undefined);
+      // A symlink or another file in the run's place proves nothing either.
+      if (info !== "missing" && !info?.isDirectory()) return;
+      const meta = info === "missing" ? "missing" as const
+        : await this.readMeta(name).then((found) => found ?? "missing" as const, () => undefined);
+      const ended = meta !== "missing" && meta?.run_id === name && FINAL_STATES.has(meta.state);
+      if (meta === "missing" || ended) await clearActive(this.stateDir, name).catch(() => {});
     }));
   }
 
@@ -1537,7 +1551,7 @@ export class RunManager {
       // A review may have started after the first listing: look again now that the owner is known to be gone (#35).
       const listed = scope === "index" ? await this.indexedRecords() : await this.records();
       const reviews = listed.filter((other) => other.review_of === run_id && !terminal(other.state));
-      await Promise.all(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other, scope)));
+      await settleAll(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other, scope)));
     }
     if (worktree_lock) removeStaleLock(worktree_lock, run_id);
     // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
