@@ -39,6 +39,8 @@ const IMAGE_BYTES = {
   jpeg: () => Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]),
   png: () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]),
   text: () => Buffer.from("not an image\n"),
+  // Several 64 KiB read chunks, so the copy loop runs more than once.
+  mid: () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300 * 1024, 7)]),
   big: () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(21 * 1024 * 1024)]),
 };
 const brain = () => join(process.env.HOME ?? "/nonexistent", ".gemini", "antigravity-cli", "brain");

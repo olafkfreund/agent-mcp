@@ -390,7 +390,7 @@ async function imageManager(t: TestContext, scenario: object, options: {
 }
 
 test("image copy accepts JPEG and PNG and warns on refused files", async (t) => {
-  const h = await imageManager(t, { turns: [{ ...turn, files: [image, { name: "y.png", content: "png" }, { name: "bad.jpg", content: "text" }] }] });
+  const h = await imageManager(t, { turns: [{ ...turn, files: [image, { name: "y.png", content: "png" }, { name: "z.jpg", content: "mid" }, { name: "bad.jpg", content: "text" }] }] });
   const out = await h.run();
   if (!procFd) {
     assert.equal(out.verdict?.reason, "empty_diff");
@@ -398,8 +398,8 @@ test("image copy accepts JPEG and PNG and warns on refused files", async (t) => 
     return;
   }
   assert.equal(out.verdict?.status, "succeeded", JSON.stringify(out));
-  assert.deepEqual(out.changed_files.map(f => f.path).sort(), ["agy-images/x.jpg", "agy-images/y.png"]);
-  for (const name of ["x.jpg", "y.png"]) assert.deepEqual(await readFile(join(h.cwd, "agy-images", name)),
+  assert.deepEqual(out.changed_files.map(f => f.path).sort(), ["agy-images/x.jpg", "agy-images/y.png", "agy-images/z.jpg"]);
+  for (const name of ["x.jpg", "y.png", "z.jpg"]) assert.deepEqual(await readFile(join(h.cwd, "agy-images", name)),
     await readFile(join(h.fake.cwd, ".gemini/antigravity-cli/brain", out.session_id!, name)));
   assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes("bad.jpg")));
   assert.deepEqual(h.denied(), []);
@@ -503,6 +503,19 @@ test("image copy warns when git ignores the image", { skip: !procFd }, async (t)
   assert.deepEqual(out.changed_files, []);
   assert.ok(existsSync(join(h.cwd, "agy-images/x.jpg")));
   assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes("is ignored")));
+});
+
+test("image source open does not block on a FIFO (agy-diff r1 F1)", { skip: !procFd }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "image-fifo-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const session = await open(dir, "r");
+  t.after(() => session.close());
+  await promisify(execFile)("mkfifo", [join(dir, "x.jpg")]);
+  let timer: NodeJS.Timeout | undefined;
+  const opened = await Promise.race([openImageSource(session, "x.jpg"),
+    new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("open blocked on a FIFO")), 2_000); })]);
+  clearTimeout(timer);
+  try { assert.ok(!(await opened.stat()).isFile()); } finally { await opened.close(); }
 });
 
 test("image source open refuses a listed file replaced by a symlink", { skip: !procFd }, async (t) => {
