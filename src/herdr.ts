@@ -5,8 +5,8 @@ import { stripSecrets } from "./policy.ts";
 import { readProbesOrEmpty } from "./probes.ts";
 
 const warned = new Set<string>();
-// What herdr-run reads to find its pane; the child environment allow-list drops them.
-const wrapperVariables = ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH"];
+// What herdr-run reads to find its pane or terminal; the child environment allow-list drops them.
+const wrapperVariables = ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH", "HC_TERMINAL_ID"];
 
 const herdrEnv = (env: NodeJS.ProcessEnv): Record<string, string> =>
   Object.fromEntries(wrapperVariables.flatMap((name) => env[name] === undefined ? [] : [[name, env[name]]]));
@@ -23,7 +23,9 @@ export function herdrWarn(label: string, why: string): void {
 export function herdrWrap(config: Config, label: string, env: NodeJS.ProcessEnv = process.env) {
   const { enabled, wrapper } = config.herdr;
   if (!enabled) return;
-  if (env.HERDR_ENV !== "1") return herdrWarn(label, "not running inside herdr");
+  if (env.HERDR_ENV !== "1" && !env.HC_TERMINAL_ID) {
+    return herdrWarn(label, "not running inside herdr or the Herdr app");
+  }
   const probe = readProbesOrEmpty(stateDir(env)).herdr;
   if (probe?.wrapper !== wrapper || probe.labels[label] !== true) {
     return herdrWarn(label, "the stdio probe has not passed (agent-mcp doctor)");

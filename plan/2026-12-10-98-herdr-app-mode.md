@@ -163,7 +163,10 @@ nothing breaks before #3564.
 
 ## Evidence
 
-None yet.
+- 1 red: with `src/herdr.ts` from `main`, the new test fails with `the app
+  run should use the wrapper` (manager rerun).
+- 1 green: `npm run check`, 452 of 452 pass (manager rerun). Implemented by
+  Codex (`gpt-6.2-sol`, medium, tier standard), run ee75d738.
 
 ## Deviations
 

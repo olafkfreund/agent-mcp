@@ -14,7 +14,7 @@ import { configSchema } from "../src/config.ts";
 import { doctor } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
-import { PolicyError } from "../src/policy.ts";
+import { childEnv, PolicyError } from "../src/policy.ts";
 import { readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
@@ -652,6 +652,72 @@ test("the herdr probe passes only when stdio passes through, and launch uses the
     fallback.mock.restore();
     assert.equal(said.length, 1);
   });
+
+test("launch wraps in the Herdr TUI and app, and keeps the terminal ID out of direct spawns", async (t) => {
+  const { root, env, stateDir, script, shim } = await home(t);
+  const wrapperEnv = join(root, "wrapper-env.json");
+  const capture = join(root, "capture");
+  await mkdir(capture);
+  const binary = await shim("agy", ["--capture", capture, "--agy", replay]);
+  const recordEnv = 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify(Object.keys(process.env)))';
+  const wrapper = await script("through",
+    `${quote(process.execPath)} -e ${quote(recordEnv)} ${quote(wrapperEnv)}\nshift\nexec "$@"`);
+  const config = configSchema.parse({
+    herdr: { enabled: true, wrapper }, backends: { agy: { transport: "print", binary, enabled: true } },
+  });
+  await recordHerdr(stateDir, wrapper, "agy", true);
+
+  const saved = {
+    HERDR_ENV: process.env.HERDR_ENV, HC_TERMINAL_ID: process.env.HC_TERMINAL_ID,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+  };
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
+  const warnings = t.mock.method(process.stderr, "write", () => true);
+  const adapter = agyAdapter(config);
+  const run = async (backend = adapter) => {
+    const spec: RunSpec = {
+      kind: "ask", cwd: root, runDir: root, prompt: "p", model: "m", timeout_s: 7,
+      env: childEnv({ ...env, HC_TERMINAL_ID: process.env.HC_TERMINAL_ID }, "agy", config, 1),
+      child_mcp: "inherit", depth: 1,
+    };
+    assert.equal((await (await backend.start(spec, () => {})).done).status, "succeeded");
+  };
+
+  process.env.HERDR_ENV = "1";
+  delete process.env.HC_TERMINAL_ID;
+  await run();
+  assert.ok(existsSync(wrapperEnv), "the TUI run should use the wrapper");
+  await rm(wrapperEnv);
+
+  delete process.env.HERDR_ENV;
+  process.env.HC_TERMINAL_ID = "t2g";
+  await run();
+  assert.ok(existsSync(wrapperEnv), "the app run should use the wrapper");
+  const wrapperNames: string[] = JSON.parse(await readFile(wrapperEnv, "utf8"));
+  assert.ok(wrapperNames.includes("HC_TERMINAL_ID"));
+  await rm(wrapperEnv);
+
+  delete process.env.HC_TERMINAL_ID;
+  await run();
+  assert.equal(existsSync(wrapperEnv), false);
+  process.env.HC_TERMINAL_ID = "";
+  await run();
+  assert.equal(existsSync(wrapperEnv), false);
+  assert.equal(warnings.mock.calls.filter((call) => String(call.arguments[0]) ===
+    "agent-mcp: spawning agy directly, not through herdr: not running inside herdr or the Herdr app\n").length, 1);
+
+  process.env.HC_TERMINAL_ID = "t2g";
+  await run(agyAdapter({ ...config, herdr: { ...config.herdr, enabled: false } }));
+  assert.equal(existsSync(wrapperEnv), false);
+  const backendNames: string[] = JSON.parse(await readFile(join(capture, "env.json"), "utf8"));
+  assert.ok(!backendNames.includes("HC_TERMINAL_ID"));
+});
 
 async function installing(t: TestContext, config: object = {}) {
   const made = await home(t);
