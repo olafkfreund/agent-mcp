@@ -46,6 +46,28 @@ function missingFile(error: NodeJS.ErrnoException): undefined {
 
 type Stopped = "cancelled" | "timed_out";
 type Deadline = { deadlineAt: number };
+type ReconcileScope = "full" | "index";
+const READ_CONCURRENCY = 16;
+
+async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R | undefined>): Promise<R[]> {
+  const results: (R | undefined)[] = new Array(items.length);
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed) {
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = await fn(items[index]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results.filter((item): item is R => item !== undefined);
+}
 type Run = {
   meta: Meta;
   /** A lost event line was logged once already (#67). */
@@ -145,6 +167,7 @@ export class RunManager {
   private readonly killAfterMs: number;
   private readonly schemaLimitMs: number;
   private readonly appendEvents: (path: string, text: string) => Promise<void>;
+  private readonly readMeta: (id: string) => Promise<Meta | undefined>;
   private readonly owner: ProcessOwner;
   private readonly ready: Promise<void>;
   private readonly active = new Map<string, Run>();
@@ -156,6 +179,7 @@ export class RunManager {
   /** Active runs per `backend:<id>` and `role:<role>`, for the per-backend and per-role caps (#38). */
   private readonly runningBy = new Map<string, number>();
   private reaping?: Promise<void>;
+  private queuedReap?: { scope: ReconcileScope; promise: Promise<void> };
   private closed = false;
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
@@ -172,6 +196,7 @@ export class RunManager {
     /** Tests only: the output_schema check's time limit (#82). */
     schemaLimitMs?: number;
     appendEvents?: (path: string, text: string) => Promise<void>;
+    readMeta?: (id: string) => Promise<Meta | undefined>;
     reconcileOnStart?: boolean;
     /** false: only read an existing store, never create it or change its mode (a dry-run prune). */
     createStore?: boolean;
@@ -187,6 +212,7 @@ export class RunManager {
     this.killAfterMs = options.killAfterMs ?? 10_000;
     this.schemaLimitMs = options.schemaLimitMs ?? SCHEMA_LIMIT_MS;
     this.appendEvents = options.appendEvents ?? appendFile;
+    this.readMeta = options.readMeta ?? ((id) => this.meta(id));
     this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
     this.ready = options.createStore === false ? Promise.resolve()
       : mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
@@ -453,7 +479,7 @@ export class RunManager {
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
       const depth = checkDepth(process.env, config);
       await this.ready;
-      if (kind === "implement" && !dry) await this.reconcile({ deadlineAt: at });
+      if (kind === "implement" && !dry) await this.reconcile({ deadlineAt: at, scope: "index" });
       if (expired()) return;
       const adapter = adapters.get(backend);
       if (!adapter || config.backends[backend]?.enabled === false) {
@@ -1305,16 +1331,33 @@ export class RunManager {
   }
 
   private async records(report?: Deadline): Promise<Meta[]> {
-    const result: Meta[] = [];
-    for (const entry of await readdir(this.directory, { withFileTypes: true })) {
+    const entries = await readdir(this.directory, { withFileTypes: true });
+    if (report && this.now() >= report.deadlineAt) throw new PolicyError("deadline_exceeded", "the deadline passed");
+    const names = entries.filter((entry) => entry.isDirectory() && validId.test(entry.name)).map((entry) => entry.name);
+    return mapPool(names, READ_CONCURRENCY, async (name) => {
       if (report && this.now() >= report.deadlineAt) throw new PolicyError("deadline_exceeded", "the deadline passed");
-      if (!entry.isDirectory() || !validId.test(entry.name)) continue;
-      const meta = await this.meta(entry.name);
-      if (report && meta?.refused === true) continue;
-      if (meta?.run_id === entry.name) result.push(meta);
-      else if (report && meta !== undefined) throw new Error("invalid run id in metadata");
-    }
-    return result;
+      const meta = await this.readMeta(name);
+      if (report && meta?.refused === true) return;
+      if (meta?.run_id === name) return meta;
+      if (report && meta !== undefined) throw new Error("invalid run id in metadata");
+    });
+  }
+
+  private async indexedRecords(): Promise<Meta[]> {
+    const names = await readdir(join(this.stateDir, "active")).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
+      throw error;
+    });
+    const valid = names.filter((name) => validId.test(name));
+    return mapPool(valid, READ_CONCURRENCY, async (name) => {
+      const info = await lstat(join(this.directory, name)).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!info?.isDirectory()) return;
+      const meta = await this.readMeta(name);
+      if (meta?.run_id === name) return meta;
+    });
   }
 
   /**
@@ -1441,18 +1484,38 @@ export class RunManager {
     }
   }
 
-  async reconcile(options?: Deadline): Promise<void> {
-    this.reaping ??= this.reap().finally(() => { this.reaping = undefined; });
-    await this.within(this.reaping, this.deadline(options), () => undefined);
+  async reconcile(options?: Partial<Deadline> & { scope?: ReconcileScope }): Promise<void> {
+    const scope = options?.scope ?? "full";
+    const queued = this.queuedReap;
+    let pass: Promise<void>;
+    if (queued && (queued.scope === scope || queued.scope === "full")) {
+      pass = queued.promise;
+    } else {
+      const previous = this.reaping;
+      const entry: { scope: ReconcileScope; promise: Promise<void> } = { scope, promise: Promise.resolve() };
+      const run = async () => {
+        if (this.queuedReap === entry) this.queuedReap = undefined;
+        await this.reap(scope);
+      };
+      pass = previous ? previous.then(run) : run();
+      entry.promise = pass;
+      if (previous) this.queuedReap = entry;
+      const tail = pass.then(() => undefined, () => undefined).finally(() => {
+        if (this.reaping === tail) this.reaping = undefined;
+      });
+      this.reaping = tail;
+    }
+    await this.within(pass, this.deadline(options), () => undefined);
   }
 
-  private async reap(): Promise<void> {
+  private async reap(scope: ReconcileScope): Promise<void> {
     await this.ready;
     if (process.platform !== "linux") return;
-    const orphans = (await this.records()).filter((meta) => !terminal(meta.state) && ownerGone(meta.owner));
+    const listed = scope === "index" ? await this.indexedRecords() : await this.records();
+    const orphans = listed.filter((meta) => !terminal(meta.state) && ownerGone(meta.owner));
     // Two passes: chained reviews are stopped before a reviewing parent's lock is removed (#35).
-    await Promise.all(orphans.filter((meta) => meta.state !== "reviewing").map((meta) => this.reapOne(meta)));
-    await Promise.all(orphans.filter((meta) => meta.state === "reviewing").map((meta) => this.reapOne(meta)));
+    await Promise.all(orphans.filter((meta) => meta.state !== "reviewing").map((meta) => this.reapOne(meta, scope)));
+    await Promise.all(orphans.filter((meta) => meta.state === "reviewing").map((meta) => this.reapOne(meta, scope)));
     await this.sweepActive();
   }
 
@@ -1461,24 +1524,25 @@ export class RunManager {
     const names = await readdir(join(this.stateDir, "active")).catch(() => [] as string[]);
     await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
       // A read error other than "missing" is no proof the run ended: keep the entry for the next sweep.
-      const meta = await this.meta(name).then((found) => found ?? "missing" as const, () => undefined);
+      const meta = await this.readMeta(name).then((found) => found ?? "missing" as const, () => undefined);
       if (meta === "missing" || (meta && FINAL_STATES.has(meta.state))) await clearActive(this.stateDir, name).catch(() => {});
     }));
   }
 
-  private async reapOne(meta: Meta): Promise<void> {
+  private async reapOne(meta: Meta, scope: ReconcileScope): Promise<void> {
     const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
     // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
     if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
     if (meta.state === "reviewing") {
       // A review may have started after the first listing: look again now that the owner is known to be gone (#35).
-      const reviews = (await this.records()).filter((other) => other.review_of === run_id && !terminal(other.state));
-      await Promise.all(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other)));
+      const listed = scope === "index" ? await this.indexedRecords() : await this.records();
+      const reviews = listed.filter((other) => other.review_of === run_id && !terminal(other.state));
+      await Promise.all(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other, scope)));
     }
     if (worktree_lock) removeStaleLock(worktree_lock, run_id);
     // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
     await rm(join(this.dir(run_id), "mcp.json"), { force: true });
-    const current = await this.meta(run_id);
+    const current = await this.readMeta(run_id);
     if (!current || terminal(current.state)) return;
     if (current.state === "reviewing" && current.verdict) {
       // The implementer finished; only its review was cut short (#35).

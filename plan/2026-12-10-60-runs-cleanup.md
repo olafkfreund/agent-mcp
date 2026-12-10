@@ -408,6 +408,9 @@ nixos_config PR if it fails.
 - 4: implemented by Codex (`gpt-6.2-astra`, high, tier heavy), run 7b36598f.
 - 4 red: `node --test --test-name-pattern='a burst of 200 events' test/runs.test.ts` on a32a534 plus the per-event seam → expected fewer than 10 appends, got 200 (manager rerun)
 - 4: `npm run check` → exit 0, 460 pass (manager rerun); `nix build` → exit 0.
+- 5: implemented by agy (`gemini-4-neon-high`, tier heavy), run 4a75784a.
+- 5 red: `node --test --test-name-pattern='implement admission does not read unrelated finished runs|records reads metas concurrently up to 16 in directory order' test/runs.test.ts` on 4ea00b6 plus the readMeta seam → expected no finished run reads, got 50; expected 2..16 concurrent reads, got 1 (manager rerun)
+- 5: `npm run check` → exit 0, 467 pass (manager rerun); `nix build` → exit 0.
 
 ## Review triage
 

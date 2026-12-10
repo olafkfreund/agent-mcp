@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
-import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type RunRequest, type RunState } from "../src/runs.ts";
+import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
+import { readJson } from "../src/run-store.ts";
 import { launch } from "../src/backends/codex.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
@@ -3315,3 +3316,251 @@ test("a failing chained review logs review_chain, and a lost final record logs f
       await chmod(parentDir, 0o700).catch(() => {});
     }
   });
+
+test("implement admission does not read unrelated finished runs", { skip: !linux }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-index-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const runs = join(stateDir, "runs");
+  const cwd = join(root, "workspace");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  await mkdir(cwd);
+  await git(cwd, "init", "-b", "work");
+  await writeFile(join(cwd, "tracked.txt"), "tracked\n");
+  await git(cwd, "add", ".");
+  await git(cwd, "commit", "-m", "base");
+  for (let i = 0; i < 50; i++) {
+    const id = `finished-${String(i).padStart(2, "0")}`;
+    await mkdir(join(runs, id), { mode: 0o700 });
+    await writeFile(join(runs, id, "meta.json"), JSON.stringify({
+      run_id: id, state: "succeeded", created_at: 1, finished_at: 2, model: "fake-model",
+      request: { backend: "agy", kind: "ask", cwd },
+    }));
+  }
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    await writeFile(join(spec.cwd, "changed.txt"), "work\n");
+    return start(spec, sink);
+  };
+  const reads: string[] = [];
+  const manager = new RunManager({
+    config: configSchema.parse({ ...config, worktrees: { root: join(root, "trees") } }),
+    adapters: new Map([["agy", adapter]]),
+    stateDir, serverId: "first", killAfterMs: 250, reconcileOnStart: false,
+    readMeta: (id) => {
+      reads.push(id);
+      return readJson<Meta>(join(runs, id, "meta.json"));
+    },
+  });
+  const started = await manager.start({
+    backend: "agy", kind: "implement", worktree: "HEAD", prompt: "run manager test", cwd, wait_s: 3,
+  }, deadline());
+  assert.equal(started.state, "succeeded", JSON.stringify(started));
+  assert.equal(reads.length, 0, `expected no finished run reads, got ${reads.length}`);
+});
+
+test("records reads metas concurrently up to 16 in directory order", async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  for (let i = 0; i < 24; i++) {
+    await plant(`run-${String(i).padStart(2, "0")}`, {
+      state: "running", created_at: 1000, model: "fake-model", request: { backend: "agy", kind: "ask", cwd: "/" },
+    });
+  }
+  await plant("empty-dir");
+  const expected = (await readdir(runs, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && entry.name !== "empty-dir")
+    .map((entry) => entry.name);
+  let inFlight = 0;
+  let peak = 0;
+  const held: ReturnType<typeof deferred<void>>[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    timer = undefined;
+    for (const gate of held.splice(0).reverse()) gate.resolve();
+  };
+  const manager = new RunManager({
+    config, adapters: new Map(), stateDir: join(runs, ".."), reconcileOnStart: false,
+    async readMeta(id) {
+      inFlight++;
+      if (inFlight > peak) peak = inFlight;
+      const gate = deferred<void>();
+      held.push(gate);
+      clearTimeout(timer);
+      timer = setTimeout(flush, 15);
+      try {
+        const meta = await readJson<Meta>(join(runs, id, "meta.json"));
+        await gate.promise;
+        return meta;
+      } finally {
+        inFlight--;
+      }
+    },
+  });
+  try {
+    const { pending } = await manager.newsRecords(0);
+    assert.ok(peak > 1 && peak <= 16, `expected 2..16 concurrent reads, got ${peak}`);
+    assert.deepEqual(pending.map((meta) => meta.run_id), expected);
+  } finally {
+    clearTimeout(timer);
+    flush();
+  }
+});
+
+test("index reconcile reaps indexed orphans, skips mismatched run_ids and symlinks, and leaves unindexed orphans for full", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const active = join(stateDir, "active");
+  await mkdir(active, { mode: 0o700 });
+  const gone = { pid: 2 ** 22 - 3, start_time: "1" };
+  await plant("indexed", { state: "running", owner: gone, created_at: 1, request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await plant("unindexed", { state: "queued", owner: gone, created_at: 2, request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await mkdir(join(runs, "mismatched"), { mode: 0o700 });
+  await writeFile(join(runs, "mismatched", "meta.json"), JSON.stringify({
+    run_id: "other", state: "running", owner: gone, created_at: 3, request: { backend: "agy", kind: "ask", cwd: "/" },
+  }));
+  await plant("linked-target", { state: "queued", owner: gone, created_at: 4, request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await symlink(join(runs, "linked-target"), join(runs, "linked"));
+  for (const id of ["indexed", "mismatched", "linked"]) await writeFile(join(active, id), "");
+
+  const manager = new RunManager({ config, adapters: new Map(), stateDir, reconcileOnStart: false });
+  const stateOf = async (id: string) => (await readJson<Meta>(join(runs, id, "meta.json")))?.state;
+
+  await manager.reconcile({ ...deadline(), scope: "index" });
+  assert.equal(await stateOf("indexed"), "failed");
+  assert.equal(existsSync(join(active, "indexed")), false);
+  assert.equal(await stateOf("unindexed"), "queued");
+  assert.equal(await stateOf("mismatched"), "running");
+  assert.equal(await stateOf("linked-target"), "queued");
+
+  await manager.reconcile(deadline());
+  assert.equal(await stateOf("unindexed"), "failed");
+  assert.equal(await stateOf("linked-target"), "failed");
+  assert.equal(await stateOf("mismatched"), "running");
+});
+
+test("a failed review rescan leaves the reviewing parent's lock in place", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const active = join(stateDir, "active");
+  await mkdir(active, { mode: 0o700 });
+  const gone = { pid: 2 ** 22 - 3, start_time: "1" };
+  const lock = join(stateDir, "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ ...gone, run_id: "parent" }));
+  await plant("parent", {
+    state: "reviewing", verdict: { status: "succeeded", workspace_unverified: false },
+    owner: gone, created_at: 1, worktree_lock: lock,
+    request: { backend: "agy", kind: "implement", cwd: "/x", review_by: "codex" },
+  });
+  await writeFile(join(active, "parent"), "");
+
+  let parentReads = 0;
+  const manager = new RunManager({
+    config, adapters: new Map(), stateDir, reconcileOnStart: false,
+    async readMeta(id) {
+      if (id === "parent" && ++parentReads === 2) throw new Error("EIO: review rescan failed");
+      return readJson<Meta>(join(runs, id, "meta.json"));
+    },
+  });
+  await assert.rejects(manager.reconcile({ ...deadline(), scope: "index" }), /EIO: review rescan failed/);
+  assert.equal(existsSync(lock), true, "the parent's lock stays in place");
+  assert.equal((await readJson<Meta>(join(runs, "parent", "meta.json")))?.state, "reviewing");
+  assert.equal(existsSync(join(active, "parent")), true, "the active entry stays on read error");
+});
+
+for (const [first, second] of [["index", "full"], ["full", "index"]] as const) {
+  test(`reconcile ${first}-then-${second} while held serializes and reaps each orphan once`, { skip: !linux }, async (t) => {
+    const { runs, plant } = await pruneStore(t);
+    const stateDir = join(runs, "..");
+    const active = join(stateDir, "active");
+    await mkdir(active, { mode: 0o700 });
+    const gone = { pid: 2 ** 22 - 3, start_time: "1" };
+    await plant("indexed", { state: "running", owner: gone, created_at: 1, request: { backend: "agy", kind: "ask", cwd: "/" } });
+    await plant("unindexed", { state: "queued", owner: gone, created_at: 2, request: { backend: "agy", kind: "ask", cwd: "/" } });
+    await writeFile(join(active, "indexed"), "");
+
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    let heldOnce = false;
+    let tick = 100;
+    const liveReads = new Map<string, number>();
+    const manager = new RunManager({
+      config, adapters: new Map(), stateDir, reconcileOnStart: false, now: () => ++tick,
+      async readMeta(id) {
+        if (id === "indexed" && !heldOnce) {
+          heldOnce = true;
+          entered.resolve();
+          await release.promise;
+        }
+        const meta = await readJson<Meta>(join(runs, id, "meta.json"));
+        if (meta && !["succeeded", "failed", "cancelled", "timed_out"].includes(meta.state)) {
+          liveReads.set(id, (liveReads.get(id) ?? 0) + 1);
+        }
+        return meta;
+      },
+    });
+
+    const firstPass = manager.reconcile({ ...deadline(), scope: first });
+    await entered.promise;
+    let secondSettled = false;
+    const secondPass = manager.reconcile({ ...deadline(), scope: second }).then(() => { secondSettled = true; });
+    await sleep(30);
+    assert.equal(secondSettled, false, "second pass waits for the held pass");
+    if (first === "index") assert.equal(liveReads.get("unindexed") ?? 0, 0, "full pass has not started yet");
+
+    release.resolve();
+    await Promise.all([firstPass, secondPass]);
+    const indexedMeta = await readJson<Meta>(join(runs, "indexed", "meta.json"));
+    const unindexedMeta = await readJson<Meta>(join(runs, "unindexed", "meta.json"));
+    assert.equal(indexedMeta?.state, "failed");
+    assert.equal(unindexedMeta?.state, "failed");
+    // Each orphan is read non-terminal twice: once by the scan and once by reapOne's re-read.
+    assert.equal(liveReads.get("indexed"), 2);
+    assert.equal(liveReads.get("unindexed"), 2);
+    if (first === "index") assert.ok((indexedMeta?.finished_at ?? 0) < (unindexedMeta?.finished_at ?? 0));
+  });
+}
+
+test("reconcile coalesces compatible queued passes and keeps tracking after a caller deadline", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const active = join(stateDir, "active");
+  await mkdir(active, { mode: 0o700 });
+  const gone = { pid: 2 ** 22 - 3, start_time: "1" };
+  await plant("indexed", { state: "running", owner: gone, created_at: 1, request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await plant("unindexed", { state: "queued", owner: gone, created_at: 2, request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await writeFile(join(active, "indexed"), "");
+
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  let heldOnce = false;
+  let unindexedReads = 0;
+  const manager = new RunManager({
+    config, adapters: new Map(), stateDir, reconcileOnStart: false,
+    async readMeta(id) {
+      if (id === "indexed" && !heldOnce) {
+        heldOnce = true;
+        entered.resolve();
+        await release.promise;
+      }
+      if (id === "unindexed") unindexedReads++;
+      return readJson<Meta>(join(runs, id, "meta.json"));
+    },
+  });
+
+  const first = manager.reconcile({ ...deadline(), scope: "index" });
+  await entered.promise;
+  // Queues a full pass; the index callers join it instead of chaining a third pass.
+  const second = manager.reconcile({ ...deadline(), scope: "full" });
+  const joined = manager.reconcile({ ...deadline(), scope: "index" });
+  // This caller times out before first finishes, without breaking the chain.
+  await manager.reconcile({ deadlineAt: Date.now() + 20, scope: "index" });
+  assert.equal(unindexedReads, 0, "the queued full pass has not started while the first pass is held");
+
+  release.resolve();
+  await Promise.all([first, second, joined]);
+  assert.equal((await readJson<Meta>(join(runs, "indexed", "meta.json")))?.state, "failed");
+  assert.equal((await readJson<Meta>(join(runs, "unindexed", "meta.json")))?.state, "failed");
+  // Exactly one full pass ran: one listing read + one reapOne read.
+  assert.equal(unindexedReads, 2);
+});
