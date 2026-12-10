@@ -304,5 +304,5 @@ None yet.
 - codex r3 F1 [blocker] O2/O3 evidence: the parent transcript has no generate_image arguments => fixed (post-merge reads the subagent's own transcript, located via .system_generated/subagents/<id>.json; AspectRatio found there 2026-12-10)
 - codex r3 F2 [blocker] session folder not pinned between check and open; no openat in Node => fixed (held directory handles via /proc/self/fd, UUID check, symlinked-session test)
 - codex r3 F3 [blocker] fake cannot separate frames from files; warning not asserted => fixed (separate frames/files lists, wrong-session, prior-turn and incomplete cases, warning and empty denied_actions asserted)
-- codex r3 F4 O6 empty_diff holds only when the coder changed nothing else => pending: intent/spec wording, owner approval
-- codex r3 F5 fixture scan misses oauth, both Prompt fields, live changed_files, #3602 case list, acp prerequisite, template "save it as" => fixed (plan steps 1, 3, 4 and post-merge); spec template wording pending with F4
+- codex r3 F4 O6 empty_diff holds only when the coder changed nothing else => fixed (d7b9884, approved 50d315d)
+- codex r3 F5 fixture scan misses oauth, both Prompt fields, live changed_files, #3602 case list, acp prerequisite, template "save it as" => fixed (plan steps 1, 3, 4 and post-merge; spec template wording d7b9884, approved 50d315d)
