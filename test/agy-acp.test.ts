@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
-import { acpHandshake, answerPermission, handshakeOf } from "../src/backends/agy-acp.ts";
+import { acpHandshake, answerPermission, handshakeOf, openImageSource } from "../src/backends/agy-acp.ts";
 import type { RunEvent, RunHandle, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
+import { RunManager } from "../src/runs.ts";
+import { git } from "../src/policy.ts";
 import { doctor } from "../src/doctor.ts";
 
 const fakeAcp = new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname;
@@ -319,7 +321,6 @@ test("agy fixtures carry no session id, token or local path (#104)", async () =>
   const dir = new URL("fixtures/agy/", import.meta.url).pathname;
   const banned = [/ya29\./i, /oauth/i, /\/home\//, /\/tmp\/claude-/, /scratchpad/];
   const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-  const { readdir } = await import("node:fs/promises");
   for (const name of await readdir(dir)) {
     const text = await readFile(join(dir, name), "utf8");
     for (const pattern of banned) assert.ok(!pattern.test(text), `${name} matches ${pattern}`);
@@ -340,4 +341,203 @@ test("fake agy image scenario: frames and brain files are set separately (#104)"
   assert.ok(existsSync(join(own, "c.jpg")) && !existsSync(join(own, "b.png")));
   const calls = fake.events.filter((event) => event.type === "tool_call" && event.name === "invoke_subagent");
   assert.ok(calls.length >= 1, JSON.stringify(fake.events.map((event) => event.type)));
+});
+
+const procFd = existsSync("/proc/self/fd");
+const image = { name: "x.jpg" };
+const turn = { chunks: ["image response"], frames: [{}], files: [image] };
+
+async function imageManager(t: TestContext, scenario: object, options: {
+  seed?: (repo: string) => Promise<void>;
+  launched?: (handle: RunHandle, cwd: string) => Promise<void>;
+  finished?: (cwd: string) => Promise<void>;
+} = {}) {
+  // Let even a coarse filesystem clock advance past the prompt timestamp.
+  const fake = await harness(t, { uuidSession: true, delayOn: "session/prompt", delayMs: 30, ...scenario });
+  const repo = join(fake.cwd, "repo");
+  await mkdir(repo);
+  await git(repo, ["init", "-b", "main"]);
+  await options.seed?.(repo);
+  await git(repo, ["add", "."]);
+  await git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+    "commit", "--allow-empty", "-m", "base"]);
+  const cwd = join(fake.cwd, "checkout");
+  await git(repo, ["worktree", "add", "-b", "work", cwd]);
+  const config = configSchema.parse({ backends: { agy: { enabled: true, binary: fake.adapter.binary() } },
+    roles: { worker: { agy: { model: fake.spec.model } } }, worktrees: { root: join(fake.cwd, "trees") } });
+  const adapter = fake.adapter;
+  const start = adapter.start;
+  let denied: string[] | undefined;
+  adapter.start = async (spec, sink) => {
+    const handle = await start({ ...spec, env: { ...spec.env, ...fake.spec.env, XDG_STATE_HOME: join(fake.cwd, "state") } },
+      (event) => { fake.events.push(event); sink(event); });
+    await options.launched?.(handle, spec.cwd);
+    return { ...handle, done: handle.done.then(async (out) => {
+      denied = out.denied_actions;
+      await options.finished?.(spec.cwd);
+      return out;
+    }) };
+  };
+  const manager = new RunManager({ config, adapters: new Map([["agy", adapter]]), stateDir: join(fake.cwd, "manager"),
+    reconcileOnStart: false });
+  return { fake, cwd, denied: () => denied, manager, async run(kind: RunSpec["kind"] = "implement", resume_session?: string) {
+    const reply = await manager.start({ backend: "agy", kind, cwd, role: "worker", prompt: "make image", resume_session,
+      wait_s: 10, ...(resume_session && { worktree: "HEAD" }) }, { deadlineAt: Date.now() + 15_000 });
+    assert.ok("result" in reply && reply.result, JSON.stringify(reply));
+    return reply.result;
+  } };
+}
+
+test("image copy accepts JPEG and PNG and warns on refused files", async (t) => {
+  const h = await imageManager(t, { turns: [{ ...turn, files: [image, { name: "y.png", content: "png" }, { name: "bad.jpg", content: "text" }] }] });
+  const out = await h.run();
+  if (!procFd) {
+    assert.equal(out.verdict?.reason, "empty_diff");
+    assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes("/proc/self/fd")));
+    return;
+  }
+  assert.equal(out.verdict?.status, "succeeded", JSON.stringify(out));
+  assert.deepEqual(out.changed_files.map(f => f.path).sort(), ["agy-images/x.jpg", "agy-images/y.png"]);
+  for (const name of ["x.jpg", "y.png"]) assert.deepEqual(await readFile(join(h.cwd, "agy-images", name)),
+    await readFile(join(h.fake.cwd, ".gemini/antigravity-cli/brain", out.session_id!, name)));
+  assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes("bad.jpg")));
+  assert.deepEqual(h.denied(), []);
+});
+
+for (const [name, frames] of Object.entries({
+  "incomplete call": [{ completes: false }],
+  "foreign session": [{ session: "other" }],
+  "foreign completion": [{ completeSession: "other" }],
+  "different call id": [{ completeCallId: "other" }],
+  "different TypeName": [{ typeName: "other" }],
+})) {
+  test(`image copy rejects ${name}`, async (t) => {
+    const h = await imageManager(t, { turns: [{ ...turn, frames }] });
+    const out = await h.run();
+    assert.equal(out.verdict?.reason, "empty_diff", `${name} must not authorize an image copy`);
+    assert.deepEqual(out.changed_files, []);
+  });
+}
+
+test("image copy needs a completion in the current turn", async (t) => {
+  const h = await imageManager(t, { turns: [{ ...turn, files: [] }, { ...turn, frames: [] }] },
+    { launched: handle => handle.send("again", "follow_up") });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+  assert.equal((await h.fake.transcript()).filter(m => m.method === "session/prompt").length, 2);
+});
+
+test("image copy skips unsafe sources and settles with agy's text", { timeout: 20_000 }, async (t) => {
+  const files = [{ name: "old.jpg", mtime: "old" }, { name: "foreign.jpg", folder: "other" }, { name: "sub.jpg", folder: "sub" },
+    { name: "s.jpg", link: "symlink" }, { name: "h.jpg", link: "hard" }, { name: "text.jpg", content: "text" },
+    { name: "large.jpg", content: "big" }, { name: "x.jpg", content: "fifo" }, { name: ".hidden.jpg" }];
+  const h = await imageManager(t, { turns: [{ ...turn, files }] });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+  assert.equal(out.final_text, "image response");
+});
+
+test("completed image call without files preserves the empty_diff verdict and response", async (t) => {
+  const h = await imageManager(t, { turns: [{ ...turn, files: [] }] });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+  assert.equal(out.final_text, "image response");
+});
+
+for (const kind of ["ask", "review"] as const) test(`${kind} never copies an image`, async (t) => {
+  const h = await imageManager(t, { turns: [turn] });
+  const out = await h.run(kind);
+  assert.equal(out.verdict?.status, "succeeded", JSON.stringify(out));
+  assert.deepEqual(out.changed_files, []);
+  assert.ok(!existsSync(join(h.cwd, "agy-images")));
+});
+
+test("image copy refuses a symlinked session directory", async (t) => {
+  const h = await imageManager(t, { sessionLink: true, turns: [turn] });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+});
+
+test("image copy refuses a symlinked destination directory", async (t) => {
+  const h = await imageManager(t, { turns: [turn] }, { seed: repo => symlink("..", join(repo, "agy-images")) });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+  assert.ok(!existsSync(join(h.fake.cwd, "x.jpg")));
+});
+
+test("image copy preserves an existing destination", async (t) => {
+  const h = await imageManager(t, { turns: [turn] }, { seed: async repo => {
+    await mkdir(join(repo, "agy-images"));
+    await writeFile(join(repo, "agy-images/x.jpg"), "earlier");
+  } });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+  assert.equal(await readFile(join(h.cwd, "agy-images/x.jpg"), "utf8"), "earlier");
+});
+
+test("image copy refuses a replacement worktree root", async (t) => {
+  const h = await imageManager(t, { turns: [turn] }, {
+    launched: async (_, cwd) => { await rename(cwd, cwd + "-held"); await mkdir(cwd); },
+    finished: async cwd => {
+      assert.ok(!existsSync(join(cwd, "agy-images")));
+      await rm(cwd, { recursive: true });
+      await rename(cwd + "-held", cwd);
+    },
+  });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+});
+
+test("image copy warns when git ignores the image", { skip: !procFd }, async (t) => {
+  const h = await imageManager(t, { turns: [turn] }, { seed: repo => writeFile(join(repo, ".gitignore"), "agy-images/\n") });
+  const out = await h.run();
+  assert.equal(out.verdict?.reason, "empty_diff");
+  assert.deepEqual(out.changed_files, []);
+  assert.ok(existsSync(join(h.cwd, "agy-images/x.jpg")));
+  assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes("is ignored")));
+});
+
+test("image source open refuses a listed file replaced by a symlink", { skip: !procFd }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "image-source-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const session = await open(dir, "r");
+  t.after(() => session.close());
+  await writeFile(join(dir, "x.jpg"), "old");
+  const [entry] = await readdir(dir, { withFileTypes: true });
+  assert.ok(entry.isFile());
+  await rename(join(dir, entry.name), join(dir, "saved"));
+  await symlink("saved", join(dir, entry.name));
+  await assert.rejects(async () => { await (await openImageSource(session, entry.name)).close(); }, { code: "ELOOP" },
+    "a swapped source symlink must be refused");
+});
+
+test("a concurrent resume cannot copy while the first turn holds the session lock", { timeout: 25_000 }, async (t) => {
+  const h = await imageManager(t, { turns: [{ stall: true }] });
+  const deadline = () => ({ deadlineAt: Date.now() + 10_000 });
+  const first = await h.manager.start({ backend: "agy", kind: "implement", cwd: h.cwd, prompt: "hold", wait_s: 0 }, deadline());
+  assert.ok("run_id" in first && first.run_id, JSON.stringify(first));
+  let session: string | undefined;
+  try {
+    const end = Date.now() + 5000;
+    while (!session && Date.now() < end) {
+      session = (await h.fake.transcript()).find(m => m.method === "session/prompt")?.params.sessionId;
+      if (!session) await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(session);
+    await writeFile(join(h.fake.cwd, "scenario.json"), JSON.stringify({ turns: [turn], delayOn: "session/prompt", delayMs: 30 }));
+    const second = await h.run("implement", session);
+    assert.equal(second.verdict?.reason, "empty_diff");
+    assert.deepEqual(second.changed_files, []);
+    assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes(`agy-image-sessions/${session}`)));
+  } finally {
+    await h.manager.cancel(first.run_id, deadline());
+  }
+  assert.deepEqual(await readdir(join(h.fake.cwd, "state/agent-mcp/agy-image-sessions")), []);
 });

@@ -331,11 +331,22 @@ Expected: lint, types and all tests are green, including the new
   patterns apply to every fixture.
 - Step 1: the fake's `files` entries also take `content: "fifo"`
   (made with `mkfifo`), which step 2's FIFO test needs.
+- Step 2 (Codex): `prompting` is now false between turns, so a
+  permission request that arrives after a prompt's response and before
+  the next prompt is cancelled. Before, it stayed true after the first
+  prompt. This is stricter and matches the existing "only during this
+  run's own turn" comment.
+- Step 2 (Codex), residual: the session lock stops a second run from
+  copying, but the second run's agy can still write into the shared
+  session folder, and the lock holder may then copy that image. Both
+  runs are on the same session the caller chose to share.
 
 ## Evidence
 
 - 1: `npm run check` → lint, both tsc passes and 471 tests green
 - 1 red: `node --test --test-name-pattern="carry no session" test/agy-acp.test.ts` with a UUID planted in image-ok.ndjson → `AssertionError: image-ok.ndjson carries a session id`
+- 2: 837640f..HEAD diff by Codex (run 9e225806, gpt-6.2-astra high); `npm run check` (manager rerun) → lint, both tsc passes and 489 tests green
+- 2 red: `node --test test/agy-acp.test.ts` with O_NOFOLLOW removed from openImageSource → `image source open refuses a listed file replaced by a symlink`: `Missing expected rejection: a swapped source symlink must be refused`; with the frame session check removed → `image copy rejects foreign session` and `foreign completion`: `foreign session must not authorize an image copy`
 
 ## Review triage
 
