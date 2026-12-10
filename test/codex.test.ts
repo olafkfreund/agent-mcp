@@ -561,15 +561,30 @@ test("Codex exec classifies only the final 401 turn failure (#89)", { timeout: 3
 test("Codex denies a symlinked credential path at its real target; bwrap can't mount on a symlink (#96)", { timeout: 20_000 },
   async (t) => {
     const fake = await harness(t, [], { mode: "exec", execEvents });
+    const base = await realpath(fake.cwd);
     const real = join(fake.cwd, "real-npmrc");
     await writeFile(real, "token");
     await symlink(real, join(fake.cwd, "npmrc"));
-    await symlink(join(fake.cwd, "gone"), join(fake.cwd, "dangling"));
-    const paths = [join(fake.cwd, "npmrc"), join(fake.cwd, "absent"), join(fake.cwd, "dangling"), real];
-    assert.equal((await (await fake.start({ kind: "ask", credential_paths: paths })).done).status, "succeeded");
-    const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
-    const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="))!;
-    const denied = [...profile.matchAll(/("(?:[^"\\]|\\.)*")="deny"/g)].map((m) => JSON.parse(m[1]));
-    // The symlink resolves to its target (listed once), an absent path stays, and a dangling symlink is dropped.
-    assert.deepEqual(denied, [await realpath(real), join(fake.cwd, "absent")]);
+    await symlink("gone", join(fake.cwd, "dangling"));
+    await symlink("/dev/null", join(fake.cwd, "devnull"));
+    await symlink("loop", join(fake.cwd, "loop"));
+    await mkdir(join(fake.cwd, "persist"));
+    await symlink(join(fake.cwd, "persist"), join(fake.cwd, "config"));
+    const paths = [
+      join(fake.cwd, "npmrc"), join(fake.cwd, "absent"), join(fake.cwd, "dangling"), real,
+      join(fake.cwd, "devnull"), join(fake.cwd, "loop"), join(fake.cwd, "config", "gh", "hosts.yml"),
+    ];
+    const denied = async (credential_paths: string[]) => {
+      assert.equal((await (await fake.start({ kind: "ask", credential_paths })).done).status, "succeeded");
+      const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
+      const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="));
+      return profile && [...profile.matchAll(/("(?:[^"\\]|\\.)*")="deny"/g)].map((m) => JSON.parse(m[1]));
+    };
+    // A symlink resolves to its target (listed once), an absent path stays, a dangling symlink is denied at its target,
+    // an absent path behind a symlinked ancestor resolves through it, and /dev/null and a loop are left out.
+    assert.deepEqual(await denied(paths), [
+      await realpath(real), join(base, "absent"), join(base, "gone"), join(base, "persist", "gh", "hosts.yml"),
+    ]);
+    // Nothing left to deny keeps the plain sandbox mode.
+    assert.equal(await denied([join(fake.cwd, "devnull"), join(fake.cwd, "loop")]), undefined);
   });
