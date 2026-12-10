@@ -1,3 +1,179 @@
+import { isAbsolute } from "node:path";
 import { z } from "zod";
+import type { RunSpec, Usage } from "./backends/types.ts";
+import { schemaCheck, type capFor, type ProcessOwner, type verdict } from "./policy.ts";
+import type { Progress } from "./report.ts";
+import type { resultWire } from "./runs.ts";
+import { FINAL_STATES, validId, type WaitingOn } from "./states.ts";
+
+export type { WaitingOn } from "./states.ts";
 
 export const waitSeconds = z.number().min(0).max(50);
+
+const name = z.string().min(1);
+export const validTier = /^[A-Za-z0-9._-]{1,64}$/;
+export const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
+export const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
+export const runRequestSchema = z.strictObject({
+  // Optional: config.defaults supplies it by role, then kind (#38).
+  backend: name.optional(),
+  kind: z.enum(["implement", "review", "ask"]),
+  // Optional only for a dry run (#65): start refuses a request without one otherwise.
+  prompt: z.string().refine((text) => Boolean(text.trim())).optional(),
+  cwd: name.refine(isAbsolute),
+  role: z.enum(["manager", "reviewer", "worker", "explorer"]).optional(),
+  model: name.optional(),
+  effort: name.optional(),
+  tier: z.string().refine((value) => validTier.test(value)).optional(),
+  escalated_from: z.string().refine((value) => validId.test(value)).optional(),
+  mode: name.optional(),
+  agent: name.optional(),
+  output_schema: z.record(z.string(), z.unknown()).refine((schema) => schemaCheck(schema) !== undefined).optional(),
+  resume_session: name.optional(),
+  review_target: z.custom<RunSpec["review_target"]>((value) =>
+    typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
+  // min, not positive: agy rejects exclusiveMinimum (#15). The max keeps timeout_s * 1000 a valid setTimeout delay.
+  timeout_s: z.int().min(1).max(2_147_483).optional(),
+  // The base to branch a new worktree from ("HEAD" for cwd's); implement only (#34). Checked in prepare.
+  worktree: z.string().optional(),
+  // A second backend that reviews the implement run's diff when it succeeds (#35).
+  review_by: name.optional(),
+  wait_s: waitSeconds.optional(), // config.defaults.wait_s when absent (#38)
+  // Run the admission checks and answer, without starting anything (#65).
+  dry_run: z.boolean().optional(),
+});
+// Strict-mode compatible (#59): Codex sends schemas with strict: true, which needs every property required and no
+// additional properties, so the optional fields are nullable instead.
+export const FINDINGS_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["findings", "not_checked"], properties: {
+    findings: { type: "array", items: {
+      type: "object", additionalProperties: false, required: ["file", "line", "severity", "summary"], properties: {
+        file: { type: ["string", "null"] }, line: { type: ["integer", "null"] },
+        severity: { type: "string", enum: ["important", "nit"] }, summary: { type: "string" },
+      },
+    } },
+    not_checked: { type: ["string", "null"] },
+  },
+};
+export const batchRequestSchema = runRequestSchema.pick({
+  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true,
+}).extend({
+  prompt: runRequestSchema.shape.prompt.unwrap(),
+  kind: z.enum(["review", "ask"]),
+  backends: z.array(name).min(2).max(5).refine(ids => new Set(ids).size === ids.length),
+  findings: z.boolean().optional(),
+});
+export type BatchMember = {
+  backend: string; run_id?: string; state: RunState | "pending"; reason?: string; result?: ReturnType<typeof resultWire>;
+  project_policy?: "applied" | "invalid";
+};
+export type BatchRecord = {
+  batch_id: string; created_at: number; admission_deadline: number; kind: "review" | "ask"; members: BatchMember[];
+};
+export const batchFailure = (reason: string) => ({ state: "failed" as const, reason });
+export function batchReply(batch_id: string, members: BatchMember[]) {
+  return { batch_id, state: members.every(m => FINAL_STATES.has(m.state)) ? "done" as const : "running" as const, members };
+}
+
+export type RunRequest = z.input<typeof runRequestSchema>;
+type RunLabels = Pick<RunRequest, "tier" | "escalated_from">;
+
+export type Verdict = ReturnType<typeof verdict>;
+// reviewing: the implement run has its verdict and waits for its chained review (#35).
+export type RunState = Verdict["status"] | "queued" | "running" | "cancelling" | "reviewing";
+export type ResultFields = {
+  structured_output?: unknown;
+  usage?: Usage;
+  changed_files: { status: string; path: string; from?: string }[];
+  /** tool_call events the backend reported (#59). */
+  tool_calls?: number;
+  error?: string;
+  /** Fixed text for a classified failure (#89); never backend text. */
+  hint?: string;
+};
+type TokenTotal = { sum: number | null; observed_runs: number };
+export type UsageGroup = {
+  backend: string;
+  model: string;
+  tier: string | null;
+  runs: number;
+  passed: number;
+  escalations: number;
+  tokens: Record<(typeof tokenFields)[number], TokenTotal>;
+};
+export type Refusal = {
+  refused?: true;
+  /** A repository's .agent-mcp.json was found: "applied" when valid, "invalid" when it refused the run (#38). */
+  project_policy?: "applied" | "invalid";
+  gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
+};
+type CreatedWorktree = { path: string; branch: string };
+/**
+ * A dry run's answer (#65): no run_id and no state, since no run exists. `state` and `reason` are declared so callers
+ * of start() can still read them on its wider result.
+ */
+export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refusal["project_policy"] } & ({
+  admitted: true; reason?: undefined; backend: string; kind: RunSpec["kind"]; role: string; model: string; effort?: string;
+  timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
+} | { admitted: false; reason: string; gate?: Refusal["gate"] });
+/** The review chained to an implement run (#35). */
+export type Review = {
+  run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;
+  final_text?: string; truncated?: true; final?: string;
+  /** Only for a classified failure of the reviewer (#89). */
+  error?: string; hint?: string;
+};
+export type RunResult = ResultFields & RunLabels & Refusal & {
+  /** The worktree agent-mcp created for this run (#34). */
+  worktree?: CreatedWorktree;
+  review?: Review;
+  /** Codex native review: the target replaced the prompt (#32). */
+  prompt_ignored?: true;
+  /** final_text was cut at policy.max_result_chars; `final` is the resource with all of it (#33). */
+  truncated?: true;
+  final?: string;
+  diff?: string;
+  final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
+};
+export type Status = {
+  run_id: string;
+  state: RunState;
+  reason?: string;
+  after_event: number;
+  events: { t: number; type: string; name?: string }[];
+  elapsed_s: number;
+  review?: { run_id: string };
+  project_policy?: "applied" | "invalid";
+  waiting_on?: WaitingOn;
+  progress?: Progress;
+};
+export type Meta = RunLabels & Refusal & {
+  /** Why this queued run waits; cleared when it leaves the queue (#66). */
+  waiting_on?: WaitingOn;
+  prompt_ignored?: true;
+  worktree?: CreatedWorktree;
+  review?: Review;
+  /** This run reviews that implement run (#35). */
+  review_of?: string;
+  /** diff.patch holds this run's change (#33). */
+  has_diff?: true;
+  run_id: string;
+  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
+  model: string;
+  effort?: string;
+  caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
+  state: RunState;
+  reason?: string;
+  verdict?: Verdict;
+  session_id?: string;
+  created_at: number;
+  started_at?: number;
+  finished_at?: number;
+  owner: ProcessOwner;
+  server_id: string;
+  pgid?: number;
+  pgid_start_time?: string;
+  worktree_lock?: string;
+  retried?: true;
+  result?: ResultFields;
+};

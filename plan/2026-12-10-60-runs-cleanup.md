@@ -398,6 +398,10 @@ nixos_config PR if it fails.
 - 1: `npm run check` → 452 pass, 0 fail (manager rerun), incl. follow.test.ts:237 (no zod on the status line).
 - 1: both step 1 greps → match only `src/states.ts`.
 - 1: `nix build` → builds.
+- 2: implemented by Codex (`gpt-6.2-sol`, medium, tier standard), run f97bf6b8; the manager restored 45 blank lines it had deleted to meet the line target.
+- 2: `npm run check` → exit 0, 452 pass (manager rerun); `npm run schema` and `git status --porcelain schema test` → no change.
+- 2: `nix build` → exit 0 (new files staged first).
+- 2: `wc -l src/runs.ts` → 1444 (from 1845).
 
 ## Review triage
 
@@ -414,4 +418,13 @@ nixos_config PR if it fails.
 
 ## Deviations
 
-None yet.
+- Step 2: `src/runs.ts` is 1444 lines, not under 1400. The spec's figure was
+  the planner's arithmetic error: the class keeps about 1310 lines after the
+  moves, and about 130 lines of imports, types and helpers stay above it.
+  Codex reached 1399 by deleting 60 blank separator lines; the manager
+  restored the 45 that were not inside moved blocks, because a target met by
+  deleting whitespace measures nothing. The owner is asked to accept 1444.
+- Step 2: `src/run-schemas.ts` also imports `isAbsolute` (node:path) and
+  `schemaCheck` from `policy.ts`, which `runRequestSchema`'s refinements use.
+  The rule "only zod and states.ts" existed to keep the status line light;
+  `active.ts` does not import `run-schemas.ts` (follow.test.ts:237 passes).

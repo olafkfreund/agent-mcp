@@ -1,19 +1,16 @@
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { promisify } from "node:util";
-import { z } from "zod";
-import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
+import type { z } from "zod";
+import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
 import { UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError, stripSecrets,
-  processIdentity, removeStaleLock, resolveCwd, resolveModel, SCHEMA_LIMIT_MS, schemaCheck, schemaMatch, snapshot, verdict,
+  processIdentity, removeStaleLock, resolveCwd, resolveModel, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -22,217 +19,25 @@ import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./pro
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 import { within } from "./deadline.ts";
-import { gitEnv } from "./git-env.ts";
-import { waitSeconds } from "./run-schemas.ts";
+import { captureDiff, changedFiles } from "./diff.ts";
+import { stopGroup } from "./process-group.ts";
+import { aggregate, progressOf } from "./report.ts";
 import {
-  ACTIVE, eventType, FINAL_STATES, RUN_STATES, summary, terminal, toolName, validId, validWaiting, type WaitingOn,
+  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema, tokenFields, validVersion,
+  type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
+  type RunRequest, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
+} from "./run-schemas.ts";
+import { atomicMeta, clearActive, markActive, readJson } from "./run-store.ts";
+import {
+  ACTIVE, eventType, FINAL_STATES, RUN_STATES, summary, terminal, toolName, validId, validWaiting,
 } from "./states.ts";
 
-export type { WaitingOn };
+export { captureDiff } from "./diff.ts";
+export { batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema } from "./run-schemas.ts";
+export type { Meta, RunRequest, RunState, WaitingOn } from "./run-schemas.ts";
 
-const name = z.string().min(1);
-const validTier = /^[A-Za-z0-9._-]{1,64}$/;
-const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
-const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
-export const runRequestSchema = z.strictObject({
-  // Optional: config.defaults supplies it by role, then kind (#38).
-  backend: name.optional(),
-  kind: z.enum(["implement", "review", "ask"]),
-  // Optional only for a dry run (#65): start refuses a request without one otherwise.
-  prompt: z.string().refine((text) => Boolean(text.trim())).optional(),
-  cwd: name.refine(isAbsolute),
-  role: z.enum(["manager", "reviewer", "worker", "explorer"]).optional(),
-  model: name.optional(),
-  effort: name.optional(),
-  tier: z.string().refine((value) => validTier.test(value)).optional(),
-  escalated_from: z.string().refine((value) => validId.test(value)).optional(),
-  mode: name.optional(),
-  agent: name.optional(),
-  output_schema: z.record(z.string(), z.unknown()).refine((schema) => schemaCheck(schema) !== undefined).optional(),
-  resume_session: name.optional(),
-  review_target: z.custom<RunSpec["review_target"]>((value) =>
-    typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
-  // min, not positive: agy rejects exclusiveMinimum (#15). The max keeps timeout_s * 1000 a valid setTimeout delay.
-  timeout_s: z.int().min(1).max(2_147_483).optional(),
-  // The base to branch a new worktree from ("HEAD" for cwd's); implement only (#34). Checked in prepare.
-  worktree: z.string().optional(),
-  // A second backend that reviews the implement run's diff when it succeeds (#35).
-  review_by: name.optional(),
-  wait_s: waitSeconds.optional(), // config.defaults.wait_s when absent (#38)
-  // Run the admission checks and answer, without starting anything (#65).
-  dry_run: z.boolean().optional(),
-});
-// Strict-mode compatible (#59): Codex sends schemas with strict: true, which needs every property required and no
-// additional properties, so the optional fields are nullable instead.
-export const FINDINGS_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["findings", "not_checked"], properties: {
-    findings: { type: "array", items: {
-      type: "object", additionalProperties: false, required: ["file", "line", "severity", "summary"], properties: {
-        file: { type: ["string", "null"] }, line: { type: ["integer", "null"] },
-        severity: { type: "string", enum: ["important", "nit"] }, summary: { type: "string" },
-      },
-    } },
-    not_checked: { type: ["string", "null"] },
-  },
-};
-export const batchRequestSchema = runRequestSchema.pick({
-  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true,
-}).extend({
-  prompt: runRequestSchema.shape.prompt.unwrap(),
-  kind: z.enum(["review", "ask"]),
-  backends: z.array(name).min(2).max(5).refine(ids => new Set(ids).size === ids.length),
-  findings: z.boolean().optional(),
-});
-type BatchMember = {
-  backend: string; run_id?: string; state: RunState | "pending"; reason?: string; result?: ReturnType<typeof resultWire>;
-  project_policy?: "applied" | "invalid";
-};
-type BatchRecord = {
-  batch_id: string; created_at: number; admission_deadline: number; kind: "review" | "ask"; members: BatchMember[];
-};
-const batchFailure = (reason: string) => ({ state: "failed" as const, reason });
-function batchReply(batch_id: string, members: BatchMember[]) {
-  return { batch_id, state: members.every(m => FINAL_STATES.has(m.state)) ? "done" as const : "running" as const, members };
-}
-
-export type RunRequest = z.input<typeof runRequestSchema>;
-type RunLabels = Pick<RunRequest, "tier" | "escalated_from">;
-
-type Verdict = ReturnType<typeof verdict>;
 type Stopped = "cancelled" | "timed_out";
-// reviewing: the implement run has its verdict and waits for its chained review (#35).
-export type RunState = Verdict["status"] | "queued" | "running" | "cancelling" | "reviewing";
 type Deadline = { deadlineAt: number };
-type ResultFields = {
-  structured_output?: unknown;
-  usage?: Usage;
-  changed_files: { status: string; path: string; from?: string }[];
-  /** tool_call events the backend reported (#59). */
-  tool_calls?: number;
-  error?: string;
-  /** Fixed text for a classified failure (#89); never backend text. */
-  hint?: string;
-};
-type TokenTotal = { sum: number | null; observed_runs: number };
-type UsageGroup = {
-  backend: string;
-  model: string;
-  tier: string | null;
-  runs: number;
-  passed: number;
-  escalations: number;
-  tokens: Record<(typeof tokenFields)[number], TokenTotal>;
-};
-type Refusal = {
-  refused?: true;
-  /** A repository's .agent-mcp.json was found: "applied" when valid, "invalid" when it refused the run (#38). */
-  project_policy?: "applied" | "invalid";
-  gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
-};
-type CreatedWorktree = { path: string; branch: string };
-/**
- * A dry run's answer (#65): no run_id and no state, since no run exists. `state` and `reason` are declared so callers
- * of start() can still read them on its wider result.
- */
-type DryReply = { dry_run: true; state?: undefined; project_policy?: Refusal["project_policy"] } & ({
-  admitted: true; reason?: undefined; backend: string; kind: RunSpec["kind"]; role: string; model: string; effort?: string;
-  timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
-} | { admitted: false; reason: string; gate?: Refusal["gate"] });
-/** The review chained to an implement run (#35). */
-type Review = {
-  run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;
-  final_text?: string; truncated?: true; final?: string;
-  /** Only for a classified failure of the reviewer (#89). */
-  error?: string; hint?: string;
-};
-type RunResult = ResultFields & RunLabels & Refusal & {
-  /** The worktree agent-mcp created for this run (#34). */
-  worktree?: CreatedWorktree;
-  review?: Review;
-  /** Codex native review: the target replaced the prompt (#32). */
-  prompt_ignored?: true;
-  /** final_text was cut at policy.max_result_chars; `final` is the resource with all of it (#33). */
-  truncated?: true;
-  final?: string;
-  diff?: string;
-  final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
-};
-type Status = {
-  run_id: string;
-  state: RunState;
-  reason?: string;
-  after_event: number;
-  events: { t: number; type: string; name?: string }[];
-  elapsed_s: number;
-  review?: { run_id: string };
-  project_policy?: "applied" | "invalid";
-  waiting_on?: WaitingOn;
-  progress?: Progress;
-};
-/** What a running run is doing, from its events log (#66). */
-type Progress = { tool_calls: number; last_event_at?: number; last_event?: string; last_tool?: string };
-const parsed = (line: string): Record<string, unknown> | undefined => {
-  try {
-    const value: unknown = JSON.parse(line);
-    return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-/** Parses only the lines that can count: those naming a tool call, and the last line. */
-function progressOf(lines: string[]): Progress {
-  let tool_calls = 0;
-  // A line can name a tool only in plain text or through a \u escape; every other line is skipped unparsed.
-  const maybe = (line: string, word: string) => line.includes(word) || line.includes("\\u");
-  for (const line of lines) if (maybe(line, '"tool_call"') && parsed(line)?.type === "tool_call") tool_calls++;
-  const last = lines.length ? parsed(lines[lines.length - 1]!) : undefined;
-  let last_tool: string | undefined;
-  for (let i = lines.length - 1; i >= 0 && !last_tool; i--) {
-    if (!maybe(lines[i]!, '"tool_')) continue;
-    const event = parsed(lines[i]!);
-    if ((event?.type === "tool_call" || event?.type === "tool_result") && typeof event.name === "string" && toolName.test(event.name)) {
-      last_tool = event.name;
-    }
-  }
-  return {
-    tool_calls,
-    ...(last && typeof last.t === "number" && Number.isFinite(last.t) && { last_event_at: last.t }),
-    ...(last && { last_event: typeof last.type === "string" && eventType.test(last.type) ? last.type : "?" }),
-    ...(last_tool && { last_tool }),
-  };
-}
-
-export type Meta = RunLabels & Refusal & {
-  /** Why this queued run waits; cleared when it leaves the queue (#66). */
-  waiting_on?: WaitingOn;
-  prompt_ignored?: true;
-  worktree?: CreatedWorktree;
-  review?: Review;
-  /** This run reviews that implement run (#35). */
-  review_of?: string;
-  /** diff.patch holds this run's change (#33). */
-  has_diff?: true;
-  run_id: string;
-  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
-  model: string;
-  effort?: string;
-  caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
-  state: RunState;
-  reason?: string;
-  verdict?: Verdict;
-  session_id?: string;
-  created_at: number;
-  started_at?: number;
-  finished_at?: number;
-  owner: ProcessOwner;
-  server_id: string;
-  pgid?: number;
-  pgid_start_time?: string;
-  worktree_lock?: string;
-  retried?: true;
-  result?: ResultFields;
-};
 type Run = {
   meta: Meta;
   /** A lost event line was logged once already (#67). */
@@ -276,145 +81,12 @@ type Run = {
   resolveDone: () => void;
 };
 const STATES = new Set<unknown>(RUN_STATES);
-const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 const VERSION_TTL_MS = 30_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
 const BATCH_GRACE_MS = 5_000;
-const exec = promisify(execFile);
-
-async function readJson<T>(path: string): Promise<T | undefined> {
-  try {
-    return JSON.parse(await readFile(path, "utf8")) as T;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-}
-
-async function atomicMeta(dir: string, meta: Meta | BatchRecord, filename = "meta.json"): Promise<void> {
-  const temp = join(dir, `${randomUUID()}.tmp`);
-  await writeFile(temp, JSON.stringify(meta), { mode: 0o600 });
-  await rename(temp, join(dir, filename));
-}
-
-/** The index of active runs (#37): one empty file per accepted run, so a status line reads only these. */
-async function markActive(stateDir: string, id: string): Promise<void> {
-  const dir = join(stateDir, "active");
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  await writeFile(join(dir, id), "", { flag: "wx", mode: 0o600 });
-}
-
-async function clearActive(stateDir: string, id: string): Promise<void> {
-  await unlink(join(stateDir, "active", id)).catch((error) => {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  });
-}
 
 function emptyOutcome(status: BackendOutcome["status"], error?: string): BackendOutcome {
   return { status, error, final_text: "", exit_code: null, signal: null, denied_actions: [] };
-}
-
-// If TERM takes out the leader, verify surviving members before sending KILL.
-async function groupMembers(pgid: number, leader: string) {
-  const identity = processIdentity(pgid);
-  if (identity && (identity.start_time !== leader || identity.pgid !== pgid || identity.session !== pgid)) return [];
-  const members: { pid: number; start_time: string }[] = [];
-  for (const entry of await readdir("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
-    const pid = Number(entry);
-    const member = processIdentity(pid);
-    if (member?.pgid === pgid && member.session === pgid && member.state !== "Z" && member.start_time) {
-      members.push({ pid, start_time: member.start_time });
-    }
-  }
-  return members;
-}
-
-function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
-  try {
-    process.kill(-pgid, signal);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    return false;
-  }
-}
-
-async function stopGroup(pgid: number | undefined, startTime: string | undefined, grace: number): Promise<void> {
-  if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 1) return;
-  const linux = process.platform === "linux";
-  if (linux && !startTime) return;
-  const members = linux ? await groupMembers(pgid, startTime!) : [];
-  const sameGroup = () => linux ? members.some(({ pid, start_time }) => {
-    const identity = processIdentity(pid);
-    return identity?.start_time === start_time && identity.pgid === pgid && identity.session === pgid
-      && identity.state !== "Z";
-  }) : signalGroup(pgid, 0);
-  if (!sameGroup() || !signalGroup(pgid, "SIGTERM")) return;
-  const killAt = Date.now() + grace;
-  while (Date.now() < killAt) {
-    if (!sameGroup()) return;
-    await sleep(Math.min(50, Math.max(0, killAt - Date.now())), undefined, { ref: false });
-  }
-  if (!sameGroup() || !signalGroup(pgid, "SIGKILL")) return;
-  // Bounded: a member stuck in uninterruptible sleep must not hold the worktree lock forever.
-  const giveUpAt = Date.now() + grace;
-  while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
-}
-
-const DIFF_CAP = 1_048_576;
-
-/**
- * Runs argv and publishes at most DIFF_CAP bytes of its stdout to `file` (0600, via a temp file and rename).
- * Cutting the output kills the child and still counts as success; any other failure leaves no file (#33).
- */
-export async function captureDiff(argv: string[], file: string, env: NodeJS.ProcessEnv = gitEnv()): Promise<boolean> {
-  const temp = `${file}.tmp-${randomUUID()}`;
-  try {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let cut = false;
-    const child = spawn(argv[0]!, argv.slice(1), { env, stdio: ["ignore", "pipe", "ignore"] });
-    const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (cut) return;
-      // Overflow shows on the first extra byte, so exactly DIFF_CAP bytes is kept whole.
-      if (chunk.length > DIFF_CAP - size) {
-        chunks.push(chunk.subarray(0, DIFF_CAP - size));
-        cut = true;
-        child.kill("SIGKILL");
-        return;
-      }
-      chunks.push(chunk);
-      size += chunk.length;
-    });
-    const [code, signal] = await closed;
-    // Publish only a clean exit, or the kill this function sent after cutting the output.
-    const clean = code === 0 && signal === null;
-    if (!clean && !(cut && signal === "SIGKILL")) return false;
-    const body = Buffer.concat(cut ? [...chunks, Buffer.from("\n# agent-mcp: diff truncated at 1 MiB\n")] : chunks);
-    await writeFile(temp, body, { mode: 0o600, flag: "wx" });
-    await rename(temp, file);
-    return true;
-  } catch {
-    await rm(temp, { force: true }).catch(() => {});
-    return false;
-  }
-}
-
-async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Promise<ResultFields["changed_files"]> {
-  if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
-  const env = gitEnv();
-  const { stdout } = await exec("git", [
-    "-C", cwd, ...GIT_SAFE, "diff", "--name-status", "-z", "--no-ext-diff", "-M", before.tree, after.tree, "--",
-  ], { env });
-  const fields = stdout.split("\0");
-  const files: ResultFields["changed_files"] = [];
-  for (let i = 0; i < fields.length - 1;) {
-    const status = fields[i++];
-    const path = fields[i++];
-    files.push(/^[RC]/.test(status) ? { status, from: path, path: fields[i++] } : { status, path });
-  }
-  return files;
 }
 
 /** What the caller can do about a classified failure (#89). Fixed text only; the backend name is a config key. */
@@ -1575,52 +1247,7 @@ export class RunManager {
     const read = async () => {
       await this.ready;
       const { since, until } = options;
-      const groups = new Map<string, UsageGroup>();
-      for (const meta of await this.records({ deadlineAt })) {
-        if (!terminal(meta.state)) continue;
-        const { finished_at, model, state, tier, escalated_from } = meta;
-        const backend = meta.request?.backend;
-        if (!FINAL_STATES.has(state)
-          || finished_at === undefined || !Number.isInteger(finished_at)
-          || !Number.isFinite(new Date(finished_at).getTime())
-          || typeof backend !== "string" || !backend || typeof model !== "string" || !model
-          || (tier !== undefined && (typeof tier !== "string" || !validTier.test(tier)))
-          || (escalated_from !== undefined && (typeof escalated_from !== "string" || !validId.test(escalated_from)))) {
-          throw new Error("invalid terminal run metadata");
-        }
-        if (finished_at < since || finished_at >= until) continue;
-
-        const key = JSON.stringify([backend, model, tier ?? null]);
-        let group = groups.get(key);
-        if (!group) {
-          group = {
-            backend, model, tier: tier ?? null, runs: 0, passed: 0, escalations: 0,
-            tokens: {
-              input_tokens: { sum: null, observed_runs: 0 },
-              output_tokens: { sum: null, observed_runs: 0 },
-              total_tokens: { sum: null, observed_runs: 0 },
-            },
-          };
-          groups.set(key, group);
-        }
-        group.runs++;
-        if (state === "succeeded") group.passed++;
-        if (escalated_from !== undefined) group.escalations++;
-        for (const field of tokenFields) {
-          const value = meta.result?.usage?.[field];
-          if (typeof value !== "number" || !Number.isInteger(value) || value < 0) continue;
-          const total = group.tokens[field];
-          total.sum = (total.sum ?? 0) + value;
-          total.observed_runs++;
-        }
-      }
-      return {
-        since: new Date(since).toISOString(),
-        until: new Date(until).toISOString(),
-        groups: [...groups.values()].sort((a, b) =>
-          compare(a.backend, b.backend) || compare(a.model, b.model) || compare(a.tier ?? "", b.tier ?? ""))
-          .map((group) => ({ ...group, pass_rate: group.passed / group.runs, escalation_rate: group.escalations / group.runs })),
-      };
+      return aggregate(await this.records({ deadlineAt }), since, until);
     };
     return this.bounded(read(), { deadlineAt });
   }
