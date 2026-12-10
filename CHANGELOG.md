@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Changed: waits (`run_status`, `agent-mcp run`, `runs wait`) read only new
-  events and back off to 250 ms while nothing changes. Event lines are written
+- Changed: waits (`run_status` and `agent-mcp run`) read only new events and
+  back off to 250 ms while nothing changes. Event lines are written
   in batches while a write is in flight. An `implement` start checks only the
   active-runs index for abandoned runs, while the full scan stays at server
   start. `runs list`, `runs report` and `runs news` read run metadata 16 at a
