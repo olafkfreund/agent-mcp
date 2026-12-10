@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Changed: waits (`run_status` and `agent-mcp run`) read only new events and
+  back off to 250 ms while nothing changes. Event lines are written
+  in batches while a write is in flight. An `implement` start checks only the
+  active-runs index for abandoned runs, while the full scan stays at server
+  start. `runs list`, `runs report` and `runs news` read run metadata 16 at a
+  time (#60).
+
+- Fixed: `runs --active` JSON lines now carry `waiting_on` and
+  `project_policy`, like `runs list` (#60).
+
 - Added: Herdr mode now also starts when the server runs in a Herdr app
   terminal (`HC_TERMINAL_ID` non-empty), across all backends (Codex, agy,
   Claude). `HC_TERMINAL_ID` is passed on to the wrapper only, and one

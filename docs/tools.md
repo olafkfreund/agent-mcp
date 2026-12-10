@@ -255,7 +255,8 @@ contract, because Codex's native review takes no output schema (#59).
 ### run_status
 
 Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20),
-`until?` (`event`, the default, or `terminal`).
+`until?` (`event`, the default, or `terminal`). A waiting call may see a state
+change up to 250 ms after it happens.
 
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
 `events` (time and type, at most 100 per call; tool events add a validated

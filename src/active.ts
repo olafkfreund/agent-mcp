@@ -1,14 +1,16 @@
 // `agent-mcp runs --active [--short]` (#37): the active runs from the index, for a status line.
-// Node built-ins and ./policy.ts only: no config, no zod, no reconcile, no writes.
-import { open, readFile, readdir } from "node:fs/promises";
+// Lightweight imports only: no config, no zod, no reconcile, no writes.
+import { readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { readNewLines } from "./run-store.ts";
 import { ownerGone, type ProcessOwner } from "./policy.ts";
+import {
+  BACKENDS, eventType, FINAL_STATES, KINDS, RUN_STATES, summary, toolName, UNFINISHED, validId, WAITING,
+} from "./states.ts";
 
-const validId = /^[A-Za-z0-9_-]{1,128}$/; // as in src/runs.ts
-const ORDER = ["queued", "running", "reviewing", "cancelling"] as const;
-type Active = (typeof ORDER)[number];
+type Active = (typeof UNFINISHED)[number];
 type Record = { [key: string]: unknown; run_id: string; state: Active; created_at: number; owner: ProcessOwner };
 
 /** stateDir() from src/config.ts, repeated so this path never loads the config module. */
@@ -23,7 +25,7 @@ export async function activeRuns(stateDir: string): Promise<Record[]> {
   const runs = await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
     try {
       const meta = JSON.parse(await readFile(join(stateDir, "runs", name, "meta.json"), "utf8")) as Record;
-      return meta.run_id === name && ORDER.includes(meta.state) && !ownerGone(meta.owner) ? meta : undefined;
+      return meta.run_id === name && UNFINISHED.includes(meta.state) && !ownerGone(meta.owner) ? meta : undefined;
     } catch {
       return undefined;
     }
@@ -33,17 +35,9 @@ export async function activeRuns(stateDir: string): Promise<Record[]> {
 
 /** One status-line line, or "" when nothing is active. */
 export function activeLine(runs: Pick<Record, "state">[]): string {
-  const counts = ORDER.map((state) => [state, runs.filter((run) => run.state === state).length] as const)
+  const counts = UNFINISHED.map((state) => [state, runs.filter((run) => run.state === state).length] as const)
     .filter(([, count]) => count > 0);
   return counts.length ? `agent-mcp: ${counts.map(([state, count]) => `${count} ${state}`).join(", ")}` : "";
-}
-
-/** The fields `runs list` prints: summary() in src/runs.ts, repeated to keep this path light. */
-function summary(meta: Record) {
-  const { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at,
-    retried, refused, review_of, review } = meta as Record & { review?: { run_id?: string } };
-  return { run_id, request, state, reason, model, effort, tier, escalated_from, created_at, started_at, finished_at, retried,
-    ...(refused ? { refused } : {}), ...(review_of ? { review_of } : {}), ...(review?.run_id ? { review_run: review.run_id } : {}) };
 }
 
 export async function activeCommand(args: string[]): Promise<number> {
@@ -62,14 +56,10 @@ export async function activeCommand(args: string[]): Promise<number> {
   return 0;
 }
 
-const backends = new Set<unknown>(["codex", "agy", "claude"]);
-const kinds = new Set<unknown>(["implement", "review", "ask"]);
-const finalStates = ["succeeded", "failed", "cancelled", "timed_out"];
-const states = new Set<unknown>([...ORDER, ...finalStates]);
+const backends = new Set<unknown>(BACKENDS);
+const kinds = new Set<unknown>(KINDS);
+const states = new Set<unknown>(RUN_STATES);
 const modelName = /^[A-Za-z0-9._:\/-]{1,64}$/;
-const eventType = /^[a-z_]{1,32}$/;
-const toolName = /^[\w.:@\/-]{1,64}$/;
-const waitingOn = new Set<unknown>(["global", "backend", "role", "project"]);
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
 type FollowMeta = {
@@ -118,38 +108,18 @@ function finalLine(meta: FollowMeta): string {
 }
 
 async function followEvents(path: string, cursor: Cursor, line: FollowLine, signal: AbortSignal): Promise<void> {
-  const file = await open(path, "r");
-  try {
-    const { size } = await file.stat();
-    const buffer = Buffer.alloc(Math.min(64 * 1024, Math.max(0, size - cursor.offset)));
-    let partial = cursor.partial.length ? [cursor.partial] : [];
-    let previousDelta = false;
-    while (cursor.offset < size && !signal.aborted) {
-      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - cursor.offset), cursor.offset);
-      if (!bytesRead || signal.aborted) break;
-      cursor.offset += bytesRead;
-      const bytes = buffer.subarray(0, bytesRead);
-      let start = 0;
-      for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
-        const fragment = bytes.subarray(start, end);
-        const event = JSON.parse((partial.length ? Buffer.concat([...partial, fragment]) : fragment).toString("utf8"));
-        partial = [];
-        start = end + 1;
-        const type = typeof event?.type === "string" && eventType.test(event.type) ? event.type : "?";
-        const delta = type === "message_delta";
-        if (!delta || !previousDelta) {
-          const name = (type === "tool_call" || type === "tool_result") &&
-            typeof event.name === "string" && toolName.test(event.name) ? ` ${event.name}` : "";
-          line(delta ? "message" : type + name, Number.isFinite(event?.t) ? event.t : NaN);
-        }
-        previousDelta = delta;
-      }
-      if (start < bytesRead) partial.push(Buffer.from(bytes.subarray(start)));
+  let previousDelta = false;
+  await readNewLines(path, cursor, (raw) => {
+    const event = JSON.parse(raw);
+    const type = typeof event?.type === "string" && eventType.test(event.type) ? event.type : "?";
+    const delta = type === "message_delta";
+    if (!delta || !previousDelta) {
+      const name = (type === "tool_call" || type === "tool_result") &&
+        typeof event.name === "string" && toolName.test(event.name) ? ` ${event.name}` : "";
+      line(delta ? "message" : type + name, Number.isFinite(event?.t) ? event.t : NaN);
     }
-    cursor.partial = partial.length === 1 ? partial[0] : Buffer.concat(partial);
-  } finally {
-    await file.close();
-  }
+    previousDelta = delta;
+  }, signal);
 }
 
 /** Follow the published records without reconciling them or loading configuration. */
@@ -193,7 +163,7 @@ export async function followCommand(args: string[], {
           if (signal.aborted) return 0;
           if (meta?.run_id !== id) throw new Error();
           const state = allowed(meta.state, states);
-          if (finalStates.includes(state)) {
+          if (FINAL_STATES.has(state)) {
             if (!first) await followEvents(join(dir, "events.ndjson"), cursor, line, signal);
             if (!signal.aborted && (named || !first)) line(finalLine(meta));
           } else if (ownerGone(meta.owner) || state === "?") {
@@ -201,7 +171,7 @@ export async function followCommand(args: string[], {
             // nothing will move it forward, so say so and stop following it.
             line("gone");
           } else {
-            const waiting = state === "queued" && waitingOn.has(meta.waiting_on) ? meta.waiting_on : undefined;
+            const waiting = state === "queued" && WAITING.has(meta.waiting_on) ? meta.waiting_on : undefined;
             if (state !== cursor.state || waiting !== cursor.waiting) {
               const { backend, kind } = meta.request ?? {};
               const model = typeof meta.model === "string" && modelName.test(meta.model) ? meta.model : "?";

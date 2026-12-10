@@ -19,7 +19,10 @@ import { PolicyError } from "./policy.ts";
 import { gateState, readProbes, type BackendProbe } from "./probes.ts";
 import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
+import { within } from "./deadline.ts";
+import { waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
+import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
 const EVENTS_PER_PAGE = 100;
 // A3 allows 50 s from receipt. The callback starts after the SDK has queued and validated the
@@ -29,7 +32,7 @@ const TOOL_BUDGET_MS = 45_000;
 const SHUTDOWN_BUDGET_MS = 1_500;
 const safeName = /^[\w.:@\/-]+$/;
 
-const state = z.enum(["queued", "running", "cancelling", "reviewing", "succeeded", "failed", "cancelled", "timed_out"]);
+const state = z.enum(RUN_STATES);
 const text = z.string();
 const maybe = text.optional();
 const count = z.number().optional();
@@ -176,7 +179,6 @@ export const outputSchemas = {
 };
 
 const runId = z.string().min(1).max(128);
-const waitSeconds = z.number().min(0).max(50);
 // Input objects are not strict: unknown keys are dropped (and flagged as ignored_input), so their names are never echoed back.
 // No property descriptions (docs/tools.md has them): agy 1.5.20 drops a tool whose declaration
 // (description + input schema) passes its size budget (#17).
@@ -302,13 +304,6 @@ type Context = {
   calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
 };
 
-function within<T>(task: Promise<T>, at: number, fallback: T): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  return Promise.race([task, new Promise<T>((resolve) => {
-    timer = setTimeout(resolve, Math.max(0, at - Date.now()), fallback).unref();
-  })]).finally(() => clearTimeout(timer));
-}
-
 async function describeBackend(id: string, adapter: Adapter, enabled: boolean, at: number) {
   const none = { models: [] as string[], efforts: [] as string[], modes: [] as string[], agents: [] as string[] };
   const base = { id, capabilities: adapter.capabilities() };
@@ -316,8 +311,8 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   // Fixed problem text: a rejection can carry the child's stderr.
   const late = { available: false, version: undefined, problems: ["version check failed or timed out"] };
   const [probe, info] = await Promise.all([
-    within(Promise.resolve().then(() => adapter.probe()).catch(() => late), at, late),
-    within(Promise.resolve().then(() => adapter.describe()).catch(() => undefined), at, undefined),
+    within(Promise.resolve().then(() => adapter.probe()).catch(() => late), at, () => late),
+    within(Promise.resolve().then(() => adapter.describe()).catch(() => undefined), at, () => undefined),
   ]);
   const { models, efforts, modes, agents } = info ?? none;
   // Listings come from CLI output, so anything that is not shaped like a name is dropped.
@@ -431,7 +426,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         // A real final report carries the verdict or result; a tool error that names the run (a read past its
         // deadline) does not, and must not hide the run's own notice later.
         const final = entry.verdict !== undefined || entry.result !== undefined || entry.refused === true;
-        if (final && ["succeeded", "failed", "cancelled", "timed_out"].includes(String(entry.state))) {
+        if (final && FINAL_STATES.has(String(entry.state))) {
           notices.reported(entry.run_id as string);
         }
       }
@@ -501,7 +496,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
           ...described,
           // A transport with a handshake (agy on ACP) is gated by it, not by the CLI version (#87).
           doctor: adapter.handshake && enabled
-            ? await within(adapter.handshake().catch(() => undefined), at, undefined) === adapter.testedHandshake ? "verified" : "failed"
+            ? await within(adapter.handshake().catch(() => undefined), at, () => undefined) === adapter.testedHandshake ? "verified" : "failed"
             : gateState(described.version, adapter.testedVersion, record),
           delegation_allowed: described.available && enabled && depth < config.policy.max_depth,
           mcp_allowlist: described.capabilities.mcp_allowlist,
@@ -546,7 +541,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       watch(ctx, run_id);
       const status = await manager.status(run_id, { after_event, wait_s, until, deadlineAt: at })
         ?? { run_id, state: run.state, reason: "deadline_exceeded" };
-      if (["queued", "running", "cancelling", "reviewing"].includes(status.state)) return status;
+      if ((UNFINISHED as readonly string[]).includes(status.state)) return status;
       const result = await manager.result(run_id, { deadlineAt: at });
       if (!result) return status;
       const { run_id: _id, state: _state, ...rest } = wire(status, run_id, result);
@@ -561,7 +556,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       if (!run) return unknown(run_id);
       const result = await manager.result(run_id, { deadlineAt: at });
       if (!result) {
-        const unfinished = ["queued", "running", "cancelling", "reviewing"].includes(run.state);
+        const unfinished = (UNFINISHED as readonly string[]).includes(run.state);
         return { run_id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" };
       }
       return wire(run, run_id, result);
@@ -934,7 +929,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       const until = Math.max(deadlineAt, Date.now()) + 500;
       do {
         while (inFlight > 0 && Date.now() < until) await sleep(10);
-        await within(new Promise((resolve) => process.stdout.write("", resolve)), until, undefined);
+        await within(new Promise((resolve) => process.stdout.write("", resolve)), until, () => undefined);
       } while (inFlight > 0 && Date.now() < until);
     };
     void manager.shutdown({ deadlineAt }).catch(log).then(settle).finally(() => process.exit(0));

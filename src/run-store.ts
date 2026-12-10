@@ -1,0 +1,59 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { BatchRecord, Meta } from "./run-schemas.ts";
+
+export async function readJson<T>(path: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+export async function atomicMeta(dir: string, meta: Meta | BatchRecord, filename = "meta.json"): Promise<void> {
+  const temp = join(dir, `${randomUUID()}.tmp`);
+  await writeFile(temp, JSON.stringify(meta), { mode: 0o600 });
+  await rename(temp, join(dir, filename));
+}
+
+/** The index of active runs (#37): one empty file per accepted run, so a status line reads only these. */
+export async function markActive(stateDir: string, id: string): Promise<void> {
+  const dir = join(stateDir, "active");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, id), "", { flag: "wx", mode: 0o600 });
+}
+
+export async function clearActive(stateDir: string, id: string): Promise<void> {
+  await unlink(join(stateDir, "active", id)).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  });
+}
+
+export async function readNewLines(
+  path: string, cursor: { offset: number; partial: Buffer }, onLine: (raw: string) => void, signal?: AbortSignal, limit?: number,
+): Promise<void> {
+  const file = await open(path, "r");
+  try {
+    const size = limit ?? (await file.stat()).size;
+    const buffer = Buffer.alloc(Math.min(64 * 1024, Math.max(0, size - cursor.offset)));
+    let partial = cursor.partial.length ? [cursor.partial] : [];
+    while (cursor.offset < size && !signal?.aborted) {
+      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - cursor.offset), cursor.offset);
+      if (!bytesRead || signal?.aborted) break;
+      cursor.offset += bytesRead;
+      const bytes = buffer.subarray(0, bytesRead);
+      let start = 0;
+      for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
+        const fragment = bytes.subarray(start, end);
+        onLine((partial.length ? Buffer.concat([...partial, fragment]) : fragment).toString("utf8"));
+        partial = [];
+        start = end + 1;
+      }
+      if (start < bytesRead) partial.push(Buffer.from(bytes.subarray(start)));
+    }
+    cursor.partial = partial.length === 1 ? partial[0] : Buffer.concat(partial);
+  } finally {
+    await file.close();
+  }
+}

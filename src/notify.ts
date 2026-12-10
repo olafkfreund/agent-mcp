@@ -1,11 +1,10 @@
 // on_finish (#40): the owner's command for a finished run, run without a shell, with fixed fields only.
 import { spawn } from "node:child_process";
+import { FINAL_STATES, KINDS } from "./states.ts";
 
 export type Fields = { run_id: string; backend: string; kind: string; state: string };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const KINDS = ["implement", "review", "ask"];
-const STATES = ["succeeded", "failed", "cancelled", "timed_out"];
 // Enough for notify-send to reach the desktop session; nothing else of the server's environment.
 const ENV_KEYS = ["PATH", "HOME", "USER", "LANG", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
 
@@ -19,8 +18,8 @@ export function fields(
   return {
     run_id: UUID.test(meta.run_id) ? meta.run_id : "?",
     backend: typeof backend === "string" && /^[a-z]{1,16}$/.test(backend) && backends.has(backend) ? backend : "?",
-    kind: typeof kind === "string" && KINDS.includes(kind) ? kind : "?",
-    state: STATES.includes(meta.state) ? meta.state : "?",
+    kind: typeof kind === "string" && (KINDS as readonly string[]).includes(kind) ? kind : "?",
+    state: FINAL_STATES.has(meta.state) ? meta.state : "?",
   };
 }
 
