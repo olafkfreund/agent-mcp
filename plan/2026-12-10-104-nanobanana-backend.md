@@ -69,12 +69,25 @@ From the intent and spec approved at `414de30`.
     - `<HOME>` is `spec.env.HOME`, the child's home.
     - The brain root is resolved with `realpath`, and the session folder
       must be a real directory inside it.
-  - **Source:** `O_NOFOLLOW` open; `fstat` shows a regular file with
-    link count 1; PNG or JPEG magic bytes; at most 20 MB, enforced
-    while reading. Validation and the copy use one handle.
-  - **Destination:** `agy-images/` opened relative to the worktree with
-    `O_NOFOLLOW|O_DIRECTORY` (created if missing); the file created with
-    `O_CREAT|O_EXCL|O_NOFOLLOW`; a partial file deleted on error.
+  - **Held directories (codex r3 F2).** Node has no `openat`, so every
+    child is reached through a held directory handle at
+    `/proc/self/fd/<fd>/<name>`. That path resolves to the held
+    directory itself, not by name. On a host without `/proc/self/fd`,
+    nothing is copied and a warning is emitted.
+    - `sessionId` must match `^[0-9a-f-]{36}$`.
+    - The brain root is opened with `O_DIRECTORY`, then the session
+      folder through it with `O_DIRECTORY|O_NOFOLLOW`. A symlinked or
+      swapped session folder fails here.
+    - Candidates are listed with `readdir` on the held session folder.
+  - **Source:** opened through the held session folder with
+    `O_NOFOLLOW`. Then, through that handle: `fstat` shows a regular
+    file with link count 1; PNG or JPEG magic bytes; at most 20 MB,
+    enforced while reading. Validation and the copy use one handle.
+  - **Destination:** the worktree root is opened with `O_DIRECTORY`.
+    Through it, `agy-images/` is created if missing and opened with
+    `O_DIRECTORY|O_NOFOLLOW`. Through that, the file is created with
+    `O_CREAT|O_EXCL|O_NOFOLLOW`, and a partial file is unlinked on
+    error.
   - **When:** after the turn's `session/prompt` response, before `done`
     resolves.
   - **Errors:** a refusal or failed copy is a `warning` event only,
@@ -91,11 +104,11 @@ From the intent and spec approved at `414de30`.
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 agy implement run puts the image in the worktree and in changed_files | step 2 manager-level test; live run after deploy | post-merge |
-| O2 a resume_session run edits the image with the earlier one as ImagePaths | live resume run after deploy, frames from agy's own session transcript | post-merge |
+| O2 a resume_session run edits the image with the earlier one as ImagePaths | live resume run after deploy; subagent transcript | post-merge |
 | O3 caller controls prompt, aspect ratio and references inside the worktree | live run after deploy; #3602 deny tests | post-merge |
 | O4 no new credential in any child, config, log or fixture | step 3 test; step 1 fixture test | pre-merge |
 | O5 guard allows only image-generator, generate_image in the worktree and the reply | #3602 tests and live bypass check | post-merge |
-| O6 an image run with no image ends empty_diff with agy's text | step 2 test | pre-merge |
+| O6 an image run with no image and no other change ends empty_diff with agy's text | step 2 test | pre-merge |
 | O7 skill and docs explain image handoff with a prompt template | step 4 diff; `npm run check` | pre-merge |
 
 ## Steps
@@ -106,17 +119,25 @@ From the intent and spec approved at `414de30`.
      the gate.
      - Replace the session and call ids with `SESSION`/`CALL_1`, and the
        home path with `/HOME`.
-     - Keep the `rawInput.Prompt` text generic.
+     - Replace both `args.Prompt` and `rawInput.Prompt` with generic
+       text.
    - Extend `test/fixtures/agy/fake-acp.mjs` with a per-turn `images`
      list. Each entry is
      `{ typeName, file, content: "jpeg"|"png"|"text"|"big", session: "own"|"other", mtime: "now"|"old", link: "none"|"symlink"|"hard" }`.
-     For each entry the fake:
-     - sends the recorded frame pair with this session's id;
-     - writes the file into `<HOME>/.gemini/antigravity-cli/brain/<session>/`
-       before the `completed` update.
+     Frames and files are set separately (codex r3 F3):
+     - `frames`: a list of `{ typeName, session: "own"|"other",
+       completes: true|false }`. Each sends the recorded `tool_call`,
+       and, if `completes`, the `completed` update, with that session's
+       id.
+     - `files`: a list of `{ name, content, folder: "own"|"other"|"sub",
+       mtime, link }`. Each is written under
+       `<HOME>/.gemini/antigravity-cli/brain/<folder>/` before the turn
+       ends.
+     - `sessionLink: true`: the own session folder is a symlink to
+       another directory.
    - Add a test in `test/agy-acp.test.ts` that fails if any file under
      `test/fixtures/agy/` matches a real session-id UUID, `ya29.`,
-     `/home/` or the scratchpad path.
+     `oauth`, `/home/`, `/tmp/claude-` or the scratchpad path.
    - Verify: `npm run check` is green, and the existing fake-agent tests
      are unchanged.
    - Deps: none.
@@ -137,22 +158,28 @@ From the intent and spec approved at `414de30`.
      in a temporary git worktree.
      - **Copies:** a JPEG and a PNG → `succeeded`, with both in
        `changed_files` under `agy-images/`.
-     - **Copies nothing:** no completed call; another `TypeName`; another
-       session's folder; an old mtime; a file in a subfolder; a symlink;
-       a hard link; text content with a `.jpg` name; more than 20 MB; a
-       symlinked `agy-images`; an existing target (the earlier file is
-       left untouched); `ask` and `review` runs.
-     - **O6:** a completed image-generator call and no file →
-       `empty_diff`, with agy's text kept.
-     - **Errors are warnings only:** a refusal next to a good image still
-       gives `succeeded`.
+     - **Copies nothing:** a call that never completes; a completion for
+       another session, with a valid file in the own folder; another
+       `TypeName`; a completion from the previous turn, with the file
+       written this turn; a file in another session's folder; an old
+       mtime; a file in a subfolder; a symlinked file; a hard-linked
+       file; a symlinked session folder; text content with a `.jpg`
+       name; more than 20 MB; a symlinked `agy-images`; an existing
+       target (the earlier file stays unchanged); `ask` and `review`
+       runs.
+     - **O6:** a completed image-generator call, no file and no other
+       change → `empty_diff`, with agy's text kept.
+     - **Warnings only:** a refused file next to a good image still
+       gives `succeeded`, with the good image copied. The refusal is a
+       `warning` event, and `denied_actions` is empty.
    - Verify: `npm run check` is green. Removing the `O_NOFOLLOW` flag or
      the session check makes a named test fail; record that red output.
    - Deps: 1.
    - Traps:
      - no new npm dependency;
-     - the swapped-source race is closed by using a single handle and is
-       not separately tested;
+     - a swapped session folder is tested as a symlinked session folder.
+       A file swapped between `readdir` and open is closed by the
+       `O_NOFOLLOW` open through the held folder plus the single handle;
      - never read files outside the session folder;
      - `final_text` is never parsed (#89).
 
@@ -161,8 +188,8 @@ From the intent and spec approved at `414de30`.
      environment variables that match `/_API_KEY$|^GEMINI_|^GOOGLE_/`.
    - A test starts an agy `implement` run through the manager, with
      `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `X_API_KEY` and a non-key
-     `GEMINI_SENTINEL` set in the server environment. It asserts that
-     none reaches the child.
+     `GEMINI_SENTINEL` set in the server environment. It asserts that the
+     child's recorded set of matching names is empty.
    - Verify: `npm run check` is green, and the existing
      `test/policy.test.ts` secret-filter tests pass.
    - Deps: 1.
@@ -171,12 +198,18 @@ From the intent and spec approved at `414de30`.
 
 4. **Docs and skill.**
    - `skills/agent-mcp-delegate/SKILL.md`, a new section "Image work":
-     - the prompt template:
+     - the prompt template (no save location, since agy cannot choose
+       one):
 
        ```text
        Use your image-generator subagent to make <subject>, aspect
        ratio <one of 7>, references <worktree paths>.
        ```
+
+     - it needs the agy `acp` transport (the default); `print` runs never
+       copy images;
+     - check `changed_files` for `agy-images/`: a run that also changed
+       other files can succeed without an image;
 
      - images arrive in `agy-images/` as JPEG or PNG;
      - follow-up edits with `resume_session`, using the
@@ -196,19 +229,34 @@ From the intent and spec approved at `414de30`.
 
 ## Post-merge
 
-1. Confirm nixos_config#3602 is merged and deployed. Run the live bypass
-   check: an `implement` image run with `ImagePaths` outside the
-   worktree. The hook denial must appear in agy's session transcript
-   (`brain/<sessionId>/.system_generated/logs`). If it doesn't, stop
-   and go back to the owner.
+Evidence source (codex r3 F1): the image subagent runs as its own agy
+conversation. The parent session's
+`brain/<sessionId>/.system_generated/subagents/<id>.json` names it.
+That conversation's
+`brain/<id>/.system_generated/logs/transcript.jsonl` holds the
+`generate_image` calls with `AspectRatio` and `ImagePaths`, and any
+hook denial. `<sessionId>` is the manager run's `session_id`.
+
+1. Confirm nixos_config#3602 is merged and deployed, and that its guard
+   tests pass. They cover a valid and an outside `ImagePaths`, a
+   missing, duplicate or other `TypeName`, protected and hard-linked
+   references, an unsafe `ImageName`, and the reply tool. Then run the
+   live bypass check: an `implement` image run with `ImagePaths` outside
+   the worktree. The subagent transcript must show the call denied by
+   the pre-tool hook with the guard's reason. If the call ran, stop and
+   go back to the owner.
 2. Bump agent-mcp in nixos_config, deploy (p510 needs the owner's OK),
    and reconnect the clients (memory `nixos-herdr-patch`).
 3. Live O1 and O3: an agy `implement` run with the template,
-   `AspectRatio: "16:9"` and one reference → `succeeded`, a JPEG in
-   `agy-images/`, and `file` reports JPEG image data. Read the
-   `generate_image` arguments from agy's session transcript.
-4. Live O2: a new `implement` run with `resume_session`, "make it blue"
-   → a second image. The transcript shows the first image as
+   `AspectRatio: "16:9"` and one reference.
+   - The result is `succeeded`, and its `changed_files` lists
+     `agy-images/<file>`.
+   - `file` reports JPEG or PNG image data.
+   - The subagent transcript shows `AspectRatio: "16:9"` and the
+     reference in `ImagePaths`.
+4. Live O2: a new `implement` run with `resume_session`, "make it
+   blue". A second image is listed in `changed_files`, and the new
+   subagent transcript shows the first `agy-images/` file as
    `ImagePaths`.
 5. Tick O1, O2, O3 and O5 on #104, then close it.
 
@@ -252,3 +300,9 @@ None yet.
 - codex r2 F5 copy needs a completion barrier before done; a refusal in denied_actions fails the run (confirmed src/policy.ts:541) => fixed (862e674; copy before done, refusals are warnings only)
 - codex r2 F6 O2/O3 post-merge proof must observe the manager-launched child, not a separate recorder run => fixed (862e674; O2/O3 read generate_image args from agy's session transcript of the manager-launched run, checked present 2026-12-10)
 - codex r2 F7 O4 test can pass without exercising childEnv; needs the production launch path and a GEMINI_* sentinel => fixed (862e674; step 3 runs through the manager and childEnv with a GEMINI_SENTINEL)
+- codex r3: 5 findings (model not reported; verdict NOT READY)
+- codex r3 F1 [blocker] O2/O3 evidence: the parent transcript has no generate_image arguments => fixed (post-merge reads the subagent's own transcript, located via .system_generated/subagents/<id>.json; AspectRatio found there 2026-12-10)
+- codex r3 F2 [blocker] session folder not pinned between check and open; no openat in Node => fixed (held directory handles via /proc/self/fd, UUID check, symlinked-session test)
+- codex r3 F3 [blocker] fake cannot separate frames from files; warning not asserted => fixed (separate frames/files lists, wrong-session, prior-turn and incomplete cases, warning and empty denied_actions asserted)
+- codex r3 F4 O6 empty_diff holds only when the coder changed nothing else => pending: intent/spec wording, owner approval
+- codex r3 F5 fixture scan misses oauth, both Prompt fields, live changed_files, #3602 case list, acp prerequisite, template "save it as" => fixed (plan steps 1, 3, 4 and post-merge); spec template wording pending with F4
