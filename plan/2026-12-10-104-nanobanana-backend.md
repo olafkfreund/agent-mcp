@@ -355,6 +355,7 @@ Expected: lint, types and all tests are green, including the new
 - 3: `npm run check` → lint, both tsc passes and 490 tests green (includes test/policy.test.ts secret filters)
 - O4: `node --test --test-name-pattern=O4 test/agy-acp.test.ts` → pass; every `agy acp` launch by the manager records `keyNames: []` with GEMINI_API_KEY, GOOGLE_API_KEY, X_API_KEY and GEMINI_SENTINEL in the server environment
 - 3 red: same test with childEnv made to pass GEMINI_SENTINEL → `AssertionError: {"argv":["acp"],...,"keyNames":["GEMINI_SENTINEL"]}`. Breaking stripSecrets in childEnv alone does not leak a *_API_KEY: the launcher strips again (src/backends/codex.ts:151)
+- O4: after codex-diff r1, `node --test --test-name-pattern=O4 test/agy-acp.test.ts` with childEnv leaking GEMINI_SENTINEL → `AssertionError: {"argv":["--version"],"keyNames":["GEMINI_SENTINEL"]}`; restored → pass; `npm run check` → exit 0, 490 tests
 - 4: agy run 5ca46908 (gemini-4-hydrogen-low) wrote the docs; the manager fixed the brain path (agy's guard denied writing `.gemini`), cut the skill section to fit the 150-line cap, and ran `npm run check` → exit 0, 490 tests green
 - O7: skills/agent-mcp-delegate/SKILL.md
 
@@ -391,3 +392,11 @@ Expected: lint, types and all tests are green, including the new
 - codex r4 F4 fake ties completion session and call id to the start; full-id correlation; s-acp is not a UUID => fixed (completeSession/completeCallId, untruncated correlation, uuidSession)
 - codex r4 F5 git-ignored agy-images gives empty_diff after a copy => fixed (check-ignore warning, test, docs)
 - codex r4 F6 O6 condition missing in summary and skill; #3602 list misses % and ImageName cases; O1 live check must be JPEG; stale 414de30 => fixed (wording, full case list, JPEG, 50d315d)
+- codex-diff r1: 6 findings (model not reported; verdict NOT READY)
+- codex-diff r1 F1 O4 test misses the `agy --version` child, which the fake exits before recording => fixed (fake writes key names for every launch to transcript.ndjson.env; test checks --version and acp launches; red run recorded)
+- codex-diff r1 F2 O4 test does not prove the implement child took a turn => fixed (asserts empty_diff and a session/prompt in the transcript)
+- codex-diff r1 F3 UUID exemption covers every fixture but image-ok => fixed (only the four #1 recordings are exempt)
+- codex-diff r1 F4 security.md presents the guard allowlist as an agent-mcp guarantee => fixed (stated as host-installed via nixos_config#3602, not part of agent-mcp)
+- codex-diff r1 F5 tools.md says every busy-time failure ends empty_diff => fixed (only a normally ended turn; session-level failures keep their verdicts)
+- codex-diff r1 F6 skill points to docs/tools.md, which the package does not ship => fixed (GitHub URL)
+- agy-diff r1: not obtained (review mode denied run_command for the requested `git diff`; verdict failed: denied_actions)

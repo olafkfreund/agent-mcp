@@ -321,11 +321,12 @@ test("agy fixtures carry no session id, token or local path (#104)", async () =>
   const dir = new URL("fixtures/agy/", import.meta.url).pathname;
   const banned = [/ya29\./i, /oauth/i, /\/home\//, /\/tmp\/claude-/, /scratchpad/];
   const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const legacy = new Set(["ask.ndjson", "mcp-allowed.ndjson", "mcp-deny.ndjson", "multiturn-sigint.ndjson"]);
   for (const name of await readdir(dir)) {
     const text = await readFile(join(dir, name), "utf8");
     for (const pattern of banned) assert.ok(!pattern.test(text), `${name} matches ${pattern}`);
-    // shortcut: the #1 recordings (ask, mcp-*, multiturn-sigint) keep their session ids; sanitise them if they are re-recorded.
-    if (name === "image-ok.ndjson") assert.ok(!uuid.test(text), `${name} carries a session id`);
+    // The #1 recordings keep their session ids; every other fixture, present or future, must not carry one.
+    if (!legacy.has(name)) assert.ok(!uuid.test(text), `${name} carries a session id`);
   }
 });
 
@@ -548,9 +549,12 @@ test("an agy implement run started by the manager gets no API key or GEMINI_/GOO
   Object.assign(process.env, planted);
   t.after(() => { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
   const h = await imageManager(t, { turns: [{ chunks: ["done"] }] });
-  await h.run("implement");
-  const launches = (await h.fake.transcript()).filter((line) => line.argv?.[0] === "acp");
-  // The manager's handshake probes start `agy acp` too; every launch must be clean.
-  assert.ok(launches.length >= 1);
+  const out = await h.run("implement");
+  // The implement child itself took a turn, so a probe cannot stand in for it.
+  assert.equal(out.verdict?.reason, "empty_diff", JSON.stringify(out.verdict));
+  assert.ok((await h.fake.transcript()).some((line) => line.method === "session/prompt"));
+  const launches = ndjson<{ argv: string[]; keyNames: string[] }>(await readFile(join(h.fake.cwd, "transcript.ndjson.env"), "utf8"));
+  assert.ok(launches.some((launch) => launch.argv[0] === "--version") && launches.some((launch) => launch.argv[0] === "acp"),
+    JSON.stringify(launches));
   for (const launch of launches) assert.deepEqual(launch.keyNames, [], JSON.stringify(launch));
 });

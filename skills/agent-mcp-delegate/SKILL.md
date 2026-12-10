@@ -131,9 +131,9 @@ is missing.
 
 ## Image work
 
-agy `implement` run, default `acp` transport, no save location: `Use your image-generator subagent to make <subject>, aspect
-ratio <1:1|2:3|3:2|3:4|4:3|9:16|16:9>, references <worktree paths>.` Check `changed_files` for `agy-images/` (a run that
-changed other files can succeed without an image). Edit: new run, `resume_session`, that file as reference. See `docs/tools.md`.
+agy `implement` run, default `acp`, no save location: `Use your image-generator subagent to make <subject>, aspect
+ratio <1:1|2:3|3:2|3:4|4:3|9:16|16:9>, references <worktree paths>.` Check `changed_files` for `agy-images/` (it can
+succeed without one); edit via `resume_session`. https://github.com/olafkfreund/agent-mcp/blob/main/docs/tools.md
 
 ## 7. Verify before you use it
 

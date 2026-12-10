@@ -12,6 +12,9 @@ const scenario = JSON.parse(readFileSync(scenarioPath, "utf8"));
 // The plain CLI subcommands the adapter and doctor run before or beside a transport.
 const plain = { agents: "nix-check\nsecurity-patrol\n", "--version": "1.5.26\n",
   models: "Fetching available models...\ngemini-4-hydrogen-low\tHydrogen\n", mcp: "NAME TYPE STATUS COMMAND/URL\n" };
+// #104 O4: every launch, plain subcommands included, records the names (never values) of variables that could carry a key.
+appendFileSync(`${transcript}.env`, `${JSON.stringify({ argv: process.argv.slice(4),
+  keyNames: Object.keys(process.env).filter((name) => /_API_KEY$|^GEMINI_|^GOOGLE_/.test(name)) })}\n`);
 if (Object.hasOwn(plain, process.argv[4] ?? "")) {
   process.stdout.write(plain[process.argv[4]]);
   process.exit(0);
@@ -22,9 +25,7 @@ const SENTINEL = "SENTINEL_SECRET";
 if (scenario.stderrSentinel) process.stderr.write(`${SENTINEL} on stderr\n`);
 // Like real agy, leave a process in the group after exiting, which the run manager must stop.
 if (scenario.lingerChild && process.argv[4] === "acp") (await import("node:child_process")).spawn("sleep", ["30"], { stdio: "ignore" }).unref();
-// #104 O4: names only, never values, of the variables that could carry a key.
-record({ argv: process.argv.slice(4), pid: process.pid,
-  keyNames: Object.keys(process.env).filter((name) => /_API_KEY$|^GEMINI_|^GOOGLE_/.test(name)) });
+record({ argv: process.argv.slice(4), pid: process.pid });
 
 let modeSet = false;
 let turn = 0;

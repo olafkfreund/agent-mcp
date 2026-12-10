@@ -149,13 +149,14 @@ subagent call copies each new JPEG or PNG from the session's folder into `agy-im
   aspect ratio <one of 7>, references <worktree paths>.`
 - Check `changed_files` for `agy-images/`. A worktree that git-ignores `agy-images/` gets a warning and no
   `changed_files` entry.
-- A run that copies nothing and changes nothing else ends `empty_diff` with agy's text; one that changed other files
-  can succeed without an image.
+- When agy ends the turn normally, a run that copies nothing and changes nothing else ends `empty_diff` with agy's
+  text; one that changed other files can succeed without an image. Session-level failures (sign-in, quota, ACP errors,
+  timeouts) keep their usual failed verdicts.
 - Follow-up edits: a new `implement` run with `resume_session` in the same worktree, naming the `agy-images/` file as
   the reference.
 - Limits: 7 aspect ratios (`1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`); no size, transparency or format
-  control; the owner's agy subscription quota. Busy-time failures with no other change end `empty_diff` with agy's
-  text.
+  control; the owner's agy subscription quota. A busy image service that agy reports as text in a normal turn ends
+  `empty_diff` with that text.
 - If agy renames its image tools, the guard denies the call or no image arrives.
 
 `worktree` makes agent-mcp create a linked worktree for the run (#34), so

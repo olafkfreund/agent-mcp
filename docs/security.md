@@ -289,8 +289,10 @@ the feature off.
 
 ## agy image work
 
-- **Guard allowlist** (enforced by the `nixos_config` coder-guard, `nixos_config#3602`):
-  allows `invoke_subagent` only for a single case-folded `TypeName` equal to
+- **Guard allowlist** (not part of agent-mcp; public defaults configure no
+  guard). Only a host that installs the `nixos_config` coder-guard with
+  `nixos_config#3602`, and has checked that agy's image subagent passes
+  through it, enforces this. That guard `invoke_subagent` only for a single case-folded `TypeName` equal to
   `image-generator`, `generate_image` with checked `ImagePaths` and
   `ImageName`, and the reply tool; denies everything else.
 - **Copy rules** (`src/backends/agy-acp.ts`):
