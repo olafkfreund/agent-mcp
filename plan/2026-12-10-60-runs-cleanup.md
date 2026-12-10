@@ -411,6 +411,8 @@ nixos_config PR if it fails.
 - 5: implemented by agy (`gemini-4-neon-high`, tier heavy), run 4a75784a.
 - 5 red: `node --test --test-name-pattern='implement admission does not read unrelated finished runs|records reads metas concurrently up to 16 in directory order' test/runs.test.ts` on 4ea00b6 plus the readMeta seam → expected no finished run reads, got 50; expected 2..16 concurrent reads, got 1 (manager rerun)
 - 5: `npm run check` → exit 0, 467 pass (manager rerun); `nix build` → exit 0.
+- 6: implemented by agy (`gemini-4-hydrogen-low`, tier light), run cefdb2ff.
+- 6: `npm run check` → 467 pass (agy); edited lines at most 80 characters (manager).
 
 ## Review triage
 
