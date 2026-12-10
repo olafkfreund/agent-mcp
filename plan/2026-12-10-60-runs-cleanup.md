@@ -405,6 +405,9 @@ nixos_config PR if it fails.
 - 3: implemented by Codex (`gpt-6.2-astra`, high, tier heavy), run 027a0d21; the manager added an inode comparison to the change check.
 - 3 red: `node --test --test-name-pattern='incremental wait' test/runs.test.ts` on 9749aa7 with the new tests → read 35267909 bytes for a 464000-byte log; nextDelay is not a function (manager rerun)
 - 3: `npm run check` → exit 0, 457 pass (manager rerun); `nix build` → exit 0.
+- 4: implemented by Codex (`gpt-6.2-astra`, high, tier heavy), run 7b36598f.
+- 4 red: `node --test --test-name-pattern='a burst of 200 events' test/runs.test.ts` on a32a534 plus the per-event seam → expected fewer than 10 appends, got 200 (manager rerun)
+- 4: `npm run check` → exit 0, 460 pass (manager rerun); `nix build` → exit 0.
 
 ## Review triage
 

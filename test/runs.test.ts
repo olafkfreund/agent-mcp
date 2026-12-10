@@ -33,7 +33,9 @@ const live = (pid: number) => {
   return !!identity && identity.state !== "Z";
 };
 
-async function setup(t: TestContext, adapter: Adapter, options: { schemaLimitMs?: number; config?: typeof config } = {}) {
+async function setup(t: TestContext, adapter: Adapter, options: Pick<
+  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents"
+> & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
   const cwd = join(root, "workspace");
@@ -2455,6 +2457,97 @@ test("a failed event write is ignored, but a failed meta write still ends the ru
     await chmod(runDir, 0o700);
     assert.deepEqual([broken.state, broken.reason], ["failed", "run_store_failed"]);
   });
+
+test("a burst of 200 events lands in order with fewer than 10 appends", async (t) => {
+  const events = Array.from({ length: 200 }, (_, t) => ({ t, type: "message_delta" as const, text: String(t) }));
+  const firstAppend = deferred<void>();
+  const release = deferred<void>();
+  const adapter = fakeAdapter();
+  adapter.start = async (_spec, sink) => {
+    sink(events[0]);
+    await firstAppend.promise;
+    for (const event of events.slice(1)) sink(event);
+    release.resolve();
+    return {
+      pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [] }),
+    };
+  };
+  let calls = 0;
+  const { manager, request, stateDir } = await setup(t, adapter, {
+    async appendEvents(path, text) {
+      if (++calls === 1) {
+        firstAppend.resolve();
+        await release.promise;
+      }
+      await appendFile(path, text);
+    },
+  });
+  const result = await manager.start({ ...request, wait_s: 3 }, deadline());
+  assert.equal(result.state, "succeeded", JSON.stringify(result));
+  const log = await readFile(join(stateDir, "runs", idOf(result), "events.ndjson"), "utf8");
+  assert.equal(log, events.map(event => JSON.stringify(event) + "\n").join(""));
+  assert.ok(calls < 10, `expected fewer than 10 appends, got ${calls}`);
+});
+
+for (const storeFailure of [false, true]) {
+  test(`${storeFailure ? "dispose" : "finish"} waits for the last event append before publishing terminal meta`, async (t) => {
+    const entered = deferred<EventSink>();
+    const done = deferred<BackendOutcome>();
+    const finishing = deferred<void>();
+    const adapter = fakeAdapter();
+    adapter.start = async (_spec, sink) => {
+      // Let execute queue the handle metadata before emitting events.
+      setImmediate(() => entered.resolve(sink));
+      return {
+        pid: undefined, send: async () => {}, cancel: async () => {}, done: done.promise,
+        sessionId() {
+          finishing.resolve();
+          // Force the fallback before finish reaches its write barrier.
+          if (storeFailure) throw new Error("injected finish failure");
+          return undefined;
+        },
+      };
+    };
+    const first = deferred<void>();
+    const releaseFirst = deferred<void>();
+    const last = deferred<void>();
+    const releaseLast = deferred<void>();
+    const events = [1, 2, 3].map(t => ({ t, type: "message_delta" as const, text: String(t) }));
+    const { manager, request, stateDir } = await setup(t, adapter, {
+      async appendEvents(path, text) {
+        if (text.includes(JSON.stringify(events[0]))) {
+          first.resolve();
+          await releaseFirst.promise;
+        }
+        if (text.includes(JSON.stringify(events[2]))) {
+          last.resolve();
+          await releaseLast.promise;
+        }
+        await appendFile(path, text);
+      },
+    });
+    const id = idOf(await manager.start(request, deadline()));
+    const dir = join(stateDir, "runs", id);
+    const emit = await entered.promise;
+    emit(events[0]);
+    await first.promise;
+    emit(events[1]);
+    emit(events[2]);
+    done.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [] });
+    releaseFirst.resolve();
+    try {
+      await Promise.all([last.promise, finishing.promise]);
+      await sleep(100);
+      assert.equal(JSON.parse(await readFile(join(dir, "meta.json"), "utf8")).state, "running");
+    } finally {
+      releaseLast.resolve();
+    }
+    const terminal = await statusIs(manager, id, storeFailure ? "failed" : "succeeded");
+    if (storeFailure) assert.equal(terminal?.reason, "run_store_failed");
+    assert.equal(await readFile(join(dir, "events.ndjson"), "utf8"), events.map(event => JSON.stringify(event) + "\n").join(""));
+  });
+}
 
 test("a result counts the run's tool calls, including none (#59)", async (t) => {
   const adapter = fakeAdapter({ args: ["--replay", replay] });

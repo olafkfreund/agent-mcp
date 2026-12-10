@@ -85,6 +85,8 @@ type Run = {
   reviewStop?: Stopped;
   result?: RunResult;
   writes: Promise<void>;
+  pending: string[];
+  flushQueued: boolean;
   done: Promise<void>;
   resolveDone: () => void;
 };
@@ -142,6 +144,7 @@ export class RunManager {
   private readonly serverId: string;
   private readonly killAfterMs: number;
   private readonly schemaLimitMs: number;
+  private readonly appendEvents: (path: string, text: string) => Promise<void>;
   private readonly owner: ProcessOwner;
   private readonly ready: Promise<void>;
   private readonly active = new Map<string, Run>();
@@ -168,6 +171,7 @@ export class RunManager {
     killAfterMs?: number;
     /** Tests only: the output_schema check's time limit (#82). */
     schemaLimitMs?: number;
+    appendEvents?: (path: string, text: string) => Promise<void>;
     reconcileOnStart?: boolean;
     /** false: only read an existing store, never create it or change its mode (a dry-run prune). */
     createStore?: boolean;
@@ -182,6 +186,7 @@ export class RunManager {
     this.serverId = options.serverId ?? randomUUID();
     this.killAfterMs = options.killAfterMs ?? 10_000;
     this.schemaLimitMs = options.schemaLimitMs ?? SCHEMA_LIMIT_MS;
+    this.appendEvents = options.appendEvents ?? appendFile;
     this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
     this.ready = options.createStore === false ? Promise.resolve()
       : mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
@@ -556,7 +561,7 @@ export class RunManager {
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
         meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, transientErrors: [], toolCalls: 0, policy, project,
-        writes: Promise.resolve(), done, resolveDone, stopStarted, resolveStopStarted,
+        writes: Promise.resolve(), pending: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
       this.queue.push(run);
@@ -719,14 +724,22 @@ export class RunManager {
       const record = (event: RunEvent) => {
         if (run.finishing) return;
         if (event.type === "tool_call") run.toolCalls++;
-        // A lost event line is not worth the run; a failed meta write before it still rejects the chain.
-        run.writes = run.writes.then(() =>
-          appendFile(join(run.spec.runDir, "events.ndjson"), `${JSON.stringify(event)}\n`).catch((error) => {
+        run.pending.push(JSON.stringify(event) + "\n");
+        if (run.flushQueued) return;
+        run.flushQueued = true;
+        run.writes = run.writes.then(async () => {
+          run.flushQueued = false;
+          const batch = run.pending;
+          run.pending = [];
+          try {
+            await this.appendEvents(join(run.spec.runDir, "events.ndjson"), batch.join(""));
+          } catch (error) {
             // Once per run: a full disk must not flood the debug log.
             if (run.eventLost) return;
             run.eventLost = true;
             return debugLog(this.stateDir, "event_append", error, run.meta.run_id, run.spec.prompt);
-          }));
+          }
+        });
         void run.writes.catch(() => {});
       };
       while (!run.stop) {
@@ -941,6 +954,7 @@ export class RunManager {
 
   private async dispose(run: Run): Promise<void> {
     try {
+      await run.writes.catch(() => {});
       if (!terminal(run.meta.state)) {
         if (run.handle) this.stopHandle(run);
         await run.stopping;
