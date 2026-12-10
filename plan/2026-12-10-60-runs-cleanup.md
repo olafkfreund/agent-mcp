@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 60
 spec: spec/2026-12-10-60-runs-cleanup.md
 tiers:
