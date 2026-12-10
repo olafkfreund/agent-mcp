@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 104
 intent: intent/2026-12-10-104-nanobanana-backend.md
 ---
@@ -26,7 +26,8 @@ sequenceDiagram
   G->>S: invoke_subagent (guard: type check)
   S->>S: generate_image (guard: paths)
   S-->>G: image saved
-  S-->>A: tool result (path, structured)
+  S-->>S: saves brain/<sessionId>/*.jpg
+  G-->>A: invoke_subagent completed
   A->>A: copy into worktree (3c)
   A-->>M: changed_files
 ```
@@ -35,33 +36,23 @@ sequenceDiagram
 
 The work splits into four parts, in two repositories.
 
-**1. Live gate, run first.** Reopened after codex r1 (F2, F3).
-agent-mcp's events drop tool arguments (`src/backends/agy-acp.ts:195-204`),
-and the guard logs only names, and only when `AGY_CODER=1`. So the gate
-does not use agent-mcp or the guard log. A small recorder runs
-`agy acp` directly in a throwaway worktree and saves every JSON-RPC
-message both ways. Before anything is committed, it replaces the home
-path, the session and conversation ids, and any token-shaped value with
-placeholders.
+**1. Live gate, done 2026-12-10.** A scratch recorder ran `agy acp`
+directly, logging every JSON-RPC frame, and rejected every permission
+request. It found:
 
-It records two runs.
+- `invoke_subagent` (`TypeName: "image-generator"`) shows up as
+  `tool_call` and then `tool_call_update` with `status: "completed"`
+  almost at once. There is no `rawOutput` and no path.
+- The subagent's own `generate_image` call never appears over ACP, and
+  asked for no permission.
+- The image is saved as
+  `~/.gemini/antigravity-cli/brain/<sessionId>/<name>_<ms>.jpg` (JPEG,
+  1024x1024). `<sessionId>` is the id from `session/new`. Next to it
+  are `scratch/`, `.system_generated/` and `.user_uploaded/`.
+- agy itself reported that the tool cannot choose where it saves.
 
-- **Failure run.** It can run now, while the model answers 503. It
-  shows whether a failed `generate_image` reaches the client as a
-  structured status, and if so the exact field.
-- **Success run.** Once the model has capacity, it shows:
-  - **(a)** the `session/update` messages for `invoke_subagent` and any
-    subagent calls, with their arguments, results and ids;
-  - **(b)** whether the subagent's calls reach the client at all. They
-    reach the hook if they reach `session/request_permission` or carry a
-    hook decision. Otherwise this is settled under part 2 by a live
-    deny test;
-  - **(c)** where the image is saved, and whether that path appears in a
-    structured tool result for this session and call id;
-  - **(d)** whether `generate_image` can save inside the worktree when
-    asked (3a).
-
-The recordings are the fixtures for parts 3 and 4.
+Still unobserved: a failure frame, and whether the guard hook sees
+`generate_image`. Both are covered by parts 2 and 4.
 
 **2. nixos_config#3602, through that repo's own workflow.**
 `modules/programs/agy-guard-adapter.sh` gets three new cases. The
@@ -97,69 +88,48 @@ Each guard case gets a positive and a negative test in #3602:
 - `%`, outside, protected and hard-linked `ImagePaths`;
 - an `ImageName` with `/`, `..` or NUL.
 
-**3. Getting the image into the worktree.** Reopened after codex r1
-(F1, F2, F4).
+**3. Getting the image into the worktree.** Reopened after the gate.
 
-- **3a.** If gate 1(d) shows that `generate_image` saves inside the
-  worktree when asked, nothing more is needed.
-- **3b, rejected.** The guard denies any tool argument containing
-  `.gemini` (`coder-guard:52-54`), so agy can never copy its own
-  artifact in. For the same reason, a follow-up edit can only reference
-  an image already in the worktree.
-- **3c.** Otherwise, agent-mcp copies the image, in
-  `src/backends/agy-acp.ts`.
-  - **Provenance.** A copy is made only for a `tool_call_update` with
-    `status: "completed"` that matches all of these:
-    - this run's session id;
-    - the current `implement` turn;
-    - a call id first seen as the image tool (its name comes from gate
-      1(a)).
-
-    Updates for another session, an unrelated tool, a cancelled turn or
-    a duplicate are ignored. `review` and `ask` never copy.
-  - **Source.** Open the path with `O_NOFOLLOW`, then check through that
-    handle:
-    - `fstat` shows a regular file with link count 1;
-    - the real path of the opened handle (`/proc/self/fd`) lies inside
-      agy's artifacts directory for this session;
-    - the PNG or JPEG magic bytes;
-    - at most 20 MB, enforced while reading.
-
-    Validation and copying read from the same handle.
-  - **Destination.**
-    - Open the worktree root, and create or open `agy-images` relative
-      to it, with `O_NOFOLLOW` and `O_DIRECTORY`.
-    - Create the file in it exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`).
-    - Reject a basename with `/`, NUL or a leading `.`.
-    - Delete a partial file if the copy fails.
-
-    Every refusal becomes a `warning` event and a `denied_actions`
-    entry.
+- **3a is rejected:** the tool cannot save into the worktree.
+- **3b is rejected:** the guard denies `.gemini` in any argument.
+- **3c, with session-folder provenance.** agy gives no structured path,
+  so provenance comes from the session folder instead.
+  `src/backends/agy-acp.ts` copies only when:
+  - **Trigger:** this run is `implement`, and during the current turn a
+    `tool_call` named `invoke_subagent`, with
+    `rawInput.TypeName === "image-generator"`, reached
+    `status: "completed"` for this run's `sessionId`. Every check uses
+    the turn's own frames. `review` and `ask` never copy.
+  - **Candidates:** the regular files directly in
+    `<agy brain root>/<sessionId>/`, never in its subdirectories. Each
+    must have an mtime at or after the turn's start, and a name matching
+    `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(png|jpe?g)$`. The brain root
+    is `~/.gemini/antigravity-cli/brain`, resolved once with
+    `realpath`. The session folder must be a real directory inside it.
+  - **Source:** open with `O_NOFOLLOW`; `fstat` shows a regular file
+    with link count 1; PNG or JPEG magic bytes; at most 20 MB, enforced
+    while reading. Validation and the copy use the same handle.
+  - **Destination:** `agy-images/` opened relative to the worktree with
+    `O_NOFOLLOW|O_DIRECTORY` (created if missing); the file created with
+    `O_CREAT|O_EXCL|O_NOFOLLOW`; a partial file deleted on error.
+  - **When:** after the turn's `session/prompt` response and before
+    `done` resolves, so the manager's snapshot sees the files.
+  - **Errors:** a refused or failed copy is a `warning` event only. It
+    is not a `denied_actions` entry, so it never fails a turn that
+    otherwise succeeded. With no image copied, the normal `empty_diff`
+    verdict applies.
   - The copied files appear in `changed_files` through the existing
     diff (`src/diff.ts:52`).
 
-**4. Failures (O6).** Reopened after codex r1 (F3, F5). agy's
-`image-generator` retries up to three times on its own.
+**4. Failures (O6).** Reopened after the gate. ACP exposes no structured
+image error, and #89 forbids classifying text. So agent-mcp adds no
+mapping, no retry pattern and no config key.
 
-- **The outcome.** An `implement` turn whose image tool result failed,
-  with no later successful image result in the same turn, ends as
-  `BackendOutcome.status: "failed"`. Its `error` is the structured
-  status text. A failed attempt followed by a successful one ends
-  `succeeded`.
-- **Structured error** (from the failure recording):
-  - 503 / `UNAVAILABLE` → a failed outcome. The one existing retry
-    (`src/runs.ts:811-818`) applies through a new **per-backend**
-    `backends.agy.transient_errors` entry, `"No capacity available"`.
-    The global `policy.transient_errors` default stays unchanged, so
-    Claude and agy-print matching is unaffected. The manager uses the
-    global list plus the backend's own.
-  - 429 / `RESOURCE_EXHAUSTED` → `failure: "quota_exhausted"`, never
-    retried.
-  - 401/403 / `UNAUTHENTICATED`, `PERMISSION_DENIED` →
-    `failure: "auth_required"`.
-- **Text only.** If the failure recording shows no structured status,
-  nothing is parsed (#89). The run ends `empty_diff` under the normal
-  verdict, with agy's text, and the docs say so.
+- An image run that copies nothing ends `empty_diff`, with agy's text
+  in the result.
+- Session-level auth and quota errors keep today's handling.
+
+The docs say this plainly.
 
 **5. Docs (O7).**
 
@@ -189,8 +159,12 @@ Each guard case gets a positive and a negative test in #3602:
   write files, and the image could not reach the worktree.
 - **agy copying its own artifact in (3b).** The guard denies `.gemini`
   in any argument (#2291).
-- **A global transient pattern.** It would also retry matching Claude
-  and agy-print errors.
+- **Tool-result provenance for 3c.** agy sends no path or output for
+  `invoke_subagent`.
+- **Copying any new image under `brain/`.** Only this session's folder,
+  this turn, and a completed image-generator call count.
+- **A retry pattern on agy text.** There is no structured status, and
+  text classification is forbidden (#89).
 - **Documenting a hook bypass.** It contradicts O5.
 - **Turning the guard off (`AGY_CODER` unset) for image runs.** That
   removes every write and command check from the run.
@@ -216,17 +190,20 @@ Each guard case gets a positive and a negative test in #3602:
 
 ## Verification
 
-- **O1:** before merge, the 3c unit tests in `test/agy-acp.test.ts`,
-  using the success recording:
-  - the copy happens;
-  - these are refused: a symlinked or swapped source, a hard-linked
-    source, a symlinked `agy-images` parent, an existing target, a
-    foreign session, an unrelated tool, a cancelled turn, a duplicate
-    update, oversize or non-image content, `ask` and `review`, and
-    cleanup after a failed copy.
+- **O1:** before merge, 3c unit tests in `test/agy-acp.test.ts`. The
+  fake agent replays the recorded frames (sanitised) and writes a JPEG
+  into a temporary brain root under the run's session id.
+  - The copy happens, and the manager verdict is `succeeded` with the
+    file in `changed_files`.
+  - Nothing is copied for: no completed image-generator call; another
+    `TypeName`; another session's folder; a file older than the turn; a
+    subdirectory file; a symlink; a hard link; a swapped source; a
+    symlinked `agy-images`; an existing target; oversize; non-image
+    magic; `ask` and `review`.
+  - A refusal leaves only a warning.
 
-  After deploy: a live `implement` run → `succeeded`, the PNG is in
-  `changed_files`, and `file` reports PNG image data.
+  After deploy: a live `implement` run → `succeeded`, the JPEG is in
+  `changed_files`, and `file` reports JPEG image data.
 - **O2:** after deploy, a new `implement` run with `resume_session` in
   the same worktree → a second image changes. The recorder shows the
   first image as `ImagePaths`.
@@ -241,15 +218,9 @@ Each guard case gets a positive and a negative test in #3602:
     in the committed recordings.
 - **O5:** the #3602 positive and negative guard tests, and the live
   bypass check in part 2.
-- **O6:** before merge, manager-level tests in `test/runs.test.ts`
-  driving the fake ACP agent with the failure recording:
-  - persistent 503 → exactly two launches, then failed;
-  - 429 → one launch, `quota_exhausted`;
-  - 401/403 → one launch, `auth_required`;
-  - a failed attempt then success → `succeeded`;
-  - or, for the text-only branch, `empty_diff` with agy's text.
-
-  `test/config.test.ts:48` still asserts the unchanged global default.
+- **O6:** a fixture test in which the image-generator call completes but
+  no image appears → the manager verdict is `empty_diff`, with agy's
+  text kept. `test/config.test.ts:48` is unchanged.
 - **O7:** `npm run check` (lint, types, tests, skill frontmatter in
   `test/package.test.ts`) passes, and the skill section and docs are in
   the diff.

@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 104
 author: olafkfreund
 ---
@@ -67,11 +67,14 @@ busy at launch.
   - the subagent's reply.
 
   Every other tool keeps today's decision.
-- **O6.** Failures look the same as for other runs:
-  - a quota error → `quota_exhausted`;
-  - an auth error → `auth_required`;
-  - a 503 capacity error is retried once as a transient error;
-  - a blocked image → a failed run with the reason.
+- **O6.** Reduced 2026-12-10, after recording G1/G2. agy reports no
+  structured error for the image subagent, and model text is never
+  classified (#89).
+  - An image run that produces no image fails as `empty_diff`, with
+    agy's own explanation in the result.
+  - Auth and quota errors of the agy session itself keep today's
+    handling.
+  - There is no image-specific retry.
 - **O7.** The `agent-mcp-delegate` skill and `docs/` explain how to hand
   image work to agy, with a prompt template.
 
@@ -107,10 +110,12 @@ busy at launch.
   unchanged.
 - **Must:** run the nixos_config change through that repo's own
   workflow; p510 needs the owner's OK before a rebuild.
-- **Must:** confirm with one successful live image run, once
-  `gemini-nano-banana-3` has capacity, where the image file lands and
-  what each tool call's hook payload looks like, before the plan is
-  approved.
+- **Must:** confirm with one successful live image run where the image
+  file lands, before the plan is approved. Done 2026-12-10: a
+  1024x1024 JPEG at
+  `~/.gemini/antigravity-cli/brain/<sessionId>/<name>_<ms>.jpg`.
+  Whether the guard hook sees the subagent's `generate_image` is still
+  open. The live bypass check after #3602 settles it.
 
 ## Decisions (owner, 2026-12-10)
 
