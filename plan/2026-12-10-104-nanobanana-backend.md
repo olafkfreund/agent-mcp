@@ -340,6 +340,11 @@ Expected: lint, types and all tests are green, including the new
   copying, but the second run's agy can still write into the shared
   session folder, and the lock holder may then copy that image. Both
   runs are on the same session the caller chose to share.
+- Step 4: `test/package.test.ts` caps a skill at 150 lines and
+  `agent-mcp-delegate` was at 143, so the skill's "Image work" section
+  is three lines (template, `changed_files`, `resume_session`) and
+  points to `docs/tools.md`, which carries the full list from step 4.
+  `docs/security.md` also notes the shared-session residual above.
 
 ## Evidence
 
@@ -350,6 +355,8 @@ Expected: lint, types and all tests are green, including the new
 - 3: `npm run check` → lint, both tsc passes and 490 tests green (includes test/policy.test.ts secret filters)
 - O4: `node --test --test-name-pattern=O4 test/agy-acp.test.ts` → pass; every `agy acp` launch by the manager records `keyNames: []` with GEMINI_API_KEY, GOOGLE_API_KEY, X_API_KEY and GEMINI_SENTINEL in the server environment
 - 3 red: same test with childEnv made to pass GEMINI_SENTINEL → `AssertionError: {"argv":["acp"],...,"keyNames":["GEMINI_SENTINEL"]}`. Breaking stripSecrets in childEnv alone does not leak a *_API_KEY: the launcher strips again (src/backends/codex.ts:151)
+- 4: agy run 5ca46908 (gemini-4-hydrogen-low) wrote the docs; the manager fixed the brain path (agy's guard denied writing `.gemini`), cut the skill section to fit the 150-line cap, and ran `npm run check` → exit 0, 490 tests green
+- O7: skills/agent-mcp-delegate/SKILL.md
 
 ## Review triage
 

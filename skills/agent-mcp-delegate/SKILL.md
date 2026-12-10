@@ -129,6 +129,12 @@ is missing.
   `run_start`. The new run gets the permissions of its own kind and role, not
   those of the first run.
 
+## Image work
+
+agy `implement` run, default `acp` transport, no save location: `Use your image-generator subagent to make <subject>, aspect
+ratio <1:1|2:3|3:2|3:4|4:3|9:16|16:9>, references <worktree paths>.` Check `changed_files` for `agy-images/` (a run that
+changed other files can succeed without an image). Edit: new run, `resume_session`, that file as reference. See `docs/tools.md`.
+
 ## 7. Verify before you use it
 
 Always check the work yourself:

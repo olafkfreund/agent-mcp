@@ -287,6 +287,40 @@ Denials go into `denied_actions` by tool name only; no event names a path.
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
 
+## agy image work
+
+- **Guard allowlist** (enforced by the `nixos_config` coder-guard, `nixos_config#3602`):
+  allows `invoke_subagent` only for a single case-folded `TypeName` equal to
+  `image-generator`, `generate_image` with checked `ImagePaths` and
+  `ImageName`, and the reply tool; denies everything else.
+- **Copy rules** (`src/backends/agy-acp.ts`):
+  - **Trigger:** an `implement` run on `acp` where during the current turn an
+    `invoke_subagent` call with `rawInput.TypeName === "image-generator"`
+    reaches `completed` for this run's `sessionId` (matching full `toolCallId`
+    and `sessionId`). `review`, `ask` and `print` runs never copy.
+  - **Candidates:** regular files directly in
+    `$HOME/.gemini/antigravity-cli/brain/<sessionId>/` (the child's `HOME`) with mtime at or after the turn start and a name matching
+    `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(png|jpe?g)$`.
+  - **Held directories:** `sessionId` must match `^[0-9a-f-]{36}$`; the
+    brain root's `realpath` and session folder are opened with `O_DIRECTORY`
+    and `O_NOFOLLOW` (with `fstat` `dev`/`ino` checks) and children are reached
+    through `/proc/self/fd/<fd>/<name>`. Without `/proc/self/fd`, nothing is
+    copied and a warning is emitted.
+  - **Session lock:** `agy-image-sessions/<sessionId>` in the state directory
+    is held with `O_CREAT|O_EXCL` for the turn; a second concurrent run on the
+    same session skips copying and emits a warning. The lock does not stop
+    the second run's agy from writing into the shared folder, so the holder
+    can copy an image the other run made.
+  - **Source and destination checks:** sources are opened with
+    `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` (regular file, link count 1, PNG or JPEG
+    magic bytes, at most 20 MB). The worktree root is verified against `cwd`
+    `dev`/`ino`, `agy-images/` is opened with `O_DIRECTORY|O_NOFOLLOW`, and
+    targets are created with `O_CREAT|O_EXCL|O_NOFOLLOW` (verified and unlinked
+    on mismatch). If `git check-ignore -q -- agy-images/<file>` is true, a
+    warning notes it will not appear in `changed_files`.
+  - **Warnings only:** any refusal or copy error emits a `warning` event and
+    never adds to `denied_actions`.
+
 ## Amendments from review
 
 - **A1.** The MCP allowlist is enforced or the run is refused.
