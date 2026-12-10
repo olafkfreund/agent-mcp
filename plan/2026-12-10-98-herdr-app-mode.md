@@ -6,9 +6,13 @@ tiers:
   1: "standard: a two-line gate and one allow-list entry in src/herdr.ts. No secret reaches a backend, and the child allow-list is unchanged. The regression check is the herdr launch test in test/cli.test.ts"
   2: "light: documentation in docs/config.md and CHANGELOG.md, under 40 lines; the check is npm run check"
   3: "standard: a live check from a Herdr app terminal, run by the manager"
+  5: "heavy: the cleanup guarantee for cancelled runs (process lifecycle), changed in the probe that gates it; regression check is the probe tests in test/cli.test.ts"
+  6: "light: two sentences in docs/config.md and CHANGELOG.md; the check is npm run check"
 coders:
   1: "codex: small tricky logic (the gate and the environment split), and the owner asked for Codex as a coder on agent-mcp plans; independent, its check passes on its own"
   2: "agy: the owner asked for agy as a coder on agent-mcp plans; independent of step 1 (docs only), so it can run in parallel"
+  5: "codex: small tricky logic (process lifecycle), as in step 1"
+  6: "agy: docs, as in step 2"
 reviewers:
   - "codex (plan): the agent-team plan review"
   - "agy (diff): reviews step 1, which Codex implemented"
@@ -149,6 +153,57 @@ Approved decisions, carried over from the spec:
 
    Deps: none.
 
+5. **`src/herdr.ts` and `test/cli.test.ts`** (owner decision on 2026-12-10,
+   spec decision 6): the probe tests cleanup in place of the process group.
+   - `src/herdr.ts:36-38`: the probe command
+     `read -r line; command -v sleep >/dev/null || exit 1;
+     printf "%s %s\n" "$line" "$$"; exec sleep 60`.
+   - `probeHerdr` (`src/herdr.ts:40-80`):
+     - once the output is exactly `<sentinel> <pid>\n`, send SIGKILL to the
+       wrapper's group (`-child.pid`);
+     - poll `process.kill(pid, 0)` every 200 ms; pass when it throws
+       `ESRCH` within 10 s;
+     - fail on any other output, on a timeout, or if the pid is still alive;
+     - keep the overall `timeoutMs` and the existing TERM-then-KILL cleanup
+       for a wrapper that never answers;
+     - update the doc comment.
+   - Tests (`test/cli.test.ts:579-595`):
+     - `through` (same group) still passes;
+     - `decorating` and `holding` still fail;
+     - `regrouping` (`setsid -w`, no cleanup) now fails because its child
+       outlives the SIGKILL. Assert the child really ended afterwards, so no
+       sleep is left over;
+     - a new `bridging` wrapper starts the command in a new session and
+       watches the wrapper's pid from inside that session, ending the
+       command when the wrapper is gone. It passes, as `herdr-run` would.
+   - Pass the command's stdin through explicitly in a backgrounded job
+     (`<&0`), or sh gives it `/dev/null`.
+
+   → Red: the `bridging` case fails on the current probe. Then green:
+   `node --test --experimental-strip-types test/cli.test.ts` and
+   `npm run check`.
+
+   Deps: 1.
+
+   Traps: no process may outlive the test (assert the pids are gone); a pid
+   check races with pid reuse only over seconds, which is acceptable; never
+   echo values in errors.
+6. **`docs/config.md` and `CHANGELOG.md`:**
+   - `## herdr` in `docs/config.md`: replace "with the child in the
+     wrapper's process group (Linux)" with: the child ends within 10 s after
+     the wrapper is killed (Linux).
+   - The #98 changelog entry: add that the probe now tests cleanup, not the
+     process group, so `herdr-run` passes.
+
+   → `npm run check`.
+
+   Deps: none.
+
+   Traps: as step 2.
+
+Step 3 is rerun after steps 5 and 6, and its new result goes under
+`## Evidence`.
+
 ## Tests
 
 - `npm run check`: all pass, including the new hc cases.
@@ -188,4 +243,6 @@ nothing breaks before #3564.
 
 ## Deviations
 
-None yet.
+- Step 3's live check showed that the spec's same-group probe can't pass with
+  `herdr-run`. The owner approved a probe that tests cleanup instead
+  (2026-12-10): spec decision 6, plan steps 5 and 6.

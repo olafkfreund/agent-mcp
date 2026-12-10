@@ -62,6 +62,26 @@ take the recommended answer.
    belongs in `herdr-run`, in nixos_config, so it is filed there as its own
    issue. Enabling `herdr.enabled` on the hosts is nixos_config #3564.
 
+6. **The probe tests cleanup, not the process group** (owner decision on
+   2026-12-10, after step 3's live check). `herdr-run` runs the command in a
+   separate pane or hc terminal on both its paths, so the command can never
+   share the wrapper's process group. `herdr-run` ends the command itself:
+   - on TERM, through its traps;
+   - if the wrapper dies, through a watchdog.
+
+   This supersedes the same-group requirement in decision 3 and in the
+   intent's constraints. The probe keeps its other two checks: the line
+   comes back undecorated, and stdin stays open. In place of the group check:
+   - the probe command echoes the line with its own pid, then keeps running
+     (an `exec` to a long sleep, after checking that `sleep` exists);
+   - the probe then sends SIGKILL to the wrapper's process group, as a
+     worst-case cancel;
+   - it passes only if that pid is gone within 10 s.
+
+   A wrapper that keeps the child in its own group passes too: the group
+   SIGKILL ends both. A wrapper that leaves the child running (for example
+   `setsid` with no cleanup) fails.
+
 ## Alternatives rejected
 
 - **A new `herdr.mode: tui|app|auto` setting:** the environment already tells
@@ -74,6 +94,10 @@ take the recommended answer.
   with no case where the same wrapper behaves differently that we know of.
 - **Passing `HC_TERMINAL_ID` to every child:** backends don't need it, and the
   allow-list exists to keep the child environment minimal.
+
+- **Keeping the same-group check, and changing `herdr-run` instead:** a
+  command inside a separate terminal can't share the caller's process group,
+  so Herdr mode could never pass the probe with `herdr-run`.
 
 ## Risks
 
