@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 104
 author: olafkfreund
 ---
@@ -37,83 +37,92 @@ policy cap, no resume and no worktree.
 
 ## Proposed outcome
 
-- **O1.** A manager (Claude Code or Codex) can start a Nano Banana 3 run
-  with `run_start` (`backend: "nanobanana"`). The generated images are
-  written into the run's `cwd` or worktree, and the result's
-  `changed_files` lists them.
-- **O2.** A finished run can be edited further: `run_send` with
-  `follow_up`, or a new run with `resume_session`, continues the same
-  Nano Banana 3 interaction instead of starting again.
-- **O3.** The caller can choose the image options Nano Banana 3 offers
-  for the first version:
-  - reference images, given as paths inside `cwd`;
-  - aspect ratio and size;
-  - transparent, opaque or automatic background;
-  - PNG, JPEG or SVG output;
-  - upscaling and SVG layering.
+Amended 2026-12-10 after a live probe. agy 1.5.27 already reaches
+`gemini-nano-banana-3` with the owner's subscription, through its
+built-in `image-generator` subagent and that subagent's `generate_image`
+tool. The tool accepts `Prompt`, `AspectRatio` (`1:1`, `2:3`, `3:2`,
+`3:4`, `4:3`, `9:16`, `16:9`), `ImagePaths` (references or images to
+edit) and `ImageName`. The first call returned `HTTP 503 No capacity
+available for model gemini-nano-banana-3`: the model exists, but was
+busy at launch.
 
-  A request outside the role's policy is refused before any API call.
-- **O4.** No Claude, Codex or agy child process ever receives the Google
-  credential used for Nano Banana 3. Only the agent-mcp server reads it.
-- **O5.** Spending is bounded. Each role has a limit on image count and
-  largest size per run, and a run over it is refused with a fixed error
-  code before it is billed.
-- **O6.** Failures look the same as for the other backends:
-  - a bad or missing key → `auth_required`;
-  - HTTP 429 → `quota_exhausted`;
-  - an image blocked by safety → a failed run with the reason;
-  - `agent-mcp doctor` and `agents_list` report the backend, its key
-    status and its models.
-- **O7.** The `agent-mcp-delegate` skill and `docs/` explain when and
-  how to hand image work to Nano Banana 3.
+- **O1.** A manager can hand image work to agy as a coder:
+  `run_start` with `backend: "agy"`, `kind: "implement"`. agy generates
+  the image through `image-generator`. The file ends up in the run's
+  worktree, and the result's `changed_files` lists it.
+- **O2.** A finished image can be edited further, with `run_send`
+  `follow_up` or `resume_session`. agy passes the earlier image back as
+  `ImagePaths`.
+- **O3.** The caller controls the prompt, the aspect ratio (the 7 above)
+  and the reference or edit images, given as paths inside the worktree.
+  Size, transparency, output format, upscaling and SVG layering are out
+  of scope until agy's tool exposes them.
+- **O4.** No new credential exists anywhere. Image runs use agy's own
+  subscription login, and no API key is added to any child, config or
+  log.
+- **O5.** The agy coder guard allows only what image work needs:
+  - `invoke_subagent` for `TypeName: image-generator` and no other
+    subagent;
+  - `generate_image`, with `ImagePaths` inside `AGY_WORKTREE`;
+  - the subagent's reply.
+
+  Every other tool keeps today's decision.
+- **O6.** Failures look the same as for other runs:
+  - a quota error → `quota_exhausted`;
+  - an auth error → `auth_required`;
+  - a 503 capacity error is retried once as a transient error;
+  - a blocked image → a failed run with the reason.
+- **O7.** The `agent-mcp-delegate` skill and `docs/` explain how to hand
+  image work to agy, with a prompt template.
 
 ## Affected users and systems
 
-- **agent-mcp:**
-  - a new adapter in `src/backends/`;
-  - the `Adapter` contract in `src/backends/types.ts`, which today
-    assumes a binary;
-  - the `run_start` schema (`src/run-schemas.ts`, `src/server.ts`);
-  - `src/policy.ts` (`capFor`, role settings, the new caps);
-  - `src/config.ts` and the generated schema;
-  - `src/doctor.ts`;
-  - docs and skills.
+- **nixos_config:** `modules/programs/agy-guard-adapter.sh` (the coder
+  guard's tool allowlist), `docs/tooling/agy-coder-guard.md`, and a host
+  rebuild. A separate issue and artifacts in that repo; p510 needs the
+  owner's OK.
+- **agent-mcp:** possibly two changes, each needed only if the probe
+  shows it:
+  - copying the image from agy's artifacts directory into the worktree;
+  - mapping the 503 and quota errors in `src/backends/agy.ts` /
+    `agy-acp.ts`.
+
+  Docs and the `agent-mcp-delegate` skill change either way. No new
+  backend.
 - **Callers:** Claude Code and Codex managers, through the
   `agent-mcp-delegate` and `handoff` skills.
-- **The owner's Google account:** every image is billed per token, up
-  to 11,340 output tokens for 8K.
-- **nixos_config:** it patches agent-mcp, so a contract change can break
-  host builds while CI here is green (see memory `nixos-herdr-patch`).
+- **The owner's Google subscription:** its quota is shared with the
+  owner's other agy use.
 
 ## Constraints
 
-- **Must not:** pass the API key, or any other secret, to a child
-  process, its argv, the event log or a result.
-- **Must not:** add an npm dependency for the HTTP call; Node's built-in
-  `fetch` is enough.
+- **Must not:** let the agy coder start any subagent other than
+  `image-generator`, or run any new tool outside the worktree. The guard
+  stays deny-by-default (nixos_config #2087, #2296, #2453).
+- **Must not:** read or copy agy's login (`~/.gemini/oauth_creds.json`
+  and the #88 list) into a child.
 - **Must not:** widen what `review` and `ask` may do. Neither may write
   files.
-- **Must:** keep the existing three backends working unchanged.
-- **Must:** treat money as `heavy` risk: an enforced cap, tests that
-  make no real API calls, and a recorded fixture of the API's response
-  shape.
-- **Must:** reject reference paths outside `cwd`, and the credential
-  paths from #88.
-- The API is two days old. Field names are pinned to `Api-Revision:
-  2026-05-20` and must be checked against a live call before the plan is
+- **Must:** keep claude, codex and agy runs that do no image work
+  unchanged.
+- **Must:** run the nixos_config change through that repo's own
+  workflow; p510 needs the owner's OK before a rebuild.
+- **Must:** confirm with one successful live image run, once
+  `gemini-nano-banana-3` has capacity, where the image file lands and
+  what each tool call's hook payload looks like, before the plan is
   approved.
 
 ## Decisions (owner, 2026-12-10)
 
 1. Gemini API only for v1; no Vertex AI.
 2. Auth uses the owner's **agy subscription login**, not an API key.
-   Fallback, if the spec finds that login cannot reach Nano Banana 3:
-   back to the owner before choosing another credential.
+   Route (owner, after the probe): agy as coder through its
+   `image-generator` subagent, with a reduced v1 (see O3).
 3. v1 features as proposed: generate, edit, references, aspect and size
    up to 4K, background, PNG/JPEG/SVG, upscale, svg_layering.
 4. `ask` describes or critiques given images as text only.
-5. Default caps: `worker` 4 images at 2K, `manager` 8 at 4K, `reviewer`
-   and `explorer` none.
+5. Per-run image caps are dropped: the subscription quota bounds spend,
+   with no per-image billing.
 6. Manager sessions only; no nested handoff in v1.
 
 ## Open questions
