@@ -53,8 +53,8 @@ policy cap, no resume and no worktree.
   - upscaling and SVG layering.
 
   A request outside the role's policy is refused before any API call.
-- **O4.** No Claude, Codex or agy child process ever receives the Gemini
-  API key. The key is read only by the agent-mcp server.
+- **O4.** No Claude, Codex or agy child process ever receives the Google
+  credential used for Nano Banana 3. Only the agent-mcp server reads it.
 - **O5.** Spending is bounded. Each role has a limit on image count and
   largest size per run, and a run over it is refused with a fixed error
   code before it is billed.
@@ -103,26 +103,19 @@ policy cap, no resume and no worktree.
   2026-05-20` and must be checked against a live call before the plan is
   approved.
 
+## Decisions (owner, 2026-12-10)
+
+1. Gemini API only for v1; no Vertex AI.
+2. Auth uses the owner's **agy subscription login**, not an API key.
+   Fallback, if the spec finds that login cannot reach Nano Banana 3:
+   back to the owner before choosing another credential.
+3. v1 features as proposed: generate, edit, references, aspect and size
+   up to 4K, background, PNG/JPEG/SVG, upscale, svg_layering.
+4. `ask` describes or critiques given images as text only.
+5. Default caps: `worker` 4 images at 2K, `manager` 8 at 4K, `reviewer`
+   and `explorer` none.
+6. Manager sessions only; no nested handoff in v1.
+
 ## Open questions
 
-1. **Gemini API only, or Vertex AI too?**
-   - Vertex needs Google Cloud credentials and the global endpoint, and
-     is the only route to 8K through Cloud Storage.
-   - Proposal: Gemini API only for v1.
-2. **Where does the server get the key?**
-   - From `GEMINI_API_KEY` in the server's own environment, or a
-     `key_file` path in config (for example a sops or agenix secret, or
-     `op read`).
-   - Proposal: both, file first.
-3. **Which features are in v1?**
-   - Proposal: generate, edit, references, aspect and size up to 4K,
-     background, PNG/JPEG/SVG, upscale, svg_layering.
-   - Later: 8K, Search grounding, masks, segmentation and layer
-     decomposition, until their exact field names are confirmed.
-4. **What may `ask` do?** Proposal: describe or critique images it is
-   given, as text, with no image output.
-5. **Default caps?** Proposal: `worker` up to 4 images at 2K per run;
-   `manager` up to 8 at 4K; `reviewer` and `explorer` none.
-6. **Nested handoff?** May a Claude or Codex worker that is itself an
-   agent-mcp run start a `nanobanana` run (depth 2)? Or only the manager
-   session? Proposal: manager only for v1.
+None; see Decisions.
