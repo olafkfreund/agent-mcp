@@ -1,5 +1,10 @@
 // agy over the Agent Client Protocol (#87): `agy acp` speaks JSON-RPC 2.0 on stdio, and agent-mcp answers every
 // permission request agy sends. Probed on agy 1.5.26: shell commands and MCP tool calls ask; workspace edits don't.
+import { constants as F, type BigIntStats } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { activeStateDir } from "../active.ts";
+import { git } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { launch } from "./codex.ts";
@@ -107,6 +112,98 @@ export async function acpHandshake(binary: string, env: Record<string, string>, 
   return handshakeOf(result);
 }
 
+const dirFlags = F.O_RDONLY | F.O_DIRECTORY | F.O_NOFOLLOW;
+const imageName = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(png|jpe?g)$/;
+const imageLimit = 20 * 1024 * 1024;
+const fdPath = (handle: FileHandle) => `/proc/self/fd/${handle.fd}`;
+const sameFile = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
+const errorCode = (err: unknown) => (err as NodeJS.ErrnoException).code;
+type Warn = (text: string) => void;
+
+export function openImageSource(session: FileHandle, name: string) {
+  if (!imageName.test(name)) throw new Error("invalid image name");
+  return open(join(fdPath(session), name), F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK);
+}
+
+async function withDirectory(path: string, use: (dir: FileHandle) => Promise<void>, expected?: BigIntStats) {
+  const dir = await open(path, dirFlags);
+  try {
+    if (expected && !sameFile(expected, await dir.stat({ bigint: true }))) throw new Error("directory changed");
+    await use(dir);
+  } finally {
+    await dir.close();
+  }
+}
+
+async function copyImage(session: FileHandle, tree: FileHandle, name: string, since: number) {
+  const source = await openImageSource(session, name);
+  try {
+    const info = await source.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.mtimeMs < since || info.size > imageLimit) throw new Error("invalid image");
+    const buffer = Buffer.alloc(64 * 1024);
+    let { bytesRead } = await source.read(buffer);
+    const header = buffer.subarray(0, bytesRead);
+    if (!header.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])) &&
+        !header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error("invalid image header");
+
+    const folder = join(fdPath(tree), "agy-images");
+    await mkdir(folder, { mode: 0o700 }).catch((err: unknown) => { if (errorCode(err) !== "EEXIST") throw err; });
+    await withDirectory(folder, async dest => {
+      const path = join(fdPath(dest), name);
+      const file = await open(path, F.O_CREAT | F.O_EXCL | F.O_NOFOLLOW | F.O_WRONLY, 0o600);
+      let written: BigIntStats | undefined;
+      try {
+        try {
+          written = await file.stat({ bigint: true });
+          let size = 0;
+          while (bytesRead) {
+            size += bytesRead;
+            if (size > imageLimit) throw new Error("image too large");
+            await file.writeFile(buffer.subarray(0, bytesRead));
+            ({ bytesRead } = await source.read(buffer));
+          }
+          if (!sameFile(await lstat(folder, { bigint: true }), await dest.stat({ bigint: true }))) throw new Error("image directory changed");
+        } finally {
+          await file.close();
+        }
+      } catch (err) {
+        if (written && sameFile(await lstat(path, { bigint: true }), written)) await unlink(path);
+        throw err;
+      }
+    });
+  } finally {
+    await source.close();
+  }
+}
+
+async function copyCandidates(session: FileHandle, tree: FileHandle, since: number, warn: Warn) {
+  for (const entry of await readdir(fdPath(session), { withFileTypes: true })) {
+    if (!imageName.test(entry.name)) continue;
+    try {
+      if (!entry.isFile()) throw new Error("invalid image type");
+      await copyImage(session, tree, entry.name, since);
+    } catch {
+      warn(`refused image ${entry.name}`);
+      continue;
+    }
+    try {
+      await git(`/proc/${process.pid}/fd/${tree.fd}`, ["check-ignore", "-q", "--", `agy-images/${entry.name}`]);
+      warn(`agy-images/${entry.name} is ignored and will not appear in changed_files`);
+    } catch (err) {
+      if ((err as { code?: number }).code !== 1) warn("could not check git ignore status for image");
+    }
+  }
+}
+
+async function copyImages(spec: RunSpec, sessionId: string, since: number, cwd: BigIntStats | undefined, warn: Warn) {
+  if (!spec.env.HOME || !isAbsolute(spec.env.HOME) || !cwd) throw new Error("missing image root");
+  const brain = await realpath(join(spec.env.HOME, ".gemini", "antigravity-cli", "brain"));
+  const expected = await stat(brain, { bigint: true });
+  await withDirectory(brain, root =>
+    withDirectory(join(fdPath(root), sessionId), session =>
+      withDirectory(spec.cwd, tree => copyCandidates(session, tree, since, warn), cwd)), expected);
+}
+
 export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, binary: string): Promise<RunHandle> {
   const implement = spec.kind === "implement";
   const mode = implement ? spec.mode ?? "accept-edits" : "plan";
@@ -135,6 +232,11 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   const tools = new Set<string>();
   const pending = new Map<Id, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>();
   const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
+
+  const cwd = implement ? await stat(spec.cwd, { bigint: true }).catch(() => undefined) : undefined;
+  const warn: Warn = (text) => sink({ t: Date.now(), type: "warning", text });
+  const imageStarts = new Set<string>();
+  let imageCompleted = false;
 
   const child = await launch<Message>(binary, argv, { cwd: spec.cwd, env, herdr: { config, label: "agy" } }, sink, receive, (text) => {
     // Only the configured pattern is kept: stderr may name accounts or paths.
@@ -180,6 +282,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       const waiter = pending.get(message.id);
       if (!waiter) return;
       pending.delete(message.id);
+      if (waiter.method === "session/prompt") prompting = false;
       // agy's error text is never kept: fixed text only.
       // A response with neither an error nor a result is not a success.
       if (message.error !== undefined || !("result" in message)) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
@@ -197,6 +300,14 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       const id = typeof call.toolCallId === "string" ? call.toolCallId.slice(0, 128) : undefined;
       if (!id) return;
       const name = nameOf(call);
+      if (implement && prompting && !cancelled && message.params?.sessionId === sessionId && typeof call.toolCallId === "string") {
+        if (update.sessionUpdate === "tool_call") {
+          imageStarts.delete(call.toolCallId);
+          if (name === "invoke_subagent" && call.rawInput?.TypeName === "image-generator") imageStarts.add(call.toolCallId);
+        }
+        if (call.status === "completed" && imageStarts.has(call.toolCallId)) imageCompleted = true;
+        if (call.status === "failed" || call.status === "completed") imageStarts.delete(call.toolCallId);
+      }
       if (!tools.has(id)) {
         tools.add(id);
         sink({ t, type: "tool_call", name, id });
@@ -215,8 +326,40 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
     sink({ t: Date.now(), type: "usage", usage });
     finalText = turnText;
-    const stop = ACP_STOP_REASONS.find((reason) => reason === result?.stopReason) ?? "other";
-    if (stop !== "end_turn") throw new Error(`agy acp turn ended: ${stop}`);
+    return ACP_STOP_REASONS.find((reason) => reason === result?.stopReason) ?? "other";
+  }
+
+  async function runTurn(text: string, session: string) {
+    let lock: string | undefined;
+    const validSession = /^[0-9a-f-]{36}$/.test(session) && !!spec.env.HOME;
+    if (implement && validSession) {
+      const dir = join(activeStateDir(spec.env), "agy-image-sessions");
+      const path = join(dir, session);
+      try {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        const handle = await open(path, "wx", 0o600);
+        lock = path;
+        await handle.close();
+      } catch {
+        warn(`could not acquire image session lock agy-image-sessions/${session}`);
+      }
+    }
+    try {
+      if (cancelled) return;
+      imageStarts.clear();
+      imageCompleted = false;
+      prompting = true;
+      const since = Date.now();
+      const stop = await prompt(text);
+      if (imageCompleted && !cancelled) {
+        if (lock) await copyImages(spec, session, since, cwd, warn).catch(() => warn("image copy unavailable (check session, worktree and /proc/self/fd)"));
+        else if (!validSession) warn("invalid image session id or missing home");
+      }
+      if (stop !== "end_turn") throw new Error(`agy acp turn ended: ${stop}`);
+    } finally {
+      prompting = false;
+      if (lock) await unlink(lock).catch(() => warn("could not release image session lock"));
+    }
   }
 
   const flow = (async () => {
@@ -234,9 +377,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     if (spec.effort) await request("session/set_config_option", { sessionId, configId: "thought_level", value: spec.effort });
     // A cancel during startup sends no prompt.
     if (cancelled) return;
-    prompting = true;
-    await prompt(firstPrompt(spec));
-    while (!cancelled && queued.length) await prompt(queued.shift()!);
+    queued.unshift(firstPrompt(spec));
+    while (!cancelled && queued.length) await runTurn(queued.shift()!, sessionId!);
     answered = !cancelled;
   })().catch((error: unknown) => {
     failure = error instanceof Error ? error.message : "agy acp failed";

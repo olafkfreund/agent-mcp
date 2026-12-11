@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added: `agy` `implement` runs on ACP copy images produced by the
+  `image-generator` subagent into `agy-images/` in the worktree (#104).
+
 - Changed: `npm run check` now lints with oxlint (type-aware), including
   `no-floating-promises` (#101).
 

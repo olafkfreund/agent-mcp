@@ -141,6 +141,24 @@ and the output is kept (#82).
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
 instructions. On agy and Claude the target is added to the prompt.
 
+**agy images (#104).** On agy `implement` runs over `acp` (the default transport), a completed `image-generator`
+subagent call copies each new JPEG or PNG from the session's folder into `agy-images/` in the worktree. `print` runs,
+`review` and `ask` never copy. Copy rules: [security.md](security.md#agy-image-work).
+
+- Prompt with no save location, since agy cannot choose one: `Use your image-generator subagent to make <subject>,
+  aspect ratio <one of 7>, references <worktree paths>.`
+- Check `changed_files` for `agy-images/`. A worktree that git-ignores `agy-images/` gets a warning and no
+  `changed_files` entry.
+- When agy ends the turn normally, a run that copies nothing and changes nothing else ends `empty_diff` with agy's
+  text; one that changed other files can succeed without an image. Session-level failures (sign-in, quota, ACP errors,
+  timeouts) keep their usual failed verdicts.
+- Follow-up edits: a new `implement` run with `resume_session` in the same worktree, naming the `agy-images/` file as
+  the reference.
+- Limits: 7 aspect ratios (`1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`); no size, transparency or format
+  control; the owner's agy subscription quota. A busy image service that agy reports as text in a normal turn ends
+  `empty_diff` with that text.
+- If agy renames its image tools, the guard denies the call or no image arrives.
+
 `worktree` makes agent-mcp create a linked worktree for the run (#34), so
 `cwd` may be the main checkout. It branches `agent/implement-<id>` from the
 base, at `<worktrees.root>/<repo>/agent/implement-<id>`, with the repository's
