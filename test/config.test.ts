@@ -234,6 +234,9 @@ test("skill names, role skill lists and trusted folders (#110)", () => {
   assert.deepEqual(skillFolders(configSchema.parse({}), env),
     ["/home/u/.agents/skills", "/home/u/.claude/skills", "/home/u/.codex/skills", "/home/u/.gemini/config/skills"]);
   assert.deepEqual(skillFolders(configSchema.parse({ skills: { folders: ["/x"] } }), env), ["/x"]);
+  // Relative CODEX_HOME and CLAUDE_CONFIG_DIR are not trusted.
+  assert.deepEqual(skillFolders(configSchema.parse({}), { ...env, CODEX_HOME: "local", CLAUDE_CONFIG_DIR: "rel" }),
+    ["/home/u/.agents/skills", "/home/u/.gemini/config/skills"]);
 });
 
 test("loadConfig expands ~ in skill folders (#110)", (t) => {

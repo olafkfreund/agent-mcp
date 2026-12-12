@@ -67,7 +67,7 @@ test("the loosening table covers every config schema path", () => {
     add(`${lean}.slash_commands`, false, true);
   }
   add("skills", { folders: ["/a"] }, undefined);
-  add("skills.folders", ["/a", "/b", "/c"], ["/a", "/c"], true);
+  add("skills.folders", ["/a", "/b", "/c"], ["/a", "/b"], true);
   add("backends", { codex: {} }, undefined);
   for (const backend of ["claude", "codex", "agy", "*"]) {
     const prefix = `backends.${backend}`;
@@ -393,5 +393,9 @@ test("skill lists narrow only by removal, and folders only by deletion in order 
   assert.deepEqual(loosening(folders(["/a", "/b"]), folders(["/b", "/a"])), ["skills.folders"]);
   assert.deepEqual(loosening(folders(["/a", "/b"]), folders(["/a", "/x"])), ["skills.folders"]);
   assert.deepEqual(loosening(folders(["/a", "/b"]), { skills: {} }), ["skills.folders"]);
-  assert.deepEqual(loosening(folders(["/a", "/b", "/c"]), folders(["/a", "/c"])), []);
+  assert.deepEqual(loosening(folders(["/a", "/b", "/c"]), folders(["/a", "/b"])), []);
+  // Dropping a middle folder can let a later copy of a name win.
+  assert.deepEqual(loosening(folders(["/a", "/b", "/c"]), folders(["/a", "/c"])), ["skills.folders"]);
+  assert.deepEqual(loosening(role(["*"]), role(["a"])), []);
+  assert.deepEqual(loosening(role(["*"]), role(["a", "*"])), ["roles.worker.skills"]);
 });

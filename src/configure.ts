@@ -62,17 +62,15 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
   if (section === "backends" && path.length === 3 && (field === "enabled" || field === "allow_unverified")) {
     return before === true && after === false;
   }
-  // Dropping or reordering folders changes which SKILL.md a name finds: only deleting entries, order kept, narrows (#110).
+  // The first folder holding a name wins, so only dropping folders from the end can never make another copy win (#110).
   if (section === "skills" && key === "folders" && path.length === 2) {
-    let at = 0;
-    return Array.isArray(before) && Array.isArray(after) && after.every((item) => {
-      while (at < before.length && before[at] !== item) at++;
-      return at++ < before.length;
-    });
+    return Array.isArray(before) && Array.isArray(after) && after.length > 0 && after.every((item, at) => item === before[at]);
   }
   if (section === "roles" && Object.hasOwn(roleShape, key)) {
     if (path.length === 3) {
       if (field === "allow_delegate") return before === true && after === false;
+      // ["*"] admits every name, so trading it for a list of names narrows the role.
+      if (field === "skills" && isDeepStrictEqual(before, ["*"])) return Array.isArray(after) && after.every((item) => isString(item) && item !== "*");
       if (field === "child_mcp" || field === "allowed_models" || field === "skills") return includesAll(before, after, isString);
     }
     if (path.length === 4 && !["allow_delegate", "allowed_models", "child_mcp", "skills"].includes(field)) {

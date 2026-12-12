@@ -67,7 +67,7 @@ const runResult = {
   tool_calls: z.int().nonnegative().optional(),
   log: maybe,
   project_policy: projectPolicy,
-  skills: z.array(z.strictObject({ name: text, path: text, bytes: count, sha256: text })).optional(),
+  skills: z.array(z.strictObject({ name: text, path: text, bytes: z.int().nonnegative(), sha256: text })).optional(),
 };
 const names = z.array(text);
 const capability = z.boolean();

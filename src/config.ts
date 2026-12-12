@@ -18,7 +18,8 @@ export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string 
 /** The trusted skill folders in search order: the configured list, else the shared and per-backend folders. */
 export const skillFolders = (config: Pick<Config, "skills">, env: NodeJS.ProcessEnv): string[] =>
   config.skills.folders ?? [join(env.HOME || homedir(), ".agents", "skills"),
-    ...["claude", "codex", "agy"].map((backend) => skillDirectory(backend, env))];
+    // A relative CODEX_HOME or CLAUDE_CONFIG_DIR would trust a folder of wherever the server started.
+    ...["claude", "codex", "agy"].map((backend) => skillDirectory(backend, env))].filter((folder) => isAbsolute(folder));
 
 const roleBackend = z.strictObject({
   model: name,
