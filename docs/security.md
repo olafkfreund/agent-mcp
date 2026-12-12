@@ -180,7 +180,11 @@ A role may set a stronger or weaker permission for `implement`. A request can
 only lower it. Codex approval requests are declined without asking anyone.
 On Claude, `review` and `ask` runs also lack write tools (`Edit`, `Write`,
 `NotebookEdit`) by construction: they are absent from `--tools`, not merely
-denied by permission mode.
+denied by permission mode. No Claude run gets the subagent tool (`Task`,
+also named `Agent`) unless its role sets `allow_delegate: true`, and `review`
+and `ask` runs never do: in-process subagents would bypass agent-mcp's depth,
+concurrency, model and run-log controls. A role whose list is off
+(`tools: false`) gets `--disallowedTools Task,Agent` instead.
 On ACP, agy asks before each shell command and MCP tool call, and agent-mcp
 answers: a `review` or `ask` run has every command denied, and an `implement`
 run has them allowed. agy does not ask before workspace edits on ACP, so those
