@@ -196,13 +196,15 @@ test("Claude denies Read, Edit and Write on each credential path in absolute // 
   assert.ok(!rules.some((rule) => /\(\/\/home\/u\/\.claude(\/\*\*)?\)$/.test(rule)));
 });
 
-test("Claude allows Read on assigned skill directories alongside credential denials", async (t) => {
+test("Claude may read assigned skill directories but never edit them, beside credential denials", async (t) => {
   const fake = await harness(t);
   await (await fake.start({ skill_dirs: ["/skills/a", "/skills/b"], credential_paths: ["/tmp/cred"] })).done;
   assert.deepEqual(JSON.parse(await fake.read("settings.json")).permissions, {
     allow: ["Read(//skills/a)", "Read(//skills/a/**)", "Read(//skills/b)", "Read(//skills/b/**)"],
     deny: ["Read(//tmp/cred)", "Read(//tmp/cred/**)", "Edit(//tmp/cred)", "Edit(//tmp/cred/**)",
-      "Write(//tmp/cred)", "Write(//tmp/cred/**)"],
+      "Write(//tmp/cred)", "Write(//tmp/cred/**)",
+      "Edit(//skills/a)", "Edit(//skills/a/**)", "Write(//skills/a)", "Write(//skills/a/**)",
+      "Edit(//skills/b)", "Edit(//skills/b/**)", "Write(//skills/b)", "Write(//skills/b/**)"],
   });
   const [argv] = await fake.runs();
   assert.ok(!argv.includes("--add-dir"));

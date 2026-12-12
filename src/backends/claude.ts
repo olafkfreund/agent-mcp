@@ -121,6 +121,8 @@ export function claudeAdapter(config: Config): Adapter {
     const deny = (spec.credential_paths ?? []).flatMap((path) => ["Read", "Edit", "Write"]
       .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]));
     const allow = (spec.skill_dirs ?? []).flatMap((dir) => [`Read(/${dir})`, `Read(/${dir}/**)`]);
+    // A skill folder holds instructions for later runs: no run may change it, even in bypassPermissions (#110).
+    deny.push(...(spec.skill_dirs ?? []).flatMap((dir) => ["Edit", "Write"].flatMap((tool) => [`${tool}(/${dir})`, `${tool}(/${dir}/**)`])));
     return {
       ...((deny.length || allow.length) && { permissions: {
         ...(deny.length && { deny }),
