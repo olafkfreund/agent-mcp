@@ -183,8 +183,16 @@ On Claude, `review` and `ask` runs also lack write tools (`Edit`, `Write`,
 denied by permission mode. No Claude run gets the subagent tool (`Task`,
 also named `Agent`) unless its role sets `allow_delegate: true`, and `review`
 and `ask` runs never do: in-process subagents would bypass agent-mcp's depth,
-concurrency, model and run-log controls. A role whose list is off
-(`tools: false`) gets `--disallowedTools Task,Agent` instead.
+concurrency, model and run-log controls. With `tools: false`, an `implement`
+run whose role lacks `allow_delegate` gets `--disallowedTools Task,Agent`; one
+whose role sets it gets every tool, subagents included; and `review` and `ask`
+runs get the read-only list whatever `allow_delegate` says.
+Claude's tool list is an allowlist. `implement` runs get `Bash`, `Read`,
+`Edit`, `Write`, `Glob`, `Grep`, `ToolSearch` and `LSP`; `review` and `ask`
+runs get the same without `Edit`, `Write` and `LSP`, since a language server
+can run repository code. `WebSearch` is in no default list: an owner opts an
+ask role in through `lean.tools` (see the example in
+[config.md](config.md#lean)), which brings untrusted web text into that run.
 On ACP, agy asks before each shell command and MCP tool call, and agent-mcp
 answers: a `review` or `ask` run has every command denied, and an `implement`
 run has them allowed. agy does not ask before workspace edits on ACP, so those

@@ -165,8 +165,10 @@ filtering becomes `--tools ""` so the flag is never omitted.
 
 `Task` and `Agent` (Claude's in-process subagents) are removed from any list
 unless the role sets `allow_delegate: true`, and always on `review` and
-`ask` runs. A role with `tools: false` and no `allow_delegate` gets
-`--disallowedTools Task,Agent`. Delegation goes through agent-mcp runs.
+`ask` runs. With `tools: false`, an `implement` run whose role lacks
+`allow_delegate` gets `--disallowedTools Task,Agent`, one whose role sets it
+gets every tool, and `review` and `ask` runs get the read-only list.
+Delegation goes through agent-mcp runs.
 
 `WebSearch` is in no default list. To give an ask role web research, list
 it, for example `"tools": ["Bash", "Read", "Glob", "Grep", "ToolSearch",
