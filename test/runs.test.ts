@@ -3633,7 +3633,7 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   const lean = { tools: ["Read", "Edit"] };
   const claudeConfig = configSchema.parse({
     backends: { claude: { enabled: true } },
-    roles: { worker: { claude: { model: "fake-model", lean } } },
+    roles: { worker: { allow_delegate: true, claude: { model: "fake-model", lean } } },
   });
   const adapter = fakeAdapter({ id: "claude", args: ["--replay", replay] });
   const start = adapter.start;
@@ -3654,6 +3654,7 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   for (const spec of specs) {
     assert.equal(spec.kind, "review");
     assert.deepEqual(spec.lean, lean);
+    assert.equal(spec.allow_delegate, true);
   }
   assert.equal(specs[1]!.resume_session, "session-1");
 });
