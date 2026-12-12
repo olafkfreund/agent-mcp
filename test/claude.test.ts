@@ -64,7 +64,7 @@ async function harness(
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
 const readTools = "Bash,Read,Glob,Grep,ToolSearch";
-const writeTools = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch";
+const writeTools = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
 
 test("Claude lean defaults follow the run kind", () => {
   for (const kind of ["implement", "review", "ask"] as const) {
