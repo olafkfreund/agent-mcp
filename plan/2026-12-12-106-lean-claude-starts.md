@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 106
 spec: spec/2026-12-12-106-lean-claude-starts.md
 tiers:
@@ -92,7 +92,7 @@ Approved decisions, carried over from the spec, with the plan-review corrections
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 a worker run uses under about 20k tokens per request on the #106 prompt; an ask uses fewer | step 6 live implement and ask runs on Haiku, each with exactly one usage event (one request), usage read from the result | pre-merge |
+| O1 a worker run and an ask run each use under about 20k tokens per request on the #106 prompt | step 6 live implement and ask runs on Haiku, each with exactly one usage event (one request), usage read from the result | pre-merge |
 | O2 reviewer, explorer and ask runs have no Edit or Write tool | claude.test.ts review and ask cases (role lists naming them, tools false, a list emptied by filtering); step 6 live: the init event's tools list for the reviewer argv | pre-merge |
 | O3 each lean item is a per-role option with the #106 defaults | claude.test.ts one case per field; config.test.ts schema cases; runs.test.ts admission case showing config lean reaching the adapter | pre-merge |
 | O4 a resumed run starts with the same tool list | runs.test.ts: a resume_session request with the same kind and role gets the same --tools as the first start | pre-merge |
@@ -179,7 +179,7 @@ Approved decisions, carried over from the spec, with the plan-review corrections
      `usage.input_tokens` (which already sums input, cache-creation and cache-read).
    - O2: run `claude -p "ok" --output-format stream-json --verbose` with the reviewer's lean flags from the doctor
      line, and record the `system` init event's `tools` list: no `Edit`, `Write` or `NotebookEdit`.
-   → verify by the recorded numbers: worker < 20k, ask < worker; the reviewer tools list as above
+   → verify by the recorded numbers: worker < 20k, ask < 20k; the reviewer tools list as above
    Deps: 3, 4
    Traps: `doctor --probe` skips the model turn on a tested version, so only real runs exercise the new flags.
    Don't run on p510 or razer.
@@ -203,7 +203,7 @@ and ask runs keep the read-only list by design.
 
 ## Deviations
 
-None yet.
+- O1 changed at the owner's decision after step 6: an ask run measured about 19.0k tokens per request, above the worker's 16.4k, because plan mode puts agent-mcp's 102 credential deny rules (about 2.2k tokens) and plan-mode text into the prompt; both are guards O6 keeps. O1 now asks for both under 20k; #107 tracks shrinking the deny rules. Intent O1 and this plan's Done-when row were changed and need re-approval.
 
 ## Evidence
 
@@ -220,7 +220,7 @@ None yet.
 - O7: test/cli.test.ts
 - 6: `node dist/cli.js doctor` → four lean lines: lean-manager and lean-worker `--exclude-dynamic-system-prompt-sections --tools Bash,Read,Edit,Write,Glob,Grep,ToolSearch`; lean-reviewer and lean-explorer add `--tools Bash,Read,Glob,Grep,ToolSearch --disable-slash-commands`; all with `env ENABLE_CLAUDEAI_MCP_SERVERS=false SLASH_COMMAND_TOOL_CHAR_BUDGET=1500`
 - O1: `node dist/cli.js run --backend claude --kind implement --model haiku --prompt "Reply with the single word ok."` (run ebe66b4d, linked worktree, ends empty_diff as expected) → one usage event, 16,357 tokens per request (was 39,742 in #106)
-- O1: `node dist/cli.js run --backend claude --kind ask --model haiku --prompt "Reply with the single word ok."` (runs 78c6537a and aef5944e) → one usage event each, 18,968 and 19,036 tokens: higher than the worker, see the open question below
+- O1: `node dist/cli.js run --backend claude --kind ask --model haiku --prompt "Reply with the single word ok."` (runs 78c6537a and aef5944e) → one usage event each, 18,968 and 19,036 tokens: under 20k; above the worker because plan mode lists the credential deny rules (#107)
 - O2: `claude -p ... --permission-mode plan --tools Bash,Read,Glob,Grep,ToolSearch --disable-slash-commands --output-format stream-json --verbose` → system init tools ["Bash","Glob","Grep","Read","ToolSearch"]: no Edit, Write or NotebookEdit
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 

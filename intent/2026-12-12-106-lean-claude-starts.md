@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 106
 author: olafkfreund
 ---
@@ -21,8 +21,9 @@ plain `claude` 66,171; agent-mcp today 39,742; with the lean flags and worker to
 
 ## Proposed outcome
 
-- **O1.** A Claude worker (`kind: implement`) run uses under about 20k input plus cache tokens per request on the
-  one-word prompt from #106, down from about 39.7k; an ask run uses fewer than a worker.
+- **O1.** A Claude worker (`kind: implement`) run and an ask run each use under about 20k input plus cache tokens
+  per request on the one-word prompt from #106, down from about 39.7k. (An ask stays above a worker: plan mode puts
+  the credential deny rules into its prompt; #107 tracks shrinking them.)
 - **O2.** A Claude reviewer, explorer or ask run has no `Edit` or `Write` tool at all: the tool is absent, not
   denied.
 - **O3.** Each lean item (connectors off, dynamic prompt sections excluded, the skills-list budget, the tool
