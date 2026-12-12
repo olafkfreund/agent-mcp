@@ -1446,3 +1446,32 @@ test("the debug log never reaches a tool reply, progress, resource or doctor; th
   assert.match(out, new RegExp(sentinel));
   assert.match(out, / admission run_id=/);
 });
+
+test("skills travel through run_start, run_batch, run_status and run_result, record only (#110)", { timeout: 20_000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "agent-mcp-skill-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await mkdir(join(folder, "probe"));
+  await writeFile(join(folder, "probe", "SKILL.md"), "SKILL-TEXT-SENTINEL");
+  const model = { claude: { model: "m" }, codex: { model: "m" } };
+  const server = await setup(t, {
+    fakes: [fake("claude"), fake("codex")],
+    config: { skills: { folders: [folder] }, roles: { explorer: { ...model, skills: ["probe"] }, worker: model } },
+  });
+  const started = await server.call("run_start", server.request("claude", { skills: ["probe"], wait_s: 4 }));
+  assert.equal(started.state, "succeeded");
+  const record = [{ name: "probe", path: join(folder, "probe", "SKILL.md"), bytes: 19 }];
+  const pick = (skills: Output[]) => skills.map(({ name, path, bytes }) => ({ name, path, bytes }));
+  assert.deepEqual(pick(started.result.skills), record);
+  assert.match(started.result.skills[0].sha256, /^[0-9a-f]{64}$/);
+  const status = await server.call("run_status", { run_id: started.run_id, wait_s: 0, until: "terminal" });
+  assert.deepEqual(pick(status.result.skills), record);
+  assert.deepEqual(pick((await server.call("run_result", { run_id: started.run_id })).skills), record);
+  const refused = await server.call("run_start", server.request("claude", { role: "worker", skills: ["probe"] }), undefined, true);
+  assert.equal(refused.reason, "skill_not_allowed");
+
+  const batch = await server.call("run_batch", { backends: ["claude", "codex"], cwd: server.cwd, prompt: "p", kind: "ask", skills: ["probe"] });
+  let done = batch;
+  for (let i = 0; i < 200 && done.state !== "done"; i++) done = await server.call("batch_status", { batch_id: batch.batch_id, wait_s: 1 });
+  for (const member of done.members) assert.deepEqual(pick(member.result.skills), record, member.backend);
+  assert.ok(!server.seen.some((message) => message.includes("SKILL-TEXT-SENTINEL")));
+});

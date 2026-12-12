@@ -39,6 +39,8 @@ review doesn't accept `output_schema`.
 Both kinds are read-only. A run that changes the workspace fails with
 `modified_workspace`.
 
+If the plan step names skills, pass them as `skills` in `run_start` or `run_batch` (names only, 1 to 8 unique names, and only those the role allows).
+
 ## 3. The prompt
 
 Start the prompt with these rules, in your own words if you like:

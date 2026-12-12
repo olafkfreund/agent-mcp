@@ -67,6 +67,7 @@ const runResult = {
   tool_calls: z.int().nonnegative().optional(),
   log: maybe,
   project_policy: projectPolicy,
+  skills: z.array(z.strictObject({ name: text, path: text, bytes: z.int().nonnegative(), sha256: text })).optional(),
 };
 const names = z.array(text);
 const capability = z.boolean();
@@ -190,6 +191,7 @@ const startInput = z.object({
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
   resume_session: z.string().optional(),
   review_by: z.string().optional(),
+  skills: z.array(z.string()).optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
   // Extra keys are kept, but not published: agy rejects `additionalProperties: {}` (#12).
   output_schema: z.looseObject({ type: z.string().optional() }).meta({ additionalProperties: undefined }).optional(),
@@ -514,7 +516,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       server: { version, stale: stale(), config_error: error, waiting_on: waitingOn() },
     }));
 
-  tool("run_start", "Start a subagent run; waits up to wait_s for its result.", startInput,
+  tool("run_start", "Start a subagent run.", startInput,
     async (input, at, ctx) => ({
       ...await manager.start(input, { deadlineAt: at, onAdmitted: (run_id) => watch(ctx, run_id) }),
       ...stale() && { stale_server: true as const },
@@ -523,7 +525,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
 
   const failedBatch = (_input: unknown, reason: string) => ({ state: "failed" as const, reason });
   tool("run_batch", "Ask several providers to review or answer the same prompt.",
-    z.object({ ...batchRequestSchema.shape, backends: z.array(text), kind: text }),
+    z.object({ ...batchRequestSchema.shape, backends: z.array(text), kind: text, skills: z.array(z.string()).optional() }),
     async (input, at) => manager.startBatch(input, { deadlineAt: at }), failedBatch);
   tool("batch_status", "Wait for batch members and read their results.",
     z.object({ batch_id: runId, wait_s: waitSeconds.default(20) }),

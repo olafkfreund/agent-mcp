@@ -14,6 +14,7 @@ import { configSchema } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { readJson } from "../src/run-store.ts";
+import { roleContract } from "../src/roles.ts";
 import { launch } from "../src/backends/codex.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
@@ -3657,4 +3658,65 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
     assert.equal(spec.allow_delegate, true);
   }
   assert.equal(specs[1]!.resume_session, "session-1");
+});
+
+test("assigned skills reach the run's instructions and record, and nothing changes without them (#110)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
+  const cwd = join(root, "workspace");
+  const folder = join(root, "skills");
+  await mkdir(cwd);
+  await mkdir(join(folder, "probe"), { recursive: true });
+  await writeFile(join(folder, "probe", "SKILL.md"), "Say the word kumquat.");
+  const config = configSchema.parse({
+    backends: { claude: { enabled: true } }, policy: { max_depth: 3 }, skills: { folders: [folder] },
+    roles: { reviewer: { skills: ["probe"], claude: { model: "fake-model" } }, explorer: { claude: { model: "fake-model" } } },
+  });
+  const adapter = fakeAdapter({ id: "claude", args: ["--replay", replay] });
+  const start = adapter.start;
+  const specs: RunSpec[] = [];
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const manager = new RunManager({
+    config, adapters: new Map([["claude", adapter]]), stateDir: join(root, "state"), serverId: "first", killAfterMs: 250,
+  });
+  const depth = process.env.AGENT_MCP_DEPTH;
+  t.after(async () => {
+    if (depth === undefined) delete process.env.AGENT_MCP_DEPTH; else process.env.AGENT_MCP_DEPTH = depth;
+    for (const run of await manager.list(deadline())) await manager.cancel(run.run_id, deadline());
+    await rm(root, { recursive: true, force: true });
+  });
+  const request = { backend: "claude", kind: "review", role: "reviewer", prompt: "skills", cwd, wait_s: 0 } satisfies RunRequest;
+  const contract = roleContract("reviewer", "review");
+
+  const id = idOf(await manager.start({ ...request, skills: ["probe"] }, deadline()));
+  await until(() => specs.length, (n) => n === 1);
+  assert.ok(specs[0]!.instructions!.startsWith(`${contract}\n\n## Assigned skills\n\n`));
+  assert.ok(specs[0]!.instructions!.endsWith(`### Skill: probe\nFolder: ${join(folder, "probe")}. Read any other file this skill names from there.\n\nSay the word kumquat.`));
+  assert.deepEqual(specs[0]!.skill_dirs, [join(folder, "probe")]);
+  const status = await until(() => manager.status(id, deadline()), (s) => s?.state === "succeeded");
+  assert.ok(status);
+  const result = await manager.result(id);
+  assert.deepEqual(result?.skills?.map(({ name, path, bytes }) => ({ name, path, bytes })),
+    [{ name: "probe", path: join(folder, "probe", "SKILL.md"), bytes: 21 }]);
+  const meta = await readFile(join(root, "state", "runs", id, "meta.json"), "utf8");
+  assert.match(meta, /"sha256":"[0-9a-f]{64}"/);
+  assert.doesNotMatch(meta, /kumquat/);
+
+  // No skills: exactly the role contract, no read rules; a resume carries no skills over.
+  idOf(await manager.start({ ...request, resume_session: "session-1" }, deadline()));
+  await until(() => specs.length, (n) => n === 2);
+  assert.equal(specs[1]!.instructions, contract);
+  assert.equal(specs[1]!.skill_dirs, undefined);
+
+  // A delegated child's server (depth 1) admits the same way.
+  process.env.AGENT_MCP_DEPTH = "1";
+  idOf(await manager.start({ ...request, skills: ["probe"] }, deadline()));
+  await until(() => specs.length, (n) => n === 3);
+  assert.match(specs[2]!.instructions!, /Say the word kumquat\.$/);
+  delete process.env.AGENT_MCP_DEPTH;
+
+  const refused = await manager.start({ ...request, role: "explorer", kind: "ask", skills: ["probe"], dry_run: true }, deadline());
+  assert.equal((refused as { reason?: string }).reason, "skill_not_allowed");
+  const unknown = await manager.start({ ...request, skills: ["../probe"] }, deadline());
+  assert.equal((unknown as { reason?: string }).reason, "invalid_request");
+  assert.equal(specs.length, 3);
 });

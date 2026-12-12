@@ -128,8 +128,14 @@ export function claudeAdapter(config: Config): Adapter {
     // "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
     const deny = (spec.credential_paths ?? []).flatMap((path) => ["Read", "Edit", "Write"]
       .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]));
+    const allow = (spec.skill_dirs ?? []).flatMap((dir) => [`Read(/${dir})`, `Read(/${dir}/**)`]);
+    // A skill folder holds instructions for later runs: no run may change it, even in bypassPermissions (#110).
+    deny.push(...(spec.skill_dirs ?? []).flatMap((dir) => ["Edit", "Write"].flatMap((tool) => [`${tool}(/${dir})`, `${tool}(/${dir}/**)`])));
     return {
-      ...(deny.length && { permissions: { deny } }),
+      ...((deny.length || allow.length) && { permissions: {
+        ...(deny.length && { deny }),
+        ...(allow.length && { allow }),
+      } }),
       ...(hooks.length && { hooks: { PreToolUse: [{ matcher: "Bash", hooks }] } }),
     };
   }

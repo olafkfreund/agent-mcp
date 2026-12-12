@@ -988,9 +988,12 @@ export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", trace]))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
       await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
       await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
-        backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+        backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { skills: ["probe"], agy: { model: "m" } } },
+        skills: { folders: [join(root, "skills")] },
       }));
     };
+    await mkdir(join(root, "skills", "probe"), { recursive: true });
+    await writeFile(join(root, "skills", "probe", "SKILL.md"), "probe");
     const ask = ["run", "--backend", "agy", "--kind", "ask", "--prompt", "SENTINEL-PROMPT", "--cwd", root];
     const line = (text: string) => {
       assert.equal(text.trimEnd().split("\n").length, 1, text);
@@ -999,7 +1002,7 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
 
     await config(replay);
     const labels = { tier: "economy.v1_test-1", escalated_from: "missing-parent_1" };
-    const passed = await exec([cli, ...ask, "--tier", labels.tier, "--escalated-from", labels.escalated_from], env, root);
+    const passed = await exec([cli, ...ask, "--tier", labels.tier, "--escalated-from", labels.escalated_from, "--skill", "probe"], env, root);
     assert.equal(passed.code, 0, passed.stderr);
     const output = line(passed.stdout);
     assert.deepEqual([output.state, output.verdict.status, output.changed_files], ["succeeded", "succeeded", []]);
@@ -1031,6 +1034,7 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     assert.equal(details.run_id, output.run_id);
     assert.equal(details.verdict.status, "succeeded");
     assert.ok(!Object.hasOwn(details, "final_text"));
+    assert.deepEqual(details.skills.map(({ name, bytes }: { name: string; bytes: number }) => [name, bytes]), [["probe", 5]]);
     for (const run of [summary, details]) {
       assert.equal(run.model, "m");
       assert.deepEqual({ tier: run.tier, escalated_from: run.escalated_from }, labels);
@@ -1364,6 +1368,15 @@ test("run --dry-run exits 0 when admitted, 1 when refused, 2 on a usage error (#
   assert.equal((await exec([cli, "run", "--dry-run"], env, root)).code, 2);
   // Ordinary `run` keeps its contract: a usage error is its JSON line and exit 1.
   assert.equal((await exec([cli, "run"], env, root)).code, 1);
+});
+
+test("run --skill passes each name; a role without skills refuses them (#110)", { timeout: 30_000 }, async (t) => {
+  const { dry } = await dryHome(t);
+  const refused = await dry("--skill", "alpha", "--skill", "beta");
+  assert.equal(refused.code, 1, refused.stdout + refused.stderr);
+  assert.deepEqual(JSON.parse(refused.stdout), { dry_run: true, admitted: false, reason: "skill_not_allowed" });
+  const invalid = await dry("--skill", "a/b");
+  assert.equal(JSON.parse(invalid.stdout).reason, "invalid_request");
 });
 
 test("run --dry-run writes no state and reaps nothing (#65)", { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {

@@ -394,6 +394,10 @@ only.
   a `warning` event with the fixed text `output_held_open`, and the cleanup
   above stops the leftover (#63).
 
+## Skills
+
+Assigned skills are instructions, not code, and only come from trusted folders (`skills.folders`). The skill's folder and its `SKILL.md`, and the real paths they link to, must all lie under the real path of a trusted folder or under `/nix/store/`, where home-manager puts the owner's skills, and never inside a credential path. The file is checked again once opened, read with a 64 KiB bound, and refused unless it is valid UTF-8. A trusted folder that cannot be searched refuses the name instead of falling back to a later folder. Each role's `skills` allowlist limits which names a run may request. On Claude, the skill folder is granted read-only through `Read` allow rules in the per-run settings (no `--add-dir`), and `Edit` and `Write` on it are denied, which holds in `bypassPermissions` too. Shell commands are not covered by these rules, the same limit as for credential paths. Skills assigned to the lightest Codex model may be ignored: `gpt-6-luna` at low effort did not follow developer instructions in testing.
+
 ## What is not protected
 
 - **Your own global setup applies to children.** They load your global

@@ -113,6 +113,7 @@ Listing entries that aren't plain names are dropped.
 | `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
 | `review_by` | no | `implement` only: another backend that reviews the run's diff when it succeeds |
 | `dry_run` | no | `true`: check admission and answer, without starting anything (below) |
+| `skills` | no | 1 to 8 unique skill names (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`), resolved from trusted folders |
 
 Output: `run_id?`, `state`, `reason?`, `worktree?`, `review?`, `result?` (as `run_result`),
 `stale_server?` (`true` when the server is stale, refusals included) and, for
@@ -240,7 +241,7 @@ verdicts as before.
 
 Call `run_batch` with two to five distinct IDs in `backends`, a shared
 `kind` (`review` or `ask`), `prompt` and absolute `cwd`. Optional fields
-are `role`, `timeout_s`, `wait_s` and `findings`. Name the diff or plan
+are `role`, `skills`, `timeout_s`, `wait_s` and `findings`. Batch members all get the same skills. Name the diff or plan
 in the prompt. Each provider runs independently and uses its own quota.
 
 The reply includes a `batch_id`, a state of `running` or `done`, and
@@ -310,7 +311,7 @@ was cut at `policy.max_result_chars`; `final` is the resource with all of it),
 `diff?` (the resource with the run's diff), `worktree?` (`path` and `branch`
 of the worktree agent-mcp created), `review?` (the chained review), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
-`from?`), `tool_calls?` (how many tool calls the backend reported; `0` means
+`from?`), `skills?` (`[{ name, path, bytes, sha256 }]`, never the skill text), `tool_calls?` (how many tool calls the backend reported; `0` means
 the child used none: a run that had to read files and reports `0` didn't
 look, so rerun it or use a higher effort) and `log` (the
 events resource). The prompt is redacted from `structured_output` when it is
@@ -393,7 +394,8 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
-`guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`.
+`guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
+`skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`.
 
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
@@ -578,7 +580,7 @@ agent-mcp worktree clean --dry-run
   `succeeded`; Ctrl-C cancels. It spends model turns. Other options:
   `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--tier`,
   `--escalated-from`, `--mode`, `--agent`, `--review-target`,
-  `--resume-session`, `--output-schema` (a file), `--timeout-s` and `--wait-s`.
+  `--resume-session`, `--output-schema` (a file), `--skill` (repeatable), `--timeout-s` and `--wait-s`.
 - `agent-mcp run --dry-run --kind ask --backend codex` checks admission only
   (#65): no prompt needed, no model turn, nothing written. It prints the
   answer as one JSON line and exits 0 when admitted, 1 when refused and 2 on

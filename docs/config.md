@@ -79,6 +79,15 @@ Optional allowlist for per-run model overrides. Removing names from an
 existing list is **safe**. Other changes, including adding or deleting the
 setting itself, are **loosening**.
 
+### `skills`
+
+The skills a run of this role may be given through `run_start` or
+`run_batch` (`skills`, #110): skill names (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`),
+or exactly `["*"]` for any skill in the trusted folders (see the top-level
+`skills`); mixing `"*"` with names is a config error. Unset means none.
+Removing names, or replacing `["*"]` with names, is **safe**; adding names
+or `"*"` is **loosening**.
+
 ### Backend bindings
 
 `claude`, `codex`, `agy` or another backend name can have per-role settings.
@@ -407,6 +416,15 @@ A command to run when a run finishes (#40). Off unless `on_finish` is set:
 
 Setting or changing `on_finish` is **loosening** (it runs a program);
 `timeout_s` changes are **safe**.
+
+## `skills`
+
+`folders`: the trusted skill folders, absolute or starting with `~/`,
+searched in order for `<folder>/<name>/SKILL.md` (#110). Missing folders are skipped. Default, when
+unset: `~/.agents/skills`, then Claude's, Codex's and agy's own skill
+folders. Removing entries from the end is **safe**; adding, replacing,
+reordering or removing other entries, and removing the setting, are
+**loosening**, because they can change which file a name finds.
 
 ## `herdr`
 

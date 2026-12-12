@@ -10,10 +10,11 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError,
-  processIdentity, removeStaleLock, resolveCwd, resolveModel, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
+  processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
+import { skillFolders } from "./config.ts";
 import { debugLog } from "./debuglog.ts";
 import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
@@ -543,16 +544,18 @@ export class RunManager {
         : await checkWorkspace(kind, cwd, config, { ...this.owner, run_id }, dry ? { probe: true } : undefined);
       release = workspace.workspace_unverified ? undefined : workspace.release;
       model = resolveModel(config, role, backend, request);
+      const skills = request.skills && await resolveSkills(config, role, request.skills, skillFolders(config, process.env));
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
       const caps = capFor(kind, backend, settings, request);
       const spec: RunSpec = {
         // A dry run has no prompt; its spec only feeds the checks below and never reaches an adapter's start.
-        kind, prompt: prompt ?? "", cwd, role, instructions: roleContract(role, kind, request.output_schema !== undefined), ...model, ...caps, agent: request.agent ?? settings.agent,
+        kind, prompt: prompt ?? "", cwd, role, instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         depth: depth + 1, runDir, binary: path,
         credential_paths: [...new Set([...config.policy.credential_paths, ...config.policy.extra_credential_paths])],
+        ...(skills && { skill_dirs: skills.dirs }),
         ...(backend === "claude" && { lean: roleSettings.claude?.lean, allow_delegate: roleSettings.allow_delegate }),
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
@@ -573,7 +576,7 @@ export class RunManager {
       if (expired()) return;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
-        tier: request.tier, escalated_from: request.escalated_from, caps, state: "queued",
+        tier: request.tier, escalated_from: request.escalated_from, ...(skills && { skills: skills.record }), caps, state: "queued",
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
         ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
         ...(made && { worktree: { path: made.path, branch: made.branch } }), ...(review_of && { review_of }),
@@ -1244,9 +1247,9 @@ export class RunManager {
     }
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy }:
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy, skills }:
     Pick<Meta, "run_id" | "verdict" | "reason" | "refused" | "gate" | "session_id" | "tier" | "escalated_from" |
-      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy">, full: string): RunResult {
+      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy" | "skills">, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
@@ -1256,7 +1259,7 @@ export class RunManager {
       ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(prompt_ignored && { prompt_ignored }),
-      ...(worktree && { worktree }), ...(review && { review }),
+      ...(worktree && { worktree }), ...(review && { review }), ...(skills && { skills }),
     };
   }
 
