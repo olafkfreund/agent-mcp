@@ -236,6 +236,8 @@ removes its `skills` keys in the same bump that reverts.
 - O4: dry run skill_not_allowed above
 - 3: `npm run check` after the diff review fixes → exit 0, 506 tests, 506 pass, 0 fail (1d68be1)
 - 2: `node <scratch script> resolveSkills` on the owner's real folders → handoff and second-opinion resolve from ~/.agents/skills (8794 and 11171 bytes); nixos-secrets resolves with its folder and its store copy folder as read dirs, not /nix/store (1d68be1)
+- 6: live rerun after the diff review fixes, run ae5279ec (claude explorer ask, haiku) → answer starts with the nonce and quotes extra.txt; meta.skills names nonce-probe
+- 3: `npm run check` after merging main (#109) → exit 0, 507 tests, 507 pass, 0 fail (3a2459c)
 - 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
