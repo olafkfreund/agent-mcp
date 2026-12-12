@@ -199,9 +199,11 @@ removes its `skills` keys in the same bump that reverts.
 
 ## Deviations
 
-None yet.
+- Step 1 also adds the `skills` entries to docs/config.md (059b879): test/package.test.ts requires the config reference to name every schema key. Step 5 extends them.
 
 ## Evidence
+
+- 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
 
