@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 110
 intent: intent/2026-12-12-110-assign-skills.md
 ---
@@ -42,8 +42,8 @@ A new `resolveSkills(config, role, names)` in `src/policy.ts`, beside `resolveMo
    owner's skill folders are home-manager links into the Nix store) wins; none → `skill_unknown`.
 3. Total text over 65,536 bytes → `skills_too_large`.
 
-Refusals have the usual shape (`state: failed`, `reason`, no `run_id`) and happen before any process starts,
-in dry runs too. Reading happens once, at admission; the text goes into the `RunSpec`.
+Refusals have the shape of other policy refusals (`state: failed`, `reason`, a recorded `run_id` with
+`refused: true`; a dry run answers without one) and happen before any process starts. Reading happens once, at admission; the text goes into the `RunSpec`.
 
 ### Delivery: the role contract, not the prompt
 
@@ -142,3 +142,31 @@ without `skills` builds exactly today's `instructions` (O6).
 - O6: unit test: a request without `skills` yields byte-identical `instructions` to `roleContract(...)`.
 - O7: the repo's skills and docs changes, reviewed in the diff; post-merge, the nixos_config change to
   `handoff`, `second-opinion` and the plan template, checked by one handoff whose plan step names a skill.
+
+## Amendment after the plan reviews (2026-12-12)
+
+Codex and agy both reviewed the plan draft and found two design gaps. Each changes a decision above:
+
+1. **Links are followed only into trusted places.** Admission resolves `<folder>/<name>/SKILL.md` with
+   `realpath`. The real file must lie under the real path of a trusted folder or under `/nix/store/`
+   (where home-manager puts the owner's skills; read-only and holding no decrypted secrets, which live in
+   `/run/agenix`). Anything else is refused with the new reason `skill_untrusted`. The file is opened once,
+   checked to be a regular file, and read with a bound (the `src/project.ts` pattern), so a large file is
+   never loaded whole and the checked file is the one delivered. The first folder that has a `<name>` entry
+   decides: if its `SKILL.md` is missing, unreadable or untrusted, the request is refused, with no fallback to
+   a later folder.
+2. **Claude reads the skill folder through read-only allow rules, not `--add-dir`.** `--add-dir` makes a
+   folder a working directory, which in `acceptEdits` and `bypassPermissions` lets a writing run edit the
+   skill, and it loads nested skills and commands from it. Instead, the per-run Claude `settings.json` gets
+   `permissions.allow` entries `Read(/<dir>)` and `Read(/<dir>/**)` (the `//` absolute form already used for
+   the credential denials) for each skill's folder and, when it differs, its resolved real folder. Deny rules
+   still win, and no edit right is added. `RunSpec.skill_dirs` carries the folders.
+
+The verification gains: a link to a file outside the trusted places is refused; in a live `implement` run a
+Claude worker reads `extra.txt` from the skill folder but an attempt to edit it is denied.
+
+Callers that need a change to the owner's own MCP client config (agy's MCP entry, and a delegating Claude
+child's `child_mcp`, which reads the installed `agent-mcp` from `~/.claude.json`) are checked live after the
+release reaches p620, with the installed build. Before the merge, the Claude Code and Codex callers are
+checked with command-line MCP config that points at the draft build, changing no config file.
+
