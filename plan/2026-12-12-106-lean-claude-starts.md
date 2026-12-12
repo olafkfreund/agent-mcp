@@ -222,6 +222,7 @@ and ask runs keep the read-only list by design.
 - O1: `node dist/cli.js run --backend claude --kind implement --model haiku --prompt "Reply with the single word ok."` (run ebe66b4d, linked worktree, ends empty_diff as expected) → one usage event, 16,357 tokens per request (was 39,742 in #106)
 - O1: `node dist/cli.js run --backend claude --kind ask --model haiku --prompt "Reply with the single word ok."` (runs 78c6537a and aef5944e) → one usage event each, 18,968 and 19,036 tokens: under 20k; above the worker because plan mode lists the credential deny rules (#107)
 - O2: `claude -p ... --permission-mode plan --tools Bash,Read,Glob,Grep,ToolSearch --disable-slash-commands --output-format stream-json --verbose` → system init tools ["Bash","Glob","Grep","Read","ToolSearch"]: no Edit, Write or NotebookEdit
+- 4: `npm run check` after the review fixes (daf3f57) → exit 0, 498 tests, 498 pass, 0 fail
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
@@ -240,3 +241,7 @@ and ask runs keep the read-only list by design.
 - agy-plan r1 F4 doctor lines after the version check vanish without a Claude binary => fixed (step 4 emits them outside the loop; test without a binary)
 - agy-plan r1 F5 step 1 tier names the wrong schema test file => fixed (tier 1 names the right tests)
 - agy-plan r1 F6 start is at line 105; existing exact assertions; fake backend captures env names only => fixed (step 3)
+- agy-diff r1: 0 findings
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 the step 4 doctor test probes the host's real Codex when checking --backend codex => fixed (daf3f57)
+- codex-diff r1 F2 doctor hides that skill_budget 0 removes SLASH_COMMAND_TOOL_CHAR_BUDGET => fixed (daf3f57)
