@@ -56,8 +56,8 @@ backend in its strongest place:
 | codex | `developerInstructions` (app-server) or `-c developer_instructions` (exec); also kept by Codex's native review, which drops the prompt |
 | agy | first block of the first prompt (`src/backends/agy.ts:199`, `src/backends/agy-acp.ts:80`) |
 
-So no adapter changes, and a resumed run gets the same skills because `instructions` is rebuilt for resume
-from the stored request. The appended block is:
+So no adapter changes beyond Claude's `--add-dir` (below). A resume is a new `run_start` with
+`resume_session`, so it gets the skills its own request names; nothing is carried over from the first run. The appended block is:
 
 ```text
 ## Assigned skills
