@@ -64,7 +64,7 @@ async function harness(
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
 const readTools = "Bash,Read,Glob,Grep,ToolSearch";
-const writeTools = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch";
+const writeTools = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
 
 test("Claude lean defaults follow the run kind", () => {
   for (const kind of ["implement", "review", "ask"] as const) {
@@ -458,4 +458,22 @@ test("Claude withholds a classified reply even when cleanup also fails, and only
   assert.equal((await (await later.start()).done).failure, undefined);
   const last = await harness(t, [init(), assistant("server_error"), assistant("rate_limit"), answer("x", { is_error: true }), { note: { exit: 1 } }]);
   assert.equal((await (await last.start()).done).failure, "quota_exhausted");
+});
+
+test("Claude gets no subagent tool unless the role allows delegation; review and ask never (#106)", () => {
+  const delegating = ["Read", "Task", "Agent"];
+  for (const kind of ["review", "ask"] as const) {
+    for (const allow of [false, true]) {
+      const flags = leanParts(kind, { tools: delegating }, allow).flags;
+      assert.equal(valueOf(flags, "--tools"), "Read");
+      assert.ok(!flags.includes("--disallowedTools"));
+    }
+  }
+  assert.equal(valueOf(leanParts("implement", { tools: delegating }).flags, "--tools"), "Read");
+  assert.equal(valueOf(leanParts("implement", { tools: delegating }, true).flags, "--tools"), "Read,Task,Agent");
+  const closed = leanParts("implement", { tools: false }).flags;
+  assert.ok(!closed.includes("--tools"));
+  assert.equal(valueOf(closed, "--disallowedTools"), "Task,Agent");
+  const open = leanParts("implement", { tools: false }, true).flags;
+  assert.ok(!open.includes("--tools") && !open.includes("--disallowedTools"));
 });

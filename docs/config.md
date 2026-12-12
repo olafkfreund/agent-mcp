@@ -151,7 +151,7 @@ Defaults by run kind:
 | `connectors` | `false` | `false` |
 | `exclude_dynamic` | `true` | `true` |
 | `skill_budget` | `1500` | `1500` |
-| `tools` | `Bash,Read,Edit,Write,Glob,Grep,ToolSearch` | `Bash,Read,Glob,Grep,ToolSearch` |
+| `tools` | `Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP` | `Bash,Read,Glob,Grep,ToolSearch` |
 | `slash_commands` | `true` | `false` |
 
 The lean environment is applied last over the child environment, so a set
@@ -162,6 +162,18 @@ value replaces an inherited one and `skill_budget: 0` removes an inherited
 are removed from any list). Setting `tools: false` on a `review` or `ask`
 run still gives it the read-only default list, and a list emptied by
 filtering becomes `--tools ""` so the flag is never omitted.
+
+`Task` and `Agent` (Claude's in-process subagents) are removed from any list
+unless the role sets `allow_delegate: true`, and always on `review` and
+`ask` runs. With `tools: false`, an `implement` run whose role lacks
+`allow_delegate` gets `--disallowedTools Task,Agent`, one whose role sets it
+gets every tool, and `review` and `ask` runs get the read-only list.
+Delegation goes through agent-mcp runs.
+
+`WebSearch` is in no default list. To give an ask role web research, list
+it, for example `"tools": ["Bash", "Read", "Glob", "Grep", "ToolSearch",
+"WebSearch"]`. `Skill` is in no default list either: pass the skill's file
+path in the prompt and the run reads it with `Read`.
 
 ## `backends`
 

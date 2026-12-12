@@ -34,6 +34,10 @@ plain `claude` 66,171; agent-mcp today 39,742; with the lean flags and worker to
 - **O6.** The existing guards still apply to every lean start: the `--settings` hooks, the credential deny paths
   and `--permission-mode`.
 - **O7.** `agent-mcp doctor` shows the argv each role's Claude run would start with.
+- **O8.** No Claude run gets the subagent tool (`Task`, also named `Agent`) unless its role sets
+  `allow_delegate: true`, and a review or ask run never gets it, whatever the role's tool list says.
+- **O9.** Workers get `LSP` by default, and both `LSP` (in a worker) and `WebSearch` (opted in on an ask role)
+  work in a headless agent-mcp run.
 
 ## Affected users and systems
 

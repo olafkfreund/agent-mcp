@@ -236,6 +236,9 @@ test("doctor emits Claude lean checks per role even without a Claude binary", { 
   assert.ok(reviewer.message.includes("--tools Bash,Read,Glob,Grep,ToolSearch"));
   assert.ok(reviewer.message.includes("--disable-slash-commands"));
   assert.ok(reviewer.message.includes("env ENABLE_CLAUDEAI_MCP_SERVERS=false SLASH_COMMAND_TOOL_CHAR_BUDGET=1500"));
+  for (const role of ["lean-worker", "lean-manager"]) {
+    assert.ok(lean.find(({ check }) => check === role)!.message.includes("--tools Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP;"), role);
+  }
 
   const codexChecks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env });
   assert.equal(codexChecks.some(({ check }) => check.startsWith("lean-")), false);
@@ -245,7 +248,7 @@ test("doctor emits Claude lean checks per role even without a Claude binary", { 
   } } } } });
   const worker = (await doctor({ config: optedOut, adapters: backendAdapters(optedOut), stateDir, backend: "claude", env }))
     .find(({ check }) => check === "lean-worker")!;
-  assert.equal(worker.message, "unset SLASH_COMMAND_TOOL_CHAR_BUDGET");
+  assert.equal(worker.message, "--disallowedTools Task,Agent; unset SLASH_COMMAND_TOOL_CHAR_BUDGET");
 });
 
 test("doctor --probe records the result of one read-only turn", { timeout: 30_000 }, async (t) => {
