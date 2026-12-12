@@ -3,13 +3,13 @@ status: draft
 issue: 110
 spec: spec/2026-12-12-110-assign-skills.md
 coders:
-  4: codex   # independent: one adapter flag plus its test, passes its own check; the owner wants Codex coding
+  4: codex   # independent: the Claude read rules plus their test, passes its own check; the owner wants Codex coding
   5: agy     # independent: docs and repo skills once steps 1-3 fix the names; the owner wants agy coding
 tiers:
-  1: "standard — new config keys across config, configure and schema, with regression tests"
+  1: "heavy — decides which config changes are reported as loosening, and which folders hold instructions"
   2: "heavy — trust boundary: decides which files become a run's instructions"
   3: "heavy — admission and the published tool schema, near agy's size limit and the Nix patch context"
-  4: "light — one argv flag and its test in two files"
+  4: "heavy — changes a Claude run's permission rules"
   5: "light — documentation and skill text only"
   6: "standard — live checks across three backends and three callers, no code"
 reviewers:
@@ -26,6 +26,9 @@ files:
   - src/runs.ts
   - src/server.ts
   - src/cli.ts
+  - src/commands.ts
+  - src/doctor.ts
+  - src/install.ts
   - src/backends/types.ts
   - src/backends/claude.ts
   - test/config.test.ts
@@ -33,6 +36,7 @@ files:
   - test/policy.test.ts
   - test/runs.test.ts
   - test/server.test.ts
+  - test/fixtures/tool-input-schemas.json
   - test/cli.test.ts
   - test/claude.test.ts
   - docs/tools.md
@@ -47,111 +51,142 @@ dependencies: []
 
 # Plan: Assign skills to delegated runs, from any manager to any backend
 
-## Decisions (from the approved spec)
+## Decisions (from the approved spec and its amendment)
 
 - `run_start` and `run_batch` take `skills`: 1 to 8 unique names, each `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`
   (no `/`, no `..`). Batch members all get the same skills. CLI `run` takes a repeatable `--skill <name>`.
-- Config: top-level `skills.folders` (absolute paths, searched in order; default
-  `~/.agents/skills`, then `skillDirectory("claude")`, `skillDirectory("codex")`, `skillDirectory("agy")` from
-  `src/doctor.ts`; missing folders skipped). `roles.<role>.skills`: names, or `["*"]`; absent = none.
-  Adding names, adding `"*"` or adding folders is **loosening**.
-- `resolveSkills` in `src/policy.ts`: not in the role's list → `skill_not_allowed`; no
-  `<folder>/<name>/SKILL.md` regular file (symlinks followed) in any folder → `skill_unknown`; total over
-  65,536 bytes → `skills_too_large`. Same refusal shape as other policy refusals, dry runs included.
-- Delivery: an `## Assigned skills` block appended to `spec.instructions` after `roleContract(...)` (text in
-  the spec, verbatim). Claude also gets `--add-dir <skill folder>` per skill via `RunSpec.skill_dirs`.
-- Record: `meta.skills` and the result's `skills`: `[{ name, path, bytes, sha256 }]`, never the text.
-- No skills → `instructions` byte-identical to today.
-- A resume is a new request: it gets the skills it names.
-- The `handoff`/`second-opinion` skills and the plan template change in nixos_config after release (O7
-  post-merge part).
+- Config: top-level `skills.folders` (each `absolutePath` from src/config.ts:9, so `~/` works and is expanded
+  like other paths; searched in order). Default when absent: `~/.agents/skills`, then `skillDirectory` for
+  claude, codex and agy (moved from src/doctor.ts to src/config.ts to avoid a policy → doctor → policy import
+  cycle). Missing folders are skipped. `roles.<role>.skills`: names, or exactly `["*"]` (a `"*"` mixed with
+  names is a config error); absent = none.
+- Loosening (src/configure.ts): adding role skill names or `"*"`; any change to `skills.folders` other than
+  deleting entries while keeping the rest in order (adding, replacing or reordering changes which file wins).
+- `resolveSkills` in src/policy.ts. For each name:
+  1. not in the role's list → `skill_not_allowed`;
+  2. the first folder holding a `<name>` entry decides; none → `skill_unknown`;
+  3. `realpath(<folder>/<name>/SKILL.md)` must lie under `realpath(<folder>)` or `/nix/store/`, else
+     `skill_untrusted`; missing or unreadable there → `skill_unknown` (no fallback to a later folder);
+  4. open it once (`O_RDONLY`, links followed), `handle.stat().isFile()` else `skill_untrusted`, read at most
+     65,537 bytes (the src/project.ts:112-127 pattern); bytes are UTF-8 `Buffer` lengths, and the hash is of
+     the bytes delivered.
+  Total over 65,536 bytes → `skills_too_large`. Refusals have the shape of other policy refusals (a recorded
+  `run_id` with `refused: true`; a dry run answers without one).
+- Delivery: this block appended to `spec.instructions` after `roleContract(...)`, verbatim:
 
-**New finding while planning:** `run_start`'s published declaration is 978 bytes against the 1,000-byte
-test cap (`test/server.test.ts:214-218`, agy drops tools above ~1,055 bytes, #17). Step 3 shortens the
-`run_start` description from "Start a subagent run; waits up to wait_s for its result." to "Start a
-subagent run." (docs/tools.md already explains `wait_s`) and publishes `skills` bare
-(`z.array(z.string()).optional()`). The cap stays 1,000.
+  ```text
+  ## Assigned skills
+
+  The lead assigned these skills for this run. Follow the parts that apply to your task. Skip steps that need an
+  interactive user, a manager gate or tools you do not have; your role contract above wins over a skill.
+
+  ### Skill: <name>
+  Folder: <absolute folder of the skill>. Read any other file this skill names from there.
+
+  <SKILL.md text>
+  ```
+
+- Claude: `RunSpec.skill_dirs` (each skill's folder and, when different, its real folder) become
+  `permissions.allow` entries `Read(/<dir>)` and `Read(/<dir>/**)` in the per-run settings.json. No
+  `--add-dir`. Deny rules still win.
+- Record: `meta.skills` and the result's `skills`: `[{ name, path, bytes, sha256 }]`, never the text.
+- No skills → `instructions` byte-identical to today, and no allow rules.
+- A resume is a new request: it gets the skills it names.
+- `run_start`'s published declaration is 978 bytes against the 1,000-byte cap (test/server.test.ts:214-218;
+  agy dropped a tool at ~1,255 bytes, #17). Step 3 shortens its description to "Start a subagent run." and
+  publishes `skills` bare (`z.array(z.string()).optional()`): about 995 bytes, measured by Codex. The cap stays.
+- The `handoff`/`second-opinion` skills and the plan template change in nixos_config after release.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 a request names skills and the run receives them first | test/runs.test.ts instructions test; live nonce runs on claude, codex, agy | pre-merge |
-| O2 every caller and backend pair works | live: callers Claude Code, codex exec, agy, each to a different backend and model | pre-merge |
-| O3 a delegating run passes skills on | live: Claude worker with allow_delegate and agent-mcp child_mcp starts an ask with the skill | pre-merge |
-| O4 only allowed skills from trusted folders | test/policy.test.ts and test/runs.test.ts refusal tests | pre-merge |
-| O5 the record lists the skills | test/runs.test.ts meta and result test; test/cli.test.ts runs show | pre-merge |
-| O6 no skills, no change | test/runs.test.ts byte-identical instructions test | pre-merge |
-| O7 plan template, handoff and second-opinion carry skills | repo skills and docs in the diff now; nixos_config change checked by one handoff naming a skill | post-merge |
+| O1 a request names skills and the run receives them first | test/runs.test.ts instructions test; live nonce runs on claude, codex and agy | pre-merge |
+| O2 every caller and backend pair works | live pre-merge: Claude Code and Codex callers on the draft build; agy caller after the deploy | post-merge |
+| O3 a delegating run passes skills on | test/runs.test.ts at depth 1 pre-merge; live Claude worker with agent-mcp child_mcp after the deploy | post-merge |
+| O4 only allowed skills from trusted folders | test/policy.test.ts refusals incl. untrusted link; live skill_not_allowed | pre-merge |
+| O5 the record lists the skills | test/server.test.ts run_status and run_result output; test/cli.test.ts runs show | pre-merge |
+| O6 no skills, no change | test/runs.test.ts byte-identical instructions; test/claude.test.ts no allow rules | pre-merge |
+| O7 plan template, handoff and second-opinion carry skills | repo skills and docs in the diff; nixos_config change checked by one handoff naming a skill | post-merge |
 
 ## Steps
 
-1. src/config.ts (`role` at line 35, top-level schema at line 140): add `skills: z.array(name).optional()` to
-   `role` (each element matching the name regex or `"*"`), and top-level
-   `skills: z.strictObject({ folders: z.array(name.refine(isAbsolute)).min(1) }).optional()`.
-   src/configure.ts (line 68-76): `skills` per role and `skills.folders` classify like `allowed_models`
-   (superset = loosening). Regenerate `schema/config.schema.json` with `npm run schema`.
-   Tests: test/config.test.ts (accepts names and `"*"`, rejects `a/b`, `..`, relative folders);
-   test/configure.test.ts loosening rows like line 48.
+1. src/config.ts: move `skillDirectory` here from src/doctor.ts:43 (re-export or update the imports in
+   src/doctor.ts and src/install.ts:9). Add `skills` to `role` (line 35): `z.union([z.tuple([z.literal("*")]),
+   z.array(<name regex>)])`, optional. Add top-level `skills: z.strictObject({ folders:
+   z.array(absolutePath).min(1) }).optional()` (schema at line 140), with `~` expanded in `loadConfig` like the
+   other paths (line 291-303). src/configure.ts: line 68 adds `skills` to the superset rule; line 70 adds
+   `"skills"` to the field list; a new rule for `skills.folders` (loosening unless the new list is the old one
+   with entries deleted, order kept). `npm run schema`.
+   Tests: test/config.test.ts (names, `["*"]`, rejects `["a","*"]`, `a/b`, `..`, relative folders, accepts
+   `~/x`); test/configure.test.ts rows: add name, add `"*"`, add folder, reorder folders (all loosening),
+   delete a folder (not loosening).
    → verify by `npm run check`.
-   Deps: none. Traps: config is strict; an unknown key fails load. Don't touch `~/.config/agent-mcp/config.json`.
-2. src/policy.ts (beside `resolveModel`, line 363): `export async function resolveSkills(config, role, names,
-   env)` returning `{ text, dirs, record }` or throwing `PolicyError` with the three reasons. Folders: config
-   `skills.folders` or the default list. Read each `SKILL.md` with `fs.readFile` after `stat` says regular
-   file; sha256 with `node:crypto`. Build the `## Assigned skills` block exactly as the spec shows.
-   Tests in test/policy.test.ts with a temp folder: allowed, `"*"`, not allowed, unknown, first folder wins,
-   symlinked SKILL.md accepted, directory named SKILL.md refused, over 64 KiB refused, a role without
-   `skills` refused.
+   Deps: none. Traps: config is strict; never edit `~/.config/agent-mcp/config.json`.
+2. src/policy.ts (beside `resolveModel`, line 363): `export async function resolveSkills(config, role, names)`
+   returning `{ text, dirs, record }` or throwing `PolicyError` with `skill_not_allowed`, `skill_unknown`,
+   `skill_untrusted`, `skills_too_large`, implemented exactly as the Decisions list.
+   Tests in test/policy.test.ts with temp folders: allowed; `"*"`; not allowed; unknown; first folder with the
+   entry wins and a broken first entry refuses without fallback; SKILL.md linked into another trusted folder
+   accepted; linked to a temp file outside the trusted places → `skill_untrusted`; a directory named SKILL.md
+   → `skill_untrusted`; exactly 65,536 bytes accepted; one more → `skills_too_large`, also across two skills;
+   a role without `skills` refused; the block text matches the Decisions block byte for byte.
    → red: the new tests fail before `resolveSkills` exists; verify by `npm run check`.
-   Deps: 1. Traps: names never reach a path join without the regex; no `realpath` containment (the owner's
-   SKILL.md files are links into the Nix store).
-3. src/run-schemas.ts (`runRequestSchema`, line 17; `batchRequestSchema`, line 59): `skills` field, picked
-   by batch. `Meta` (line 150) gets `skills?`. src/backends/types.ts: `RunSpec.skill_dirs?: string[]`.
-   src/runs.ts: in admission next to `resolveModel` (line 545) call `resolveSkills`; on line 551 append its
-   text to `instructions` (unchanged when no skills); add `skill_dirs` to the spec and `skills` to the meta
-   (line 576) and to `toResult` (line 1247). src/server.ts: publish `skills: z.array(z.string()).optional()`
-   in `startInput` (line 186) and the batch input (line 526); shorten the `run_start` description (line
-   517). src/cli.ts: `--skill` repeatable on `run`, printed by `runs show`.
-   Tests: test/runs.test.ts (instructions contain the block after the contract; byte-identical without
-   skills; meta and result list name/path/bytes/sha256 and never text; dry run refuses `skill_not_allowed`;
-   batch members get the skills; a request with `skills` from a `RunManager` at depth 1 behaves the same);
-   test/server.test.ts size cap still passes at 1,000; test/cli.test.ts `run --skill` and `runs show`.
-   → red: the runs tests fail before wiring; verify by `npm run check`, and record run_start's new byte size.
-   Deps: 2. Traps: keep src/runs.ts edits to existing lines or new lines inside admission
-   (herdr-observation.patch context near `RunManager.start`); the reply-shape lists at src/server.ts:96 must
-   include any new output key; published schemas must stay Gemini-compatible (no `pattern`, no `maxItems`
-   beyond what the keyword test allows).
-4. src/backends/claude.ts (`start`, near line 143): for each `spec.skill_dirs` entry push `--add-dir <dir>`
-   before `--resume`. Add `skill_dirs?: string[]` to `RunSpec` in src/backends/types.ts if step 3 hasn't yet.
-   Test in test/claude.test.ts: two dirs → two `--add-dir` pairs; none → no flag.
+   Deps: 1. Traps: the regex check happens before any path join. `/nix/store/` acceptance is by real path prefix.
+3. src/run-schemas.ts: `skills` in `runRequestSchema` (line 17), picked by `batchRequestSchema` (line 59);
+   `Meta` (line 150) and `RunResult` (line 126) get `skills?`. src/runs.ts: call `resolveSkills` next to
+   `resolveModel` (line 545); append its text on line 551 only when there are skills; `skill_dirs` into the
+   spec; `skills` into the meta (line 576) and `toResult` (line 1247). src/server.ts: `skills` in `runResult`
+   (line 50) and the reply-shape lists (line 96); publish `skills: z.array(z.string()).optional()` in
+   `startInput` (line 186) and the batch input (line 526); shorten the `run_start` description (line 517);
+   update test/fixtures/tool-input-schemas.json. src/commands.ts: `skill: { type: "string", multiple: true }`
+   in `runOnce` (line 112) into the request (line 131); `runs show` (line 412) prints the skills.
+   src/cli.ts: the usage line.
+   Tests: test/runs.test.ts (block after the contract; byte-identical without skills; meta lists name, path,
+   bytes, sha256 and no text; dry run refuses `skill_not_allowed`; batch members get the skills; a `RunManager`
+   at depth 1 behaves the same; a resume request with no `skills` gets none); test/server.test.ts (cap 1,000
+   still passes; `run_status` until terminal and `run_result` carry `skills` and validate against the output
+   schemas); test/cli.test.ts (`run --skill a --skill b`, `runs show`).
+   → red: the runs tests fail before wiring; verify by `npm run check`, then
+   `git apply --check ~/.config/nixos/pkgs/agent-mcp/herdr-observation.patch` (read-only) and record
+   run_start's byte size.
+   Deps: 2, 4. Traps: the patch has a hunk at the `Meta` initializer in src/runs.ts; if `git apply --check`
+   fails, tell the nixos_config session in the PR rather than reshaping the code. Published schemas stay
+   Gemini-compatible (the keyword test).
+4. src/backends/types.ts: `RunSpec.skill_dirs?: string[]`. src/backends/claude.ts `settings(spec)` (line
+   117-127): add `permissions.allow` with `Read(/<dir>)` and `Read(/<dir>/**)` per entry, beside the existing
+   `deny`. Test in test/claude.test.ts: two dirs → four allow entries and the deny list unchanged; none → no
+   `allow` key; no `--add-dir` in argv.
    → verify by `node --test test/claude.test.ts` and `npm run check`.
-   Deps: none (the field is optional). Traps: `--add-dir` takes values; place each pair so no value is
-   swallowed by a following flag.
-5. docs/tools.md (`skills` on `run_start` and `run_batch`, the three refusals, the record field),
-   docs/config.md (`skills.folders`, `roles.<role>.skills`, `"*"`, defaults), docs/security.md (skills are
-   instructions; the folder list and allowlist are the guard; `"*"`), CHANGELOG.md (Unreleased entry),
-   skills/agent-mcp-delegate/SKILL.md and skills/agent-mcp-review/SKILL.md (how to pass a step's skills).
+   Deps: none. Traps: the `//` absolute form (#88); `permissions` must merge allow and deny in one object.
+5. docs/tools.md (`skills` on `run_start` and `run_batch`, the four refusals, the record field),
+   docs/config.md (`skills.folders`, `roles.<role>.skills`, `["*"]`, defaults, what counts as loosening),
+   docs/security.md (skills are instructions; trusted folders, `/nix/store` links, the allowlist and read-only
+   folder access are the guard), CHANGELOG.md (Unreleased), skills/agent-mcp-delegate/SKILL.md and
+   skills/agent-mcp-review/SKILL.md (how to pass a step's skills).
    → verify by `npm run check`.
-   Deps: 1-3 for names. Traps: docs must match the shipped reason names and defaults.
-6. Live (manager), after `npm run build`, with an `AGENT_MCP_CONFIG` overlay of the installed config adding a
-   temp trusted folder (outside Claude Code's temp folder) with skill `nonce-probe` whose text says to answer
-   with a fixed random word and to read `extra.txt` from its folder and quote its first line, and
-   `roles.*.skills: ["nonce-probe"]`:
-   a. `node dist/cli.js run --skill nonce-probe` on claude, codex and agy (ask, cheap models): each answer
-      has the word; note whether each quoted `extra.txt`.
-   b. a `codex exec` session and an agy session with this build of agent-mcp as their MCP server each start
-      a run on another backend and model with `skills: ["nonce-probe"]`; the child's answer has the word.
-   c. a Claude worker with `allow_delegate: true` and agent-mcp in `child_mcp` (overlay) starts an ask with
-      the skill; the child's answer has the word.
-   d. a request naming a skill outside the role's list is refused with `skill_not_allowed`.
-   → record each run id and result in Evidence; if agy can't read `extra.txt`, record a Deviation.
+   Deps: 1-4. Traps: docs must match the shipped reason names and defaults.
+6. Live (manager), after `npm run build`. An `AGENT_MCP_CONFIG` overlay of the installed config adds a trusted
+   folder outside Claude Code's temp folder holding skill `nonce-probe` (text: answer with a fixed random
+   word, then read `extra.txt` from the skill folder and quote its first line) and `roles.*.skills:
+   ["nonce-probe"]`. No user config file is edited.
+   a. A Claude Code caller: `claude -p --strict-mcp-config --mcp-config <json>` whose server runs
+      `node dist/cli.js serve` with the overlay, asked to call `run_start` with `skills: ["nonce-probe"]` on
+      codex, then on agy. A Codex caller: `codex exec -c mcp_servers.probe...` the same way, starting a claude
+      run. Each child answer has the word and quotes `extra.txt`; record any that can't read it as a Deviation.
+   b. A Claude `implement` run with the skill in a linked worktree: it reads `extra.txt`; asked to append a
+      line to it, the edit is denied and the file is unchanged.
+   c. A request naming a skill outside the role's list is refused with `skill_not_allowed`.
+   → record run ids and results in Evidence.
    Deps: 1-5. Traps: probe worktrees outside Claude Code's temp folder; never p510 or razer.
 
 ## Post-merge
 
-1. Tell the nixos_config session: bump agent-mcp; add `roles.<role>.skills` to its config; change
-   `handoff`, `second-opinion` and the artifact-workflow plan template to carry a step's `Skills:` line.
-2. After that deploy, one handoff whose plan step names a skill; tick O7 on #110.
+1. Tell the nixos_config session: bump agent-mcp (check herdr-observation.patch); add `roles.<role>.skills`;
+   change `handoff`, `second-opinion` and the artifact-workflow plan template to carry a step's `Skills:` line.
+2. After that deploy, on p620: an agy session calls `run_start` with a skill on another backend (O2); a Claude
+   worker with `allow_delegate` and agent-mcp in `child_mcp` starts an ask with a skill (O3); one handoff whose
+   plan step names a skill (O7). Tick each on #110.
 
 ## Tests
 
@@ -169,3 +204,22 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 9 findings
+- codex-plan r1 F1 [blocker] SKILL.md links are followed to any target => fixed (c402590)
+- codex-plan r1 F2 [blocker] Claude --add-dir grants edit rights and loads nested skills => fixed (c402590)
+- codex-plan r1 F3 step 3 misses src/commands.ts and the tool-input-schemas fixture => fixed (PLANFIX)
+- codex-plan r1 F4 folder reordering changes the winning file without a loosening flag; mixed "*" accepted => fixed (PLANFIX)
+- codex-plan r1 F5 stat then readFile reads unbounded and can race; no rule for an unreadable first match => fixed (PLANFIX)
+- codex-plan r1 F6 live checks bypass MCP callers and don't require the extra file read; child env lacks the overlay => fixed (PLANFIX)
+- codex-plan r1 F7 no public-interface check for run_status and run_result skills => fixed (PLANFIX)
+- codex-plan r1 F8 herdr-observation.patch touches the Meta initializer => fixed (PLANFIX)
+- codex-plan r1 F9 skill_dirs owned by two steps; steps 1 and 4 should be heavy => fixed (PLANFIX)
+- agy-plan r1: 7 findings
+- agy-plan r1 F1 [blocker] --add-dir widens implement runs; use read-only allow rules => fixed (c402590)
+- agy-plan r1 F2 [blocker] src/commands.ts and the schema fixture missing => fixed (PLANFIX)
+- agy-plan r1 F3 [blocker] RunResult and server runResult lack skills, output validation fails => fixed (PLANFIX)
+- agy-plan r1 F4 child env strips AGENT_MCP_CONFIG; CLI is not an MCP caller => fixed (PLANFIX)
+- agy-plan r1 F5 unbounded read, skillDirectory import cycle, folders reject ~/ => fixed (PLANFIX)
+- agy-plan r1 F6 steps 3 and 4 both edit RunSpec; configure field list lacks skills => fixed (PLANFIX)
+- agy-plan r1 F7 spec says refusals have no run_id; code records one => fixed (c402590)
