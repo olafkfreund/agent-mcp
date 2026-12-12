@@ -203,6 +203,8 @@ removes its `skills` keys in the same bump that reverts.
 
 ## Evidence
 
+- 4: `npm run check` → exit 0, 502 tests, 502 pass, 0 fail (69354d0; implemented by Codex run 801ecce6, checked by the manager)
+- 4 red: `node --test --test-name-pattern="Claude allows Read" test/claude.test.ts` with the new test on the code before step 4 → 0 pass, 1 fail: "Claude allows Read on assigned skill directories alongside credential denials"
 - 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
