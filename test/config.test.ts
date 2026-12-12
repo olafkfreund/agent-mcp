@@ -208,3 +208,15 @@ test("backends.codex.trust_cwd was removed: a config that sets it fails to load 
     });
   }
 });
+
+test("a Claude role's lean block takes one tool name per element (#106)", () => {
+  const parse = (lean: unknown) => configSchema.safeParse({ roles: { reviewer: { claude: { model: "sonnet", lean } } } }).success;
+  for (const lean of [{}, { tools: ["Read"] }, { tools: [] }, { tools: false }, { tools: true },
+    { connectors: true, exclude_dynamic: false, skill_budget: 0, slash_commands: true }]) {
+    assert.equal(parse(lean), true, JSON.stringify(lean));
+  }
+  for (const lean of [{ colour: 1 }, { tools: ["Read,Edit"] }, { tools: ["default"] }, { tools: [""] }, { skill_budget: -1 }]) {
+    assert.equal(parse(lean), false, JSON.stringify(lean));
+  }
+  assert.equal(configSchema.safeParse({ roles: { reviewer: { codex: { model: "m", lean: {} } } } }).success, false);
+});

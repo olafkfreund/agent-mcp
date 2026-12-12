@@ -18,12 +18,26 @@ const roleBackend = z.strictObject({
   profile: name.optional(),
 });
 
+// How lean a Claude run starts (#106). Unset fields take the run kind's default (src/backends/claude.ts).
+// One tool name per element: Claude Code splits --tools on commas and reads "default" as every tool.
+const claudeLean = z.strictObject({
+  connectors: z.boolean().optional(),
+  exclude_dynamic: z.boolean().optional(),
+  skill_budget: z.int().nonnegative().optional(),
+  tools: z.union([
+    z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/).refine((tool) => tool !== "default", "default is not a tool name")),
+    z.boolean(),
+  ]).optional(),
+  slash_commands: z.boolean().optional(),
+});
+export type ClaudeLean = z.infer<typeof claudeLean>;
+
 const role = z
   .object({
     child_mcp: z.union([z.array(name), z.literal("inherit")]).default([]),
     allow_delegate: z.boolean().default(false),
     allowed_models: z.array(name).optional(),
-    claude: roleBackend.extend({ sandbox: z.never().optional() }).optional(),
+    claude: roleBackend.extend({ sandbox: z.never().optional(), lean: claudeLean.optional() }).optional(),
     codex: roleBackend
       .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional() })
       .optional(),

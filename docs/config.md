@@ -122,6 +122,22 @@ Optional named agent for the backend. Changes are **loosening**.
 Optional Codex profile. A profile selects exec mode. Changes are
 **loosening**.
 
+#### `lean`
+
+Claude only: how lean a Claude run starts (#106). Every field is optional;
+an unset field takes the default for the run's kind. Changes are
+**loosening**.
+
+- `connectors`: keep the claude.ai connectors. Default `false`.
+- `exclude_dynamic`: pass `--exclude-dynamic-system-prompt-sections`.
+  Default `true`.
+- `skill_budget`: `SLASH_COMMAND_TOOL_CHAR_BUDGET`, which caps the skills
+  list. Default `1500`; `0` leaves it unset.
+- `tools`: the `--tools` list. `true` is the kind's default list, `false`
+  passes no flag, and a list of single tool names replaces the default.
+- `slash_commands`: `false` passes `--disable-slash-commands`. Default
+  `true` for `implement`, `false` for `review` and `ask`.
+
 ## `backends`
 
 Settings for `claude`, `codex`, `agy` and any other backend name the

@@ -207,6 +207,8 @@ None yet.
 
 ## Evidence
 
+- 1: `npm run check` → 492 tests, 492 pass, 0 fail (lint and both type checks clean)
+
 ## Review triage
 
 - codex-plan r1: 6 findings
