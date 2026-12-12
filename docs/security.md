@@ -384,7 +384,7 @@ only.
 
 ## Skills
 
-Assigned skills are instructions, not code, and only come from trusted folders (`skills.folders`). Links are accepted only when `realpath(<folder>/<name>/SKILL.md)` lies under the real path of a trusted folder or under `/nix/store/`, where home-manager puts the owner's skills. Each role's `skills` allowlist limits which names a run may request. On Claude, the skill folder is granted read-only through `Read` allow rules in the per-run settings (no `--add-dir`), and deny rules still win.
+Assigned skills are instructions, not code, and only come from trusted folders (`skills.folders`). Links are accepted only when `realpath(<folder>/<name>/SKILL.md)` lies under the real path of a trusted folder or under `/nix/store/`, where home-manager puts the owner's skills. Each role's `skills` allowlist limits which names a run may request. On Claude, the skill folder is granted read-only through `Read` allow rules in the per-run settings (no `--add-dir`), and `Edit` and `Write` on it are denied, which holds in `bypassPermissions` too. Shell commands are not covered by these rules, the same limit as for credential paths. Skills assigned to the lightest Codex model may be ignored: `gpt-6-luna` at low effort did not follow developer instructions in testing.
 
 ## What is not protected
 
