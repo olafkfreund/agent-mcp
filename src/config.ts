@@ -2,14 +2,11 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { waitSeconds } from "./run-schemas.ts";
+import { skillName, waitSeconds } from "./run-schemas.ts";
 
 const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
 export const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolute path or start with ~/");
-
-// A skill is a direct entry of a trusted folder: no "/" and no "..", so a name never walks out of one (#110).
-export const skillName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 
 export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
   const home = env.HOME || homedir();

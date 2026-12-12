@@ -113,7 +113,7 @@ async function runOnce(args: string[]): Promise<number> {
     backend: text, kind: text, prompt: text, "prompt-file": text, cwd: text, role: text, model: text, effort: text,
     tier: text, "escalated-from": text,
     mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
-    "timeout-s": text, "wait-s": text, "dry-run": { type: "boolean" },
+    "timeout-s": text, "wait-s": text, "dry-run": { type: "boolean" }, skill: { type: "string", multiple: true },
   });
   const dry = values["dry-run"] === true;
   if (!values.kind) throw new UsageError("run needs --kind");
@@ -130,7 +130,7 @@ async function runOnce(args: string[]): Promise<number> {
   const request = {
     backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
     role: values.role, model: values.model, effort: values.effort, mode: values.mode, agent: values.agent,
-    tier: values.tier, escalated_from: values["escalated-from"],
+    tier: values.tier, escalated_from: values["escalated-from"], skills: values.skill,
     review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
     timeout_s: integer(values["timeout-s"], "timeout-s"),
     // Omitted: the manager uses config.defaults.wait_s, as for an MCP call (#38).
@@ -417,7 +417,7 @@ async function runsCommand(args: string[]): Promise<number> {
   }
   // No answer text: it can quote the prompt.
   const result = await manager.result(id);
-  print({ ...run, error: result?.error, usage: result?.usage, gate: result?.gate, changed_files: result?.changed_files, log: result?.log });
+  print({ ...run, error: result?.error, usage: result?.usage, gate: result?.gate, changed_files: result?.changed_files, skills: result?.skills, log: result?.log });
   return 0;
 }
 
