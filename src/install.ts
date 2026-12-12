@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHome, type Config } from "./config.ts";
-import { skillDirectory } from "./doctor.ts";
+import { skillDirectory } from "./config.ts";
 
 export const clients = ["claude", "codex", "agy"] as const;
 export type Client = (typeof clients)[number];

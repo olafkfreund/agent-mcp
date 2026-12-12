@@ -2,9 +2,10 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import { access, copyFile, link, mkdtemp, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { BackendOutcome, Capabilities, RunKind, RunSpec } from "./backends/types.ts";
@@ -375,6 +376,95 @@ export function resolveModel(
     throw new PolicyError("model_not_allowed", "the requested model is outside the role's allowlist");
   }
   return { model: request.model ?? entry.model, effort: request.effort ?? entry.effort };
+}
+
+export const SKILL_TEXT_LIMIT = 65_536;
+export type SkillRecord = { name: string; path: string; bytes: number; sha256: string };
+const SKILL_INTRO = "The lead assigned these skills for this run. Follow the parts that apply to your task. Skip steps that need an\n"
+  + "interactive user, a manager gate or tools you do not have; your role contract above wins over a skill.";
+const inside = (folder: string, path: string) => {
+  const rest = relative(folder, path);
+  return rest !== "" && !rest.startsWith("..") && !isAbsolute(rest);
+};
+
+/**
+ * The skills a run gets (#110), from `folders` (skillFolders in config.ts, in search order): each name must be in the role's list, found in the first trusted folder that has
+ * it, and resolve inside a trusted folder or the Nix store (where home-manager links the owner's skills).
+ */
+export async function resolveSkills(config: Config, role: keyof Config["roles"], names: string[], folders: string[]):
+  Promise<{ text: string; dirs: string[]; record: SkillRecord[] }> {
+  const allowed = config.roles[role]?.skills ?? [];
+  for (const name of names) {
+    if (!allowed.includes("*") && !allowed.includes(name)) {
+      throw new PolicyError("skill_not_allowed", "a requested skill is outside the role's skills");
+    }
+  }
+  const roots = (await Promise.all(folders.map((folder) => realpath(folder).catch(() => undefined)))).filter((root) => root !== undefined);
+  const credentials = [...config.policy.credential_paths, ...config.policy.extra_credential_paths];
+  // A path the owner trusts for skills: under a trusted folder or in the Nix store, and never a credential path.
+  const trusted = (...paths: string[]) => paths.every((path) =>
+    (roots.some((root) => inside(root, path)) || path.startsWith("/nix/store/"))
+    && !credentials.some((credential) => path === credential || inside(credential, path)));
+  const unknown = (message: string) => new PolicyError("skill_unknown", message);
+  const untrusted = (message: string) => new PolicyError("skill_untrusted", message);
+  const sections: string[] = [];
+  const dirs: string[] = [];
+  const record: SkillRecord[] = [];
+  let total = 0;
+  for (const name of names) {
+    let folder: string | undefined;
+    for (const candidate of folders) {
+      const found = await lstat(join(candidate, name)).then(() => true, (error: NodeJS.ErrnoException) => {
+        // Only a proven absence moves on: an unreadable folder must not hand the name to a later one.
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+        throw unknown("a trusted skill folder cannot be searched");
+      });
+      if (found) { folder = candidate; break; }
+    }
+    if (!folder) throw unknown("a requested skill is in no trusted folder");
+    const dir = join(folder, name);
+    const path = join(dir, "SKILL.md");
+    const realDir = await realpath(dir).catch(() => undefined);
+    const real = await realpath(path).catch(() => undefined);
+    if (!realDir || !real) throw unknown("a requested skill has no readable SKILL.md");
+    if (!trusted(dir, realDir, path, real)) throw untrusted("a requested skill resolves outside the trusted folders");
+    // Open once and read with a bound, so the file checked is the file delivered and a huge one is never loaded.
+    const handle = await open(real, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
+      .catch(() => { throw unknown("a requested skill has no readable SKILL.md"); });
+    let bytes: Buffer;
+    let text: string;
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile()) throw untrusted("a requested skill's SKILL.md is not a regular file");
+      // The file opened must still be the one checked: Linux names it in /proc, elsewhere its identity must match.
+      const fdPath = await readlink(`/proc/self/fd/${handle.fd}`).catch(() => undefined);
+      const same = fdPath === undefined
+        ? await stat(real).then((now) => now.dev === opened.dev && now.ino === opened.ino, () => false)
+        : fdPath === real;
+      if (!same) throw untrusted("a requested skill changed while it was read");
+      const buffer = Buffer.alloc(SKILL_TEXT_LIMIT - total + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset === buffer.length) throw new PolicyError("skills_too_large", "the requested skills exceed 65536 bytes");
+      bytes = buffer.subarray(0, offset);
+      // Malformed bytes would be replaced on decoding, so the text delivered would not be the bytes hashed and counted.
+      try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+      catch { throw unknown("a requested skill's SKILL.md is not valid UTF-8"); }
+    } finally {
+      await handle.close();
+    }
+    total += bytes.length;
+    sections.push(`### Skill: ${name}\nFolder: ${dir}. Read any other file this skill names from there.\n\n${text}`);
+    // Claude may read the skill's folder and, for a home-manager link into a store copy of that folder, the copy.
+    const copy = dirname(real);
+    dirs.push(dir, ...(realDir === dir ? [] : [realDir]), ...(copy !== realDir && basename(copy) === name ? [copy] : []));
+    record.push({ name, path, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+  }
+  return { text: ["## Assigned skills", SKILL_INTRO, ...sections].join("\n\n"), dirs, record };
 }
 
 const baseEnv = /^(?:PATH|HOME|USER|LOGNAME|LANG|LC_.*|TERM|TZ|XDG_.*|SHELL|TMPDIR|NIX_.*|SSH_AUTH_SOCK)$/;

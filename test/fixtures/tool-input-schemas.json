@@ -94,6 +94,12 @@
       },
       "dry_run": {
         "type": "boolean"
+      },
+      "skills": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
       }
     },
     "required": [
@@ -133,6 +139,12 @@
         "type": "number",
         "minimum": 0,
         "maximum": 50
+      },
+      "skills": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
       },
       "backends": {
         "type": "array",

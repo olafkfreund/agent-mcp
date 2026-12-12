@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import type { RunSpec, Usage } from "./backends/types.ts";
-import { schemaCheck, type capFor, type ProcessOwner, type verdict } from "./policy.ts";
+import { schemaCheck, type capFor, type ProcessOwner, type SkillRecord, type verdict } from "./policy.ts";
 import type { Progress } from "./report.ts";
 import type { resultWire } from "./runs.ts";
 import { FINAL_STATES, validId, type WaitingOn } from "./states.ts";
@@ -12,6 +12,8 @@ export const waitSeconds = z.number().min(0).max(50);
 
 const name = z.string().min(1);
 export const validTier = /^[A-Za-z0-9._-]{1,64}$/;
+// A skill is a direct entry of a trusted folder: no "/" and no "..", so a name never walks out of one (#110).
+export const skillName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 export const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
 export const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
 export const runRequestSchema = z.strictObject({
@@ -41,6 +43,8 @@ export const runRequestSchema = z.strictObject({
   wait_s: waitSeconds.optional(), // config.defaults.wait_s when absent (#38)
   // Run the admission checks and answer, without starting anything (#65).
   dry_run: z.boolean().optional(),
+  // Skills from the owner's trusted folders, added to the run's instructions (#110).
+  skills: z.array(skillName).min(1).max(8).refine((names) => new Set(names).size === names.length).optional(),
 });
 // Strict-mode compatible (#59): Codex sends schemas with strict: true, which needs every property required and no
 // additional properties, so the optional fields are nullable instead.
@@ -56,7 +60,7 @@ export const FINDINGS_SCHEMA = {
   },
 };
 export const batchRequestSchema = runRequestSchema.pick({
-  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true,
+  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true, skills: true,
 }).extend({
   prompt: runRequestSchema.shape.prompt.unwrap(),
   kind: z.enum(["review", "ask"]),
@@ -133,6 +137,8 @@ export type RunResult = ResultFields & RunLabels & Refusal & {
   truncated?: true;
   final?: string;
   diff?: string;
+  /** The skills the run was given (#110): never their text. */
+  skills?: SkillRecord[];
   final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
 };
 export type Status = {
@@ -148,6 +154,7 @@ export type Status = {
   progress?: Progress;
 };
 export type Meta = RunLabels & Refusal & {
+  skills?: SkillRecord[];
   /** Why this queued run waits; cleared when it leaves the queue (#66). */
   waiting_on?: WaitingOn;
   prompt_ignored?: true;

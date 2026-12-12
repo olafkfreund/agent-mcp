@@ -72,6 +72,8 @@ export interface RunSpec {
   binary?: string;
   /** Expanded, unique credential paths the child must not read (#88). */
   credential_paths?: string[];
+  /** Absolute directories of assigned skills Claude may read. */
+  skill_dirs?: string[];
   /** Claude only: the role's lean start settings (#106), from config, never from the request. */
   lean?: ClaudeLean;
   /** Claude only: the role's allow_delegate; false keeps the subagent tool out (#106). */

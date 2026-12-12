@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added: `run_start`, `run_batch` and `agent-mcp run --skill` now accept
+  `skills` (1 to 8 unique names), resolved from `skills.folders` and
+  gated by `roles.<role>.skills` (#110).
+
 - Changed: Claude runs now start lean by default, cutting worker prompt
   overhead from 39.7k to about 16k tokens per request (#106). The tool list
   is an allowlist: workers keep `Bash`, `Read`, `Edit`, `Write`, `Glob`,
