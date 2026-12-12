@@ -49,9 +49,9 @@ The Claude block still needs its `model`, as today; a role with no Claude block 
 ### Read-only by kind, not only by role
 
 A `review` or `ask` run never gets a write tool, whatever its role's `tools` says: the adapter removes `Edit`,
-`Write` and `NotebookEdit` from the list for those kinds. `tools: false` (no flag, every built-in tool) is
-refused for those kinds at config load is not possible (the kind is per request), so the adapter instead passes
-the read-only default list for a `review` or `ask` run whose role says `false`. This keeps O2 true by construction:
+`Write` and `NotebookEdit` from the list for those kinds. The kind comes with each request, so config load
+cannot refuse `tools: false` (no flag, every built-in tool) for them; instead the adapter passes the read-only
+default list to a `review` or `ask` run whose role says `false`. This keeps O2 true by construction:
 a role setting can widen a worker, never a reviewer or an ask.
 
 ### One pure function, used by the adapter and doctor
