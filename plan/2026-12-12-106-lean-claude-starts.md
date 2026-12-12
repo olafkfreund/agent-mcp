@@ -210,6 +210,7 @@ None yet.
 - 1: `npm run check` → 492 tests, 492 pass, 0 fail (lint and both type checks clean)
 - 2: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail; new case "a Claude run gets its role's lean config, on resume too, and keeps its kind (#106)" passes
 - O4: test/runs.test.ts
+- 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
 
