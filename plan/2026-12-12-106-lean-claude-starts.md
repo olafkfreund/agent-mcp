@@ -218,6 +218,10 @@ None yet.
 - O6: test/claude.test.ts
 - 4: `npm run check` → exit 0, 498 tests, 498 pass, 0 fail; new case "doctor emits Claude lean checks per role even without a Claude binary" (agy run 2e12df9e, applied and rerun by the manager)
 - O7: test/cli.test.ts
+- 6: `node dist/cli.js doctor` → four lean lines: lean-manager and lean-worker `--exclude-dynamic-system-prompt-sections --tools Bash,Read,Edit,Write,Glob,Grep,ToolSearch`; lean-reviewer and lean-explorer add `--tools Bash,Read,Glob,Grep,ToolSearch --disable-slash-commands`; all with `env ENABLE_CLAUDEAI_MCP_SERVERS=false SLASH_COMMAND_TOOL_CHAR_BUDGET=1500`
+- O1: `node dist/cli.js run --backend claude --kind implement --model haiku --prompt "Reply with the single word ok."` (run ebe66b4d, linked worktree, ends empty_diff as expected) → one usage event, 16,357 tokens per request (was 39,742 in #106)
+- O1: `node dist/cli.js run --backend claude --kind ask --model haiku --prompt "Reply with the single word ok."` (runs 78c6537a and aef5944e) → one usage event each, 18,968 and 19,036 tokens: higher than the worker, see the open question below
+- O2: `claude -p ... --permission-mode plan --tools Bash,Read,Glob,Grep,ToolSearch --disable-slash-commands --output-format stream-json --verbose` → system init tools ["Bash","Glob","Grep","Read","ToolSearch"]: no Edit, Write or NotebookEdit
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
