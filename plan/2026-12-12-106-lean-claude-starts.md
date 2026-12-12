@@ -279,6 +279,11 @@ and ask runs keep the read-only list by design.
 - O8: test/claude.test.ts
 - 8: `npm run check` → exit 0, 499 tests, 499 pass, 0 fail (255a3a5)
 - 9: `npm run check` → exit 0, 499 tests, 499 pass, 0 fail (9c3554f)
+- 10: `node dist/cli.js run --backend claude --kind implement --model haiku` with a prompt asking for the LSP references of leanParts (run 920c40b6, worktree outside the temp folder) → events: ToolSearch, then an LSP call with an ok result and no denied actions; the answer came from LSP findReferences (2 references in src/backends/claude.ts; it missed the other files Grep finds, so LSP complements Grep)
+- 10: the same in a worktree under Claude Code's temp folder (run 08bdc6b7) → the LSP tool refused the file there; probe worktrees must live outside it
+- 10: `AGENT_MCP_CONFIG=<overlay with explorer lean.tools + WebSearch> node dist/cli.js run --backend claude --kind ask --model haiku` (run fc606e6b) → succeeded; events: ToolSearch, then a WebSearch call with an ok result, no denial, answer with a cited source; no allow rule needed
+- 10: `ps -eo pid,etimes,args` filtered for typescript-language-server, tsserver, rust-analyzer, gopls, nixd and younger than 300 s, after a worker run that did not use LSP (run 3178dde0, 16,949 tokens per request with LSP in the list) → none started
+- O9: test/claude.test.ts; runs 920c40b6 and fc606e6b
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
