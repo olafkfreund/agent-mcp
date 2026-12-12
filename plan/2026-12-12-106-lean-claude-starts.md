@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 106
 spec: spec/2026-12-12-106-lean-claude-starts.md
 tiers:
@@ -9,6 +9,10 @@ tiers:
   4: "standard: one info line per role in doctor, built from leanParts; regression check is a new doctor case in test/cli.test.ts"
   5: "light: documentation in docs/config.md, docs/security.md and CHANGELOG.md; check is npm run check"
   6: "standard: live token and tool checks on p620 by the manager; no code change"
+  7: "heavy: the delegation guard is a security property (in-process subagents bypass agent-mcp's controls); red check is the new leanParts cases failing on the old adapter"
+  8: "light: one constant and its test and doctor expectations; check is npm run check"
+  9: "light: wording in CHANGELOG.md, docs/security.md and docs/config.md; check is npm run check"
+  10: "standard: live LSP and WebSearch checks through agent-mcp by the manager; no code change"
 coders:
   3: "codex: small tricky logic (the kind rule and the argv, env and settings merge), and the owner asked for Codex as a coder on agent-mcp plans; independent once steps 1-2 are done, its tests pass on their own"
   4: "agy: the owner asked for agy to code on this task; one computed line per role, independent once step 3 is done, its doctor test passes on its own"
@@ -99,6 +103,8 @@ Approved decisions, carried over from the spec, with the plan-review corrections
 | O5 workers keep /clear and /effort | claude.test.ts implement argv has no --disable-slash-commands | pre-merge |
 | O6 the guards still apply to lean starts | claude.test.ts: --permission-mode present; settings JSON keeps hooks and deny next to disableClaudeAiConnectors | pre-merge |
 | O7 doctor shows each role's lean argv | cli.test.ts doctor case for the reviewer line without a Claude binary; agent-mcp doctor output in step 6 | pre-merge |
+| O8 no Claude run gets Task or Agent unless its role allows delegation; review and ask never | claude.test.ts leanParts cases for review, ask, implement with and without allow_delegate, tools false; runs.test.ts admission case | pre-merge |
+| O9 workers get LSP by default; LSP in a worker and WebSearch on an opted-in ask work headless | claude.test.ts implement default; step 10 live agent-mcp runs without denials | pre-merge |
 
 ## Steps
 
@@ -183,6 +189,51 @@ Approved decisions, carried over from the spec, with the plan-review corrections
    Deps: 3, 4
    Traps: `doctor --probe` skips the model turn on a tested version, so only real runs exercise the new flags.
    Don't run on p510 or razer.
+
+7. Delegation guard (spec amendment). `src/backends/types.ts` `RunSpec`: add `allow_delegate?: boolean` (Claude
+   only, from config). `src/runs.ts`: extend the existing one-line spread to `...(backend === "claude" && { lean:
+   roleSettings.claude?.lean, allow_delegate: roleSettings.allow_delegate })`, still one line.
+   `src/backends/claude.ts` `leanParts(kind, lean?, allowDelegate = false)`: remove `Task` and `Agent` from any
+   list when the run is review or ask or `allowDelegate` is false; when the list is omitted (`tools: false` on
+   implement) and `allowDelegate` is false, add `--disallowedTools Task,Agent`; `start` passes
+   `spec.allow_delegate`. `src/doctor.ts`: pass `config.roles[role]?.allow_delegate`. Tests in
+   `test/claude.test.ts`: review and ask with `tools: ["Read","Task","Agent"]` give `--tools Read`; implement with
+   that list gives `Read` without `allowDelegate` and `Read,Task,Agent` with it; implement `tools: false` gives
+   `--disallowedTools Task,Agent` without `allowDelegate` and neither flag with it. `test/runs.test.ts`: the
+   admission case also asserts `spec.allow_delegate`.
+   → verify by `node --test test/claude.test.ts` then `npm run check`; record `7 red`
+   Deps: 3
+   Traps: keep the `src/runs.ts` edit on the existing line (downstream patch context). `--disallowedTools` takes
+   one comma-separated argument here, so it cannot swallow a following flag.
+
+8. `src/backends/claude.ts`: `WRITE_TOOLS` becomes `Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP`; update the
+   implement expectations in `test/claude.test.ts` and `test/cli.test.ts` (doctor lean-worker and lean-manager).
+   → verify by `npm run check`
+   Deps: 7
+   Traps: `READ_TOOLS` is unchanged.
+
+9. Docs: `CHANGELOG.md` and `docs/security.md` name what workers lose as it is on Claude Code 2.1.346 (`Task`,
+   `Skill`, `WebSearch` and the scheduling, messaging and worktree tools; `LSP` stays), state the delegation guard
+   and how to opt `WebSearch` into an ask role; `docs/config.md` updates the defaults table and documents the
+   guard and skill-by-path.
+   → verify by `npm run check`
+   Deps: 8
+   Traps: docs describe behavior, not this task's history; no host names or home paths.
+
+10. Live checks by the manager after `npm run build`, through `node dist/cli.js run` with a temporary
+    `AGENT_MCP_CONFIG` overlay (never the home-manager file):
+    - LSP: a `kind: implement` run in a linked worktree, prompt asking it to use the LSP tool to list the
+      references of `leanParts` in `src/backends/claude.ts` and reply with the count; the events show an `LSP` tool
+      call with a result and the run has no denied actions.
+    - WebSearch: an overlay giving the explorer role `lean.tools` with `WebSearch`; a `kind: ask` run asking for one
+      fact that needs the web, answered with its source; the events show a `WebSearch` call and no denied actions.
+      If it is denied headless, add the allow rule to `settings(spec)` for runs whose list has `WebSearch` and
+      record it under Deviations.
+    - Language servers: list `typescript-language-server`, `tsserver`, `rust-analyzer`, `gopls` and `nixd`
+      processes before and after a worker run that does not use `LSP`; record whether any started.
+    → verify by the recorded events and process lists
+    Deps: 8
+    Traps: this is the owner's machine; don't run on p510 or razer.
 
 ## Post-merge
 

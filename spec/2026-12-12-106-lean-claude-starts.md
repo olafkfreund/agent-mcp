@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 106
 intent: intent/2026-12-12-106-lean-claude-starts.md
 ---
@@ -128,3 +128,32 @@ with the role's `child_mcp`, `--append-system-prompt`, Codex and agy.
 - O6: unit test: the lean argv still carries `--permission-mode`, and the written settings JSON still has the guard
   hooks and deny paths next to `disableClaudeAiConnectors`.
 - O7: `agent-mcp doctor` output shows one lean line per role; a doctor unit test checks the reviewer line.
+
+## Amendment after the tool review (owner-approved, 2026-12-12)
+
+Fable, agy and Codex reviewed the four tools workers lose; measured on Claude Code 2.1.346 (Haiku, one-word
+prompt, lean worker start 15,972 tokens): `LSP` +614, `WebSearch` +751, `Skill` +5,072, `Task` +6,679 tokens per
+request. Without the `Skill` tool the skills budget changes nothing.
+
+- **Delegation guard (O8).** `leanParts` removes `Task` and `Agent` from the tool list of every review and ask
+  run, and of any run whose role has `allow_delegate: false` (the default). When a worker's role says `tools:
+  false` (no `--tools` flag) and `allow_delegate` is false, the start adds `--disallowedTools Task,Agent`.
+  `RunSpec` carries the role's `allow_delegate` next to `lean`. In-process subagents would bypass agent-mcp's
+  depth, concurrency, model and run-log controls; fan-out goes through agent-mcp runs.
+- **LSP for workers (O9).** The implement default list becomes `Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP`.
+  Review and ask runs don't get it by default: a language server can run repository code.
+- **WebSearch stays out of every default.** An owner opts an ask role in through `lean.tools`; the live check
+  proves it works headless in plan mode.
+- **Skill and Task stay out.** Skills reach a worker as a file path in its prompt.
+- **Docs.** The changelog and security note name the tools as they are on 2.1.346: `Task`, not `Agent`;
+  `WebFetch` and `TodoWrite` are not in the default set.
+
+Verification:
+- O8: unit tests on `leanParts` (role list naming `Task`/`Agent` on review, ask, and implement with and without
+  `allow_delegate`; `tools: false` on implement with `allow_delegate` false and true) and an admission test that
+  `allow_delegate` reaches the adapter.
+- O9: unit test of the implement default; live: an agent-mcp worker run asked to find the references of a
+  symbol through `LSP` gets a result without a denial, and an agent-mcp ask run whose role opts in `WebSearch`
+  returns a cited search result without a denial; language-server processes are listed before and after a
+  worker run that does not use `LSP`.
+
