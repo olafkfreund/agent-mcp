@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, processIdentity, removeStaleLock, resolveCwd, resolveModel, snapshot,
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
   verdict,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
@@ -357,4 +357,70 @@ test("lockHeld reads the lock as acquireLock would, and changes nothing (#65)", 
       await chmod(root, 0o700);
     }
   }
+});
+
+test("resolveSkills admits only allowed skills from trusted folders, bounded, and builds the block (#110)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-skills-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [one, two, outside] = [join(root, "one"), join(root, "two"), join(root, "outside")];
+  const skill = async (folder: string, name: string, text: string) => {
+    await mkdir(join(folder, name), { recursive: true });
+    await writeFile(join(folder, name, "SKILL.md"), text);
+  };
+  await skill(one, "alpha", "alpha text");
+  await skill(two, "alpha", "shadowed");
+  await skill(two, "beta", "beta text");
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, "secret.md"), "not a skill");
+  await mkdir(join(one, "linked"));
+  await symlink(join(two, "beta", "SKILL.md"), join(one, "linked", "SKILL.md"));
+  await mkdir(join(one, "escape"));
+  await symlink(join(outside, "secret.md"), join(one, "escape", "SKILL.md"));
+  await mkdir(join(one, "dir", "SKILL.md"), { recursive: true });
+  await mkdir(join(one, "broken"));
+  await skill(two, "broken", "later folder");
+  const config = (skills?: string[]) => configSchema.parse({ skills: { folders: [one, two] }, roles: { worker: { skills } } });
+  const reason = (promise: Promise<unknown>) => promise.then(() => "admitted", (error: { reason?: string }) => error.reason);
+
+  const got = await resolveSkills(config(["alpha", "beta"]), "worker", ["alpha", "beta"], [one, two]);
+  assert.equal(got.text, [
+    "## Assigned skills",
+    "",
+    "The lead assigned these skills for this run. Follow the parts that apply to your task. Skip steps that need an",
+    "interactive user, a manager gate or tools you do not have; your role contract above wins over a skill.",
+    "",
+    "### Skill: alpha",
+    `Folder: ${join(one, "alpha")}. Read any other file this skill names from there.`,
+    "",
+    "alpha text",
+    "",
+    "### Skill: beta",
+    `Folder: ${join(two, "beta")}. Read any other file this skill names from there.`,
+    "",
+    "beta text",
+  ].join("\n"));
+  assert.deepEqual(got.record.map(({ name, path, bytes }) => [name, path, bytes]),
+    [["alpha", join(one, "alpha", "SKILL.md"), 10], ["beta", join(two, "beta", "SKILL.md"), 9]]);
+  assert.match(got.record[0]!.sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(got.dirs, [join(one, "alpha"), join(two, "beta")]);
+
+  // A link into another trusted folder is fine, and Claude may read both folders.
+  const linked = await resolveSkills(config(["*"]), "worker", ["linked"], [one, two]);
+  assert.match(linked.text, /beta text/);
+  assert.deepEqual(linked.dirs, [join(one, "linked"), join(two, "beta")]);
+
+  assert.equal(await reason(resolveSkills(config(["alpha"]), "worker", ["beta"], [one, two])), "skill_not_allowed");
+  assert.equal(await reason(resolveSkills(config(), "worker", ["alpha"], [one, two])), "skill_not_allowed");
+  assert.equal(await reason(resolveSkills(config(["*"]), "reviewer", ["alpha"], [one, two])), "skill_not_allowed");
+  assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["missing"], [one, two])), "skill_unknown");
+  assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["escape"], [one, two])), "skill_untrusted");
+  assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["dir"], [one, two])), "skill_untrusted");
+  // The first folder with the entry decides; a broken one never falls back to a later folder.
+  assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["broken"], [one, two])), "skill_unknown");
+
+  await skill(one, "max", "x".repeat(65_536));
+  assert.equal((await resolveSkills(config(["*"]), "worker", ["max"], [one, two])).record[0]!.bytes, 65_536);
+  await skill(one, "over", "x".repeat(65_537));
+  assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["over"], [one, two])), "skills_too_large");
+  assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["max", "alpha"], [one, two])), "skills_too_large");
 });
