@@ -76,6 +76,8 @@ export interface RunSpec {
   skill_dirs?: string[];
   /** Claude only: the role's lean start settings (#106), from config, never from the request. */
   lean?: ClaudeLean;
+  /** Claude only: the role's allow_delegate; false keeps the subagent tool out (#106). */
+  allow_delegate?: boolean;
 }
 
 export interface Capabilities {

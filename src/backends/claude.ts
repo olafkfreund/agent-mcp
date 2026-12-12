@@ -11,11 +11,16 @@ import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, ty
 
 export const claudeTestedVersion = "2.1.332";
 
-export const WRITE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch";
+export const WRITE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
 export const READ_TOOLS = "Bash,Read,Glob,Grep,ToolSearch";
 
-export function leanParts(kind: RunKind, lean: ClaudeLean = {}) {
+// In-process subagents would bypass agent-mcp's depth, concurrency, model and run-log controls (#106).
+const SUBAGENT_TOOLS = ["Task", "Agent"];
+const WRITE_ONLY = ["Edit", "Write", "NotebookEdit"];
+
+export function leanParts(kind: RunKind, lean: ClaudeLean = {}, allowDelegate = false) {
   const readOnly = kind !== "implement";
+  const delegate = allowDelegate && !readOnly;
   const budget = lean.skill_budget ?? 1500;
   const env: Record<string, string | undefined> = {
     SLASH_COMMAND_TOOL_CHAR_BUDGET: budget === 0 ? undefined : String(budget),
@@ -26,10 +31,13 @@ export function leanParts(kind: RunKind, lean: ClaudeLean = {}) {
   const flags: string[] = [];
   if (lean.exclude_dynamic ?? true) flags.push("--exclude-dynamic-system-prompt-sections");
   if (Array.isArray(lean.tools)) {
-    const tools = readOnly ? lean.tools.filter((tool) => !["Edit", "Write", "NotebookEdit"].includes(tool)) : lean.tools;
+    const tools = lean.tools.filter((tool) => !(readOnly && WRITE_ONLY.includes(tool)) && (delegate || !SUBAGENT_TOOLS.includes(tool)));
     flags.push("--tools", tools.join(","));
   } else if (readOnly || lean.tools !== false) {
     flags.push("--tools", readOnly ? READ_TOOLS : WRITE_TOOLS);
+  } else if (!delegate) {
+    // No --tools means every tool, so the subagent tool is denied by name instead.
+    flags.push("--disallowedTools", SUBAGENT_TOOLS.join(","));
   }
   if (!(lean.slash_commands ?? !readOnly)) flags.push("--disable-slash-commands");
   return { env, flags, settings };
@@ -138,7 +146,7 @@ export function claudeAdapter(config: Config): Adapter {
     const removeMcp = () => rm(mcpPath, { force: true });
     // A5: without a capped mode, fall back to read-only.
     const mode = spec.permission_mode ?? "plan";
-    const parts = leanParts(spec.kind, spec.lean);
+    const parts = leanParts(spec.kind, spec.lean, spec.allow_delegate);
     const argv = [
       "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,
       "--permission-mode", mode, "--settings", await writeJson(join(spec.runDir, "settings.json"), { ...settings(spec), ...parts.settings }),
