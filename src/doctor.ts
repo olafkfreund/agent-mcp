@@ -329,12 +329,11 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     for (const role of leanRoles) {
       const parts = leanParts(leanKind[role], config.roles[role]?.claude?.lean);
       const flags = parts.flags.map((flag) => (flag === "" ? '""' : flag)).join(" ");
-      const envEntries = Object.entries(parts.env)
-        .filter((entry): entry is [string, string] => entry[1] !== undefined)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, value]) => `${key}=${value}`)
-        .join(" ");
-      const message = [flags, envEntries ? `env ${envEntries}` : ""].filter(Boolean).join("; ");
+      const entries = Object.entries(parts.env).sort(([a], [b]) => a.localeCompare(b));
+      const set = entries.flatMap(([key, value]) => value === undefined ? [] : [`${key}=${value}`]).join(" ");
+      // The adapter deletes these from the child env, even when inherited.
+      const unset = entries.flatMap(([key, value]) => value === undefined ? [key] : []).join(" ");
+      const message = [flags, set && `env ${set}`, unset && `unset ${unset}`].filter(Boolean).join("; ") || "no lean flags";
       checks.push({ backend: "claude", check: `lean-${role}`, status: "ok", message });
     }
   }

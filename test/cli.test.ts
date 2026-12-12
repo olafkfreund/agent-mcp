@@ -220,7 +220,10 @@ esac`);
 
 test("doctor emits Claude lean checks per role even without a Claude binary", { timeout: 30_000 }, async (t) => {
   const { env, stateDir } = await home(t);
-  const config = configSchema.parse({ backends: { claude: { binary: join(stateDir, "missing-claude") } } });
+  // Every backend points at a missing binary, so no real CLI starts.
+  const config = configSchema.parse({ backends: {
+    claude: { binary: join(stateDir, "missing-claude") }, codex: { binary: join(stateDir, "missing-codex") },
+  } });
   const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "claude", env });
   const lean = checks.filter(({ backend, check }) => backend === "claude" && check.startsWith("lean-"));
   assert.deepEqual(lean.map(({ check, status }) => [check, status]), [
@@ -236,6 +239,13 @@ test("doctor emits Claude lean checks per role even without a Claude binary", { 
 
   const codexChecks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env });
   assert.equal(codexChecks.some(({ check }) => check.startsWith("lean-")), false);
+
+  const optedOut = configSchema.parse({ ...config, roles: { worker: { claude: { model: "m", lean: {
+    connectors: true, exclude_dynamic: false, skill_budget: 0, tools: false, slash_commands: true,
+  } } } } });
+  const worker = (await doctor({ config: optedOut, adapters: backendAdapters(optedOut), stateDir, backend: "claude", env }))
+    .find(({ check }) => check === "lean-worker")!;
+  assert.equal(worker.message, "unset SLASH_COMMAND_TOOL_CHAR_BUDGET");
 });
 
 test("doctor --probe records the result of one read-only turn", { timeout: 30_000 }, async (t) => {
