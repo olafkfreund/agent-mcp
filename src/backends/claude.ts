@@ -11,7 +11,7 @@ import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, ty
 
 export const claudeTestedVersion = "2.1.332";
 
-export const WRITE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch";
+export const WRITE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
 export const READ_TOOLS = "Bash,Read,Glob,Grep,ToolSearch";
 
 // In-process subagents would bypass agent-mcp's depth, concurrency, model and run-log controls (#106).

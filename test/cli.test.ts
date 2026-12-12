@@ -236,6 +236,7 @@ test("doctor emits Claude lean checks per role even without a Claude binary", { 
   assert.ok(reviewer.message.includes("--tools Bash,Read,Glob,Grep,ToolSearch"));
   assert.ok(reviewer.message.includes("--disable-slash-commands"));
   assert.ok(reviewer.message.includes("env ENABLE_CLAUDEAI_MCP_SERVERS=false SLASH_COMMAND_TOOL_CHAR_BUDGET=1500"));
+  assert.ok(lean.find(({ check }) => check === "lean-worker")!.message.includes("--tools Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP;"));
 
   const codexChecks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env });
   assert.equal(codexChecks.some(({ check }) => check.startsWith("lean-")), false);
