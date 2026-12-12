@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { ConfigError, configFiles, configSchema, loadConfig, renderSchema, stateDir, worktreeRoot } from "../src/config.ts";
+import { ConfigError, configFiles, configSchema, loadConfig, renderSchema, skillFolders, stateDir, worktreeRoot } from "../src/config.ts";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const example = JSON.parse(read("examples/config.example.json"));
@@ -219,4 +219,26 @@ test("a Claude role's lean block takes one tool name per element (#106)", () => 
     assert.equal(parse(lean), false, JSON.stringify(lean));
   }
   assert.equal(configSchema.safeParse({ roles: { reviewer: { codex: { model: "m", lean: {} } } } }).success, false);
+});
+
+test("skill names, role skill lists and trusted folders (#110)", () => {
+  const role = (skills: unknown) => configSchema.safeParse({ roles: { worker: { skills } } }).success;
+  for (const skills of [[], ["nixos"], ["a.b_c-1", "x"], ["*"]]) assert.equal(role(skills), true, JSON.stringify(skills));
+  for (const skills of [["a", "*"], ["a/b"], [".."], [".hidden"], [""], ["*", "*"]]) {
+    assert.equal(role(skills), false, JSON.stringify(skills));
+  }
+  const folders = (value: unknown) => configSchema.safeParse({ skills: { folders: value } }).success;
+  assert.equal(folders(["/a", "~/b"]), true);
+  for (const value of [[], ["relative"], ["./a"]]) assert.equal(folders(value), false, JSON.stringify(value));
+  const env = { HOME: "/home/u" };
+  assert.deepEqual(skillFolders(configSchema.parse({}), env),
+    ["/home/u/.agents/skills", "/home/u/.claude/skills", "/home/u/.codex/skills", "/home/u/.gemini/config/skills"]);
+  assert.deepEqual(skillFolders(configSchema.parse({ skills: { folders: ["/x"] } }), env), ["/x"]);
+});
+
+test("loadConfig expands ~ in skill folders (#110)", (t) => {
+  const { home, env } = setup(t);
+  mkdirSync(join(home, ".config/agent-mcp"), { recursive: true });
+  writeFileSync(join(home, ".config/agent-mcp/config.json"), JSON.stringify({ skills: { folders: ["~/s", "/abs"] } }));
+  assert.deepEqual(loadConfig(env).skills.folders, [join(home, "s"), "/abs"]);
 });

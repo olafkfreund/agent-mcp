@@ -62,12 +62,20 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
   if (section === "backends" && path.length === 3 && (field === "enabled" || field === "allow_unverified")) {
     return before === true && after === false;
   }
+  // Dropping or reordering folders changes which SKILL.md a name finds: only deleting entries, order kept, narrows (#110).
+  if (section === "skills" && key === "folders" && path.length === 2) {
+    let at = 0;
+    return Array.isArray(before) && Array.isArray(after) && after.every((item) => {
+      while (at < before.length && before[at] !== item) at++;
+      return at++ < before.length;
+    });
+  }
   if (section === "roles" && Object.hasOwn(roleShape, key)) {
     if (path.length === 3) {
       if (field === "allow_delegate") return before === true && after === false;
-      if (field === "child_mcp" || field === "allowed_models") return includesAll(before, after, isString);
+      if (field === "child_mcp" || field === "allowed_models" || field === "skills") return includesAll(before, after, isString);
     }
-    if (path.length === 4 && !["allow_delegate", "allowed_models", "child_mcp"].includes(field)) {
+    if (path.length === 4 && !["allow_delegate", "allowed_models", "child_mcp", "skills"].includes(field)) {
       if (leaf === "effort") return after === undefined || isString(after);
       // A model is safe only when the role's resulting list admits it; no list admits nothing.
       if (leaf === "model") {

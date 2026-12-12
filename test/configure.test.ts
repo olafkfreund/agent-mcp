@@ -46,6 +46,7 @@ test("the loosening table covers every config schema path", () => {
     add(`${prefix}.child_mcp`, ["a", "b"], ["a"], true);
     add(`${prefix}.allow_delegate`, true, false, true);
     add(`${prefix}.allowed_models`, ["a", "b"], ["a"], true);
+    add(`${prefix}.skills`, ["a", "b"], ["a"], true);
     for (const backend of ["claude", "codex", "agy", "*"]) {
       const binding = `${prefix}.${backend}`;
       add(binding, undefined, { model: "a" });
@@ -65,6 +66,8 @@ test("the loosening table covers every config schema path", () => {
     add(`${lean}.tools`, ["Read"], ["Read", "Edit"]);
     add(`${lean}.slash_commands`, false, true);
   }
+  add("skills", { folders: ["/a"] }, undefined);
+  add("skills.folders", ["/a", "/b", "/c"], ["/a", "/c"], true);
   add("backends", { codex: {} }, undefined);
   for (const backend of ["claude", "codex", "agy", "*"]) {
     const prefix = `backends.${backend}`;
@@ -377,4 +380,18 @@ test("concurrency caps: a first or lower cap is safe, a raised or removed one is
   assert.deepEqual(loosening({}, caps({ claude: 1 })), []);
   assert.deepEqual(loosening(caps({ claude: 2 }), caps({ claude: 3 })), ["policy.max_concurrent_per_backend.claude"]);
   assert.deepEqual(loosening(caps({ claude: 2, codex: 2 }), caps({ claude: 1 })), ["policy.max_concurrent_per_backend.codex"]);
+});
+
+test("skill lists narrow only by removal, and folders only by deletion in order (#110)", () => {
+  const role = (skills: unknown) => ({ roles: { worker: { skills } } });
+  assert.deepEqual(loosening(role(["a"]), role(["a", "b"])), ["roles.worker.skills"]);
+  assert.deepEqual(loosening(role(["a"]), role(["*"])), ["roles.worker.skills"]);
+  assert.deepEqual(loosening({ roles: { worker: {} } }, role(["a"])), ["roles.worker.skills"]);
+  assert.deepEqual(loosening(role(["a", "b"]), role(["b"])), []);
+  const folders = (list: unknown) => ({ skills: { folders: list } });
+  assert.deepEqual(loosening(folders(["/a", "/b"]), folders(["/a", "/b", "/c"])), ["skills.folders"]);
+  assert.deepEqual(loosening(folders(["/a", "/b"]), folders(["/b", "/a"])), ["skills.folders"]);
+  assert.deepEqual(loosening(folders(["/a", "/b"]), folders(["/a", "/x"])), ["skills.folders"]);
+  assert.deepEqual(loosening(folders(["/a", "/b"]), { skills: {} }), ["skills.folders"]);
+  assert.deepEqual(loosening(folders(["/a", "/b", "/c"]), folders(["/a", "/c"])), []);
 });

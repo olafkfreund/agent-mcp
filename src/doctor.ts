@@ -3,13 +3,13 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
 import { leanParts } from "./backends/claude.ts";
 import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
-import type { Config } from "./config.ts";
+import { type Config, skillDirectory } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
 import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, type BackendProbe } from "./probes.ts";
@@ -40,12 +40,6 @@ const leanKind: Record<(typeof leanRoles)[number], RunKind> = {
   explorer: "ask",
 };
 
-export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
-  const home = env.HOME || homedir();
-  if (backend === "codex") return join(env.CODEX_HOME || join(home, ".codex"), "skills");
-  if (backend === "agy") return join(home, ".gemini", "config", "skills");
-  return join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills");
-};
 
 /** The CLI's own status command; only the login method is taken from its output. */
 async function login(binary: () => string, backend: string, env: Record<string, string>): Promise<[Check["status"], string]> {

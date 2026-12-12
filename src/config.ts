@@ -8,6 +8,21 @@ const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
 export const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolute path or start with ~/");
 
+// A skill is a direct entry of a trusted folder: no "/" and no "..", so a name never walks out of one (#110).
+export const skillName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+
+export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
+  const home = env.HOME || homedir();
+  if (backend === "codex") return join(env.CODEX_HOME || join(home, ".codex"), "skills");
+  if (backend === "agy") return join(home, ".gemini", "config", "skills");
+  return join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills");
+};
+
+/** The trusted skill folders in search order: the configured list, else the shared and per-backend folders. */
+export const skillFolders = (config: Pick<Config, "skills">, env: NodeJS.ProcessEnv): string[] =>
+  config.skills.folders ?? [join(env.HOME || homedir(), ".agents", "skills"),
+    ...["claude", "codex", "agy"].map((backend) => skillDirectory(backend, env))];
+
 const roleBackend = z.strictObject({
   model: name,
   effort: name.optional(),
@@ -37,6 +52,8 @@ const role = z
     child_mcp: z.union([z.array(name), z.literal("inherit")]).default([]),
     allow_delegate: z.boolean().default(false),
     allowed_models: z.array(name).optional(),
+    // The skills runs of this role may be given (#110); ["*"] is any skill in the trusted folders.
+    skills: z.union([z.tuple([z.literal("*")]), z.array(skillName)]).optional(),
     claude: roleBackend.extend({ sandbox: z.never().optional(), lean: claudeLean.optional() }).optional(),
     codex: roleBackend
       .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional() })
@@ -153,6 +170,7 @@ export const configSchema = z
     worktrees: worktrees.prefault({}),
     defaults: defaults.prefault({}),
     notifications: notifications.prefault({}),
+    skills: z.strictObject({ folders: z.array(absolutePath).min(1).optional() }).prefault({}),
     herdr: z
       .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
       .prefault({}),
@@ -299,6 +317,7 @@ export function loadConfig(env: Env = process.env): Config {
     if (entry.binary) entry.binary = expand(entry.binary);
   }
   config.herdr.wrapper = expand(config.herdr.wrapper);
+  if (config.skills.folders) config.skills.folders = config.skills.folders.map(expand);
   config.worktrees.root = config.worktrees.root ? expand(config.worktrees.root) : worktreeRoot(env);
   return config;
 }
