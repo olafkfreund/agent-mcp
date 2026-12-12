@@ -284,6 +284,7 @@ and ask runs keep the read-only list by design.
 - 10: `AGENT_MCP_CONFIG=<overlay with explorer lean.tools + WebSearch> node dist/cli.js run --backend claude --kind ask --model haiku` (run fc606e6b) → succeeded; events: ToolSearch, then a WebSearch call with an ok result, no denial, answer with a cited source; no allow rule needed
 - 10: `ps -eo pid,etimes,args` filtered for typescript-language-server, tsserver, rust-analyzer, gopls, nixd and younger than 300 s, after a worker run that did not use LSP (run 3178dde0, 16,949 tokens per request with LSP in the list) → none started
 - O9: test/claude.test.ts; runs 920c40b6 and fc606e6b
+- 9: `npm run check` after the review fixes (a396ea2) → exit 0, 499 tests, 499 pass, 0 fail
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
@@ -306,3 +307,8 @@ and ask runs keep the read-only list by design.
 - codex-diff r1: 2 findings
 - codex-diff r1 F1 the step 4 doctor test probes the host's real Codex when checking --backend codex => fixed (daf3f57)
 - codex-diff r1 F2 doctor hides that skill_budget 0 removes SLASH_COMMAND_TOOL_CHAR_BUDGET => fixed (daf3f57)
+- codex-diff r2: 3 findings
+- codex-diff r2 F1 docs say every tools false role gets --disallowedTools; only a non-delegating implement run does => fixed (a396ea2)
+- codex-diff r2 F2 the security note covers only the subagent guard, not the worker tool changes, LSP or WebSearch opt-in => fixed (a396ea2)
+- codex-diff r2 F3 the doctor test checks the LSP list for lean-worker only, not lean-manager => fixed (a396ea2)
+
