@@ -382,6 +382,10 @@ only.
   a `warning` event with the fixed text `output_held_open`, and the cleanup
   above stops the leftover (#63).
 
+## Skills
+
+Assigned skills are instructions, not code, and only come from trusted folders (`skills.folders`). Links are accepted only when `realpath(<folder>/<name>/SKILL.md)` lies under the real path of a trusted folder or under `/nix/store/`, where home-manager puts the owner's skills. Each role's `skills` allowlist limits which names a run may request. On Claude, the skill folder is granted read-only through `Read` allow rules in the per-run settings (no `--add-dir`), and deny rules still win.
+
 ## What is not protected
 
 - **Your own global setup applies to children.** They load your global

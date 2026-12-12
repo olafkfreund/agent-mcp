@@ -81,10 +81,11 @@ setting itself, are **loosening**.
 
 ### `skills`
 
-The skills a run of this role may be given through `run_start`'s `skills`
-(#110): skill names, or exactly `["*"]` for any skill in the trusted
-folders (see the top-level `skills`). Unset means none. Removing names is
-**safe**; other changes are **loosening**.
+The skills a run of this role may be given through `run_start` or
+`run_batch` (`skills`, #110): skill names (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`),
+or exactly `["*"]` for any skill in the trusted folders (see the top-level
+`skills`); mixing `"*"` with names is a config error. Unset means none.
+Removing names is **safe**; adding names or `"*"` is **loosening**.
 
 ### Backend bindings
 
@@ -406,7 +407,7 @@ Setting or changing `on_finish` is **loosening** (it runs a program);
 ## `skills`
 
 `folders`: the trusted skill folders, absolute or starting with `~/`,
-searched in order for `<folder>/<name>/SKILL.md` (#110). Default, when
+searched in order for `<folder>/<name>/SKILL.md` (#110). Missing folders are skipped. Default, when
 unset: `~/.agents/skills`, then Claude's, Codex's and agy's own skill
 folders. Deleting entries while keeping the order of the rest is **safe**;
 adding, replacing or reordering entries, and removing the setting, are

@@ -67,11 +67,11 @@ work, and what to report back.
 
 Useful options:
 
-- `wait_s`: how long to wait for an answer in this call (default 20, at most
-  50). If the run finishes in time, the result is included.
+- `wait_s`: how long to wait for an answer in this call (default 20, at most 50). If the run finishes in time, the result is included.
 - `timeout_s`: the time limit for the whole run.
 - `output_schema`: a JSON Schema for a structured answer.
 - `resume_session`: continue an earlier session (see below).
+- `skills`: 1–8 skill names from the plan step (names only, allowed by the role).
 
 A reply with `ignored_input: true` dropped a field it doesn't know: usually
 a misspelling, unless you are knowingly calling an older server.
