@@ -11,11 +11,13 @@ tiers:
   6: "standard: live token and tool checks on p620 by the manager; no code change"
 coders:
   3: "codex: small tricky logic (the kind rule and the argv, env and settings merge), and the owner asked for Codex as a coder on agent-mcp plans; independent once steps 1-2 are done, its tests pass on their own"
+  4: "agy: the owner asked for agy to code on this task; one computed line per role, independent once step 3 is done, its doctor test passes on its own"
   5: "agy: docs only, and the owner asked for agy as a coder on agent-mcp plans; independent of steps 3-4 once step 1 fixes the field names, so it runs in parallel with step 3"
 reviewers:
   - "codex (plan): the agent-team plan review"
-  - "agy (diff): reviews steps 1-4, which Codex and the manager implemented"
-  - "codex (diff): reviews step 5, which agy implemented; the owner asked for both providers as reviewers"
+  - "agy (plan): the owner asked for agy as a reviewer on this task"
+  - "agy (diff): reviews steps 1-3, which the manager and Codex implemented"
+  - "codex (diff): reviews steps 4-5, which agy implemented; the owner asked for both providers as reviewers"
 files:
   - src/config.ts
   - schema/config.schema.json
