@@ -245,7 +245,7 @@ test("doctor emits Claude lean checks per role even without a Claude binary", { 
   } } } } });
   const worker = (await doctor({ config: optedOut, adapters: backendAdapters(optedOut), stateDir, backend: "claude", env }))
     .find(({ check }) => check === "lean-worker")!;
-  assert.equal(worker.message, "unset SLASH_COMMAND_TOOL_CHAR_BUDGET");
+  assert.equal(worker.message, "--disallowedTools Task,Agent; unset SLASH_COMMAND_TOOL_CHAR_BUDGET");
 });
 
 test("doctor --probe records the result of one read-only turn", { timeout: 30_000 }, async (t) => {
