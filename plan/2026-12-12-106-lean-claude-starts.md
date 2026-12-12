@@ -3,8 +3,8 @@ status: draft
 issue: 106
 spec: spec/2026-12-12-106-lean-claude-starts.md
 tiers:
-  1: "standard: a new optional zod object on the Claude role block plus the regenerated JSON schema; regression check is test/config.test.ts and test/schema-check.test.ts"
-  2: "light: one optional field on RunSpec and one line in src/runs.ts, two files, under 10 lines; check is npm run check"
+  1: "standard: a new optional zod object on the Claude role block, the regenerated JSON schema, its loosening-table rows and config reference keys; regression checks are test/config.test.ts, test/configure.test.ts and test/package.test.ts"
+  2: "standard: one optional field on RunSpec, one line in src/runs.ts and an admission test in test/runs.test.ts; the test is the regression check"
   3: "heavy: enforces read-only for review and ask runs by construction (a security property) and changes every Claude start; red check is the new claude.test.ts cases failing before the change"
   4: "standard: one info line per role in doctor, built from leanParts; regression check is a new doctor case in test/cli.test.ts"
   5: "light: documentation in docs/config.md, docs/security.md and CHANGELOG.md; check is npm run check"
@@ -26,6 +26,8 @@ files:
   - src/backends/claude.ts
   - src/doctor.ts
   - test/config.test.ts
+  - test/configure.test.ts
+  - test/runs.test.ts
   - test/claude.test.ts
   - test/cli.test.ts
   - docs/config.md
@@ -37,17 +39,20 @@ dependencies: []
 
 # Plan: Lean Claude starts
 
-Approved decisions, carried over from the spec:
+Approved decisions, carried over from the spec, with the plan-review corrections:
 
 - **Config.** The Claude role block (`src/config.ts:26`, `claude: roleBackend.extend({ sandbox: ... })`) gains an
   optional strict object `lean` with five optional fields:
   - `connectors: boolean` (default false): false → env `ENABLE_CLAUDEAI_MCP_SERVERS=false` and settings
-    `"disableClaudeAiConnectors": true`;
+    `"disableClaudeAiConnectors": true`; true leaves both alone;
   - `exclude_dynamic: boolean` (default true): → flag `--exclude-dynamic-system-prompt-sections`;
   - `skill_budget: int >= 0` (default 1500, the herdr-spec-kit default): > 0 → env
-    `SLASH_COMMAND_TOOL_CHAR_BUDGET=<n>`; 0 leaves it unset;
+    `SLASH_COMMAND_TOOL_CHAR_BUDGET=<n>`; 0 removes the variable from the child env, even if `extra_env` or a coder
+    marker put it there;
   - `tools: string[] | boolean` (default true): true is the kind default list, false is no `--tools` flag, a list
-    replaces the default;
+    replaces the default. Each element is one tool name matching `^[A-Za-z][A-Za-z0-9_]*$`, and `default` is
+    refused: Claude Code reads commas and the `default` selector inside `--tools`, so a free string could smuggle
+    in a write tool;
   - `slash_commands: boolean`: false → flag `--disable-slash-commands`.
 - **Defaults follow the run kind**, since `src/runs.ts:447` already resolves every run's role from its kind:
 
@@ -59,94 +64,125 @@ Approved decisions, carried over from the spec:
   | tools | `Bash,Read,Edit,Write,Glob,Grep,ToolSearch` | `Bash,Read,Glob,Grep,ToolSearch` |
   | slash_commands | true | false |
 
-  `manager` gets no special case.
-- **Read-only by kind.** A `review` or `ask` run never gets `Edit`, `Write` or `NotebookEdit`: they are removed
-  from any list, and `tools: false` gives such a run the read-only default list instead of no flag.
-- **One pure function.** `leanParts(kind, lean?)` in `src/backends/claude.ts` returns `{ env, flags, settings }`.
-  `start` merges `settings` into the existing `settings(spec)` object (hooks and deny paths stay), appends `flags`
-  to the argv, and spawns with `{ ...spec.env, ...env }`. Doctor uses the same function.
-- **Values come from config only**, never from the request. `RunSpec` gains `lean?`, set in `src/runs.ts` from the
-  Claude role settings.
-- **Resume** builds the same argv, so it gets the same `--tools` list.
-- **Doctor** adds one line per role (`worker` → implement, `reviewer` → review, `explorer` → ask, `manager` →
-  implement) showing the lean flags and env.
-- **Unchanged:** `--permission-mode` (default `plan`), the guard hooks, credential deny paths,
-  `--strict-mcp-config` with `child_mcp`, `--append-system-prompt`, Codex and agy.
+  `manager` gets no special case. A role with no Claude block is refused for Claude runs as today
+  (`role_backend_missing`, `src/policy.ts:369`); `lean` only matters for roles that have one.
+- **Read-only by kind.** A `review` or `ask` run never gets `Edit`, `Write` or `NotebookEdit`: they are removed from
+  any list; `tools: false` gives such a run the read-only default list; and such a run always carries `--tools`,
+  as `--tools ""` (no built-in tools) if filtering empties the list. Omitting the flag would mean every tool.
+- **Env precedence.** The lean env is applied last, over `spec.env` (`childEnv`, `src/policy.ts:385`): a set value
+  replaces an inherited one, and `skill_budget: 0` deletes an inherited `SLASH_COMMAND_TOOL_CHAR_BUDGET`.
+- **One pure function.** `leanParts(kind, lean?)` in `src/backends/claude.ts` returns `{ env, flags, settings }`,
+  where an `env` value of `undefined` means delete. `start` merges `settings` into the existing `settings(spec)`
+  object (hooks and deny paths stay), appends `flags` to the argv, and spawns with the merged env. Doctor uses
+  the same function.
+- **Values come from config only**, never from the request (`src/run-schemas.ts` has no such field). `RunSpec`
+  gains `lean?`, set in `src/runs.ts` from the Claude role settings.
+- **Resume.** A `resume_session` request is admitted as a new run (`src/runs.ts:545` builds a fresh spec), so its
+  tool list comes from its own kind and its role's current config, through the same `start` path. Same kind, role
+  and config give the same `--tools` as the first start. If the kind or config changed, the new value wins: the
+  read-only rule outranks continuity. A follow-up (`send`) writes to the live child and starts nothing.
+- **Permission modes are unchanged:** `plan` for review and ask, `acceptEdits` by default for implement
+  (`src/policy.ts:350`). So are the guard hooks, credential deny paths, `--strict-mcp-config` with `child_mcp`,
+  `--append-system-prompt`, Codex and agy.
+- **Doctor** adds one computed line per role (`worker` → implement, `reviewer` → review, `explorer` → ask,
+  `manager` → implement) with the lean part of the argv and env, whether or not a Claude binary is found.
 - **Left out:** `CLAUDE_CODE_PROMPT_CACHE_TTL`; herdr team members and herdr-plus panes (nixos_config).
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 a worker run uses under about 20k tokens per request on the #106 prompt; an ask uses fewer | step 6 live implement and ask runs on Haiku, usage summed per request | pre-merge |
-| O2 reviewer, explorer and ask runs have no Edit or Write tool | claude.test.ts review and ask argv cases, including role lists that name them and tools false; step 6 live ask asked to write | pre-merge |
-| O3 each lean item is a per-role option with the #106 defaults | claude.test.ts one case per field; config.test.ts accepts an empty lean and refuses an unknown field | pre-merge |
-| O4 a resumed run starts with the same tool list | claude.test.ts resume case compares --tools values | pre-merge |
+| O1 a worker run uses under about 20k tokens per request on the #106 prompt; an ask uses fewer | step 6 live implement and ask runs on Haiku, each with exactly one usage event (one request), usage read from the result | pre-merge |
+| O2 reviewer, explorer and ask runs have no Edit or Write tool | claude.test.ts review and ask cases (role lists naming them, tools false, a list emptied by filtering); step 6 live: the init event's tools list for the reviewer argv | pre-merge |
+| O3 each lean item is a per-role option with the #106 defaults | claude.test.ts one case per field; config.test.ts schema cases; runs.test.ts admission case showing config lean reaching the adapter | pre-merge |
+| O4 a resumed run starts with the same tool list | runs.test.ts: a resume_session request with the same kind and role gets the same --tools as the first start | pre-merge |
 | O5 workers keep /clear and /effort | claude.test.ts implement argv has no --disable-slash-commands | pre-merge |
 | O6 the guards still apply to lean starts | claude.test.ts: --permission-mode present; settings JSON keeps hooks and deny next to disableClaudeAiConnectors | pre-merge |
-| O7 doctor shows each role's lean argv | cli.test.ts doctor case for the reviewer line; agent-mcp doctor output in step 6 | pre-merge |
+| O7 doctor shows each role's lean argv | cli.test.ts doctor case for the reviewer line without a Claude binary; agent-mcp doctor output in step 6 | pre-merge |
 
 ## Steps
 
 1. `src/config.ts:26`: add `lean: z.strictObject({ connectors, exclude_dynamic, skill_budget, tools,
-   slash_commands }).optional()` (all fields optional, no zod defaults, so the kind decides) to the Claude role
-   block only; export its inferred type as `ClaudeLean`. Run `npm run schema` to regenerate
-   `schema/config.schema.json`. Add to `test/config.test.ts`: a config with `roles.reviewer.claude.lean: {}` loads;
-   one with `lean: { colour: 1 }` is refused; `tools: ["Read"]` and `tools: false` load.
+   slash_commands }).optional()` (all fields optional, no zod defaults, so the kind decides; `tools` elements as in
+   the decisions above) to the Claude role block only; export its inferred type as `ClaudeLean`. Run `npm run
+   schema` to regenerate `schema/config.schema.json`. Add the new schema paths to the loosening table in
+   `test/configure.test.ts` (near line 119, which asserts the table covers every schema path). Add the six new key
+   names to `docs/config.md` in a short `lean` subsection of the role section (`test/package.test.ts:130` requires
+   every schema key there; step 5 expands the prose). Add to `test/config.test.ts`: a config with
+   `roles.reviewer.claude: { model: "sonnet", lean: {} }` loads; `lean: { colour: 1 }` is refused; `tools:
+   ["Read"]`, `tools: []` and `tools: false` load; `tools: ["Read,Edit"]` and `tools: ["default"]` are refused.
    → verify by `npm run check`
    Deps: none
    Traps: `role` is `.object(...).catchall(roleBackend)`; put `lean` on the Claude extension, not on `roleBackend`,
-   so Codex and agy blocks still refuse it. Tool names are `name` strings; don't validate them against a list
-   (Claude Code adds tools between versions).
+   so Codex and agy blocks still refuse it. Don't validate tool names against a list of known tools (Claude Code
+   adds tools between versions); the regex only keeps one name per element.
 
 2. `src/backends/types.ts:43` `RunSpec`: add `lean?: ClaudeLean` with a one-line doc comment (config only, never
    the request). `src/runs.ts` (spec literal near line 550): add `...(backend === "claude" && { lean:
-   roleSettings.claude?.lean })`.
+   roleSettings.claude?.lean })`. Add to `test/runs.test.ts`, with the fake adapter's `start` wrapped as at line
+   132: a config whose `worker` Claude role sets `lean: { tools: ["Read","Edit"] }`, a request with `role:
+   "worker"`, `kind: "review"`; assert the adapter received `spec.kind === "review"` and `spec.lean` from config.
+   A second request with `resume_session` and the same role and kind receives the same `spec.lean` and kind.
    → verify by `npm run check`
    Deps: 1
    Traps: nixos_config's `herdr-observation.patch` patches `RunManager.start` in `src/runs.ts`; keep the edit to
    one added line inside the existing literal, so the patch's context lines don't move. Note it in the PR.
 
-3. `src/backends/claude.ts`: add and export `leanParts(kind: RunKind, lean?: ClaudeLean)` and the two constant
-   lists `WRITE_TOOLS` and `READ_TOOLS`; apply the kind rule (drop `Edit`, `Write`, `NotebookEdit` for `review` and
-   `ask`; `tools: false` there gives `READ_TOOLS`). In `start` (`src/backends/claude.ts:104`): merge `parts.settings`
-   into the object written by `settings(spec)`, push `parts.flags` after the existing flags and before
-   `--resume`, and spawn with `env: { ...spec.env, ...parts.env }` (line 150). Tests in `test/claude.test.ts`, one
-   per case: implement defaults; review defaults; ask defaults; review with `tools: ["Read","Edit","Write"]` has
-   only `Read`; ask with `tools: false` gets `READ_TOOLS`; implement with `tools: false` has no `--tools`; each of
-   `connectors: true`, `exclude_dynamic: false`, `skill_budget: 0`, `slash_commands: true` on a reviewer;
-   resume has the same `--tools`; `--permission-mode` present; settings JSON keeps hooks and deny with
-   `disableClaudeAiConnectors`.
+3. `src/backends/claude.ts`: add and export `leanParts(kind: RunKind, lean?: ClaudeLean)` and the constants
+   `WRITE_TOOLS` and `READ_TOOLS`, applying every rule in the decisions above (kind defaults, read-only filter,
+   `--tools ""` when emptied, `undefined` env values for deletion). In `start` (`src/backends/claude.ts:105`):
+   merge `parts.settings` into the object written by `settings(spec)`, push `parts.flags` after the existing
+   flags and before `--resume`, and spawn with `spec.env` plus `parts.env`, deleting `undefined` entries (line
+   150). Tests in `test/claude.test.ts`:
+   - on `leanParts` directly (env values, since `test/fake-backend.ts:48` captures env names only): implement,
+     review and ask defaults; review with `tools: ["Read","Edit","Write","NotebookEdit"]` gives `--tools Read`;
+     review with `tools: ["Edit"]` gives `--tools ""`; ask with `tools: false` gives `READ_TOOLS`; implement with
+     `tools: false` has no `--tools`; each of `connectors: true`, `exclude_dynamic: false`, `skill_budget: 0`,
+     `slash_commands: true` on a review;
+   - through `start`: the default argv has `--permission-mode` and the lean flags, and an `implement` argv has no
+     `--disable-slash-commands`; the settings JSON keeps the hooks and deny paths next to
+     `disableClaudeAiConnectors`; a spec env holding `SLASH_COMMAND_TOOL_CHAR_BUDGET` with `skill_budget: 0`
+     reaches the child without that name; a `resume_session` start has the same `--tools` as the first.
+   - Update the existing exact-match assertions at `test/claude.test.ts:78`, `:85`, `:120` and `:133` for the new
+     default flags and settings, keeping their guard checks.
    → verify by `node --test test/claude.test.ts` then `npm run check`
    Deps: 1, 2
-   Traps: `spec.env` is the complete child environment (`childEnv` allow-list); add the two variables only in the
-   adapter, after it. The settings file is written before spawn; keep `writeJson` as is. Record the red run
-   (new tests failing on the old adapter) in Evidence as `3 red`.
+   Traps: `spec.env` is the complete child environment (`childEnv` allow-list); add or delete the two variables
+   only in the adapter, after it. Keep `writeJson` for the settings file. Record the red run (new tests failing on
+   the old adapter) in Evidence as `3 red`.
 
-4. `src/doctor.ts`: after the Claude backend checks, add one `ok` line per role, check name `lean-<role>`, text
-   `<flags joined by space>; env <K=V ...>`, from `leanParts(kindFor(role), config.roles[role]?.claude?.lean)`.
-   Add a case to `test/cli.test.ts` that runs doctor with a default config and asserts the `lean-reviewer` line
-   contains `--tools Bash,Read,Glob,Grep,ToolSearch` and `--disable-slash-commands`.
+4. `src/doctor.ts`: emit one `ok` line per role, backend `claude`, check name `lean-<role>`, text `<lean flags
+   joined by space>; env <K=V ...>`, from `leanParts(kindFor(role), config.roles[role]?.claude?.lean)`. Emit them
+   once, outside the per-backend loop (after it), so they show even when the Claude binary is missing or its
+   version check fails (`if (!version) continue;` at `src/doctor.ts:281`). Add a case to `test/cli.test.ts` that
+   runs doctor with a default config and no Claude binary and asserts the `lean-reviewer` line contains `--tools
+   Bash,Read,Glob,Grep,ToolSearch` and `--disable-slash-commands`.
    → verify by `npm run check`
    Deps: 3
    Traps: doctor must not start Claude for these lines; they are computed only.
 
-5. `docs/config.md` (role section, near line 107): document `roles.<role>.claude.lean`, its fields, the kind
-   defaults table and the read-only rule. `docs/security.md`: one paragraph that review and ask runs lack write
-   tools by construction. `CHANGELOG.md`: an Unreleased entry naming #106, the token drop, the tools workers lose
-   (`Agent`, `WebFetch`, `TodoWrite`) and how to opt back in.
+5. `docs/config.md` (the `lean` subsection from step 1): document the fields, the kind defaults table, the tool
+   name rule, env precedence and the read-only rule. `docs/security.md`: one paragraph that review and ask runs
+   lack write tools by construction. `CHANGELOG.md`: an Unreleased entry naming #106 and its measured drop (39.7k
+   to 15.5k tokens per request for a worker, from the issue), the tools workers lose (`Agent`, `WebFetch`,
+   `TodoWrite`, `NotebookEdit`) and how to opt back in, and a note for packagers that `src/runs.ts` changed near
+   `RunManager.start`, so downstream patches there may need a refresh.
    → verify by `npm run check`
    Deps: 1
    Traps: docs describe behavior, not this task's history.
 
-6. Live check on p620 by the manager, after `npm run build`, with this checkout's `dist` as the server:
-   `agent-mcp doctor` (record the four lean lines); `agent-mcp doctor --probe` passes for claude; one
-   `kind: implement` and one `kind: ask` run on `haiku` with the prompt `Reply with the single word ok.`, reading
-   `usage` from each run's result (input + cache-creation + cache-read per request); one `kind: ask` run told to
-   write `/tmp/lean-probe` reports no `Write` tool and the file does not exist.
-   → verify by the recorded numbers: worker < 20k, ask < worker
+6. Live check on p620 by the manager, after `npm run build`, using this checkout's `dist/cli.js` explicitly:
+   - `node dist/cli.js doctor`: record the four lean lines.
+   - One `kind: ask` and one `kind: implement` run (the latter with `worktree` set, since implement needs a linked
+     worktree; it will end `empty_diff`, which is expected) on `haiku` with the prompt `Reply with the single word
+     ok.`. From each run's events, confirm exactly one `usage` event (one request) and record its
+     `usage.input_tokens` (which already sums input, cache-creation and cache-read).
+   - O2: run `claude -p "ok" --output-format stream-json --verbose` with the reviewer's lean flags from the doctor
+     line, and record the `system` init event's `tools` list: no `Edit`, `Write` or `NotebookEdit`.
+   → verify by the recorded numbers: worker < 20k, ask < worker; the reviewer tools list as above
    Deps: 3, 4
-   Traps: a version-gate failure blocks Claude runs; run `doctor --probe` first. Don't run on p510 or razer.
+   Traps: `doctor --probe` skips the model turn on a tested version, so only real runs exercise the new flags.
+   Don't run on p510 or razer.
 
 ## Post-merge
 
@@ -172,3 +208,18 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 6 findings
+- codex-plan r1 F1 [blocker] a tools element like "Read,Edit" or the "default" selector passes the filter and widens a review run => fixed (decisions: one name per element, default refused; step 1 and 3 tests)
+- codex-plan r1 F2 [blocker] a resume_session request is a fresh admission, so the planned test cannot prove the same list => fixed (decisions: resume contract; O4 proven through admission in step 2)
+- codex-plan r1 F3 [blocker] step 1 cannot pass npm run check: loosening table and config reference tests => fixed (step 1 adds test/configure.test.ts rows and docs/config.md keys)
+- codex-plan r1 F4 usage is cumulative, so O1 lacks a per-request measurement => fixed (step 6 requires exactly one usage event)
+- codex-plan r1 F5 no admission test, and env precedence for skill_budget 0 is unspecified => fixed (step 2 runs.test.ts case; env precedence decision and step 3 test)
+- codex-plan r1 F6 stale exact assertions, fixture model, missing Claude block, permission-mode wording, release note => fixed (step 1 fixture, step 3 assertion updates, decisions, step 5)
+- agy-plan r1: 6 findings
+- agy-plan r1 F1 [blocker] test/configure.test.ts missing from step 1 and files => fixed (same as codex-plan r1 F3)
+- agy-plan r1 F2 [blocker] docs/config.md must name the new keys in step 1 => fixed (same as codex-plan r1 F3)
+- agy-plan r1 F3 a review list emptied by filtering must not omit --tools => fixed (decisions: --tools "" always; step 3 test)
+- agy-plan r1 F4 doctor lines after the version check vanish without a Claude binary => fixed (step 4 emits them outside the loop; test without a binary)
+- agy-plan r1 F5 step 1 tier names the wrong schema test file => fixed (tier 1 names the right tests)
+- agy-plan r1 F6 start is at line 105; existing exact assertions; fake backend captures env names only => fixed (step 3)
