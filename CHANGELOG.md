@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Changed: Claude runs now start lean by default, cutting worker prompt
+  overhead from 39.7k to 15.5k tokens per request (#106). Workers lose
+  `Agent`, `WebFetch`, `TodoWrite` and `NotebookEdit` by default; roles can
+  opt back in with `roles.<role>.claude.lean.tools`. Packagers:
+  `src/runs.ts` changed near `RunManager.start`, so downstream patches there
+  may need a refresh.
+
 - Added: `agy` `implement` runs on ACP copy images produced by the
   `image-generator` subagent into `agy-images/` in the worktree (#104).
 

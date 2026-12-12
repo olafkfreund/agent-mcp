@@ -122,6 +122,47 @@ Optional named agent for the backend. Changes are **loosening**.
 Optional Codex profile. A profile selects exec mode. Changes are
 **loosening**.
 
+#### `lean`
+
+Claude only: how lean a Claude run starts (#106). Every field is optional;
+an unset field takes the default for the run's kind. Changes are
+**loosening**.
+
+- `connectors`: keep the claude.ai connectors (`false` sets
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `"disableClaudeAiConnectors": true`).
+  Default `false`.
+- `exclude_dynamic`: pass `--exclude-dynamic-system-prompt-sections`.
+  Default `true`.
+- `skill_budget`: `SLASH_COMMAND_TOOL_CHAR_BUDGET`, which caps the skills
+  list. Default `1500`; `0` removes any inherited
+  `SLASH_COMMAND_TOOL_CHAR_BUDGET` from the child environment.
+- `tools`: the `--tools` list. `true` is the kind's default list, `false`
+  passes no flag, and a list of single tool names replaces the default.
+  Each element must match `^[A-Za-z][A-Za-z0-9_]*$`, and `default` is
+  refused, because Claude Code splits `--tools` on commas and reads
+  `default` as every tool.
+- `slash_commands`: `false` passes `--disable-slash-commands`. Default
+  `true` for `implement`, `false` for `review` and `ask`.
+
+Defaults by run kind:
+
+| Field | `implement` | `review`, `ask` |
+| --- | --- | --- |
+| `connectors` | `false` | `false` |
+| `exclude_dynamic` | `true` | `true` |
+| `skill_budget` | `1500` | `1500` |
+| `tools` | `Bash,Read,Edit,Write,Glob,Grep,ToolSearch` | `Bash,Read,Glob,Grep,ToolSearch` |
+| `slash_commands` | `true` | `false` |
+
+The lean environment is applied last over the child environment, so a set
+value replaces an inherited one and `skill_budget: 0` removes an inherited
+`SLASH_COMMAND_TOOL_CHAR_BUDGET`.
+
+`review` and `ask` runs never get `Edit`, `Write` or `NotebookEdit` (they
+are removed from any list). Setting `tools: false` on a `review` or `ask`
+run still gives it the read-only default list, and a list emptied by
+filtering becomes `--tools ""` so the flag is never omitted.
+
 ## `backends`
 
 Settings for `claude`, `codex`, `agy` and any other backend name the

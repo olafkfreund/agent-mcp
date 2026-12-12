@@ -178,6 +178,9 @@ overrides.
 
 A role may set a stronger or weaker permission for `implement`. A request can
 only lower it. Codex approval requests are declined without asking anyone.
+On Claude, `review` and `ask` runs also lack write tools (`Edit`, `Write`,
+`NotebookEdit`) by construction: they are absent from `--tools`, not merely
+denied by permission mode.
 On ACP, agy asks before each shell command and MCP tool call, and agent-mcp
 answers: a `review` or `ask` run has every command denied, and an `implement`
 run has them allowed. agy does not ask before workspace edits on ACP, so those

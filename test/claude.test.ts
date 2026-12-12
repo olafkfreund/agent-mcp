@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { claudeAdapter } from "../src/backends/claude.ts";
+import { claudeAdapter, leanParts } from "../src/backends/claude.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { capFor } from "../src/policy.ts";
@@ -63,6 +63,51 @@ async function harness(
 }
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
+const readTools = "Bash,Read,Glob,Grep,ToolSearch";
+const writeTools = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch";
+
+test("Claude lean defaults follow the run kind", () => {
+  for (const kind of ["implement", "review", "ask"] as const) {
+    const flags = ["--exclude-dynamic-system-prompt-sections", "--tools", kind === "implement" ? writeTools : readTools];
+    if (kind !== "implement") flags.push("--disable-slash-commands");
+    assert.deepEqual(leanParts(kind), {
+      flags, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "false", SLASH_COMMAND_TOOL_CHAR_BUDGET: "1500" },
+      settings: { disableClaudeAiConnectors: true },
+    });
+  }
+});
+
+test("Claude filters write tools on read-only runs, including empty selections", () => {
+  for (const kind of ["ask", "review"] as const) {
+    for (const [tools, expected] of [
+      [["Read", "Edit", "Write", "NotebookEdit"], "Read"], [["Edit"], ""], [false, readTools],
+    ] satisfies [string[] | false, string][]) {
+      assert.equal(valueOf(leanParts(kind, { tools }).flags, "--tools"), expected);
+    }
+  }
+  assert.ok(!leanParts("implement", { tools: false }).flags.includes("--tools"));
+});
+
+test("Claude review can override each lean setting", () => {
+  const connectors = leanParts("review", { connectors: true });
+  assert.deepEqual(connectors.settings, {});
+  assert.deepEqual(connectors.env, { SLASH_COMMAND_TOOL_CHAR_BUDGET: "1500" });
+  assert.deepEqual(leanParts("review", { skill_budget: 0 }).env, {
+    ENABLE_CLAUDEAI_MCP_SERVERS: "false", SLASH_COMMAND_TOOL_CHAR_BUDGET: undefined,
+  });
+  assert.ok(!leanParts("review", { exclude_dynamic: false }).flags.includes("--exclude-dynamic-system-prompt-sections"));
+  assert.ok(!leanParts("review", { slash_commands: true }).flags.includes("--disable-slash-commands"));
+});
+
+test("Claude removes an inherited skill budget from the child environment", async (t) => {
+  const fake = await harness(t);
+  const env = { ...fake.spec.env, SLASH_COMMAND_TOOL_CHAR_BUDGET: "4321" };
+  await (await fake.start({ env, lean: { skill_budget: 0 } })).done;
+  const names: string[] = JSON.parse(await fake.read("env.json"));
+  assert.ok(!names.includes("SLASH_COMMAND_TOOL_CHAR_BUDGET"));
+  assert.ok(names.includes("ENABLE_CLAUDEAI_MCP_SERVERS"));
+});
+
 test("Claude ask maps argv and stdin, writes private files and closes stdin", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   const handle = await fake.start({ instructions: "Answer only.", effort: "low" });
@@ -80,9 +125,10 @@ test("Claude ask maps argv and stdin, writes private files and closes stdin", { 
     "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"),
     "--strict-mcp-config", "--mcp-config", join(fake.cwd, "mcp.json"), "--effort", "low",
     "--append-system-prompt", "Answer only.", "--system-prompt-snapshot", "off",
+    "--exclude-dynamic-system-prompt-sections", "--tools", readTools, "--disable-slash-commands",
   ]);
   assert.equal((await stat(join(fake.cwd, "settings.json"))).mode & 0o777, 0o600);
-  assert.deepEqual(JSON.parse(await fake.read("settings.json")), {});
+  assert.deepEqual(JSON.parse(await fake.read("settings.json")), { disableClaudeAiConnectors: true });
   assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: {} });
   assert.equal(await fake.read("mcp-seen-mode"), "600\n");
   assert.ok(!fake.exists("mcp.json"));
@@ -104,7 +150,12 @@ test("Claude applies the capped permission mode to every kind and to resume", { 
     assert.ok(argv.includes("--strict-mcp-config"));
     assert.ok(!argv.includes("--bare"));
     assert.equal(argv.includes("--resume"), Boolean(resume));
-    if (resume) assert.equal(valueOf(argv, "--resume"), resume);
+    assert.equal(argv.includes("--disable-slash-commands"), kind !== "implement");
+    assert.equal(valueOf(argv, "--tools"), kind === "implement" ? writeTools : readTools);
+    if (resume) {
+      assert.deepEqual(argv.slice(-2), ["--resume", resume]);
+      assert.equal(valueOf(argv, "--tools"), valueOf((await fake.runs())[0], "--tools"));
+    }
   }
   await (await fake.start({ kind: "review", review_target: "base:main", child_mcp: "inherit" })).done;
   const argv = (await fake.runs()).at(-1)!;
@@ -117,7 +168,7 @@ test("Claude adds the guard hook only for configured executable guards", { timeo
     { path: "/opt/it's/guard", kind: "executable" }, { path: "/opt/hooks.json", kind: "file" },
   ] } } });
   await (await fake.start()).done;
-  assert.deepEqual(JSON.parse(await fake.read("settings.json")), { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [
+  assert.deepEqual(JSON.parse(await fake.read("settings.json")), { disableClaudeAiConnectors: true, hooks: { PreToolUse: [{ matcher: "Bash", hooks: [
     { type: "command", command: "'/opt/it'\\''s/guard'", timeout: 5, onFailure: "block" },
   ] }] } });
 });
@@ -131,6 +182,7 @@ test("Claude denies Read, Edit and Write on each credential path in absolute // 
   assert.deepEqual(deny.slice(0, 6), ["Read(//tmp/cred)", "Read(//tmp/cred/**)", "Edit(//tmp/cred)", "Edit(//tmp/cred/**)",
     "Write(//tmp/cred)", "Write(//tmp/cred/**)"]);
   assert.deepEqual(JSON.parse(await fake.read("settings.json")), {
+    disableClaudeAiConnectors: true,
     permissions: { deny },
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "'/opt/guard'", timeout: 5, onFailure: "block" }] }] },
   });

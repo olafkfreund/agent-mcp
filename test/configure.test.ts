@@ -57,6 +57,13 @@ test("the loosening table covers every config schema path", () => {
       add(`${binding}.agent`, "a", "b");
       add(`${binding}.profile`, "a", "b");
     }
+    const lean = `${prefix}.claude.lean`;
+    add(lean, undefined, {});
+    add(`${lean}.connectors`, false, true);
+    add(`${lean}.exclude_dynamic`, true, false);
+    add(`${lean}.skill_budget`, 1500, 0);
+    add(`${lean}.tools`, ["Read"], ["Read", "Edit"]);
+    add(`${lean}.slash_commands`, false, true);
   }
   add("backends", { codex: {} }, undefined);
   for (const backend of ["claude", "codex", "agy", "*"]) {
