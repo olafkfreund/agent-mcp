@@ -274,6 +274,9 @@ and ask runs keep the read-only list by design.
 - O1: `node dist/cli.js run --backend claude --kind ask --model haiku --prompt "Reply with the single word ok."` (runs 78c6537a and aef5944e) → one usage event each, 18,968 and 19,036 tokens: under 20k; above the worker because plan mode lists the credential deny rules (#107)
 - O2: `claude -p ... --permission-mode plan --tools Bash,Read,Glob,Grep,ToolSearch --disable-slash-commands --output-format stream-json --verbose` → system init tools ["Bash","Glob","Grep","Read","ToolSearch"]: no Edit, Write or NotebookEdit
 - 4: `npm run check` after the review fixes (daf3f57) → exit 0, 498 tests, 498 pass, 0 fail
+- 7: `npm run check` → exit 0, 499 tests, 499 pass, 0 fail (205b6db)
+- 7 red: `node --test test/claude.test.ts` with the new guard test on the old leanParts → 23 pass, 1 fail: "Claude gets no subagent tool unless the role allows delegation; review and ask never (#106)"
+- O8: test/claude.test.ts
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
