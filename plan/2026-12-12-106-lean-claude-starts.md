@@ -278,6 +278,7 @@ and ask runs keep the read-only list by design.
 - 7 red: `node --test test/claude.test.ts` with the new guard test on the old leanParts → 23 pass, 1 fail: "Claude gets no subagent tool unless the role allows delegation; review and ask never (#106)"
 - O8: test/claude.test.ts
 - 8: `npm run check` → exit 0, 499 tests, 499 pass, 0 fail (255a3a5)
+- 9: `npm run check` → exit 0, 499 tests, 499 pass, 0 fail (9c3554f)
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
