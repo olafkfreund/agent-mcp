@@ -219,6 +219,8 @@ removes its `skills` keys in the same bump that reverts.
 - O4: test/policy.test.ts "resolveSkills admits only allowed skills"; test/server.test.ts and test/cli.test.ts skill_not_allowed refusals
 - O5: test/server.test.ts "skills travel through run_start, run_batch, run_status and run_result"; test/cli.test.ts runs show lists skills
 - O6: test/runs.test.ts no-skills instructions equal roleContract; test/claude.test.ts no allow rules without skill_dirs
+- 5: `npm run check` → exit 0, 506 tests, 506 pass, 0 fail (199e6ac; implemented by agy run 4798bb9f, two wording fixes by the manager)
+- O7: skills/agent-mcp-delegate/SKILL.md; skills/agent-mcp-review/SKILL.md (repo part; the nixos_config part is post-merge)
 - 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
