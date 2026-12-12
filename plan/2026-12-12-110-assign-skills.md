@@ -201,10 +201,14 @@ removes its `skills` keys in the same bump that reverts.
 
 - Step 1 also adds the `skills` entries to docs/config.md (059b879): test/package.test.ts requires the config reference to name every schema key. Step 5 extends them.
 
+- Step 2: `resolveSkills` takes the folder list as a fourth argument (the caller passes `skillFolders(config, env)`), because a value import of config.ts from policy.ts breaks the follow CLI, which must not load config (test "the follow CLI skips config"). (bd64f1e)
+
 ## Evidence
 
 - 4: `npm run check` → exit 0, 502 tests, 502 pass, 0 fail (69354d0; implemented by Codex run 801ecce6, checked by the manager)
 - 4 red: `node --test --test-name-pattern="Claude allows Read" test/claude.test.ts` with the new test on the code before step 4 → 0 pass, 1 fail: "Claude allows Read on assigned skill directories alongside credential denials"
+- 2: `npm run check` → exit 0, 503 tests, 503 pass, 0 fail (bd64f1e)
+- 2 red: `node --test --test-name-pattern=resolveSkills test/policy.test.ts` before the implementation → SyntaxError: the requested module '../src/policy.ts' does not provide an export named 'resolveSkills'; 0 pass, 1 fail
 - 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
