@@ -202,6 +202,8 @@ removes its `skills` keys in the same bump that reverts.
 - Step 1 also adds the `skills` entries to docs/config.md (059b879): test/package.test.ts requires the config reference to name every schema key. Step 5 extends them.
 
 - Step 2: `resolveSkills` takes the folder list as a fourth argument (the caller passes `skillFolders(config, env)`), because a value import of config.ts from policy.ts breaks the follow CLI, which must not load config (test "the follow CLI skips config"). (bd64f1e)
+- Step 3: herdr-observation.patch (nixos_config) no longer applies: one hunk uses run_start's description line as context, and the plan shortens that line to keep run_start under agy's size budget. As the plan's trap says, the code stays as planned and nixos_config refreshes that one context line in its bump. (203dc70)
+- Step 3: the new CLI test sits before the dry-run state test, not at the end of test/cli.test.ts, because the patch appends there. The depth-1 case sets AGENT_MCP_DEPTH for one request in the runs test. (203dc70)
 
 ## Evidence
 
@@ -209,6 +211,14 @@ removes its `skills` keys in the same bump that reverts.
 - 4 red: `node --test --test-name-pattern="Claude allows Read" test/claude.test.ts` with the new test on the code before step 4 → 0 pass, 1 fail: "Claude allows Read on assigned skill directories alongside credential denials"
 - 2: `npm run check` → exit 0, 503 tests, 503 pass, 0 fail (bd64f1e)
 - 2 red: `node --test --test-name-pattern=resolveSkills test/policy.test.ts` before the implementation → SyntaxError: the requested module '../src/policy.ts' does not provide an export named 'resolveSkills'; 0 pass, 1 fail
+- 3: `npm run check` → exit 0, 506 tests, 506 pass, 0 fail (203dc70)
+- 3 red: `node --test --test-isolation=none --test-name-pattern="assigned skills reach" test/runs.test.ts` with the new test on the code before step 3 → 0 pass, 1 fail: "assigned skills reach the run's instructions and record, and nothing changes without them (#110)"
+- 3: run_start's published declaration (description + input schema, the formula at test/server.test.ts:216) → 995 bytes; run_batch → 607 bytes (203dc70)
+- 3: `git apply --check ~/.config/nixos/pkgs/agent-mcp/herdr-observation.patch` → "patch failed: src/server.ts:515" only: its context line is run_start's description, which this step shortens (203dc70)
+- O1: test/runs.test.ts "assigned skills reach the run's instructions and record"
+- O4: test/policy.test.ts "resolveSkills admits only allowed skills"; test/server.test.ts and test/cli.test.ts skill_not_allowed refusals
+- O5: test/server.test.ts "skills travel through run_start, run_batch, run_status and run_result"; test/cli.test.ts runs show lists skills
+- O6: test/runs.test.ts no-skills instructions equal roleContract; test/claude.test.ts no allow rules without skill_dirs
 - 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
