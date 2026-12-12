@@ -204,6 +204,8 @@ removes its `skills` keys in the same bump that reverts.
 - Step 2: `resolveSkills` takes the folder list as a fourth argument (the caller passes `skillFolders(config, env)`), because a value import of config.ts from policy.ts breaks the follow CLI, which must not load config (test "the follow CLI skips config"). (bd64f1e)
 - Step 3: herdr-observation.patch (nixos_config) no longer applies: one hunk uses run_start's description line as context, and the plan shortens that line to keep run_start under agy's size budget. As the plan's trap says, the code stays as planned and nixos_config refreshes that one context line in its bump. (203dc70)
 - Step 3: the new CLI test sits before the dry-run state test, not at the end of test/cli.test.ts, because the patch appends there. The depth-1 case sets AGENT_MCP_DEPTH for one request in the runs test. (203dc70)
+- Step 6 finding, fixed in db229dd: Claude's per-run settings also deny `Edit` and `Write` on every assigned skill folder. Read-only allow rules add no edit right, but the owner's worker role runs in bypassPermissions, where an edit outside the worktree is allowed unless denied; the live check rewrote extra.txt. A skill folder holds instructions for later runs, so this narrows the run. Shell commands are not covered by these rules, the same limit as for credential paths.
+- Step 6 finding, not fixed: Codex `gpt-6-luna` at low effort ignored the skill in two runs although it was recorded and delivered; `gpt-6.2-sol` followed it. Assign skills to runs on standard models or above, or the light Codex tier may skip them.
 
 ## Evidence
 
@@ -221,6 +223,16 @@ removes its `skills` keys in the same bump that reverts.
 - O6: test/runs.test.ts no-skills instructions equal roleContract; test/claude.test.ts no allow rules without skill_dirs
 - 5: `npm run check` → exit 0, 506 tests, 506 pass, 0 fail (199e6ac; implemented by agy run 4798bb9f, two wording fixes by the manager)
 - O7: skills/agent-mcp-delegate/SKILL.md; skills/agent-mcp-review/SKILL.md (repo part; the nixos_config part is post-merge)
+- 6: `AGENT_MCP_CONFIG=<overlay> node dist/cli.js run --dry-run --kind ask --backend codex --skill other-skill` → admitted false, reason skill_not_allowed; with `--skill nonce-probe` → admitted true
+- 6: Claude Code caller (`claude -p --strict-mcp-config --mcp-config <draft build>`, haiku) → codex run 629c9c86 and agy run 9c51a776 both succeeded with result.skills naming nonce-probe (219 bytes, sha256 e5eb19ba…); agy's answer starts with the nonce and quotes extra.txt's first line
+- 6: Codex caller (`codex exec -c mcp_servers.probe…` on the draft build) → claude explorer ask run 7b51ec1d (haiku, plan mode) succeeded; answer starts with the nonce and quotes extra.txt, so the Read allow rule works in plan mode
+- 6: codex runs direct: gpt-6.2-sol run 4132c684 → answer has the nonce and extra.txt's line; gpt-6-luna at low effort runs 629c9c86 and dfdfb15a → skill recorded but the answer ignored it (finding: the lightest Codex model does not follow developer instructions)
+- 6: Claude implement run in a linked worktree, acceptEdits overlay (run c5cb9742) → read extra.txt; Edit of extra.txt denied; file unchanged; probe.txt in the worktree written
+- 6: the same with the owner's worker config, bypassPermissions (run f4f22d7a) → Edit of extra.txt ALLOWED, file changed (restored); fixed in db229dd; rerun e7ee6ac4 → "File is in a directory that is denied by your permission settings", file unchanged
+- 6: `npm run check` after the fix → exit 0, 506 tests, 506 pass, 0 fail (db229dd)
+- O1: runs 9c51a776, 7b51ec1d, 4132c684
+- O2: pre-merge part: runs 629c9c86, 9c51a776 (Claude Code caller), 7b51ec1d (Codex caller)
+- O4: dry run skill_not_allowed above
 - 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
