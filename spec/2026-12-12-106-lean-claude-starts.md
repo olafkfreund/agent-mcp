@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 106
 intent: intent/2026-12-12-106-lean-claude-starts.md
 ---
