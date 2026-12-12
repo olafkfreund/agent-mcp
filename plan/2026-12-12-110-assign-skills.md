@@ -206,6 +206,7 @@ removes its `skills` keys in the same bump that reverts.
 - Step 3: the new CLI test sits before the dry-run state test, not at the end of test/cli.test.ts, because the patch appends there. The depth-1 case sets AGENT_MCP_DEPTH for one request in the runs test. (203dc70)
 - Step 6 finding, fixed in db229dd: Claude's per-run settings also deny `Edit` and `Write` on every assigned skill folder. Read-only allow rules add no edit right, but the owner's worker role runs in bypassPermissions, where an edit outside the worktree is allowed unless denied; the live check rewrote extra.txt. A skill folder holds instructions for later runs, so this narrows the run. Shell commands are not covered by these rules, the same limit as for credential paths.
 - Step 6 finding, not fixed: Codex `gpt-6-luna` at low effort ignored the skill in two runs although it was recorded and delivered; `gpt-6.2-sol` followed it. Assign skills to runs on standard models or above, or the light Codex tier may skip them.
+- Diff review fixes (1d68be1) refine three decisions: (1) only removing `skills.folders` entries from the end is safe, since dropping a middle folder can let a later copy win; replacing `["*"]` with names is safe; (2) the skill folder and SKILL.md, and their real paths, must be trusted and outside every credential path, and Claude's read rules cover the folder, its real folder, and a store copy only when that copy is a folder named after the skill (never the store itself); (3) the opened file is checked again (Linux `/proc/self/fd`, else device and inode), an unsearchable folder refuses, and malformed UTF-8 is refused.
 
 ## Evidence
 
@@ -233,6 +234,8 @@ removes its `skills` keys in the same bump that reverts.
 - O1: runs 9c51a776, 7b51ec1d, 4132c684
 - O2: pre-merge part: runs 629c9c86, 9c51a776 (Claude Code caller), 7b51ec1d (Codex caller)
 - O4: dry run skill_not_allowed above
+- 3: `npm run check` after the diff review fixes → exit 0, 506 tests, 506 pass, 0 fail (1d68be1)
+- 2: `node <scratch script> resolveSkills` on the owner's real folders → handoff and second-opinion resolve from ~/.agents/skills (8794 and 11171 bytes); nixos-secrets resolves with its folder and its store copy folder as read dirs, not /nix/store (1d68be1)
 - 1: `npm run check` → exit 0, 501 tests, 501 pass, 0 fail (059b879)
 
 ## Review triage
@@ -255,3 +258,14 @@ removes its `skills` keys in the same bump that reverts.
 - agy-plan r1 F5 unbounded read, skillDirectory import cycle, folders reject ~/ => fixed (3dfa6b2)
 - agy-plan r1 F6 steps 3 and 4 both edit RunSpec; configure field list lacks skills => fixed (3dfa6b2)
 - agy-plan r1 F7 spec says refusals have no run_id; code records one => fixed (c402590)
+- agy-diff r1: 0 findings
+- codex-diff r1: 9 findings
+- codex-diff r1 F1 [blocker] trust is checked on the path, not on the opened file => fixed (1d68be1)
+- codex-diff r1 F2 [blocker] skill dirs come from dirname(SKILL.md), which can be /nix/store or an untrusted real folder => fixed (1d68be1)
+- codex-diff r1 F3 [blocker] relative CODEX_HOME or CLAUDE_CONFIG_DIR make relative trusted folders => fixed (1d68be1)
+- codex-diff r1 F4 [blocker] a skill inside a credential path is delivered by the parent => fixed (1d68be1)
+- codex-diff r1 F5 removing a middle folder can change which copy wins without a loosening flag => fixed (1d68be1)
+- codex-diff r1 F6 an unsearchable folder falls through to a later folder => fixed (1d68be1)
+- codex-diff r1 F7 malformed UTF-8 is replaced, so delivered text differs from the counted and hashed bytes => fixed (1d68be1)
+- codex-diff r1 F8 ["*"] to a list of names is reported as loosening => fixed (1d68be1)
+- codex-diff r1 F9 the published skill record schema leaves bytes optional => fixed (1d68be1)
