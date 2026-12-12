@@ -1,4 +1,5 @@
 // The contract between the run manager and a backend. Policy and the verdict live outside adapters.
+import type { ClaudeLean } from "../config.ts";
 
 export type RunKind = "implement" | "review" | "ask";
 export type ReviewTarget = "uncommitted" | `base:${string}` | `commit:${string}`;
@@ -71,6 +72,8 @@ export interface RunSpec {
   binary?: string;
   /** Expanded, unique credential paths the child must not read (#88). */
   credential_paths?: string[];
+  /** Claude only: the role's lean start settings (#106), from config, never from the request. */
+  lean?: ClaudeLean;
 }
 
 export interface Capabilities {

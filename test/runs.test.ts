@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent } from "../src/backends/types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
@@ -3624,4 +3624,36 @@ test("the index sweep keeps entries whose run it cannot vouch for, and clears mi
   const manager = new RunManager({ config, adapters: new Map(), stateDir, reconcileOnStart: false });
   await manager.reconcile({ ...deadline(), scope: "index" });
   assert.deepEqual((await readdir(active)).sort(), ["linked", "mismatched"]);
+});
+
+test("a Claude run gets its role's lean config, on resume too, and keeps its kind (#106)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd);
+  const lean = { tools: ["Read", "Edit"] };
+  const claudeConfig = configSchema.parse({
+    backends: { claude: { enabled: true } },
+    roles: { worker: { claude: { model: "fake-model", lean } } },
+  });
+  const adapter = fakeAdapter({ id: "claude", args: ["--replay", replay] });
+  const start = adapter.start;
+  const specs: RunSpec[] = [];
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const manager = new RunManager({
+    config: claudeConfig, adapters: new Map([["claude", adapter]]), stateDir: join(root, "state"), serverId: "first", killAfterMs: 250,
+  });
+  t.after(async () => {
+    for (const run of await manager.list(deadline())) await manager.cancel(run.run_id, deadline());
+    await rm(root, { recursive: true, force: true });
+  });
+  const request = { backend: "claude", kind: "review", role: "worker", prompt: "lean", cwd, wait_s: 0 } satisfies RunRequest;
+  idOf(await manager.start(request, deadline()));
+  await until(() => specs.length, (n) => n === 1);
+  idOf(await manager.start({ ...request, resume_session: "session-1" }, deadline()));
+  await until(() => specs.length, (n) => n === 2);
+  for (const spec of specs) {
+    assert.equal(spec.kind, "review");
+    assert.deepEqual(spec.lean, lean);
+  }
+  assert.equal(specs[1]!.resume_session, "session-1");
 });
