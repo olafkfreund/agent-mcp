@@ -4,12 +4,36 @@ import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
-import type { Config } from "../config.ts";
+import type { ClaudeLean, Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
 import { launch } from "./codex.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunSpec, type Usage } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
 
 export const claudeTestedVersion = "2.1.332";
+
+export const WRITE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch";
+export const READ_TOOLS = "Bash,Read,Glob,Grep,ToolSearch";
+
+export function leanParts(kind: RunKind, lean: ClaudeLean = {}) {
+  const readOnly = kind !== "implement";
+  const budget = lean.skill_budget ?? 1500;
+  const env: Record<string, string | undefined> = {
+    SLASH_COMMAND_TOOL_CHAR_BUDGET: budget === 0 ? undefined : String(budget),
+  };
+  if (!lean.connectors) env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
+  const settings = lean.connectors ? {} : { disableClaudeAiConnectors: true };
+
+  const flags: string[] = [];
+  if (lean.exclude_dynamic ?? true) flags.push("--exclude-dynamic-system-prompt-sections");
+  if (Array.isArray(lean.tools)) {
+    const tools = readOnly ? lean.tools.filter((tool) => !["Edit", "Write", "NotebookEdit"].includes(tool)) : lean.tools;
+    flags.push("--tools", tools.join(","));
+  } else if (readOnly || lean.tools !== false) {
+    flags.push("--tools", readOnly ? READ_TOOLS : WRITE_TOOLS);
+  }
+  if (!(lean.slash_commands ?? !readOnly)) flags.push("--disable-slash-commands");
+  return { env, flags, settings };
+}
 
 const exec = promisify(execFile);
 const ownerAction = "owner_action: accept bypassPermissions once in your own Claude Code session";
@@ -108,9 +132,10 @@ export function claudeAdapter(config: Config): Adapter {
     const removeMcp = () => rm(mcpPath, { force: true });
     // A5: without a capped mode, fall back to read-only.
     const mode = spec.permission_mode ?? "plan";
+    const parts = leanParts(spec.kind, spec.lean);
     const argv = [
       "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,
-      "--permission-mode", mode, "--settings", await writeJson(join(spec.runDir, "settings.json"), settings(spec)),
+      "--permission-mode", mode, "--settings", await writeJson(join(spec.runDir, "settings.json"), { ...settings(spec), ...parts.settings }),
     ];
     if (servers) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
     if (spec.effort) argv.push("--effort", spec.effort);
@@ -118,6 +143,7 @@ export function claudeAdapter(config: Config): Adapter {
     if (spec.instructions) argv.push("--append-system-prompt", spec.instructions, "--system-prompt-snapshot", "off");
     if (spec.agent) argv.push("--agent", spec.agent);
     if (spec.output_schema) argv.push("--json-schema", JSON.stringify(spec.output_schema));
+    argv.push(...parts.flags);
     if (spec.resume_session) argv.push("--resume", spec.resume_session);
 
     let sessionId = spec.resume_session;
@@ -147,7 +173,12 @@ export function claudeAdapter(config: Config): Adapter {
     let child: Awaited<ReturnType<typeof launch>> | undefined;
     try {
       if (servers) await writeJson(mcpPath, { mcpServers: servers });
-      const options = { cwd: spec.cwd, env: spec.env, herdr: { config, label: "claude" } };
+      const env = { ...spec.env };
+      for (const [key, value] of Object.entries(parts.env)) {
+        if (value === undefined) delete env[key];
+        else env[key] = value;
+      }
+      const options = { cwd: spec.cwd, env, herdr: { config, label: "claude" } };
       child = await launch<ClaudeEvent>(spec.binary ?? binary(), argv, options, sink, receive, onStderr);
     } catch (error) {
       await removeMcp().catch(() => {

@@ -210,6 +210,12 @@ None yet.
 - 1: `npm run check` → 492 tests, 492 pass, 0 fail (lint and both type checks clean)
 - 2: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail; new case "a Claude run gets its role's lean config, on resume too, and keeps its kind (#106)" passes
 - O4: test/runs.test.ts
+- 3: `npm run check` → exit 0, 497 tests, 497 pass, 0 fail; `node --test test/claude.test.ts` → 23 pass (Codex run face8200, applied and rerun by the manager)
+- 3 red: `node --test test/claude.test.ts` with the new tests on the old src/backends/claude.ts → 1 fail: the file errors, `leanParts` is not exported
+- O2: test/claude.test.ts
+- O3: test/claude.test.ts
+- O5: test/claude.test.ts
+- O6: test/claude.test.ts
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
