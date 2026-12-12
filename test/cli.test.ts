@@ -218,6 +218,26 @@ esac`);
   }
 });
 
+test("doctor emits Claude lean checks per role even without a Claude binary", { timeout: 30_000 }, async (t) => {
+  const { env, stateDir } = await home(t);
+  const config = configSchema.parse({ backends: { claude: { binary: join(stateDir, "missing-claude") } } });
+  const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "claude", env });
+  const lean = checks.filter(({ backend, check }) => backend === "claude" && check.startsWith("lean-"));
+  assert.deepEqual(lean.map(({ check, status }) => [check, status]), [
+    ["lean-manager", "ok"],
+    ["lean-reviewer", "ok"],
+    ["lean-worker", "ok"],
+    ["lean-explorer", "ok"],
+  ]);
+  const reviewer = lean.find(({ check }) => check === "lean-reviewer")!;
+  assert.ok(reviewer.message.includes("--tools Bash,Read,Glob,Grep,ToolSearch"));
+  assert.ok(reviewer.message.includes("--disable-slash-commands"));
+  assert.ok(reviewer.message.includes("env ENABLE_CLAUDEAI_MCP_SERVERS=false SLASH_COMMAND_TOOL_CHAR_BUDGET=1500"));
+
+  const codexChecks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env });
+  assert.equal(codexChecks.some(({ check }) => check.startsWith("lean-")), false);
+});
+
 test("doctor --probe records the result of one read-only turn", { timeout: 30_000 }, async (t) => {
   const { env, stateDir, script } = await home(t);
   // agy 9.9.9 answers the probe with the recorded turn.

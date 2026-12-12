@@ -7,7 +7,8 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
-import type { Adapter, Capabilities } from "./backends/types.ts";
+import { leanParts } from "./backends/claude.ts";
+import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv } from "./policy.ts";
@@ -31,6 +32,13 @@ const terms = new Map<string, [Check["status"], string]>([
   ["agy", ["ok", "headless use as a subagent is permitted by Google's terms; see README#vendor-terms"]],
 ]);
 const handshake: Record<string, string> = { codex: "initialize", agy: "--version", claude: "--version" };
+const leanRoles = ["manager", "reviewer", "worker", "explorer"] as const;
+const leanKind: Record<(typeof leanRoles)[number], RunKind> = {
+  manager: "implement",
+  reviewer: "review",
+  worker: "implement",
+  explorer: "ask",
+};
 
 export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
   const home = env.HOME || homedir();
@@ -315,6 +323,19 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (backend === "claude") {
       const tested = version === adapter.testedVersion;
       add("interrupt", tested ? "ok" : "warn", tested ? "interrupt control message supported" : "untested on this version");
+    }
+  }
+  if (chosen.some(([id]) => id === "claude")) {
+    for (const role of leanRoles) {
+      const parts = leanParts(leanKind[role], config.roles[role]?.claude?.lean);
+      const flags = parts.flags.map((flag) => (flag === "" ? '""' : flag)).join(" ");
+      const envEntries = Object.entries(parts.env)
+        .filter((entry): entry is [string, string] => entry[1] !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => `${key}=${value}`)
+        .join(" ");
+      const message = [flags, envEntries ? `env ${envEntries}` : ""].filter(Boolean).join("; ");
+      checks.push({ backend: "claude", check: `lean-${role}`, status: "ok", message });
     }
   }
   if (options.cwd) {

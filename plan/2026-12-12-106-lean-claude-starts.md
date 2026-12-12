@@ -216,6 +216,8 @@ None yet.
 - O3: test/claude.test.ts
 - O5: test/claude.test.ts
 - O6: test/claude.test.ts
+- 4: `npm run check` → exit 0, 498 tests, 498 pass, 0 fail; new case "doctor emits Claude lean checks per role even without a Claude binary" (agy run 2e12df9e, applied and rerun by the manager)
+- O7: test/cli.test.ts
 - 5: `npm run check` → exit 0, 493 tests, 493 pass, 0 fail (docs from agy run 517f7ca8, applied and checked by the manager)
 
 ## Review triage
