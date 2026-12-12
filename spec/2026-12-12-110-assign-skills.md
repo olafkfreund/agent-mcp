@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 110
 intent: intent/2026-12-12-110-assign-skills.md
 ---
