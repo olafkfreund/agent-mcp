@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 118
 author: olafkfreund
 ---
@@ -37,8 +37,9 @@ through agent-mcp, it is the one place where route memory and floors work for al
   one rung up for a model failure, and a stop after 3 failures or 2 model failures for the same task.
 - **O5.** `run_start` refuses a run whose model and effort sit below the floor for its role, tier or domain (for
   example a reviewer, a `heavy` tier, or security and data work), and the refusal names the floor and the reason.
-- **O6.** Only runs the manager has verified count as passes in route memory; a run that merely `succeeded`,
-  an unlabeled old run, or a run without usage data never lowers a pick.
+- **O6.** Only runs the manager has verified count as passes in route memory; a run that merely `succeeded`
+  or an unlabeled old run never lowers a pick. Token counts never steer the pick, so a run without usage data
+  counts by its label alone.
 - **O7.** `runs report` shows, per work class, the rung runs started on and the rung they passed on, so the owner
   can see whether cheapest-first saves money before widening it.
 
