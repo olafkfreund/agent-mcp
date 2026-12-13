@@ -119,6 +119,7 @@ None yet.
 - O1: scratch probes, Claude 2.1.346, settings `Read(//d)`, `Edit(//d)`, `Read(//f)`, `Edit(//f)` → Read d/secret, d/sub/deep/s and f denied; Read sibling dx/s allowed; Write new d/new and d/sub/deep/new, Write f, Edit f unread denied; with `Edit(//d)` only, NotebookEdit d/n.ipynb after a Read → "Permission to edit ... has been denied"
 - O1: controls → no rules: Read f allowed; only `Write(//f)`: Write f succeeded (Write(path) matches nothing); only `Read(//f/**)`: Read f denied; skill folder with `Read(//s)`, `Read(//s/**)` allowed and `Edit(//s)` denied: Read s/x allowed, Write s/new denied
 - O1: `node dist/cli.js run --backend claude --kind ask --role explorer --model haiku` reading a default credential path missing on the host → run f55cd5b2, verdict failed/denied_actions, Read tool_result ok:false, settings.json holds 34 rules; the probe with that settings file → "File is in a directory that is denied by your permission settings."; without rules → "File does not exist."
+- O1: the same probes on Claude 2.1.332, agent-mcp's tested version, installed in a scratch folder with npm → reads 1-3 denied, sibling dx/s allowed, writes 5-7 and Edit 8 denied, NotebookEdit after a Read denied with `Edit(//d)` only, skill folder readable and Write denied, no-rules control allowed; no fixture changed
 - O2: run f55cd5b2's settings.json → 34 deny rules (installed build, run 6d30b8c9: 102)
 - O3: one-word ask, haiku, explorer, no tool calls and one message each → installed build (2159f69, 102 rules) run 6d30b8c9: 19,579 input tokens; branch build (34 rules) run 2d291276: 17,944; difference 1,635 (threshold 1,113); settings identical apart from the deny list, requests identical
 
@@ -130,3 +131,5 @@ None yet.
 - codex-plan r1 F3 [blocker] the usage event sums the whole turn, not the first request, and "most" is undefined => fixed (plan Tests: single-request check, threshold 1,113)
 - codex-plan r1 F4 rejected-alternatives list omits dropping plan mode => fixed (plan Decisions)
 - codex-plan r1 F5 the key-order trap is wrong: deepEqual ignores object key order => fixed (plan step 1 Traps)
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 [blocker] the probes ran on Claude 2.1.346 but 2.1.332, the tested version, is admitted without a probe; descendant matching unproven there => fixed (plan Evidence: the probes repeated on 2.1.332 with the same results)
