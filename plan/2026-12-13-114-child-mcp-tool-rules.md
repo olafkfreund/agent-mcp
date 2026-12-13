@@ -419,12 +419,21 @@ remove the key first.
 
 ## Deviations
 
-None yet.
+- Step 4: `codexAdapter` gets a test-only `discoveryTimeoutMs` option (default 15 s), like `approvalTimeoutMs`, so the
+  timeout refusal test doesn't wait 15 s.
+- Step 4: no test passes `-p <profile>` to discovery. A profile selects exec mode, and exec mode with rules is refused
+  at admission (tested through `capabilities`), so that path can't run. The code still passes `-p` when set.
+- Step 4: the discovery's `spec.env` is not asserted separately. The fake overwrites `env.json` on every spawn; the
+  discovery passes `spec.env` to the same `connect()` the run uses.
+- Step 4: test/fake-backend.ts gains `--mcp-status` (answers `mcpServerStatus/list` outside the replay), `--mcp-list`
+  for Codex, and a `cwd.ndjson` capture.
 
 ## Evidence
 
 - 1: `npm run check` → exit 0, 511 tests, 511 pass, 0 fail
 - 1 red: `node --test test/config.test.ts test/policy.test.ts test/configure.test.ts` with the new tests on the pre-step code → 4 fail (child_mcp_tools shape, toolAllowed, narrowing rows, loosening table)
+- 4: `npm run check` → exit 0, 520 tests, 520 pass, 0 fail
+- 4 red: `node --test --test-name-pattern="#114" test/codex.test.ts` with the new tests and fake on the step 2 code → 5 fail, 0 pass
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
 - 2: `npm run check` → exit 0, 515 tests, 515 pass, 0 fail
 - 2 red: `node --test --test-name-pattern="#114" test/runs.test.ts` with the new tests on the step 1 code → 4 fail, 0 pass

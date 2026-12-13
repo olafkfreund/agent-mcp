@@ -18,6 +18,8 @@ const { values } = parseArgs({
     codex: { type: "boolean" },
     agy: { type: "string" },
     "mcp-list": { type: "string" },
+    // Codex mcpServerStatus/list pages (#114): {server: {<name>: [page...]}, thread: [page...]}, outside the replay.
+    "mcp-status": { type: "string" },
     claude: { type: "string" },
     raw: { type: "string" },
     capture: { type: "string" },
@@ -44,6 +46,7 @@ if (typeof values.grandchild === "string") {
 if (capture) {
   appendFileSync(join(capture, "spawns"), `${process.pid}\n`);
   appendFileSync(join(capture, "argv.ndjson"), `${JSON.stringify(argv)}\n`);
+  appendFileSync(join(capture, "cwd.ndjson"), `${JSON.stringify(process.cwd())}\n`);
   // Names only: values may be secrets.
   writeFileSync(join(capture, "env.json"), JSON.stringify(Object.keys(process.env).sort()));
 }
@@ -52,6 +55,10 @@ if (values.codex && argv.includes("--version")) {
   process.exit(0);
 }
 if (values.codex && argv.includes("mcp") && argv.includes("list")) {
+  if (typeof values["mcp-list"] === "string") {
+    process.stdout.write(values["mcp-list"]);
+    process.exit(process.exitCode);
+  }
   console.log(JSON.stringify([
     { name: "allowed", transport: { command: "server" } },
     { name: "blocked", transport: { command: "server" } },
@@ -89,7 +96,25 @@ stdin.on("close", () => {
 });
 
 if (typeof values.jsonrpc === "string") {
-  const lines = stdin[Symbol.asyncIterator]();
+  const replayed = stdin[Symbol.asyncIterator]();
+  const status = typeof values["mcp-status"] === "string" ? JSON.parse(readFileSync(values["mcp-status"], "utf8")) : undefined;
+  // mcpServerStatus/list is answered from its own file and never uses up a replay line; "hang" leaves it unanswered.
+  const lines = {
+    async next(): Promise<IteratorResult<string>> {
+      for (;;) {
+        const next = await replayed.next();
+        if (next.done || !status) return next;
+        const request = JSON.parse(next.value);
+        if (request.method !== "mcpServerStatus/list") return next;
+        const { serverName, threadId, cursor } = request.params ?? {};
+        const pages = threadId ? status.thread : status.server?.[serverName];
+        const page = pages?.[Number(cursor ?? 0)] ?? { data: [], nextCursor: null };
+        if (page === "hang") continue;
+        const reply = page.error ? { id: request.id, error: { code: -32603, message: page.error } } : { id: request.id, result: page };
+        process.stdout.write(`${JSON.stringify(reply)}\n`);
+      }
+    },
+  };
   const ids = new Map<number | string, number | string>();
   for (const line of readFileSync(values.jsonrpc, "utf8").split("\n").filter(Boolean)) {
     const { dir, msg } = JSON.parse(line);
