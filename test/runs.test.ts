@@ -3777,6 +3777,11 @@ test("tool rules need a verified version and the adapter's floor; allow_unverifi
   Object.assign(floored, { toolRulesMinVersion: "0.0.1" });
   const below = await setup(t, floored, { config: ruled(listed) });
   assert.equal((await below.manager.start({ ...below.request, role: "explorer" }, deadline())).reason, "tool_rules_unverified");
+  // Claude's floor: 2.1.294 is refused even when it is the tested version.
+  const claudeLike = fakeAdapter({ args: ["--replay", replay] });
+  Object.assign(claudeLike, { testedVersion: "2.1.294", toolRulesMinVersion: "2.1.295", version: async () => "2.1.294" });
+  const old = await setup(t, claudeLike, { config: ruled(listed) });
+  assert.equal((await old.manager.start({ ...old.request, role: "explorer" }, deadline())).reason, "tool_rules_unverified");
   // Without rules the floor doesn't apply.
   const plain = await setup(t, floored);
   assert.equal((await plain.manager.start({ ...plain.request, role: "explorer", dry_run: true }, deadline()) as { admitted?: boolean }).admitted, true);
