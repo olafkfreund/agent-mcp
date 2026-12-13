@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 114
 intent: intent/2026-12-13-114-child-mcp-tool-rules.md
 ---
@@ -46,10 +46,23 @@ agent-mcp without `allow_delegate`, keep no rule, and a dropped rule doesn't cou
 
 ### Admission (O2)
 
-A run whose spec still has rules after that filtering is admitted only when both of these hold:
-- **The backend version is verified.** `allow_unverified` (`src/runs.ts:526`) doesn't apply to it. Enforcement
-  depends on version-specific behaviour: Claude's hook fields and `onFailure`, Codex's status method, and agy's
-  `ToolName`. A run that fails this is refused with `tool_rules_unverified`.
+The servers and rules a run gets are computed first: `childMcp()` filtering, then the rules for the servers that
+remain. Every gate below uses that same result, so a rule that filtering drops (agent-mcp without
+`allow_delegate`) never causes a refusal.
+
+A run that still has rules is admitted only when all of these hold:
+- **The backend version is verified.** `allow_unverified` (`src/runs.ts:526`) doesn't apply. Otherwise the run is
+  refused with `tool_rules_unverified`.
+- **The version has the feature enforcement needs.** "Verified" only means the tested version or a passed
+  file-read probe; that probe doesn't exercise these features. So each backend also needs:
+  - **Claude:** 2.1.295 or later. `mcp_server` came in 2.1.274, and `onFailure: "block"` in 2.1.295, so a hook that
+    crashes or times out blocks. An older version is refused with `tool_rules_unverified`. The gate also fails
+    closed by itself: a missing `mcp_server` field blocks the call.
+  - **Codex:** the decision is a check at run time, not a raised tested version. Discovery must succeed on the
+    binary the run will use, through the method, the row and `enabled_tools`. A binary without
+    `mcpServerStatus/list` fails discovery and the run is refused. Codex has honoured `enabled_tools` since well
+    before 0.172, including `[]`, which leaves a server with no tools (checked live on 0.177.4).
+  - **agy ACP:** the handshake gate as today, and `ToolName` checked on every call; a missing one is refused.
 - **The backend can enforce rules on this transport.** Otherwise the run is refused with
   `tool_rules_unenforced`. This applies under `"inherit"` too.
 
@@ -105,6 +118,16 @@ An empty result gives `enabled_tools=[]`: the server stays, with no tools. A fai
 `toolsError`, a missing row or an invalid response refuses the run before the turn (`tool_rules_unenforced`).
 The list is taken fresh for every run.
 
+Only ordinary configured servers can have Codex rules, because only for those is it known that
+`mcp_servers.<name>.enabled_tools` governs the registration:
+- A rule naming `codex_apps`, the built-in apps server that is absent from `mcp list`, is refused with
+  `tool_rules_unenforced`.
+- So is a discovered row with a non-null `pluginId` or `environmentId`.
+- So is a ruled server missing from `codex mcp list`.
+
+The refusal reaches the caller as the public error `tool_rules_unenforced` (the `errorCode` mapping in
+`src/runs.ts:140`), and no turn starts.
+
 Codex hides a blocked tool rather than refusing the call. The adapter writes one `tool_rules` event per server,
 naming the server and the exact `enabled_tools` list, so the record shows what was registered. This is a
 stronger reading of O2's "refused".
@@ -134,6 +157,12 @@ default, and its rule syntax can't express an allow list.
   - `tool_rules`, with `name: "<server>"` and `tools: [...]`: Codex emits one per server with a rule.
 - The refused call still shows as today's tool result with `ok: false`, and on agy it is counted in
   `denied_actions`.
+- **agy ACP names MCP calls.** A `call_mcp_tool` call and its result are named `<server>/<tool>` from the validated
+  `rawInput`, matched by the ACP call id, as the print transport already does (`src/backends/agy.ts:170`).
+  Today they are named `call_mcp_tool`. This lets a successful allowed call be proven from the record.
+- **`run_status` shows the names.** Its event projection (`src/runs.ts:1234`), which today forwards `name` only for
+  `tool_call` and `tool_result`, also forwards it for `tool_denied` and `tool_rules`, under the same 64-character
+  `toolName` check (`src/states.ts:33`). A longer name is left out of `run_status` and stays in `events.ndjson`.
 - `run --dry-run` and the `run_start` dry run return `child_mcp` and `child_mcp_tools` as the run would get
   them, after delegation filtering. `DryReply` (`src/run-schemas.ts:119`) gets both fields. Codex patterns are not expanded in a dry run: it doesn't start servers.
 - `agent-mcp doctor` prints, once and outside the per-backend loop, one `ok` line per role with rules, for example
