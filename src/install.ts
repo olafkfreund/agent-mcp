@@ -13,7 +13,9 @@ export type Client = (typeof clients)[number];
 
 const skillNames = ["agent-mcp-delegate", "agent-mcp-review"];
 const olderBuild = /^\/nix\/store\/[^/]*agent-mcp[^/]*(\/|$)/;
-const eagerTools = ["agents_list", "run_start", "run_status", "run_result", "run_send", "run_cancel"];
+const agyTools = ["agents_list", "run_start", "run_status", "run_result", "run_send", "run_cancel"];
+// agy 1.5.29 drops an eager run_start, and reaches a lazy one through call_mcp_tool (#112).
+const eagerTools = agyTools.filter((tool) => tool !== "run_start");
 export const codexBlock = [
   "[mcp_servers.agent_mcp]",
   'command = "agent-mcp"',
@@ -210,12 +212,20 @@ export async function install(options: InstallOptions): Promise<void> {
     changes.push(await jsonChange(servers, { mcpServers: { "agent-mcp": agyEntry } }, (value) => {
       expect(servers, optional(value.mcpServers, isObject));
       const current = value.mcpServers?.["agent-mcp"];
-      expect(servers, optional(current, isObject) && optional(current?.tools, isObject));
-      value.mcpServers = { ...value.mcpServers, "agent-mcp": { ...current, ...agyEntry, tools: { ...current?.tools, ...agyEntry.tools } } };
+      expect(servers, optional(current, isObject) && optional(current?.tools, isObject)
+        && optional(current?.tools?.run_start, isObject));
+      const tools = { ...current?.tools, ...agyEntry.tools };
+      if (tools.run_start && Object.hasOwn(tools.run_start, "eager")) {
+        // Replacing the value keeps the key in place, so an entry already without eager is never rewritten.
+        const { eager: _eager, ...rest } = tools.run_start;
+        if (Object.keys(rest).length) tools.run_start = rest;
+        else delete tools.run_start;
+      }
+      value.mcpServers = { ...value.mcpServers, "agent-mcp": { ...current, ...agyEntry, tools } };
     }));
     if (options.allowTools) {
       const settings = join(home, ".gemini", "antigravity-cli", "settings.json");
-      const allow = eagerTools.map((tool) => `mcp(agent-mcp/${tool})`);
+      const allow = agyTools.map((tool) => `mcp(agent-mcp/${tool})`);
       changes.push(await jsonChange(settings, { permissions: { allow } }, (value) => {
         expect(settings, optional(value.permissions, isObject) && optional(value.permissions?.allow,
           (list) => Array.isArray(list) && list.every((rule) => typeof rule === "string")));

@@ -901,7 +901,8 @@ test("install agy refuses unexpected shapes before writing anything", async (t) 
     assert.equal(await readFile(file, "utf8"), JSON.stringify(value));
     assert.equal(await readFile(file === servers ? settings : servers, "utf8"), "{}");
   };
-  for (const mcpServers of [null, [], "x", { "agent-mcp": "x" }, { "agent-mcp": { tools: [] } }]) {
+  for (const mcpServers of [null, [], "x", { "agent-mcp": "x" }, { "agent-mcp": { tools: [] } },
+    { "agent-mcp": { tools: { run_start: 1 } } }]) {
     await refused(servers, { mcpServers });
   }
   for (const permissions of [null, [], { allow: "command(ls)" }, { allow: [1] }, { allow: {} }]) {
@@ -932,8 +933,8 @@ test("install agy merges its entry, allows tools only on request and masks other
   assert.deepEqual(written.other, other);
   assert.equal(written["agent-mcp"].timeoutSeconds, 300);
   assert.deepEqual(Object.keys(written["agent-mcp"].tools),
-    ["agents_list", "run_start", "run_status", "run_result", "run_send", "run_cancel"]);
-  assert.deepEqual(written["agent-mcp"].tools.run_start, { eager: true });
+    ["agents_list", "run_status", "run_result", "run_send", "run_cancel"]);
+  assert.equal(written["agent-mcp"].tools.run_start, undefined);
   assert.deepEqual(JSON.parse(await readFile(settings, "utf8")).permissions.allow, ["command(ls)"]);
 
   await run("agy", { yes: true, allowTools: true });
@@ -946,6 +947,41 @@ test("install agy merges its entry, allows tools only on request and masks other
 
   await writeFile(servers, '{"SENTINEL-BROKEN');
   await assert.rejects(run("agy"), (error: Error) => !error.message.includes("SENTINEL"));
+});
+
+test("install agy removes eager from run_start in place and leaves a clean entry alone (#112)", async (t) => {
+  const { root, run } = await installing(t);
+  const dir = join(root, ".gemini", "config");
+  const servers = join(dir, "mcp_config.json");
+  await mkdir(dir, { recursive: true });
+  const eager = { eager: true };
+  const entry = (tools: object) => ({ mcpServers: { "agent-mcp": { command: "agent-mcp", args: ["serve"], timeoutSeconds: 300, tools } } });
+  const toolsOf = async () => JSON.parse(await readFile(servers, "utf8")).mcpServers["agent-mcp"].tools;
+
+  // a. The entry an older install wrote: run_start goes, the other five stay.
+  await writeFile(servers, JSON.stringify(entry({ agents_list: eager, run_start: eager, run_status: eager,
+    run_result: eager, run_send: eager, run_cancel: eager })));
+  // Fixed, distinct times: each write keeps a backup named by its time.
+  await run("agy", { yes: true, now: () => new Date(1_000) });
+  assert.deepEqual(await toolsOf(), { agents_list: eager, run_status: eager, run_result: eager, run_send: eager, run_cancel: eager });
+  assert.deepEqual(Object.keys(await toolsOf()), ["agents_list", "run_status", "run_result", "run_send", "run_cancel"]);
+
+  // b. Other settings on run_start stay, at the same key position; another tool's entry is kept.
+  await writeFile(servers, JSON.stringify(entry({ agents_list: eager, run_start: { eager: true, note: "x" }, custom: eager })));
+  await run("agy", { yes: true, now: () => new Date(2_000) });
+  const kept = await toolsOf();
+  assert.deepEqual(Object.keys(kept), ["agents_list", "run_start", "custom", "run_status", "run_result", "run_send", "run_cancel"]);
+  assert.deepEqual(kept.run_start, { note: "x" });
+  assert.deepEqual(kept.custom, eager);
+
+  // c. An entry already in the new shape is not rewritten on the first run.
+  const clean = JSON.stringify(entry({ agents_list: eager, run_start: { note: "x" }, run_status: eager,
+    run_result: eager, run_send: eager, run_cancel: eager }), null, 2) + "\n";
+  await writeFile(servers, clean);
+  for (const name of await readdir(dir)) if (name.endsWith(".bak")) await rm(join(dir, name));
+  assert.match(await run("agy", { yes: true }), /already up to date/);
+  assert.equal(await readFile(servers, "utf8"), clean);
+  assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".bak")), []);
 });
 
 test("install claude only prints the command; protected and Nix-managed targets are refused", async (t) => {
