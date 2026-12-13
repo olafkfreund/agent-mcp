@@ -103,7 +103,7 @@ const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "r
 /** Why a queued run waits (#66). */
 const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
 const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "timeout_s", "caps",
-  "would_queue", "project_policy", "worktree", "review_by"];
+  "would_queue", "project_policy", "worktree", "review_by", "child_mcp", "child_mcp_tools"];
 const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy"];
 
 export const outputSchemas = {
@@ -137,6 +137,11 @@ export const outputSchemas = {
     dry_run: z.literal(true).optional(), admitted: z.boolean().optional(), backend: maybe, kind: maybe, role: maybe, model: maybe,
     effort: maybe, timeout_s: count, caps: z.record(z.string(), z.unknown()).optional(), would_queue: z.boolean().optional(),
     review_by: maybe,
+    // The child's MCP servers and tool rules after delegation filtering (#114).
+    child_mcp: z.union([z.array(z.string()), z.literal("inherit")]).optional(),
+    child_mcp_tools: z.record(z.string(), z.union([
+      z.strictObject({ allow: z.array(z.string()) }), z.strictObject({ block: z.array(z.string()) }),
+    ])).optional(),
   }).meta({ oneOf: [
     { required: ["state"], properties: { worktree: { type: "object" } }, propertyNames: { enum: ORDINARY_KEYS } },
     {

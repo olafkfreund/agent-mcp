@@ -267,9 +267,12 @@ export function agyAdapter(config: Config): Adapter {
         }
       },
     }),
-    capabilities: () => ({
+    capabilities: (spec?: RunSpec) => ({
       steer: false, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
-      mcp_allowlist: "enforced", credential_paths: config.backends.agy.transport === "acp" ? "partial" : "unenforced",
+      // Print-mode deny rules cannot express an allow list, so tool rules are only enforced over ACP (#114).
+      mcp_allowlist: config.backends.agy.transport === "print" && Object.keys(spec?.child_mcp_tools ?? {}).length
+        ? "unenforced" : "enforced",
+      credential_paths: config.backends.agy.transport === "acp" ? "partial" : "unenforced",
     }),
     async probe() {
       const found = await version();

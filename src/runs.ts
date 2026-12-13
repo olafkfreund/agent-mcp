@@ -9,7 +9,7 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, GIT_SAFE, ownerGone, PolicyError,
+  capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, ownerGone, PolicyError, versionAtLeast,
   processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
@@ -141,6 +141,7 @@ function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
   if (error.startsWith("owner_action:")) return "owner_action";
   if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
+  if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
   if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
     || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
   // A transient pattern never yields a classified code: those come only from a structured field (#89).
@@ -523,6 +524,19 @@ export class RunManager {
         throw new PolicyError("backend_unverified", "backend handshake did not pass the gate");
       }
       const state = adapter.handshake ? "verified" : gateState(installed, adapter.testedVersion, probes);
+      // Tool rules need a version known to enforce them: allow_unverified does not stretch that far (#114).
+      // A missing role is refused later, by resolveModel.
+      const rules = config.roles[role] && effectiveRules(config.roles[role]);
+      if (rules && (state !== "verified"
+        || (adapter.toolRulesMinVersion && !versionAtLeast(installed ?? undefined, adapter.toolRulesMinVersion)))) {
+        gate = {
+          ...(installed && validVersion.test(installed) && { installed_version: installed }),
+          ...(validVersion.test(adapter.testedVersion) && { tested_version: adapter.testedVersion }),
+          // A verified version below the floor is reported as unverified for this purpose.
+          state: state === "verified" ? "unverified" : state,
+        };
+        throw new PolicyError("tool_rules_unverified", "this backend version is not verified to enforce tool rules");
+      }
       if (state !== "verified" && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
         gate = {
           ...(installed && validVersion.test(installed) && { installed_version: installed }),
@@ -553,12 +567,13 @@ export class RunManager {
         kind, prompt: prompt ?? "", cwd, role, instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
+        ...(rules && { child_mcp_tools: rules }),
         depth: depth + 1, runDir, binary: path,
         credential_paths: [...new Set([...config.policy.credential_paths, ...config.policy.extra_credential_paths])],
         ...(skills && { skill_dirs: skills.dirs }),
         ...(backend === "claude" && { lean: roleSettings.claude?.lean, allow_delegate: roleSettings.allow_delegate }),
       };
-      spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist);
+      spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
       if (dry) {
@@ -567,7 +582,7 @@ export class RunManager {
         return {
           dry_run: true, admitted: true, backend, kind, role, ...model, timeout_s, caps, would_queue: this.wouldQueue(backend, role, project),
           ...(project_policy && { project_policy }), ...(request.worktree !== undefined && { worktree: "new" as const }),
-          ...(review_by && { review_by }),
+          ...(review_by && { review_by }), child_mcp: spec.child_mcp, ...(rules && { child_mcp_tools: rules }),
         } satisfies DryReply as DryReply;
       }
       // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
@@ -576,7 +591,8 @@ export class RunManager {
       if (expired()) return;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
-        tier: request.tier, escalated_from: request.escalated_from, ...(skills && { skills: skills.record }), caps, state: "queued",
+        tier: request.tier, escalated_from: request.escalated_from, ...(skills && { skills: skills.record }),
+        ...(rules && { child_mcp_tools: rules }), caps, state: "queued",
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
         ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
         ...(made && { worktree: { path: made.path, branch: made.branch } }), ...(review_of && { review_of }),
@@ -1231,7 +1247,7 @@ export class RunManager {
           const type = typeof event.type === "string" && eventType.test(event.type) ? event.type : "?";
           return {
             t, type,
-            ...((event.type === "tool_call" || event.type === "tool_result") &&
+            ...((event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_denied" || event.type === "tool_rules") &&
               typeof event.name === "string" && toolName.test(event.name) && { name: event.name }),
           };
         });

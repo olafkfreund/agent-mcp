@@ -1304,13 +1304,17 @@ test("the published run_start output schema rejects malformed dry replies (#65)"
   };
   const refused = { dry_run: true, admitted: false, reason: "backend_unavailable" };
   for (const reply of [{ run_id: "r", state: "queued" }, { state: "failed", reason: "invalid_request" }, admitted,
-    { ...admitted, worktree: "new", stale_server: true }, refused]) {
+    { ...admitted, worktree: "new", stale_server: true }, refused,
+    // #114: child_mcp always, child_mcp_tools when rules remain.
+    { ...admitted, child_mcp: [] }, { ...admitted, child_mcp: "inherit" },
+    { ...admitted, child_mcp: ["llm-index"], child_mcp_tools: { "llm-index": { allow: ["status"] } } }]) {
     assert.ok(valid(reply), `${JSON.stringify(reply)}: ${JSON.stringify(valid.errors)}`);
   }
   for (const reply of [
     { dry_run: true, admitted: true }, { dry_run: true, admitted: false }, { ...admitted, run_id: "r" },
     { ...admitted, state: "queued" }, { reason: "x" }, { state: "failed", admitted: true }, { ...refused, refused: true },
     { ...admitted, worktree: { path: "/x", branch: "b" } }, { ...refused, model: "x" }, { ...admitted, review: { state: "running" } },
+    { ...refused, child_mcp: [] }, { ...admitted, child_mcp_tools: { a: { allow: ["x"], block: ["y"] } } },
   ]) {
     assert.ok(!valid(reply), `${JSON.stringify(reply)} should be rejected`);
   }

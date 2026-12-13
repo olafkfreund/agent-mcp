@@ -17,6 +17,8 @@ export interface Adapter {
   handshake?(binary?: string): Promise<string | undefined>;
   /** The handshake this adapter was tested with. */
   readonly testedHandshake?: string;
+  /** The oldest version that can enforce child_mcp_tools (#114), when the backend needs one. */
+  readonly toolRulesMinVersion?: string;
   /** Binary, version and login, for doctor and version gating. */
   probe(): Promise<ProbeResult>;
   /** What a caller may ask for. */
@@ -64,6 +66,8 @@ export interface RunSpec {
   env: Record<string, string>;
   /** MCP servers the child may use (A1). */
   child_mcp: string[] | "inherit";
+  /** Per-tool rules for those servers, after delegation filtering (#114); absent when there are none. */
+  child_mcp_tools?: ToolRules;
   /** The child's AGENT_MCP_DEPTH. */
   depth: number;
   /** Private directory for generated files (settings, MCP config, schema). */
@@ -122,7 +126,14 @@ export type RunEvent = { t: number } & (
   | { type: "subagent"; name: string; status: string }
   | { type: "usage"; usage: Usage }
   | { type: "status"; status: string }
+  // A tool call refused by child_mcp_tools, named server/tool (#114).
+  | { type: "tool_denied"; name: string }
+  // The exact tools a backend registered for a ruled server (#114).
+  | { type: "tool_rules"; name: string; tools: string[] }
 );
+
+/** child_mcp_tools: one allow or block list of whole-name patterns per server (#114). */
+export type ToolRules = Record<string, { allow: string[] } | { block: string[] }>;
 
 export type EventSink = (event: RunEvent) => void;
 

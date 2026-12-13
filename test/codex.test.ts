@@ -33,9 +33,10 @@ const schema = { type: "object", properties: { answer: { type: "string" } }, req
 async function harness(
   t: TestContext,
   records: RecordLine[] = [],
-  { mode = "app-server", approvalTimeoutMs, fakeFlags = [], execEvents, settings = {} }: {
+  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, fakeFlags = [], execEvents, settings = {} }: {
     mode?: "app-server" | "exec";
     approvalTimeoutMs?: number;
+    discoveryTimeoutMs?: number;
     fakeFlags?: string[];
     execEvents?: object[];
     settings?: Record<string, unknown>;
@@ -55,7 +56,7 @@ async function harness(
   await writeFile(binary, `#!/bin/sh\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
     { mode: 0o700 });
   const config = configSchema.parse({ backends: { codex: { ...settings, binary, profile_mode: mode } } });
-  const adapter = codexAdapter(config, { approvalTimeoutMs });
+  const adapter = codexAdapter(config, { approvalTimeoutMs, discoveryTimeoutMs });
   const spec: RunSpec = {
     kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "gpt-6-luna", effort: "low",
     timeout_s: 5, env: { PATH: process.env.PATH ?? "", HOME: cwd, AGENT_MCP_DEPTH: "2" },
@@ -588,3 +589,149 @@ test("Codex denies a symlinked credential path at its real target; bwrap can't m
     // Nothing left to deny keeps the plain sandbox mode.
     assert.equal(await denied([join(fake.cwd, "devnull"), join(fake.cwd, "loop")]), undefined);
   });
+
+// #114: tool rules. The fake answers mcpServerStatus/list from its own file, outside the replay.
+type Row = Record<string, unknown>;
+const row = (tools: string[], extra: Row = {}): Row => ({
+  name: "allowed", tools: Object.fromEntries(tools.map((name) => [name, { name, inputSchema: {} }])), toolsError: null,
+  pluginId: null, environmentId: null, runtimeStatus: null, ...extra,
+});
+const page = (data: Row[], nextCursor: string | null = null) => ({ data, nextCursor });
+const isList = (args: string[]) => args.includes("mcp") && args.includes("list");
+const enabledArg = (argv: string[]) => argv.find((arg) => arg.startsWith("mcp_servers.allowed.enabled_tools="));
+
+async function ruled(
+  t: TestContext, status: { server?: Record<string, unknown[]>; thread?: unknown[] }, records = [...setup, ...first],
+  options: { fakeFlags?: string[]; mode?: "app-server" | "exec" } = {},
+) {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-codex-status-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "status.json");
+  await writeFile(file, JSON.stringify(status));
+  return harness(t, records, { discoveryTimeoutMs: 1_000, ...options, fakeFlags: ["--mcp-status", file, ...options.fakeFlags ?? []] });
+}
+
+test("Codex tool rules: the positive enabled_tools list from the discovered catalog, and a tool_rules event (#114)",
+  { timeout: 60_000 }, async (t) => {
+    const cases: [object, string[], string[]][] = [
+      // The owner's own config narrowed the catalog: allow * keeps search out.
+      [{ allow: ["*"] }, ["get", "recent", "status"], ["get", "recent", "status"]],
+      [{ block: ["search"] }, ["get", "recent", "search", "status"], ["get", "recent", "status"]],
+      [{ allow: ["get*"] }, ["get", "recent", "status"], ["get"]],
+      [{ allow: ["a.b"] }, ["a.b", "c"], ["a.b"]],
+    ];
+    for (const [rule, catalog, expected] of cases) {
+      const fake = await ruled(t, { server: { allowed: [page([row(catalog)])] }, thread: [page([row(expected)])] });
+      const result = await (await fake.start({ child_mcp_tools: { allowed: rule } as RunSpec["child_mcp_tools"] })).done;
+      assert.equal(result.status, "succeeded", JSON.stringify(rule));
+      const launched = (await fake.argv()).filter((args) => !isList(args));
+      assert.equal(launched.length, 2, "one discovery and one run");
+      assert.equal(enabledArg(launched[1]), `mcp_servers.allowed.enabled_tools=${JSON.stringify(expected)}`);
+      assert.ok(!launched[1].some((arg) => arg.includes("disabled_tools")));
+      assert.deepEqual(fake.events.filter((event) => event.type === "tool_rules").map(({ t: _t, ...event }) => event),
+        [{ type: "tool_rules", name: "allowed", tools: expected }]);
+    }
+  });
+
+test("Codex tool discovery runs in the run's launch context and follows pagination (#114)", { timeout: 30_000 }, async (t) => {
+  const fake = await ruled(t, {
+    server: { allowed: [page([], "1"), page([row(["get", "status"])])] },
+    thread: [page([row(["status"], { name: "other" })], "1"), page([row(["status"])])],
+  });
+  // A pinned binary that marks each launch, so the discovery is seen to use spec.binary.
+  const pinned = join(fake.cwd, "pinned");
+  await writeFile(pinned, `#!/bin/sh\necho x >> ${quote(join(fake.cwd, "pinned.log"))}\nexec ${quote(join(fake.cwd, "codex"))} "$@"\n`, { mode: 0o700 });
+  const result = await (await fake.start({ binary: pinned, child_mcp_tools: { allowed: { allow: ["status"] } } })).done;
+  assert.equal(result.status, "succeeded");
+  assert.equal((await fake.read("pinned.log")).trim().split("\n").length, 3, "mcp list, discovery and run");
+  const [, discovery, run] = await fake.argv();
+  assert.deepEqual(discovery.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);
+  assert.ok(discovery.includes("mcp_servers.blocked.enabled=false"), "the overrides built so far");
+  assert.deepEqual(discovery.slice(-3), ["app-server", "--listen", "stdio://"]);
+  assert.equal(enabledArg(run), 'mcp_servers.allowed.enabled_tools=["status"]');
+  const cwds = ndjson<string>(await fake.read("cwd.ndjson"));
+  assert.equal(cwds[1], await realpath(fake.cwd));
+  const asks = (await fake.messages()).filter(({ method }) => method === "mcpServerStatus/list");
+  assert.deepEqual(asks.map(({ params }) => params), [
+    { serverName: "allowed", detail: "toolsAndAuthOnly" }, { serverName: "allowed", detail: "toolsAndAuthOnly", cursor: "1" },
+    { threadId: result.session_id, detail: "toolsAndAuthOnly" }, { threadId: result.session_id, detail: "toolsAndAuthOnly", cursor: "1" },
+  ]);
+});
+
+test("Codex refuses tool rules it cannot enforce before any turn starts (#114)", { timeout: 60_000 }, async (t) => {
+  const refusals: [string, { server?: Record<string, unknown[]> }, Partial<RunSpec>?, string[]?][] = [
+    ["toolsError", { server: { allowed: [page([row([], { toolsError: "failed" })])] } }],
+    ["missing row", { server: { allowed: [page([])] } }],
+    ["two rows", { server: { allowed: [page([row(["a"]), row(["b"])])] } }],
+    ["malformed tools", { server: { allowed: [page([{ ...row([]), tools: ["a"] }])] } }],
+    ["timeout", { server: { allowed: ["hang"] } }],
+    ["error reply", { server: { allowed: [{ error: "unknown method" }] } }],
+    ["pluginId", { server: { allowed: [page([row(["a"], { pluginId: "p" })])] } }],
+    ["environmentId", { server: { allowed: [page([row(["a"], { environmentId: "e" })])] } }],
+    ["codex_apps", {}, { child_mcp: ["allowed", "codex_apps"], child_mcp_tools: { codex_apps: { allow: ["a"] } } }],
+    ["not in mcp list", {}, { child_mcp: ["allowed", "ghost"], child_mcp_tools: { ghost: { allow: ["a"] } } }],
+    ["mcp list fails", {}, undefined, ["--mcp-list", "not json", "--exit", "1"]],
+  ];
+  for (const [label, status, spec, flags] of refusals) {
+    const fake = await ruled(t, status, undefined, { fakeFlags: flags });
+    await assert.rejects(fake.start({ child_mcp_tools: { allowed: { allow: ["*"] } }, ...spec }), /^Error: tool_rules_unenforced/, label);
+    const messages = fake.exists("stdin.ndjson") ? await fake.messages() : [];
+    assert.ok(!messages.some(({ method }) => method === "thread/start" || method === "turn/start"), label);
+  }
+});
+
+test("Codex checks the thread's own MCP inventory before the first turn, on start and resume (#114)", { timeout: 60_000 }, async (t) => {
+  const discovered = { allowed: [page([row(["get", "status"])])] };
+  const failing: [string, unknown[]][] = [
+    ["tool outside the list", [page([row(["status", "search"])])]],
+    ["environmentId", [page([row(["status"], { environmentId: "e" })])]],
+    ["pluginId", [page([row(["status"], { pluginId: "p" })])]],
+    ["failed catalog", [page([row([], { toolsError: "gone" })])]],
+    ["missing row", [page([])]],
+    ["error reply", [{ error: "unknown method" }]],
+    ["malformed page", [{ data: "x", nextCursor: null }]],
+    // An empty or repeated cursor is not the end of the catalog.
+    ["empty cursor", [page([row(["status"])], "")]],
+    ["repeated cursor", [page([row(["status"])], "0")]],
+  ];
+  for (const native of [false, true]) {
+    for (const [label, thread] of failing) {
+      const fake = await ruled(t, { server: discovered, thread }, native ? [...setup, ...recorded.slice(review)] : undefined);
+      const result = await (await fake.start({ child_mcp_tools: { allowed: { allow: ["status"] } },
+        ...(native && { kind: "review", review_target: "uncommitted", role: "reviewer" }) })).done;
+      assert.equal(result.status, "failed", label);
+      assert.match(result.error ?? "", /^tool_rules_unenforced/, label);
+      const methods = (await fake.messages()).map(({ method }) => method);
+      assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"), label);
+    }
+  }
+  // An empty list may have no row; a resumed thread is checked too.
+  const empty = await ruled(t, { server: discovered, thread: [page([])] });
+  const result = await (await empty.start({ child_mcp_tools: { allowed: { allow: ["nothing*"] } } })).done;
+  assert.equal(result.status, "succeeded");
+  assert.ok((await empty.argv()).at(-1)!.includes("mcp_servers.allowed.enabled_tools=[]"));
+  const resumed = [...setup, ...second].map((record) => record.dir === "out" && typeof record.msg === "object"
+    && record.msg.method === "thread/start" ? { ...record, msg: { ...record.msg, method: "thread/resume" } } : record);
+  const resume = await ruled(t, { server: discovered, thread: [page([row(["search"])])] }, resumed);
+  const resumedResult = await (await resume.start({
+    resume_session: "01a22c96-5d43-7732-b8f8-e96864819707", child_mcp_tools: { allowed: { allow: ["status"] } },
+  })).done;
+  assert.match(resumedResult.error ?? "", /^tool_rules_unenforced/);
+  assert.ok(!(await resume.messages()).some(({ method }) => method === "turn/start"));
+});
+
+test("Codex exec mode cannot enforce tool rules; no rules means no discovery (#114)", { timeout: 30_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...first]);
+  const rules = { allowed: { allow: ["status"] } };
+  assert.equal(fake.adapter.capabilities({ ...fake.spec, child_mcp_tools: rules }).mcp_allowlist, "enforced");
+  assert.equal(fake.adapter.capabilities({ ...fake.spec, profile: "p", child_mcp_tools: rules }).mcp_allowlist, "unenforced");
+  assert.equal(fake.adapter.capabilities({ ...fake.spec, profile: "p" }).mcp_allowlist, "enforced");
+  const exec = await harness(t, [], { mode: "exec" });
+  assert.equal(exec.adapter.capabilities({ ...exec.spec, child_mcp_tools: rules }).mcp_allowlist, "unenforced");
+  assert.equal(exec.adapter.capabilities(exec.spec).mcp_allowlist, "enforced");
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "succeeded");
+  assert.equal((await fake.argv()).length, 2, "mcp list and the run only");
+  assert.ok(!(await fake.messages()).some(({ method }) => method === "mcpServerStatus/list"));
+  assert.ok(!fake.events.some((event) => event.type === "tool_rules"));
+});

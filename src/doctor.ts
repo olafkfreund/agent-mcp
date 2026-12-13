@@ -11,7 +11,7 @@ import { leanParts } from "./backends/claude.ts";
 import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
 import { type Config, skillDirectory } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
-import { childEnv } from "./policy.ts";
+import { childEnv, effectiveRules } from "./policy.ts";
 import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
@@ -176,6 +176,21 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     } else {
       checks.push({ backend: "-", check: "probes-file", status: "warn", message: "damaged; doctor --probe rewrites it" });
     }
+  }
+
+  // Tool rules (#114): what a run of each role gets, after delegation filtering.
+  let ruled = false;
+  for (const [role, settings] of Object.entries(config.roles)) {
+    const rules = settings && effectiveRules(settings);
+    if (!rules) continue;
+    ruled = true;
+    const text = Object.entries(rules).map(([server, rule]) => "allow" in rule
+      ? `${server} allow ${rule.allow.join(", ")}` : `${server} block ${rule.block.join(", ")}`).join("; ");
+    checks.push({ backend: "-", check: "tool-rules", status: "ok", message: `roles.${role}: ${text}` });
+  }
+  if (ruled && config.backends.agy.transport === "print") {
+    checks.push({ backend: "-", check: "tool-rules", status: "warn",
+      message: "agy print cannot enforce child_mcp_tools; agy runs of these roles are refused" });
   }
 
   // One at a time: a probe spends a model turn, and the output stays in order.

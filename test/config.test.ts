@@ -245,3 +245,33 @@ test("loadConfig expands ~ in skill folders (#110)", (t) => {
   writeFileSync(join(home, ".config/agent-mcp/config.json"), JSON.stringify({ skills: { folders: ["~/s", "/abs"] } }));
   assert.deepEqual(loadConfig(env).skills.folders, [join(home, "s"), "/abs"]);
 });
+
+test("child_mcp_tools: one allow or block list per listed server, patterns only (#114)", () => {
+  const parse = (child_mcp: unknown, child_mcp_tools: unknown) =>
+    configSchema.safeParse({ roles: { reviewer: { child_mcp, child_mcp_tools } } }).success;
+  assert.equal(parse(["github", "llm-index"], {
+    github: { allow: ["get_*", "list_*", "search_*"] }, "llm-index": { block: ["reindex"] },
+  }), true);
+  assert.equal(parse("inherit", { github: { allow: ["*"] } }), true);
+  assert.equal(parse(["a"], { a: { allow: ["x"], block: ["y"] } }), false, "both lists");
+  assert.equal(parse(["a"], { a: {} }), false, "neither list");
+  assert.equal(parse(["a"], { a: { allow: [] } }), false, "empty list");
+  for (const pattern of ["a?", "a/b", "a b", "x".repeat(129), ""]) {
+    assert.equal(parse(["a"], { a: { allow: [pattern] } }), false, pattern);
+  }
+  assert.equal(parse(["a"], { a: { allow: ["x".repeat(128)] } }), true);
+  assert.equal(parse(["a"], { a: { allow: Array.from({ length: 65 }, (_, i) => `t${i}`) } }), false, "65 patterns");
+  const outside = configSchema.safeParse({ roles: { reviewer: { child_mcp: ["a"], child_mcp_tools: { b: { allow: ["x"] } } } } });
+  assert.equal(outside.success, false);
+  assert.match(JSON.stringify(outside.error?.issues), /child_mcp_tools.*b|names a server/);
+  assert.equal(configSchema.parse({ roles: { reviewer: {} } }).roles.reviewer?.child_mcp_tools, undefined);
+});
+
+test("a config file with a __proto__ key is refused, since zod would drop it with its rule (#114)", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "agent-mcp-proto-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, "agent-mcp"));
+  writeFileSync(join(home, "agent-mcp", "config.json"),
+    '{"roles":{"reviewer":{"child_mcp":["__proto__"],"child_mcp_tools":{"__proto__":{"block":["*"]}}}}}');
+  assert.throws(() => loadConfig({ XDG_CONFIG_HOME: home }), /__proto__ is not allowed as a key/);
+});

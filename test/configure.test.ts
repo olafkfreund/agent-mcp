@@ -47,6 +47,10 @@ test("the loosening table covers every config schema path", () => {
     add(`${prefix}.allow_delegate`, true, false, true);
     add(`${prefix}.allowed_models`, ["a", "b"], ["a"], true);
     add(`${prefix}.skills`, ["a", "b"], ["a"], true);
+    add(`${prefix}.child_mcp_tools`, undefined, { a: { allow: ["x"] } }, true);
+    add(`${prefix}.child_mcp_tools.*`, { allow: ["x"] }, undefined);
+    add(`${prefix}.child_mcp_tools.*.allow`, ["x", "y"], ["x"], true);
+    add(`${prefix}.child_mcp_tools.*.block`, ["x", "y"], ["x"]);
     for (const backend of ["claude", "codex", "agy", "*"]) {
       const binding = `${prefix}.${backend}`;
       add(binding, undefined, { model: "a" });
@@ -398,4 +402,24 @@ test("skill lists narrow only by removal, and folders only by deletion in order 
   assert.deepEqual(loosening(folders(["/a", "/b", "/c"]), folders(["/a", "/c"])), ["skills.folders"]);
   assert.deepEqual(loosening(role(["*"]), role(["a"])), []);
   assert.deepEqual(loosening(role(["*"]), role(["a", "*"])), ["roles.worker.skills"]);
+});
+
+test("child_mcp_tools narrows only: new rules, shorter allow lists, longer block lists (#114)", () => {
+  const role = (tools: unknown) => ({ roles: { worker: { child_mcp: ["a", "b", "model"], ...(tools !== undefined && { child_mcp_tools: tools }) } } });
+  const at = "roles.worker.child_mcp_tools";
+  // Safe.
+  assert.deepEqual(loosening(role(undefined), role({ a: { allow: ["x"] } })), []);
+  assert.deepEqual(loosening(role({ a: { allow: ["x"] } }), role({ a: { allow: ["x"] }, b: { block: ["y"] } })), []);
+  assert.deepEqual(loosening(role({ a: { allow: ["x", "y"] } }), role({ a: { allow: ["x"] } })), []);
+  assert.deepEqual(loosening(role({ a: { block: ["x"] } }), role({ a: { block: ["x", "y"] } })), []);
+  assert.deepEqual(loosening(role(undefined), role({ model: { allow: ["x"] } })), []);
+  // Loosening.
+  assert.deepEqual(loosening(role({ a: { allow: ["x"] } }), role(undefined)), [at]);
+  assert.deepEqual(loosening(role({ a: { allow: ["x"] }, b: { block: ["y"] } }), role({ a: { allow: ["x"] } })), [`${at}.b`]);
+  assert.deepEqual(loosening(role({ a: { allow: ["x"] } }), role({ a: { allow: ["x", "y"] } })), [`${at}.a.allow`]);
+  assert.deepEqual(loosening(role({ a: { block: ["x", "y"] } }), role({ a: { block: ["x"] } })), [`${at}.a.block`]);
+  assert.deepEqual(loosening(role({ a: { allow: ["get_*"] } }), role({ a: { allow: ["get_issue"] } })), [`${at}.a.allow`]);
+  assert.deepEqual(loosening(role({ a: { allow: ["x"] } }), role({ a: { block: ["y"] } })).sort(), [`${at}.a.allow`, `${at}.a.block`]);
+  assert.deepEqual(loosening(role({ a: { block: ["y"] } }), role({ a: { allow: ["x"] } })).sort(), [`${at}.a.allow`, `${at}.a.block`]);
+  assert.deepEqual(loosening(role({ model: { allow: ["x"] } }), role({ model: { allow: ["x", "y"] } })), [`${at}.model.allow`]);
 });

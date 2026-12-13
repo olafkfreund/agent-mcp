@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { ClaudeLean, Config } from "../config.ts";
-import { childEnv } from "../policy.ts";
+import { childEnv, toolAllowed } from "../policy.ts";
 import { launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
 
@@ -46,7 +47,7 @@ export function leanParts(kind: RunKind, lean: ClaudeLean = {}, allowDelegate = 
 const exec = promisify(execFile);
 const ownerAction = "owner_action: accept bypassPermissions once in your own Claude Code session";
 
-type Block = { type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean };
+type Block = { type: string; text?: string; content?: unknown; id?: string; name?: string; tool_use_id?: string; is_error?: boolean };
 type Result = {
   subtype: string;
   is_error: boolean;
@@ -122,9 +123,16 @@ const shellQuote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 export function claudeAdapter(config: Config): Adapter {
   const binary = pinnedBinary(config.backends.claude.binary ?? "claude");
 
-  function settings(spec: RunSpec): object {
+  function settings(spec: RunSpec, nonce: string | undefined): object {
     const hooks = (config.policy.required_guards.claude ?? []).filter((guard) => guard.kind === "executable")
       .map((guard) => ({ type: "command", command: shellQuote(guard.path), timeout: 5, onFailure: "block" }));
+    const preToolUse = hooks.length ? [{ matcher: "Bash", hooks }] : [];
+    if (nonce) {
+      const cli = fileURLToPath(new URL("../cli" + extname(fileURLToPath(import.meta.url)), import.meta.url));
+      const encoded = Buffer.from(JSON.stringify(spec.child_mcp_tools)).toString("base64url");
+      const command = [process.execPath, cli, "tool-gate", encoded, nonce].map(shellQuote).join(" ");
+      preToolUse.push({ matcher: "mcp__.*", hooks: [{ type: "command", command, timeout: 5, onFailure: "block" }] });
+    }
     // "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
     const deny = (spec.credential_paths ?? []).flatMap((path) => ["Read", "Edit", "Write"]
       .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]));
@@ -136,7 +144,7 @@ export function claudeAdapter(config: Config): Adapter {
         ...(deny.length && { deny }),
         ...(allow.length && { allow }),
       } }),
-      ...(hooks.length && { hooks: { PreToolUse: [{ matcher: "Bash", hooks }] } }),
+      ...(preToolUse.length && { hooks: { PreToolUse: preToolUse } }),
     };
   }
 
@@ -147,9 +155,13 @@ export function claudeAdapter(config: Config): Adapter {
     // A5: without a capped mode, fall back to read-only.
     const mode = spec.permission_mode ?? "plan";
     const parts = leanParts(spec.kind, spec.lean, spec.allow_delegate);
+    const rules = spec.child_mcp_tools;
+    const nonce = rules && Object.keys(rules).length ? randomUUID() : undefined;
+    const runSettings = { ...settings(spec, nonce), ...parts.settings };
+    const settingsArg = nonce ? JSON.stringify(runSettings) : await writeJson(join(spec.runDir, "settings.json"), runSettings);
     const argv = [
       "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,
-      "--permission-mode", mode, "--settings", await writeJson(join(spec.runDir, "settings.json"), { ...settings(spec), ...parts.settings }),
+      "--permission-mode", mode, "--settings", settingsArg,
     ];
     if (servers) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
     if (spec.effort) argv.push("--effort", spec.effort);
@@ -247,7 +259,26 @@ export function claudeAdapter(config: Config): Adapter {
         for (const block of content) {
           if (block.type !== "tool_result" || !block.tool_use_id) continue;
           const id = block.tool_use_id;
-          sink({ t, type: "tool_result", name: tools.get(id) ?? "tool", id, ok: !block.is_error });
+          const flat = tools.get(id);
+          sink({ t, type: "tool_result", name: flat ?? "tool", id, ok: !block.is_error });
+          if (!flat || !nonce || !rules || block.is_error !== true) continue;
+          const first = Array.isArray(block.content) ? block.content[0] : undefined;
+          const text = first?.type === "text" ? first.text : block.content;
+          const marker = `blocked by child_mcp_tools [${nonce}]: `;
+          // Claude wraps the hook's stderr as "PreToolUse:<tool> hook error: [<command>]: <stderr>" (2.1.346); the
+          // command holds the nonce too, but not the marker's words, so the first marker is the message.
+          const at = typeof text === "string" ? text.indexOf(marker) : -1;
+          if (at < 0 || !/^(PreToolUse:\S+ hook error: \[[^\n]*\]: )?$/.test(text.slice(0, at))) continue;
+          // A flat name alone cannot distinguish server a from server a__b.
+          const name = text.slice(at + marker.length).split(/\r?\n/, 1)[0];
+          for (const server of Object.keys(rules)) {
+            if (!name.startsWith(server + "/")) continue;
+            const tool = name.slice(server.length + 1);
+            if (flat === `mcp__${server}__${tool}` && !toolAllowed(rules, server, tool)) {
+              sink({ t, type: "tool_denied", name });
+              break;
+            }
+          }
         }
       } else if (event.type === "result") {
         result = event as Result;
@@ -342,6 +373,8 @@ export function claudeAdapter(config: Config): Adapter {
   return {
     id: "claude",
     testedVersion: claudeTestedVersion,
+    // mcp_server in hook input (2.1.274) and onFailure: "block" (2.1.295) carry the tool gate (#114).
+    toolRulesMinVersion: "2.1.295",
     binary,
     version,
     capabilities: () => ({

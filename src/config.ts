@@ -45,9 +45,18 @@ const claudeLean = z.strictObject({
 });
 export type ClaudeLean = z.infer<typeof claudeLean>;
 
+// A child MCP tool pattern (#114): `*` matches any run of characters, and the pattern must match the whole name.
+const toolPatterns = z.array(z.string().regex(/^[A-Za-z0-9_.*-]{1,128}$/)).min(1).max(64);
+export const childMcpTools = z.record(name, z.union([
+  z.strictObject({ allow: toolPatterns }),
+  z.strictObject({ block: toolPatterns }),
+]));
+
 const role = z
   .object({
     child_mcp: z.union([z.array(name), z.literal("inherit")]).default([]),
+    // Per-tool rules for the servers above; they only narrow (#114).
+    child_mcp_tools: childMcpTools.optional(),
     allow_delegate: z.boolean().default(false),
     allowed_models: z.array(name).optional(),
     // The skills runs of this role may be given (#110); ["*"] is any skill in the trusted folders.
@@ -58,7 +67,16 @@ const role = z
       .optional(),
     agy: roleBackend.extend({ sandbox: z.boolean().optional() }).optional(),
   })
-  .catchall(roleBackend);
+  .catchall(roleBackend)
+  .superRefine((value, ctx) => {
+    // A rule can never add a server: under a list, it may name only listed servers.
+    if (value.child_mcp === "inherit" || !value.child_mcp_tools) return;
+    for (const server of Object.keys(value.child_mcp_tools)) {
+      if (!value.child_mcp.includes(server)) {
+        ctx.addIssue({ code: "custom", path: ["child_mcp_tools", server], message: "names a server that child_mcp does not list" });
+      }
+    }
+  });
 
 const backend = z.strictObject({
   enabled: z.boolean().default(true),
@@ -263,7 +281,11 @@ function readJsonBytes(file: string, kind: "config" | "overlay") {
   }
   let value: unknown;
   try {
-    value = JSON.parse(bytes.toString("utf8"));
+    // zod skips a __proto__ key without validating it, so a rule keyed by it would vanish (#114 review).
+    value = JSON.parse(bytes.toString("utf8"), (key, item) => {
+      if (key === "__proto__") throw new Error("__proto__ is not allowed as a key");
+      return item;
+    });
   } catch (error) {
     throw new ConfigError(kind, `${file}: invalid JSON: ${(error as Error).message}`);
   }

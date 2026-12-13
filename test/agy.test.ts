@@ -259,3 +259,14 @@ test("agy probe and describe read the CLI", { timeout: 20_000 }, async (t) => {
   assert.deepEqual(info.models, ["fake-model"]);
   assert.deepEqual(info.agents, ["known-agent", "update"]);
 });
+
+test("agy capabilities mark print transport unenforced with child_mcp_tools and enforced otherwise (#114)", async (t) => {
+  const fake = await harness(t);
+  const rules = { "llm-index": { allow: ["status"] } };
+  assert.equal(fake.adapter.capabilities().mcp_allowlist, "enforced");
+  assert.equal(fake.adapter.capabilities(fake.spec).mcp_allowlist, "enforced");
+  assert.equal(fake.adapter.capabilities({ ...fake.spec, child_mcp_tools: rules }).mcp_allowlist, "unenforced");
+  const acp = agyAdapter(configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport: "acp" } } }));
+  assert.equal(acp.capabilities().mcp_allowlist, "enforced");
+  assert.equal(acp.capabilities({ ...fake.spec, child_mcp_tools: rules }).mcp_allowlist, "enforced");
+});

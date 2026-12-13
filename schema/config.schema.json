@@ -28,6 +28,53 @@
                 }
               ]
             },
+            "child_mcp_tools": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "allow": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "allow"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "block": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "block"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
             "allow_delegate": {
               "default": false,
               "type": "boolean"
@@ -273,6 +320,53 @@
                   "const": "inherit"
                 }
               ]
+            },
+            "child_mcp_tools": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "allow": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "allow"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "block": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "block"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
             },
             "allow_delegate": {
               "default": false,
@@ -520,6 +614,53 @@
                 }
               ]
             },
+            "child_mcp_tools": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "allow": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "allow"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "block": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "block"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
             "allow_delegate": {
               "default": false,
               "type": "boolean"
@@ -765,6 +906,53 @@
                   "const": "inherit"
                 }
               ]
+            },
+            "child_mcp_tools": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "allow": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "allow"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "block": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.*-]{1,128}$"
+                        }
+                      }
+                    },
+                    "required": [
+                      "block"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
             },
             "allow_delegate": {
               "default": false,

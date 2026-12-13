@@ -9,7 +9,8 @@ import { promisify } from "node:util";
 import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
-import { childEnv, stripSecrets } from "../policy.ts";
+import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
+import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunHandle, type RunSpec } from "./types.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.172/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.172/ApplyPatchApprovalResponse.ts";
@@ -43,6 +44,44 @@ const exec = promisify(execFile);
 const login = ["-c", "forced_login_method=chatgpt"];
 const input = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+/** Every row of mcpServerStatus/list, following nextCursor (#114). */
+async function statusRows(request: <T>(method: string, params: object) => Promise<T>, params: StatusParams) {
+  const rows: StatusRow[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  // Only a null cursor ends the catalog; a repeated one would never end it.
+  do {
+    const page = parseStatusPage(await request("mcpServerStatus/list", { ...params, ...(cursor !== null && { cursor }) }));
+    rows.push(...page.rows);
+    cursor = page.next;
+    if (cursor !== null && seen.has(cursor)) throw new Error("mcpServerStatus/list repeated a cursor");
+    if (cursor !== null) seen.add(cursor);
+  } while (cursor !== null);
+  return rows;
+}
+
+/**
+ * The thread's own MCP inventory must match the enabled_tools written for each ruled server (#114): no environment
+ * or plugin registration, no failed catalog, no tool outside the list, and a row unless the list is empty.
+ */
+async function checkThreadTools(
+  request: <T>(method: string, params: object) => Promise<T>, threadId: string, enabled: Map<string, string[]>,
+) {
+  const rows = await statusRows(request, { threadId, detail: "toolsAndAuthOnly" }).catch(() => {
+    throw new Error("tool_rules_unenforced: Codex thread tool check failed");
+  });
+  for (const [server, tools] of enabled) {
+    const mine = rows.filter((row) => row.name === server);
+    if (!mine.length && tools.length) throw new Error(`tool_rules_unenforced: ${server} is missing from the thread`);
+    for (const row of mine) {
+      if (row.environmentId !== null || row.pluginId !== null || row.toolsError !== null
+        || row.tools.some((tool) => !tools.includes(tool))) {
+        throw new Error(`tool_rules_unenforced: ${server} on the thread does not match its tool rules`);
+      }
+    }
+  }
+}
 
 /**
  * Sign-in and quota failures, from Codex's structured error code only (#89). A signed-out app-server reports a 401 as
@@ -288,7 +327,7 @@ const declines = new Map<string, object>([
 
 async function startAppServer(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
-  herdr: Launch["herdr"],
+  herdr: Launch["herdr"], enabled = new Map<string, string[]>(),
 ): Promise<RunHandle> {
   const { sandbox, profile } = permissionsFor(spec);
   let sessionId: string | undefined;
@@ -448,6 +487,8 @@ async function startAppServer(
     const { thread } = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
       : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
     sessionId = thread.id;
+    if (enabled.size) await checkThreadTools(rpc.request, thread.id, enabled);
+    if (terminal) return;
     // A review with a schema runs as an ordinary read-only turn: review/start takes no output schema.
     startTurn(spec.prompt, spec.kind === "review" && !spec.output_schema);
   })().catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
@@ -599,7 +640,7 @@ async function startExec(
 
 type McpServer = { name: string; transport: { command?: string; args?: string[] } };
 
-export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number } = {}): Adapter {
+export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Adapter {
   const settings = config.backends.codex;
   const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
@@ -607,6 +648,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   async function mcpOverrides(spec: RunSpec) {
     // Fresh on every launch: a server added since the last run must be disabled too (A1).
     const profile = spec.profile ? ["-p", spec.profile] : [];
+    const rules = spec.child_mcp_tools ?? {};
+    const ruled = Object.keys(rules);
     const servers = exec(spec.binary ?? binary(), [...login, ...profile, "mcp", "list", "--json"], {
         cwd: spec.cwd, env: spec.env, timeout: 5_000,
       }).then(({ stdout }) => {
@@ -615,7 +658,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
           || !/^[a-zA-Z0-9_-]+$/.test(entry.name) || !entry.transport)) throw new Error("invalid MCP server list");
         return entries;
       }).catch(() => {
-        throw new Error("Codex MCP server discovery failed");
+        throw new Error(`${ruled.length ? "tool_rules_unenforced: " : ""}Codex MCP server discovery failed`);
       });
     // Codex Apps is built in and absent from "mcp list".
     const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
@@ -627,17 +670,43 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
         overrides.push("-c", `${path}.env.AGENT_MCP_DEPTH=${JSON.stringify(spec.env.AGENT_MCP_DEPTH ?? String(spec.depth))}`);
       }
     }
-    return overrides;
+    // Tool rules (#114): the positive enabled_tools list from each ruled server's own catalog, discovered in the
+    // run's launch context. disabled_tools is never written: a tool added later stays off.
+    const enabled = new Map<string, string[]>();
+    if (ruled.includes("codex_apps")) throw new Error("tool_rules_unenforced: Codex Apps tools cannot be ruled");
+    const listed = new Set((await servers).map(({ name }) => name));
+    for (const server of ruled) {
+      if (!listed.has(server)) throw new Error(`tool_rules_unenforced: ${server} is not in codex mcp list`);
+      const rows = await inspect(spec.env, (rpc) => statusRows(rpc.request, { serverName: server, detail: "toolsAndAuthOnly" }),
+        { binary: spec.binary ?? binary(), args: [...profile, ...overrides], cwd: spec.cwd, timeoutMs: options.discoveryTimeoutMs ?? 15_000 })
+        .catch(() => {
+          throw new Error("tool_rules_unenforced: Codex tool discovery failed");
+        });
+      const [row] = rows;
+      if (rows.length !== 1 || row.name !== server || row.toolsError !== null) {
+        throw new Error("tool_rules_unenforced: Codex tool discovery failed");
+      }
+      if (row.pluginId !== null || row.environmentId !== null) {
+        throw new Error(`tool_rules_unenforced: ${server} is a plugin or environment registration`);
+      }
+      const tools = row.tools.filter((tool) => toolAllowed(rules, server, tool));
+      enabled.set(server, tools);
+      overrides.push("-c", `mcp_servers.${server}.enabled_tools=${JSON.stringify(tools)}`);
+    }
+    return { overrides, enabled };
   }
 
   const probeEnv = () => childEnv(process.env, "codex", config, 0);
-  async function inspect<T>(env: Launch["env"], read: (rpc: Awaited<ReturnType<typeof connect>>) => Promise<T>) {
-    const rpc = await connect(binary(), [], { env }, () => {}, () => {});
+  async function inspect<T>(
+    env: Launch["env"], read: (rpc: Awaited<ReturnType<typeof connect>>) => Promise<T>,
+    { binary: path = binary(), args = [], cwd, timeoutMs = 5_000 }: { binary?: string; args?: string[]; cwd?: string; timeoutMs?: number } = {},
+  ) {
+    const rpc = await connect(path, args, { env, cwd }, () => {}, () => {});
     const timeout = new AbortController();
     try {
       return await Promise.race([
         rpc.initialize().then(() => read(rpc)),
-        sleep(5_000, undefined, { signal: timeout.signal, ref: false }).then(() => {
+        sleep(timeoutMs, undefined, { signal: timeout.signal, ref: false }).then(() => {
           throw new Error("Codex app-server inspection timed out");
         }),
       ]);
@@ -662,7 +731,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       const app = !useExec(spec);
       return {
         steer: app, interrupt: app, follow_up: app, resume: true, native_review: true, output_schema: true,
-        mcp_allowlist: "enforced",
+        // Exec mode has no thread to check, so it cannot enforce tool rules (#114).
+        mcp_allowlist: !app && Object.keys(spec?.child_mcp_tools ?? {}).length ? "unenforced" : "enforced",
         // Full access can't carry the deny profile; every other run is blocked but unsignalled.
         credential_paths: spec?.kind === "implement" && spec.sandbox === "danger-full-access" ? "unenforced" : "partial",
       };
@@ -699,11 +769,12 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       if (useExec(spec) && spec.kind === "review" && spec.resume_session && !spec.output_schema) {
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
-      const overrides = await mcpOverrides(spec);
+      const { overrides, enabled } = await mcpOverrides(spec);
+      for (const [name, tools] of enabled) sink({ t: Date.now(), type: "tool_rules", name, tools });
       const herdr = { config, label: "codex" };
       const path = spec.binary ?? binary();
       return useExec(spec) ? startExec(path, overrides, spec, sink, herdr)
-        : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr);
+        : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr, enabled);
     },
   };
 }

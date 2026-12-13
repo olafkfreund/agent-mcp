@@ -18,7 +18,14 @@ const fakeAcp = new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname;
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const command = (commandLine: string) => ({ name: "run_command", kind: "execute", rawInput: { CommandLine: commandLine } });
-const mcp = (server: string) => ({ name: "call_mcp_tool", kind: "execute", rawInput: { ServerName: server, ToolName: "echo", Arguments: {} } });
+const mcp = (server: string, tool: unknown = "echo", extra: object = {}) => ({
+  name: "call_mcp_tool", kind: "execute",
+  rawInput: { ServerName: server, ToolName: tool, Arguments: {} }, ...extra,
+});
+const mcpNoTool = (server: string, extra: object = {}) => ({
+  name: "call_mcp_tool", kind: "execute",
+  rawInput: { ServerName: server, Arguments: {} }, ...extra,
+});
 
 async function harness(t: TestContext, scenario: object) {
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-acp-"));
@@ -108,7 +115,7 @@ test("agy acp review: startup order and values, the prompt, denials by name, eve
   const replies = lines.filter((line) => line.permission).map((line) => line.reply.result.outcome.optionId);
   assert.deepEqual(replies, ["deny", "deny", "allow", "deny"]);
   assert.ok(fake.events.some((event) => event.type === "tool_call" && event.name === "run_command"));
-  assert.ok(fake.events.some((event) => event.type === "tool_result" && event.name === "call_mcp_tool" && event.ok));
+  assert.ok(fake.events.some((event) => event.type === "tool_result" && event.name === "allowed/echo" && event.ok));
   assert.ok(!JSON.stringify(fake.events).includes("touch x"), "command text never reaches events");
 });
 
@@ -570,4 +577,105 @@ test("an agy implement run started by the manager gets no API key or GEMINI_/GOO
   assert.ok(launches.some((launch) => launch.argv[0] === "--version") && launches.some((launch) => launch.argv[0] === "acp"),
     JSON.stringify(launches));
   for (const launch of launches) assert.deepEqual(launch.keyNames, [], JSON.stringify(launch));
+});
+
+test("answerPermission: child_mcp_tools allow/block, missing ToolName, inherit and safeName (#114)", () => {
+  const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+  const allowRules = { "llm-index": { allow: ["status", "get_*"] } };
+  const blockRules = { "llm-index": { block: ["search"] } };
+  const ask = (toolCall: object, childMcp: RunSpec["child_mcp"], rules?: RunSpec["child_mcp_tools"]) =>
+    answerPermission("ask", { toolCall, options }, childMcp, [], "/home/u", rules);
+
+  // Allowed and blocked tools under allow and block rules.
+  const ok = ask(mcp("llm-index", "status"), ["llm-index"], allowRules);
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.ruleDenied, undefined);
+
+  const denied = ask(mcp("llm-index", "search"), ["llm-index"], allowRules);
+  assert.equal(denied.allowed, false);
+  assert.deepEqual(denied.answer, { outcome: { outcome: "selected", optionId: "deny" } });
+  assert.equal(denied.ruleDenied, "llm-index/search");
+
+  assert.equal(ask(mcp("llm-index", "status"), ["llm-index"], blockRules).allowed, true);
+  const blocked = ask(mcp("llm-index", "search"), ["llm-index"], blockRules);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.ruleDenied, "llm-index/search");
+
+  // Missing or non-string ToolName: rejected when the server has a rule, allowed when it has none.
+  const missingAllow = ask(mcpNoTool("llm-index"), ["llm-index"], allowRules);
+  assert.equal(missingAllow.allowed, false);
+  assert.equal(missingAllow.ruleDenied, undefined);
+  const missingBlock = ask(mcpNoTool("llm-index"), ["llm-index"], blockRules);
+  assert.equal(missingBlock.allowed, false);
+  assert.equal(missingBlock.ruleDenied, undefined);
+  assert.equal(ask(mcp("llm-index", 42), ["llm-index"], blockRules).allowed, false);
+  assert.equal(ask(mcpNoTool("llm-index"), ["llm-index"], undefined).allowed, true);
+  assert.equal(ask(mcpNoTool("other"), ["llm-index", "other"], allowRules).allowed, true);
+
+  // "inherit" still checks rules on ruled servers, while unruled servers remain allowed.
+  assert.equal(ask(mcp("llm-index", "status"), "inherit", allowRules).allowed, true);
+  const inheritDenied = ask(mcp("llm-index", "search"), "inherit", allowRules);
+  assert.equal(inheritDenied.allowed, false);
+  assert.equal(inheritDenied.ruleDenied, "llm-index/search");
+  assert.equal(ask(mcpNoTool("other"), "inherit", allowRules).allowed, true);
+
+  // Refusal from server allowlist or unsafe ToolName does not emit a ruleDenied name.
+  const unlisted = ask(mcp("llm-index", "search"), ["other"], allowRules);
+  assert.equal(unlisted.allowed, false);
+  assert.equal(unlisted.ruleDenied, undefined);
+  const unsafeTool = ask(mcp("llm-index", "bad/tool"), ["llm-index"], allowRules);
+  assert.equal(unsafeTool.allowed, false);
+  assert.equal(unsafeTool.ruleDenied, undefined);
+});
+
+test("agy acp enforces child_mcp_tools, records tool_denied and names MCP events by call id (#114)", { timeout: 20_000 }, async (t) => {
+  const rules = { "llm-index": { allow: ["status"] } };
+  const fake = await harness(t, { turns: [{
+    permissions: [
+      mcp("llm-index", "status", { bareUpdate: true }),
+      mcp("llm-index", "search", { bareUpdate: true }),
+      mcpNoTool("llm-index", { bareUpdate: true }),
+      mcp("other", "echo"),
+      mcp("llm-index", "bad/tool", { bareUpdate: true }),
+      mcp("bad/server", "status", { bareUpdate: true }),
+    ],
+    chunks: ["done"],
+  }] });
+  const out = await (await fake.start({ child_mcp: ["llm-index"], child_mcp_tools: rules })).done;
+  assert.equal(out.status, "succeeded", out.error);
+  const replies = (await fake.transcript()).filter((line) => line.permission).map((line) => line.reply.result.outcome.optionId);
+  assert.deepEqual(replies, ["allow", "deny", "deny", "deny", "deny", "deny"]);
+  assert.deepEqual(out.denied_actions, ["call_mcp_tool", "call_mcp_tool", "call_mcp_tool", "call_mcp_tool", "call_mcp_tool"]);
+
+  const toolDenied = fake.events.filter((event) => event.type === "tool_denied").map((event) => event.name);
+  assert.deepEqual(toolDenied, ["llm-index/search"]);
+
+  const toolCalls = fake.events.filter((event) => event.type === "tool_call");
+  const toolResults = fake.events.filter((event) => event.type === "tool_result");
+  const statusCall = toolCalls.find((event) => event.name === "llm-index/status");
+  const statusResult = toolResults.find((event) => event.name === "llm-index/status");
+  assert.ok(statusCall?.id && statusResult?.id && statusCall.id === statusResult.id && statusResult.ok,
+    JSON.stringify([...toolCalls, ...toolResults]));
+
+  const searchCall = toolCalls.find((event) => event.name === "llm-index/search");
+  const searchResult = toolResults.find((event) => event.name === "llm-index/search");
+  assert.ok(searchCall?.id && searchResult?.id && searchCall.id === searchResult.id && !searchResult.ok,
+    JSON.stringify([...toolCalls, ...toolResults]));
+
+  // Missing ToolName and names failing safeName keep call_mcp_tool on both tool_call and tool_result.
+  assert.equal(toolCalls.filter((event) => event.name === "call_mcp_tool").length, 3, JSON.stringify(toolCalls));
+  assert.equal(toolResults.filter((event) => event.name === "call_mcp_tool").length, 3, JSON.stringify(toolResults));
+  assert.ok(![...toolCalls, ...toolResults].some((event) => event.name.includes("bad/")));
+
+  // "inherit" with rules checks ruled servers and allows unruled servers.
+  const inherited = await harness(t, { turns: [{
+    permissions: [mcp("llm-index", "status"), mcp("llm-index", "search"), mcp("other", "echo")],
+    chunks: ["ok"],
+  }] });
+  const inheritedOut = await (await inherited.start({ child_mcp: "inherit", child_mcp_tools: rules })).done;
+  assert.equal(inheritedOut.status, "succeeded", inheritedOut.error);
+  const inheritedReplies = (await inherited.transcript()).filter((line) => line.permission).map((line) => line.reply.result.outcome.optionId);
+  assert.deepEqual(inheritedReplies, ["allow", "deny", "allow"]);
+  assert.deepEqual(inheritedOut.denied_actions, ["call_mcp_tool"]);
+  assert.deepEqual(inherited.events.filter((event) => event.type === "tool_denied").map((event) => event.name), ["llm-index/search"]);
 });
