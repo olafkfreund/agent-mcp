@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 107
 spec: spec/2026-12-13-107-shrink-credential-deny.md
 tiers:
