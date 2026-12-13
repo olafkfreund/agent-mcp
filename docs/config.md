@@ -181,8 +181,8 @@ Delegation goes through agent-mcp runs.
 
 `WebSearch` is in no default list. To give an ask role web research, list
 it, for example `"tools": ["Bash", "Read", "Glob", "Grep", "ToolSearch",
-"WebSearch"]`. `Skill` is in no default list either: pass the skill's file
-path in the prompt and the run reads it with `Read`.
+"WebSearch"]`. `Skill` is in no default list either: assign skills with the run's
+`skills` field, allowed by the role's `skills` list.
 
 ## `backends`
 
