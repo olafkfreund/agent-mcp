@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 112
 spec: spec/2026-12-13-112-agy-lazy-run-start.md
 tiers:
