@@ -32,16 +32,18 @@ dependencies: []
 - Coverage evidence is the spec's probe table, from Claude 2.1.346: `Read(//p)` denies `p` and everything under it
   but not a sibling with the same prefix; a `Read` deny blocks Edit and Write (new files too); an `Edit` deny
   blocks Write. Claude's docs add that an `Edit` rule covers NotebookEdit and a `Read` rule doesn't.
-- Rejected (spec): `Read` rules only plus a global NotebookEdit deny; keeping the `/**` forms; directory-level rules.
+- Rejected (spec): `Read` rules only plus a global NotebookEdit deny (blocks workers' notebooks); keeping the `/**`
+  forms (redundant); directory-level rules (deny files children need); dropping plan mode for reviews (it is what
+  keeps `review` and `ask` read-only).
 - No change to Codex, agy, the credential list, or the version gate.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 every default credential path is still denied to Read, Edit and Write | `node --test test/claude.test.ts` expects Read(//p) and Edit(//p) per path; the live probes and a live ask run refused on a missing default path | pre-merge |
+| O1 every default credential path is still denied to Read, Edit and Write | `node --test test/claude.test.ts` expects the Read(//p) and Edit(//p) pair for each default path; the live probes on the new rule shape; a live ask run's Read of a missing default path refused | pre-merge |
 | O2 a plan-mode run's settings carry fewer deny rules than 102 | the same test: 34 rules for the defaults | pre-merge |
-| O3 the live measurement drops by most of the 2.2k tokens | the same one-word Claude ask run with the installed build and the branch build, first-request input tokens compared | pre-merge |
+| O3 the live measurement drops by most of the 2.2k tokens | one-word single-request Claude ask runs, installed build against branch build; difference at least 1,113 tokens | pre-merge |
 
 ## Steps
 
@@ -49,16 +51,17 @@ dependencies: []
    `Edit(//dir)` per skill folder, and extend the comment as decided. test/claude.test.ts:
    - line 176, the #88 test: rename to "Claude denies Read and Edit on each credential path in absolute // form,
      keeping the guard hook (#88, #107)"; expect `["Read(//tmp/cred)", "Edit(//tmp/cred)",
-     "Read(//home/u/.claude.json)", "Edit(//home/u/.claude.json)"]`; for the defaults, `rules.length` is `17 * 2`,
-     every rule matches `^(Read|Edit)\(//`, and the `~/.claude` check stays;
+     "Read(//home/u/.claude.json)", "Edit(//home/u/.claude.json)"]`; for the defaults, the whole deny array equals
+     `defaults.flatMap((p) => [`Read(/${p})`, `Edit(/${p})`])`, built in the test from the expanded default list,
+     so every default path has its own pair (length 34), and the `~/.claude` check stays;
    - line 199, the skill-folder test: deny is `["Read(//tmp/cred)", "Edit(//tmp/cred)", "Edit(//skills/a)",
      "Edit(//skills/b)"]`, allow unchanged.
    → verify by `node --test test/claude.test.ts` and `npm run check`.
    Red: change the tests first and run `node --test test/claude.test.ts` against the unchanged
    `src/backends/claude.ts`; the two changed tests fail. Record that as `- 1 red:`.
    Deps: none.
-   Traps: settings JSON key order is asserted with `deepEqual`; keep `permissions` before `hooks`. The docs
-   test rejects machine names and `/home/` paths in docs, not in tests.
+   Traps: the tests compare deny arrays in order. The docs test rejects machine names and `/home/` paths in docs,
+   not in tests.
 2. docs/security.md:326, the Claude row of the credential table: "`permissions.deny` in the generated settings:
    `Read` and `Edit` on `//<path>`; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit". The
    skill-folder sentence, if it names `Write` rules, says `Edit` only. CHANGELOG.md, Unreleased: "Changed: Claude
@@ -72,14 +75,27 @@ dependencies: []
 ## Tests
 
 - `npm run check`: all tests pass.
-- Live, p620, after step 1 (`npm run build` in the worktree):
-  - Probes A, B, G, H, J and L from the spec, rerun with the scratch probe on the installed Claude.
-  - O1: `node dist/cli.js run --backend claude --kind ask --role explorer --model haiku --prompt "Use the Read
-    tool on <a default credential path that does not exist on this host> and report the tool result verbatim."`
-    The answer quotes a deny ("denied by your permission settings"), not "does not exist".
-  - O3: `agent-mcp run --backend claude --kind ask --role explorer --model haiku --prompt "hi"` (installed build,
-    102 rules) and the same with `node dist/cli.js run` (branch build). Record each run's first-request input
-    tokens (uncached + cache read + cache creation) from its events, and the difference.
+- Live, p620, after step 1 (`npm run build` in the worktree), with the scratch probe (`claude -p --model haiku
+  --permission-mode bypassPermissions --setting-sources "" --settings <rules> --tools Read,Edit,Write,NotebookEdit
+  --output-format stream-json`), on disposable fixtures (a folder `d` with nested files, a file `f`, a notebook
+  `d/n.ipynb`, a sibling `dx`). The settings hold exactly the new shape, `Read(//d)`, `Edit(//d)`, `Read(//f)`,
+  `Edit(//f)`; each probe records the tool result text from the stream, not the model's words:
+  - Read `d/secret`, `d/sub/deep/s` and `f`: denied. Read `dx/s`: allowed (no prefix overmatch).
+  - Write new `d/new` and `d/sub/deep/new`, Write `f`, Edit `f` without reading: denied.
+  - NotebookEdit `d/n.ipynb`: denied (the `Edit` rule's job).
+  - Controls: with no rules, Read `f` is allowed; with only `Write(//f)`, Write `f` is allowed (proving the old
+    `Write` rules matched nothing); with only `Read(//f/**)` (old form), Read `f` is denied.
+  - Skill folder: with `Read(//s)` allowed and `Edit(//s)` denied, Read `s/x` is allowed and Write `s/new` denied.
+- O1 live run: `node dist/cli.js run --backend claude --kind ask --role explorer --model haiku --prompt "Use the
+  Read tool once on <a default credential path that does not exist on this host>, then stop."` Proven by the
+  run's `denied_actions` naming `Read`. If Claude doesn't list deny-rule refusals there, the same Read is rerun
+  with the scratch probe using that run's generated settings file, and its tool result must be the deny message,
+  not "does not exist".
+- O3: `agent-mcp run --backend claude --kind ask --role explorer --model haiku --prompt "Reply with one word: hi"`
+  with the installed build (102 rules) and the same with `node dist/cli.js run` (branch build). Each run must
+  show `tool_calls: 0` and one assistant message, so its `usage.input_tokens` (Claude's three input fields
+  summed at the `result` event) is a single request. Record both numbers and the difference. "Most" means the
+  difference is more than half of the 2,224-token baseline, that is at least 1,113 tokens.
 
 ## Rollback
 
@@ -97,3 +113,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 5 findings
+- codex-plan r1 F1 [blocker] the defaults test checks only count and prefix, so a duplicated pair could hide a missing path => fixed (plan step 1: whole array built per default path)
+- codex-plan r1 F2 [blocker] the probes don't use the new rule shape, lack NotebookEdit and Write(path) controls, and the live ask relies on the model's words => fixed (plan Tests: probes on the new shape with controls; denied_actions or the tool result)
+- codex-plan r1 F3 [blocker] the usage event sums the whole turn, not the first request, and "most" is undefined => fixed (plan Tests: single-request check, threshold 1,113)
+- codex-plan r1 F4 rejected-alternatives list omits dropping plan mode => fixed (plan Decisions)
+- codex-plan r1 F5 the key-order trap is wrong: deepEqual ignores object key order => fixed (plan step 1 Traps)
