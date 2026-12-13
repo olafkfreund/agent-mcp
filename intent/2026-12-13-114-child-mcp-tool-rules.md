@@ -19,7 +19,7 @@ lists per backend (`child_mcp`, `lean.tools`, credential paths), and each backen
 - Claude: per-tool `permissions` rules in the per-run settings (`src/backends/claude.ts`).
 - Codex 0.177.3: `mcp_servers.<name>.enabled_tools` and `disabled_tools` (`src/backends/codex.ts` already passes
   `-c mcp_servers.<name>.enabled=false`).
-- agy: each ACP `call_mcp_tool` permission request names the server (`src/backends/agy-acp.ts:56`); print mode
+- agy: each ACP `call_mcp_tool` permission request names the server (`src/backends/agy-acp.ts:57`); whether it also names the tool is not yet checked; print mode
   takes `mcp(server/tool)` rules.
 
 ## Proposed outcome
