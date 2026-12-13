@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 114
 intent: intent/2026-12-13-114-child-mcp-tool-rules.md
 ---
@@ -58,10 +58,12 @@ A run that still has rules is admitted only when all of these hold:
   - **Claude:** 2.1.295 or later. `mcp_server` came in 2.1.274, and `onFailure: "block"` in 2.1.295, so a hook that
     crashes or times out blocks. An older version is refused with `tool_rules_unverified`. The gate also fails
     closed by itself: a missing `mcp_server` field blocks the call.
-  - **Codex:** the decision is a check at run time, not a raised tested version. Discovery must succeed on the
-    binary the run will use, through the method, the row and `enabled_tools`. A binary without
-    `mcpServerStatus/list` fails discovery and the run is refused. Codex has honoured `enabled_tools` since well
-    before 0.172, including `[]`, which leaves a server with no tools (checked live on 0.177.4).
+  - **Codex:** the decision is a check at run time, not a raised tested version. Both checks below, the
+    discovery before launch and the check inside the run's thread, must succeed on the binary the run uses. A
+    binary without `mcpServerStatus/list` fails them, and the run is refused. `codexTestedVersion` stays
+    0.172.0. Codex honours `enabled_tools`, including `[]`, which leaves a server with no tools (checked live
+    on 0.177.4). Exec mode (`profile_mode: "exec"` or a role `profile`) has no thread to check, so Codex runs
+    with rules on exec mode are refused with `tool_rules_unenforced` (capability).
   - **agy ACP:** the handshake gate as today, and `ToolName` checked on every call; a missing one is refused.
 - **The backend can enforce rules on this transport.** Otherwise the run is refused with
   `tool_rules_unenforced`. This applies under `"inherit"` too.
@@ -79,20 +81,23 @@ with `tool_rules_unenforced`, before anything starts (intent constraint).
 | agy, print transport | none that covers allow lists | the run is refused: `tool_rules_unenforced` |
 
 **Claude** (`src/backends/claude.ts:124`). `settings()` adds a hook, `matcher: "mcp__.*"`, that runs
-`agent-mcp tool-gate <runDir>/tool-rules.json` with `onFailure: "block"` and a 5-second timeout. The command is
-the running build's own CLI module under `process.execPath`, so `PATH` doesn't matter. A test runs the exact
-generated command. `tool-gate` is a hidden CLI command:
+`agent-mcp tool-gate <rules>`, with `onFailure: "block"` and a 5-second timeout.
+- `<rules>` is the run's effective rules as base64url-encoded JSON, carried in the command itself. There is no
+  rules file the run could rewrite: the settings file is passed to Claude at launch.
+- The command is the running build's own CLI module under `process.execPath`, so `PATH` doesn't matter.
+- A test runs the exact generated command.
+
+`tool-gate` is a hidden CLI command:
 - It reads the hook's JSON from stdin.
 - It finds the server from the structured `mcp_server.name` field (Claude Code 2.1.274 and later), not by parsing
   `tool_name`. The tool is what follows the prefix `mcp__<server>__` in `tool_name`.
 - It exits 2 when that field is missing or not a string, or when `tool_name` doesn't start with that prefix.
   An identity it can't establish is refused: it fails closed.
-- It exits 2 with `blocked by child_mcp_tools: <server>/<tool>` on stderr when `toolAllowed` says no. Bad JSON
-  or an unreadable rules file also exits 2.
+- It exits 2 with `blocked by child_mcp_tools: <server>/<tool>` on stderr when `toolAllowed` says no. Bad hook
+  JSON or a rules argument that doesn't decode and validate also exits 2.
 - Otherwise it exits 0, as it does for a server without a rule.
 
-The rules file is written next to `mcp.json` in the run directory. The hook is used for block lists too, so one
-matcher decides everything on Claude. Claude's own deny globs can't express an allow list. The tested Claude
+The hook is used for block lists too, so one matcher decides everything on Claude. Claude's own deny globs can't express an allow list. The tested Claude
 version, 2.1.332, has both `mcp_server` and `onFailure` (2.1.295); the admission rule above keeps out older
 versions.
 
@@ -128,13 +133,25 @@ Only ordinary configured servers can have Codex rules, because only for those is
 The refusal reaches the caller as the public error `tool_rules_unenforced` (the `errorCode` mapping in
 `src/runs.ts:140`), and no turn starts.
 
+**The check inside the run's thread.** Discovery before launch shows which tools Codex lists for a name; it
+doesn't prove which registration the turn will use. So, on the app-server path, after `thread/start` or
+`thread/resume` and before the first `turn/start`, the adapter checks again:
+- It calls `mcpServerStatus/list` with the run's `threadId` and no `serverName`, following `nextCursor`.
+- Every row named after a ruled server must have a null `environmentId` and a null `pluginId`, and tools that
+  are a subset of that server's written `enabled_tools`.
+- A ruled server with no row is allowed only if its `enabled_tools` is `[]`, because then nothing can be called.
+- Anything else ends the run before any turn: `tool_rules_unenforced`, with no turn started.
+
+What remains: an environment registration that this thread-scoped listing doesn't report is outside what Codex
+exposes to agent-mcp. docs/security.md names it as a limit.
+
 Codex hides a blocked tool rather than refusing the call. The adapter writes one `tool_rules` event per server,
 naming the server and the exact `enabled_tools` list, so the record shows what was registered. This is a
 stronger reading of O2's "refused".
 
-`mcpServerStatus/list` is in Codex 0.177.3, the installed version. The step pins the request and response fields
-it uses, with runtime validation, and tests them against a fake app-server. `codexTestedVersion` is 0.172.0:
-the step checks that the method exists there, or raises the tested version, before relying on it.
+`mcpServerStatus/list` is in Codex 0.177.3 and later. The step pins the request and response fields it uses,
+with runtime validation, and tests them against a fake app-server. A failure of the existing `codex mcp list`
+step (`src/backends/codex.ts:610-619`) for a run with rules also reports `tool_rules_unenforced`.
 
 **agy ACP** (`src/backends/agy-acp.ts:57`). `answerPermission` gets the rules. The call is allowed only when the
 server check passes and `toolAllowed(rules, ServerName, ToolName)` is true. A missing or non-string `ToolName` is
@@ -151,9 +168,14 @@ default, and its rule syntax can't express an allow list.
 - The run's `meta.json` gets `child_mcp_tools`: the role's rules, after delegation filtering.
 - Two new event types are stored in `events.ndjson`. `run_status` shows their `type` and `name`, which fit the
   published event shape `{ t, type, name }` (`src/server.ts:154`).
-  - `tool_denied`, with `name: "<server>/<tool>"`: Claude emits it when a tool result is an error whose text
-    starts with the gate's `blocked by child_mcp_tools:` marker. agy ACP emits it when it rejects a
-    `call_mcp_tool` because of a rule. Both names have already passed the name checks.
+  - `tool_denied`, with `name: "<server>/<tool>"`, is recorded only for a denial the policy made, never because
+    of text a tool returned.
+    - **Claude:** the adapter matches each `tool_result` to its `tool_use` by id. It emits `tool_denied` only when
+      the result is an error and the policy refuses that call. The policy decision uses the call's tool name, read
+      against the ruled server names; it must match exactly one ruled server, or no event is emitted. An allowed
+      tool that returns an error, whatever its text, produces no `tool_denied`.
+    - **agy ACP:** the adapter emits it when it rejects a `call_mcp_tool` because of a rule.
+    - Both names have already passed the name checks.
   - `tool_rules`, with `name: "<server>"` and `tools: [...]`: Codex emits one per server with a rule.
 - The refused call still shows as today's tool result with `ok: false`, and on agy it is counted in
   `denied_actions`.
@@ -165,7 +187,9 @@ default, and its rule syntax can't express an allow list.
   `toolName` check (`src/states.ts:33`). A longer name is left out of `run_status` and stays in `events.ndjson`.
 - `run --dry-run` and the `run_start` dry run return `child_mcp` and `child_mcp_tools` as the run would get
   them, after delegation filtering. `DryReply` (`src/run-schemas.ts:119`) gets both fields. Codex patterns are not expanded in a dry run: it doesn't start servers.
-- `agent-mcp doctor` prints, once and outside the per-backend loop, one `ok` line per role with rules, for example
+- `agent-mcp doctor` prints, once and outside the per-backend loop, one `ok` line per role with effective rules:
+  the same `effectiveRules()` result a run gets, so a rule that delegation filtering drops is neither shown nor
+  warned about, for example
   `roles.reviewer: github allow get_*, list_*, search_*; llm-index block reindex`. It also prints a `warn` line
   when the agy transport is `print` and a role has rules, because those runs will be refused.
 
