@@ -342,6 +342,8 @@ export function claudeAdapter(config: Config): Adapter {
   return {
     id: "claude",
     testedVersion: claudeTestedVersion,
+    // mcp_server in hook input (2.1.274) and onFailure: "block" (2.1.295) carry the tool gate (#114).
+    toolRulesMinVersion: "2.1.295",
     binary,
     version,
     capabilities: () => ({

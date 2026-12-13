@@ -2881,7 +2881,7 @@ test("a dry run leaves nothing behind (#65)", { skip: !linux }, async (t) => {
   assert.deepEqual(admitted, {
     dry_run: true, admitted: true, backend: "agy", kind: "implement", role: "worker",
     ...wire(resolveModel(config, "worker", "agy", {})), timeout_s: config.policy.default_timeout_s,
-    caps: wire(capFor("implement", "agy", roleSettings, {})), would_queue: false,
+    caps: wire(capFor("implement", "agy", roleSettings, {})), would_queue: false, child_mcp: [],
   });
   assert.equal((await dryStart(manager, { ...request, kind: "implement", worktree: "HEAD" })).admitted, true);
   await writeFile(join(linked, "staged.txt"), "staged\n");
@@ -2893,7 +2893,7 @@ test("a dry run leaves nothing behind (#65)", { skip: !linux }, async (t) => {
   await git(linked, "reset", "-q");
   const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline()));
   const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
-  const { dry_run: _dry, admitted: _admitted, would_queue: _queue, kind: _kind, caps, timeout_s, backend, role, ...model } = admitted;
+  const { dry_run: _dry, admitted: _admitted, would_queue: _queue, kind: _kind, child_mcp: _mcp, caps, timeout_s, backend, role, ...model } = admitted;
   assert.deepEqual({ backend, role, timeout_s, caps, ...model },
     { backend: meta.request.backend, role: meta.request.role, timeout_s: meta.request.timeout_s, caps: meta.caps,
       model: meta.model, ...(meta.effort !== undefined && { effort: meta.effort }) });
@@ -3719,4 +3719,98 @@ test("assigned skills reach the run's instructions and record, and nothing chang
   const unknown = await manager.start({ ...request, skills: ["../probe"] }, deadline());
   assert.equal((unknown as { reason?: string }).reason, "invalid_request");
   assert.equal(specs.length, 3);
+});
+
+/** A config whose explorer has child MCP tool rules (#114). */
+function ruled(explorer: Record<string, unknown>, backends: Record<string, unknown> = {}) {
+  return configSchema.parse({ backends: { agy: { enabled: true, ...backends } }, roles: { explorer: { agy: { model: "fake-model" }, ...explorer } } });
+}
+const listed = { child_mcp: ["llm-index"], child_mcp_tools: { "llm-index": { allow: ["status"] } } };
+
+test("tool rules: dry run and meta carry the effective rules; no rules adds only child_mcp (#114)", async (t) => {
+  const plain = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const dryPlain = await plain.manager.start({ ...plain.request, role: "explorer", dry_run: true }, deadline());
+  assert.deepEqual((dryPlain as { child_mcp?: unknown }).child_mcp, []);
+  assert.equal("child_mcp_tools" in dryPlain, false);
+
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), { config: ruled(listed) });
+  const dry = await manager.start({ ...request, role: "explorer", dry_run: true }, deadline()) as Record<string, unknown>;
+  assert.deepEqual([dry.admitted, dry.child_mcp, dry.child_mcp_tools], [true, ["llm-index"], listed.child_mcp_tools]);
+  const id = idOf(await manager.start({ ...request, role: "explorer" }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.deepEqual(meta.child_mcp_tools, listed.child_mcp_tools);
+});
+
+test("tool rules: refused when the backend cannot enforce them, under a list or inherit; dropped rules don't count (#114)", async (t) => {
+  // Like agy print: unenforced only for a spec that carries rules.
+  const printLike = () => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const base = adapter.capabilities;
+    adapter.capabilities = (spec) => ({ ...base(spec), mcp_allowlist: spec?.child_mcp_tools ? "unenforced" : "enforced" });
+    return adapter;
+  };
+  const inherit = { child_mcp: "inherit", allow_delegate: true, child_mcp_tools: { x: { block: ["y"] } } };
+  for (const explorer of [listed, inherit]) {
+    const { manager, request } = await setup(t, printLike(), { config: ruled(explorer) });
+    const started = await manager.start({ ...request, role: "explorer" }, deadline());
+    assert.equal(started.reason, "tool_rules_unenforced", JSON.stringify(explorer));
+  }
+  // agent-mcp without allow_delegate is filtered out, and so is its rule: the run is admitted.
+  const dropped = { child_mcp: ["agent-mcp"], child_mcp_tools: { "agent-mcp": { allow: ["run_status"] } } };
+  const { manager, request } = await setup(t, printLike(), { config: ruled(dropped) });
+  const dry = await manager.start({ ...request, role: "explorer", dry_run: true }, deadline()) as Record<string, unknown>;
+  assert.deepEqual([dry.admitted, dry.child_mcp, "child_mcp_tools" in dry], [true, [], false]);
+});
+
+test("tool rules need a verified version and the adapter's floor; allow_unverified doesn't cover them (#114)", async (t) => {
+  for (const allow_unverified of [false, true]) {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    adapter.version = async () => "9.9.9";
+    const { manager, request } = await setup(t, adapter, { config: ruled(listed, { allow_unverified }) });
+    const started = await manager.start({ ...request, role: "explorer" }, deadline());
+    assert.equal(started.reason, "tool_rules_unverified", `allow_unverified ${allow_unverified}`);
+    assert.deepEqual((started as { gate?: unknown }).gate, { state: "unverified", installed_version: "9.9.9", tested_version: "0.0.0" });
+  }
+  // The tested version, but below the floor.
+  const floored = fakeAdapter({ args: ["--replay", replay] });
+  Object.assign(floored, { toolRulesMinVersion: "0.0.1" });
+  const below = await setup(t, floored, { config: ruled(listed) });
+  assert.equal((await below.manager.start({ ...below.request, role: "explorer" }, deadline())).reason, "tool_rules_unverified");
+  // Without rules the floor doesn't apply.
+  const plain = await setup(t, floored);
+  assert.equal((await plain.manager.start({ ...plain.request, role: "explorer", dry_run: true }, deadline()) as { admitted?: boolean }).admitted, true);
+  // A failed handshake stays backend_unverified.
+  const shaken = fakeAdapter({ args: ["--replay", replay] });
+  Object.assign(shaken, { testedHandshake: "acp-1", handshake: async () => "acp-2" });
+  const hs = await setup(t, shaken, { config: ruled(listed) });
+  assert.equal((await hs.manager.start({ ...hs.request, role: "explorer" }, deadline())).reason, "backend_unverified");
+});
+
+test("tool rules: an adapter's tool_rules_unenforced start failure is the public error; run_status names the new events (#114)", async (t) => {
+  const failing = fakeAdapter();
+  failing.start = async () => { throw new Error("tool_rules_unenforced: Codex tool discovery failed"); };
+  const one = await setup(t, failing, { config: ruled(listed) });
+  const id = idOf(await one.manager.start({ ...one.request, role: "explorer" }, deadline()));
+  await statusIs(one.manager, id, "failed");
+  assert.equal((await one.manager.result(id, deadline()))?.error, "tool_rules_unenforced");
+
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    sink({ t: Date.now(), type: "tool_rules", name: "llm-index", tools: ["status"] });
+    sink({ t: Date.now(), type: "tool_denied", name: "llm-index/search" });
+    sink({ t: Date.now(), type: "tool_denied", name: `s/${"x".repeat(63)}` });
+    return start(spec, sink);
+  };
+  const two = await setup(t, adapter, { config: ruled(listed) });
+  const run = idOf(await two.manager.start({ ...two.request, role: "explorer" }, deadline()));
+  await statusIs(two.manager, run, "succeeded");
+  const events = (await two.manager.status(run, { ...deadline(), after_event: 0 }))?.events ?? [];
+  const named = events.filter((event) => event.type === "tool_rules" || event.type === "tool_denied");
+  assert.deepEqual(named, [
+    { t: named[0]!.t, type: "tool_rules", name: "llm-index" },
+    { t: named[1]!.t, type: "tool_denied", name: "llm-index/search" },
+    { t: named[2]!.t, type: "tool_denied" },
+  ]);
 });

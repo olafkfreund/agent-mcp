@@ -119,6 +119,7 @@ type CreatedWorktree = { path: string; branch: string };
 export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refusal["project_policy"] } & ({
   admitted: true; reason?: undefined; backend: string; kind: RunSpec["kind"]; role: string; model: string; effort?: string;
   timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
+  child_mcp: RunSpec["child_mcp"]; child_mcp_tools?: RunSpec["child_mcp_tools"];
 } | { admitted: false; reason: string; gate?: Refusal["gate"] });
 /** The review chained to an implement run (#35). */
 export type Review = {
@@ -155,6 +156,8 @@ export type Status = {
 };
 export type Meta = RunLabels & Refusal & {
   skills?: SkillRecord[];
+  /** The run's child_mcp_tools after delegation filtering (#114). */
+  child_mcp_tools?: RunSpec["child_mcp_tools"];
   /** Why this queued run waits; cleared when it leaves the queue (#66). */
   waiting_on?: WaitingOn;
   prompt_ignored?: true;

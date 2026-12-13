@@ -426,6 +426,9 @@ None yet.
 - 1: `npm run check` → exit 0, 511 tests, 511 pass, 0 fail
 - 1 red: `node --test test/config.test.ts test/policy.test.ts test/configure.test.ts` with the new tests on the pre-step code → 4 fail (child_mcp_tools shape, toolAllowed, narrowing rows, loosening table)
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
+- 2: `npm run check` → exit 0, 515 tests, 515 pass, 0 fail
+- 2 red: `node --test --test-name-pattern="#114" test/runs.test.ts` with the new tests on the step 1 code → 4 fail, 0 pass
+- 2: `git apply --check` of the nixos herdr-observation.patch on the step 2 tree → applies
 - O4: `node --test test/configure.test.ts` → narrowing and loosening rows pass; the out-of-list server is a config error (test/config.test.ts)
 
 ## Review triage

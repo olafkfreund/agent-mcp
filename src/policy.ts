@@ -511,11 +511,39 @@ export function toolAllowed(rules: ToolRules | undefined, server: string, tool: 
     : !rule.block.some((pattern) => toolPattern(pattern).test(tool));
 }
 
+/**
+ * The tool rules a run gets (#114): only those for servers that survive childMcp()'s filtering, so a rule for a
+ * dropped server (agent-mcp without allow_delegate) never refuses a run. Undefined when none remain.
+ */
+export function effectiveRules(role: Pick<Role, "child_mcp" | "allow_delegate" | "child_mcp_tools">): ToolRules | undefined {
+  if (!role.child_mcp_tools) return undefined;
+  const servers = role.child_mcp;
+  const kept = Object.entries(role.child_mcp_tools).filter(([server]) => servers === "inherit"
+    || (servers.includes(server) && (role.allow_delegate || !/^agent[-_]mcp$/.test(server))));
+  return kept.length ? Object.fromEntries(kept) : undefined;
+}
+
+/** Whether dotted numeric version `installed` is at least `minimum`; an unreadable version is not. */
+export function versionAtLeast(installed: string | undefined, minimum: string): boolean {
+  const parts = (version: string) => version.split(".").map(Number);
+  if (!installed || !/^\d+(\.\d+)*$/.test(installed)) return false;
+  const [a, b] = [parts(installed), parts(minimum)];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  }
+  return true;
+}
+
 export function childMcp(
   role: Pick<Role, "child_mcp" | "allow_delegate">,
   _kind: RunKind,
   capability: Capabilities["mcp_allowlist"] = "enforced",
+  rules?: ToolRules,
 ): RunSpec["child_mcp"] {
+  // Before the inherit path too: rules a backend cannot enforce refuse the run either way (#114).
+  if (rules && capability === "unenforced") {
+    throw new PolicyError("tool_rules_unenforced", "the backend cannot enforce these tool rules");
+  }
   if (role.child_mcp === "inherit") {
     if (!role.allow_delegate) {
       throw new PolicyError("delegation_unenforced", "MCP inheritance requires delegation to be allowed");
