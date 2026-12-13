@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 114
 intent: intent/2026-12-13-114-child-mcp-tool-rules.md
 ---
