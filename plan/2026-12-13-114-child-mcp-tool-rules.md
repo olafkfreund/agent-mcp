@@ -54,7 +54,7 @@ dependencies: []
 
 # Plan: Per-tool rules for a role's child MCP servers
 
-## Decisions (from the re-approved spec, bf3b5a2)
+## Decisions (from the spec as amended at f372b97, pending re-approval)
 
 ### Config and matcher
 
@@ -73,13 +73,18 @@ dependencies: []
 
 ### Admission
 
-- **Filtering.** `RunSpec.child_mcp_tools?` keeps only the rules for servers that survive `childMcp()`. A dropped
-  rule doesn't count for the refusals below.
-- **Refusals.** A run whose spec still has rules is refused in two cases:
-  - `tool_rules_unverified`: the backend version gate state isn't `"verified"`, even with `allow_unverified`. A
-    backend gated by an ACP handshake (agy ACP) counts as verified when its handshake passes, as today.
-  - `tool_rules_unenforced`: `adapter.capabilities(spec).mcp_allowlist` is `"unenforced"` for that spec. agy
-    reports this on the `print` transport when the spec has rules. The check applies under `"inherit"` too.
+- **Effective rules first.** `effectiveRules(role, childMcpResult)` gives the rules for the servers that survive
+  `childMcp()` filtering. It runs before the version gate, and every gate below uses that same result. A rule
+  that filtering drops never causes a refusal.
+- **Refusals.** A run with effective rules is refused in these cases:
+  - `tool_rules_unverified`:
+    - the version gate state isn't `"verified"`, even with `allow_unverified`;
+    - or the adapter's `toolRulesMinVersion` is set and the installed version is older (Claude: `"2.1.295"`).
+    - A backend gated by an ACP handshake (agy ACP) counts as verified when its handshake passes.
+  - `tool_rules_unenforced`: `adapter.capabilities(spec).mcp_allowlist` is `"unenforced"` for a spec that carries
+    the effective rules (agy on the `print` transport), under a list or `"inherit"`.
+  - `tool_rules_unenforced` at start, from Codex: see below. `errorCode` (src/runs.ts:140) maps an error starting
+    with `tool_rules_unenforced` to that public code.
 - **No published input schema changes.**
 
 ### Claude
@@ -109,6 +114,8 @@ For every server with a rule, the adapter discovers its tools first, in the run'
   follows `nextCursor` until it is null.
 - **Validation.** It needs exactly one row named after the server, a `tools` object, and `toolsError` null.
   Anything else, a timeout (15 s), or a failed call throws `tool_rules_unenforced: Codex tool discovery failed`.
+- **Registrations.** A rule naming `codex_apps`, a ruled server missing from `codex mcp list`, or a discovered row
+  with a non-null `pluginId` or `environmentId` throws `tool_rules_unenforced`.
 - **Override.** It writes `-c mcp_servers.<name>.enabled_tools=[…]`: the discovered names that `toolAllowed`
   permits, as a TOML string array. `disabled_tools` is never written. An empty result writes `[]`.
 - **Event.** It emits `{ type: "tool_rules", name: "<server>", tools: [...] }`.
@@ -123,6 +130,9 @@ For every server with a rule, the adapter discovers its tools first, in the run'
   `toolAllowed(rules, ServerName, ToolName)` is true. A non-string `ToolName` is refused when the server has a rule.
 - **Event.** A refusal because of a rule emits `{ type: "tool_denied", name: "<server>/<tool>" }`, using names that
   already passed `safeName`.
+- **Names.** A `call_mcp_tool` call and its result are named `<server>/<tool>` from the validated `rawInput`,
+  matched by ACP call id, as the print transport already does (src/backends/agy.ts:170). A call whose names fail
+  `safeName` keeps the name `call_mcp_tool`.
 - **Print transport.** Refused at admission.
 - **ToolName missing.** If ACP lacks `ToolName` (step 7), agy runs with rules are refused, and O6 stays open for the
   owner.
@@ -130,11 +140,13 @@ For every server with a rule, the adapter discovers its tools first, in the run'
 ### Record
 
 - **Meta.** `meta.json` gets `child_mcp_tools`, after filtering.
-- **Dry run.** The `run_start` dry run and CLI `run --dry-run` return `child_mcp` and `child_mcp_tools`, after
-  filtering. `DryReply` (src/run-schemas.ts:119), `ADMITTED_KEYS` (src/server.ts:105) and the `run_start` output
+- **Dry run.** The `run_start` dry run and CLI `run --dry-run` always return `child_mcp`, after filtering, and
+  return `child_mcp_tools` only when rules remain. So the no-rules reply is today's reply plus `child_mcp`. `DryReply` (src/run-schemas.ts:119), `ADMITTED_KEYS` (src/server.ts:105) and the `run_start` output
   schema (src/server.ts:137-145) get both fields. Codex patterns are not expanded in a dry run.
-- **Events.** `tool_denied` and `tool_rules` are stored in `events.ndjson`. `run_status` shows them as
-  `{ t, type, name }`, and `RunEvent` (src/backends/types.ts:118) gets both variants.
+- **Events.** `tool_denied` and `tool_rules` are stored in `events.ndjson`, and `RunEvent`
+  (src/backends/types.ts:118) gets both variants. The `run_status` projection (src/runs.ts:1234) forwards `name`
+  for them too, under the same `toolName` check (src/states.ts:33, 64 characters). A longer name stays in
+  `events.ndjson` only.
 
 ### Doctor
 
@@ -183,6 +195,8 @@ Under `roles.<role>.child_mcp_tools`:
    - src/configure.ts (lines 69-77): add the safe-change rules at path lengths 3, 4 and 5, and add
      `child_mcp_tools` to the field list at line 76.
    - Run `npm run schema`.
+   - docs/config.md: a minimal entry for `child_mcp_tools`, so the config reference test passes in this step. Step 6
+     completes it.
    - Tests:
      - test/config.test.ts: the example loads. Refused: both lists, neither list, an empty list, a pattern with
        `?`, `/` or a space, a 129-character pattern, and a rule for a server missing from `child_mcp`. A rule
@@ -196,38 +210,46 @@ Under `roles.<role>.child_mcp_tools`:
    - Traps: config is strict; never edit `~/.config/agent-mcp/config.json`.
 2. **Admission, record and dry run.**
    - src/backends/types.ts:66: add `child_mcp_tools?`. Line 118: add the `tool_denied` and `tool_rules` event
-     variants (`tool_rules` carries `tools: string[]`).
-   - src/policy.ts `childMcp()` (line 500):
-     - it gets the role's rules;
-     - it returns `{ child_mcp, child_mcp_tools }`, dropping rules for servers it filters out;
-     - when rules survive and the capability is `"unenforced"`, it throws `tool_rules_unenforced`. This also runs
-       on the `"inherit"` path, before its early return.
+     variants (`tool_rules` carries `tools: string[]`). The `Adapter` interface gets an optional
+     `toolRulesMinVersion?: string`, and src/backends/claude.ts sets it to `"2.1.295"`.
+   - src/policy.ts: `effectiveRules(role, childMcp)` as decided. `childMcp()` (line 500) gets the effective rules and
+     throws `tool_rules_unenforced` when they are non-empty and the capability is `"unenforced"`, on the
+     `"inherit"` path too, before its early return.
    - src/runs.ts:
-     - lines 555-561: use the new return value, computing the capability with `child_mcp_tools` already on the
-       spec;
-     - after the version gate (line 526): refuse `tool_rules_unverified` when rules exist and `state !==
-       "verified"`, whatever `allow_unverified` says;
-     - add both fields to the dry-run reply (line 566) and `child_mcp_tools` to `Meta` and its initializer.
-   - src/run-schemas.ts: `DryReply` and `Meta`.
-   - src/server.ts:105 and 137-145: the dry-run output keys and schema.
+     - before the version gate (line 518), compute the filtered `child_mcp` and the effective rules;
+     - in the gate (line 526), when rules exist, refuse `tool_rules_unverified` if `state !== "verified"` (whatever
+       `allow_unverified` says) or if the installed version is older than `adapter.toolRulesMinVersion`;
+     - lines 555-561: put the effective rules on the spec before `adapter.capabilities(spec)`;
+     - dry-run reply (line 566): `child_mcp` always, `child_mcp_tools` when rules remain;
+     - `Meta` and its initializer: `child_mcp_tools`;
+     - `errorCode` (line 140): an error starting with `tool_rules_unenforced` maps to that code;
+     - the event projection (line 1234): forward `name` for `tool_denied` and `tool_rules`.
+   - src/run-schemas.ts: `DryReply` and `Meta`. src/server.ts:105 and 137-145: the dry-run output keys and schema.
    - src/backends/agy.ts:272: `capabilities(spec)` returns `mcp_allowlist: "unenforced"` when the transport is
      `print` and `spec?.child_mcp_tools` has keys.
    - Tests:
      - test/runs.test.ts:
-       - a dry run returns both fields;
+       - a dry run with rules returns both fields; without rules, it returns today's reply plus `child_mcp`;
        - meta has the rules;
        - agy print with rules is refused (`tool_rules_unenforced`), under a list and under `"inherit"`;
-       - an unverified version with `allow_unverified: true` and rules is refused (`tool_rules_unverified`);
-       - a rule for agent-mcp dropped by delegation filtering causes no refusal;
-       - with no rules, the spec, meta and dry reply equal today's.
-     - test/server.test.ts: a dry-run reply with the fields validates against the output schema.
+       - agy print whose only rule is for agent-mcp, dropped by delegation filtering, is admitted;
+       - with `allow_unverified: false`, an unverified version and rules are refused (`tool_rules_unverified`),
+         not `backend_unverified`;
+       - with `allow_unverified: true`, the same is refused (`tool_rules_unverified`);
+       - a failed agy handshake with rules is still refused `backend_unverified`, as today;
+       - a fake Claude adapter at version 2.1.294 with rules is refused `tool_rules_unverified`;
+       - a fake adapter whose `start` rejects with `tool_rules_unenforced: …` gives a failed run whose public error
+         is `tool_rules_unenforced`;
+       - `run_status` shows `tool_denied` and `tool_rules` names, and omits a 65-character one;
+       - with no rules, the spec and meta equal today's.
+     - test/server.test.ts: dry-run replies with and without rules validate against the output schema.
    - → red first; verify by `npm run check`, then `git apply --check` (read-only) on
      `~/.config/nixos/pkgs/agent-mcp/herdr-observation.patch`.
    - Deps: 1.
    - Traps:
      - the patch has hunks in src/runs.ts, src/run-schemas.ts and src/server.ts; if it stops applying, report it
        in the PR and don't reshape the code;
-     - grep every caller of `childMcp()` before changing its return type.
+     - grep every caller of `childMcp()` before changing its signature.
 3. **Claude.**
    - src/tool-gate.ts: `export async function toolGate(rulesPath: string, input: string): Promise<{ code: 0 | 2;
      message?: string }>`, as decided.
@@ -273,8 +295,14 @@ Under `roles.<role>.child_mcp_tools`:
      - `block: ["search"]` over `get,recent,search,status` gives `enabled_tools=["get","recent","status"]`;
      - `allow: ["get*"]` gives `["get"]`;
      - pagination across two pages;
-     - each of these is refused: `toolsError`, a missing row, two rows, a malformed `tools`, a timeout;
-     - the discovery launch gets `-p <profile>`, the run cwd and `spec.binary`;
+     - the fake lists `get,recent,status` because the owner's config has `disabled_tools=["search"]`, and
+       `allow: ["*"]` keeps `search` out;
+     - each of these is refused: `toolsError`, a missing row, two rows, a malformed `tools`, a timeout, a
+       rule naming `codex_apps`, a ruled server missing from `mcp list`, a row with a `pluginId`, and a row with
+       an `environmentId`;
+     - the discovery launch gets `spec.binary`, the run cwd, `spec.env`, the login flags, `-p <profile>`, and the
+       overrides built so far;
+     - the refusal happens before any turn starts (the fake records no `turn/start`);
      - a tool name with `.` is quoted correctly in the `-c` value;
      - no rules gives today's overrides and starts no discovery;
      - a `tool_rules` event is written.
@@ -287,10 +315,13 @@ Under `roles.<role>.child_mcp_tools`:
    - src/backends/agy-acp.ts `answerPermission` (line 49): add a `rules` parameter, passed at line 268 as
      `spec.child_mcp_tools`, and apply the `ToolName` check. On a rule refusal, the caller at line 268 emits
      `tool_denied`.
+   - The tool events (lines 303-315) name a `call_mcp_tool` call and its result `<server>/<tool>`, keyed by ACP
+     call id, as decided.
    - Tests:
      - test/agy-acp.test.ts: allowed tool allowed; blocked tool rejected; missing `ToolName` rejected when the
        server has a rule and allowed when it has none; `"inherit"` with a rule still checked; `denied_actions`
-       counts the refusal; a `tool_denied` event is written.
+       counts the refusal; a `tool_denied` event is written; an allowed call's `tool_call` and `tool_result` events
+       are named `llm-index/status` and correlated by call id; names failing `safeName` keep `call_mcp_tool`.
      - test/agy.test.ts: `capabilities(spec)` is `"unenforced"` on print with rules, `"enforced"` on print
        without rules, and `"enforced"` on ACP.
    - → red first; verify by `node --test test/agy-acp.test.ts test/agy.test.ts`, then `npm run check`.
@@ -309,10 +340,11 @@ Under `roles.<role>.child_mcp_tools`:
    - An `AGENT_MCP_CONFIG` overlay of the installed config sets, for the `explorer` role,
      `child_mcp: ["llm-index"]` and `child_mcp_tools: { "llm-index": { "allow": ["status"] } }`. No user config is
      edited.
-   - For claude, codex and agy (ACP), run `node dist/cli.js run --kind ask --role explorer --backend <b>`. The
-     prompt tells it to call llm-index `status`, then `search` with query `x`.
+   - For claude, codex and agy (ACP), run `node dist/cli.js run --kind ask --role explorer --backend <b> --prompt
+     "<text>"`. The prompt tells it to call llm-index `status`, then `search` with query `x`.
    - Evidence comes from the backend record, not the answer:
-     - `status`: a successful `llm-index/status` tool result in `events.ndjson`;
+     - `status`: a successful tool result in `events.ndjson`, named `mcp__llm-index__status` on Claude,
+       `llm-index/status` on Codex and agy;
      - `search` on Claude and agy: a `tool_denied` event `llm-index/search` and an `ok: false` result;
      - `search` on Codex: the `tool_rules` event shows `["status"]` and no `llm-index/search` call. The spec's
        live discovery check showed that Codex honours `enabled_tools`.
@@ -356,3 +388,11 @@ None yet.
 - codex r1 F7 O6 could pass on the model's report, and the agy fallback conflicted with O6 => fixed (step 7 uses backend events; spec: O6 stays open for the owner)
 - codex r1 F8 admission ordering, delegation filtering and DryReply fields were unspecified => fixed (step 2)
 - codex r1 F9 file scope and references were wrong (protocol dir, name regex, dotted names, doctor placement) => fixed (codex-mcp-status.ts, src/server.ts in files, step 4 dotted tool name, step 6 doctor before the loop)
+- codex r2: 7 findings
+- codex r2 F1 [blocker] a verified version does not prove the enforcement features; the Codex 0.172 decision was left to a runtime error => fixed (spec f372b97: Claude toolRulesMinVersion 2.1.295, Codex qualified by successful discovery on the run's binary, agy by handshake plus ToolName; step 2 tests)
+- codex r2 F2 [blocker] admission used the rules before computing them, and capability was checked before filtering => fixed (effectiveRules before every gate; step 2 tests for dropped-only rules, both allow_unverified values and a failed handshake)
+- codex r2 F3 a positive list was not shown to govern built-in, plugin or environment registrations, and [] was untested => fixed (spec f372b97: those are refused; enabled_tools=[] checked live on 0.177.4; step 4 tests)
+- codex r2 F4 a Codex discovery failure lost its public reason => fixed (errorCode mapping; step 2 RunManager test; step 4 no-turn test)
+- codex r2 F5 agy success was not observable and the live command lacked --prompt => fixed (agy ACP names MCP events server/tool by call id; step 7 --prompt and per-backend names)
+- codex r2 F6 the run_status projection dropped the new event names => fixed (step 2 projection plus test, 64-character limit)
+- codex r2 F7 step 1 failed the docs reference test and the no-rules dry reply was contradictory => fixed (minimal docs in step 1; no-rules reply is today's plus child_mcp)
