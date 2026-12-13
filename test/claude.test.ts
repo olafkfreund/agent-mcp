@@ -500,11 +500,14 @@ test("Claude appends a command gate after Bash and records only matching hook de
     ["a__b", "c", "", true, "NONCE"],
     ["a", "write", "a/write", false, "NONCE"],
     ["a", "write", "a/write_more", true, "NONCE"],
+    // Claude 2.1.346's own wrapping of the hook's stderr.
+    ["a", "write", "a/write", true, "NONCE", "PreToolUse:mcp__a__write hook error: ['node' 'cli.js' 'tool-gate' 'e30' 'NONCE']: "],
+    ["a", "write", "a/write", true, "NONCE", "tool said: "],
   ] as const;
-  const records = pairs.flatMap(([server, tool, label, is_error, token], i) => [
+  const records = pairs.flatMap(([server, tool, label, is_error, token, prefix = ""], i) => [
     { type: "assistant", message: { content: [{ type: "tool_use", id: String(i), name: `mcp__${server}__${tool}` }] } },
     { type: "user", message: { content: [{ type: "tool_result", tool_use_id: String(i), is_error,
-      content: label ? `blocked by child_mcp_tools [${token}]: ${label}\n` : "ordinary error" }] } },
+      content: label ? `${prefix}blocked by child_mcp_tools [${token}]: ${label}\n` : "ordinary error" }] } },
   ]);
   const fake = await harness(t, [init(), ...records, answer("done")], {
     policy: { required_guards: { claude: [{ path: "/opt/guard", kind: "executable" }] } },
@@ -528,5 +531,5 @@ export FAKE_BACKEND_ARGS`));
     { type: "command", command: gate.hooks[0].command, timeout: 5, onFailure: "block" },
   ] });
   assert.deepEqual(await readdir(runDir), []);
-  assert.deepEqual(fake.events.filter(e => e.type === "tool_denied").map(e => e.name), ["a/write"]);
+  assert.deepEqual(fake.events.filter(e => e.type === "tool_denied").map(e => e.name), ["a/write", "a/write"]);
 });

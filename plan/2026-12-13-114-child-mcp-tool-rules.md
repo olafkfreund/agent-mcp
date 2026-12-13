@@ -423,6 +423,10 @@ remove the key first.
 - Step 3: with rules, Claude's settings go inline as the `--settings` JSON argument instead of `settings.json`, so no
   file in the run directory holds the rules. Without rules the file is written as before.
 - Step 2 did step 5's src/backends/agy.ts `capabilities(spec)` change; step 5 adds only its test.
+- Step 7 (fixes step 3): Claude 2.1.346 wraps the hook's stderr as `PreToolUse:<tool> hook error: [<command>]:
+  <stderr>`, so the denial message never *starts* the tool result. The adapter now takes the first occurrence of the
+  nonce marker and accepts before it only nothing or that exact prefix shape. The command holds the nonce but not the
+  marker's words. The test gains the real wrapping and an unrelated prefix that must not count.
 - Step 4: `codexAdapter` gets a test-only `discoveryTimeoutMs` option (default 15 s), like `approvalTimeoutMs`, so the
   timeout refusal test doesn't wait 15 s.
 - Step 4: no test passes `-p <profile>` to discovery. A profile selects exec mode, and exec mode with rules is refused
@@ -444,6 +448,16 @@ remove the key first.
 - 5: `npm run check` → exit 0, 525 tests, 525 pass, 0 fail
 - 5 red: `node --test test/agy-acp.test.ts test/agy.test.ts` with the new tests and fake on the step 3 code → 3 fail, 50 pass
 - 6: `npm run check` → exit 0, 526 tests, 526 pass, 0 fail
+- 7: `AGENT_MCP_CONFIG=<overlay> node dist/cli.js doctor` → `ok - tool-rules roles.explorer: llm-index allow status`; claude 2.1.346 and codex 0.177.4 version-gate probe passed, agy 1.5.30 on ACP
+- 7: `node dist/cli.js run --kind ask --role explorer --backend codex` → run 25d026da: `tool_rules llm-index ["status"]`, `llm-index/status` ok, no `llm-index/search` call
+- 7: `node dist/cli.js run --kind ask --role explorer --backend agy` → run f01cffc5: `llm-index/status` ok; `tool_denied llm-index/search` and its result ok:false (ACP rawInput carries ToolName)
+- 7 red: `node dist/cli.js run --kind ask --role explorer --backend claude` on the step 6 code → run 3f28abe9: `mcp__llm-index__search` ok:false but no `tool_denied` (the hook blocked it; the record missed Claude's prefix)
+- 7: `node dist/cli.js run --kind ask --role explorer --backend claude` after the fix → run a536ba8c: `mcp__llm-index__status` ok; `mcp__llm-index__search` ok:false and `tool_denied llm-index/search`
+- 7: `npm run check` → exit 0, 526 tests, 526 pass, 0 fail
+- O2: `node --test test/claude.test.ts test/cli.test.ts test/codex.test.ts test/agy-acp.test.ts test/runs.test.ts` (in `npm run check`) → the #114 refusal and record tests pass
+- O3: `npm run check` → exit 0; the existing adapter tests pass unchanged, and the no-rules cases (codex: no discovery; runs: no child_mcp_tools in dry run or meta) pass
+- O5: `node --test test/runs.test.ts test/server.test.ts test/cli.test.ts` (in `npm run check`) → dry-run fields, output schema and doctor lines pass
+- O6: live runs a536ba8c (claude), 25d026da (codex) and f01cffc5 (agy) on the owner's workstation → status allowed, search refused or hidden on each
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
 - 2: `npm run check` → exit 0, 515 tests, 515 pass, 0 fail
 - 2 red: `node --test --test-name-pattern="#114" test/runs.test.ts` with the new tests on the step 1 code → 4 fail, 0 pass

@@ -265,9 +265,12 @@ export function claudeAdapter(config: Config): Adapter {
           const first = Array.isArray(block.content) ? block.content[0] : undefined;
           const text = first?.type === "text" ? first.text : block.content;
           const marker = `blocked by child_mcp_tools [${nonce}]: `;
-          if (typeof text !== "string" || !text.startsWith(marker)) continue;
+          // Claude wraps the hook's stderr as "PreToolUse:<tool> hook error: [<command>]: <stderr>" (2.1.346); the
+          // command holds the nonce too, but not the marker's words, so the first marker is the message.
+          const at = typeof text === "string" ? text.indexOf(marker) : -1;
+          if (at < 0 || !/^(PreToolUse:\S+ hook error: \[[^\n]*\]: )?$/.test(text.slice(0, at))) continue;
           // A flat name alone cannot distinguish server a from server a__b.
-          const name = text.slice(marker.length).split(/\r?\n/, 1)[0];
+          const name = text.slice(at + marker.length).split(/\r?\n/, 1)[0];
           for (const server of Object.keys(rules)) {
             if (!name.startsWith(server + "/")) continue;
             const tool = name.slice(server.length + 1);
