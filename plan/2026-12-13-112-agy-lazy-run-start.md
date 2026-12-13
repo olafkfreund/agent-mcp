@@ -108,6 +108,7 @@ None yet.
 - 1: `git apply --check ~/.config/nixos/pkgs/agent-mcp/herdr-observation.patch` → applies
 - 2: `node --test test/package.test.ts` → 7 pass, 0 fail (docs output equals install output)
 - 2: `npm run check` → exit 0, 508 tests, 508 pass, 0 fail
+- 1: `npm run check` after the diff-review test fixes → exit 0, 508 tests, 508 pass, 0 fail
 - O1: `node --test test/cli.test.ts` → the fresh entry has no run_start; cases a, b and c of the #112 test pass, c on the first run with no backup
 - O2: `node --test test/cli.test.ts` → "install agy merges its entry…" passes: seven allow rules including mcp(agent-mcp/run_start)
 - O3: `node --test test/package.test.ts` → the documented agy output matches; docs/install.md states why run_start is lazy
@@ -118,3 +119,8 @@ None yet.
 - codex r1 F1 [blocker] the merge deletes and re-adds run_start, moving the key, so an already-clean config is rewritten => fixed (plan Decisions and step 1 case c; spec snippet corrected)
 - codex r1 F2 no test for the ordinary upgrade from run_start {eager:true} leaving an empty object => fixed (step 1 case a)
 - codex r1 F3 O4 evidence omits the returned answer => fixed (Post-merge 2)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 cases a and b can collide on the millisecond backup name (COPYFILE_EXCL) and flake => fixed (test/cli.test.ts: fixed distinct `now` per install)
+- codex-diff r1 F2 case a checks only the surviving keys, not their eager values => fixed (test/cli.test.ts: deepEqual of the five surviving values)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 cases a and b can collide on the millisecond backup name and flake => fixed (same change as codex-diff r1 F1)

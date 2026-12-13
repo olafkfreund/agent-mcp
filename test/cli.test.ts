@@ -961,12 +961,14 @@ test("install agy removes eager from run_start in place and leaves a clean entry
   // a. The entry an older install wrote: run_start goes, the other five stay.
   await writeFile(servers, JSON.stringify(entry({ agents_list: eager, run_start: eager, run_status: eager,
     run_result: eager, run_send: eager, run_cancel: eager })));
-  await run("agy", { yes: true });
+  // Fixed, distinct times: each write keeps a backup named by its time.
+  await run("agy", { yes: true, now: () => new Date(1_000) });
+  assert.deepEqual(await toolsOf(), { agents_list: eager, run_status: eager, run_result: eager, run_send: eager, run_cancel: eager });
   assert.deepEqual(Object.keys(await toolsOf()), ["agents_list", "run_status", "run_result", "run_send", "run_cancel"]);
 
   // b. Other settings on run_start stay, at the same key position; another tool's entry is kept.
   await writeFile(servers, JSON.stringify(entry({ agents_list: eager, run_start: { eager: true, note: "x" }, custom: eager })));
-  await run("agy", { yes: true });
+  await run("agy", { yes: true, now: () => new Date(2_000) });
   const kept = await toolsOf();
   assert.deepEqual(Object.keys(kept), ["agents_list", "run_start", "custom", "run_status", "run_result", "run_send", "run_cancel"]);
   assert.deepEqual(kept.run_start, { note: "x" });
