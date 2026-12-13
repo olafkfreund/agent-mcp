@@ -54,7 +54,7 @@ dependencies: []
 
 # Plan: Per-tool rules for a role's child MCP servers
 
-## Decisions (from the spec as amended at f372b97, pending re-approval)
+## Decisions (from the spec as amended at c497765, pending re-approval)
 
 ### Config and matcher
 
@@ -92,20 +92,28 @@ dependencies: []
 - **Settings.** With rules, the per-run settings get a second `PreToolUse` entry after the guard entry:
   `{ matcher: "mcp__.*", hooks: [{ type: "command", command, timeout: 5, onFailure: "block" }] }`.
 - **Command.** `command` is the shell-quoted `process.execPath`, the CLI module path, the word `tool-gate`, and the
-  rules file path. The CLI module path is `fileURLToPath(new URL("../cli" + extname(fileURLToPath(import.meta.url)),
+  run's effective rules as base64url JSON. The CLI module path is `fileURLToPath(new URL("../cli" + extname(fileURLToPath(import.meta.url)),
   import.meta.url))`, so the same code works from `src/*.ts` and `dist/*.js`.
-- **Rules file.** `<runDir>/tool-rules.json` is written next to `mcp.json`.
+- **No rules file.** The rules travel only in the hook command, inside the settings passed at launch, so the run
+  can't rewrite them.
 - **`tool-gate`** (hidden CLI command, src/tool-gate.ts):
   - It reads the hook JSON on stdin and takes the server from `mcp_server.name`.
   - It requires `tool_name` to start with `mcp__<server>__`, and takes the tool as the rest.
-  - It exits 2 for a missing or non-string `mcp_server.name`, a prefix mismatch, bad JSON, or an unreadable rules
-    file. It fails closed.
+  - It exits 2 for a missing or non-string `mcp_server.name`, a prefix mismatch, bad hook JSON, or a rules argument
+    that doesn't decode or fails the config schema for `child_mcp_tools`. It fails closed.
   - It exits 2 with `blocked by child_mcp_tools: <server>/<tool>` on stderr when `toolAllowed` says no, and exits 0
     otherwise.
-- **Event.** When a tool result is an error whose text starts with `blocked by child_mcp_tools:`, the adapter emits
-  `{ type: "tool_denied", name: "<server>/<tool>" }`.
+- **Event.** The adapter matches each `tool_result` to its `tool_use` by id. It emits
+  `{ type: "tool_denied", name: "<server>/<tool>" }` only when:
+  - the result is an error;
+  - the call's tool name starts with `mcp__<s>__` for exactly one ruled server `s`;
+  - `toolAllowed(rules, s, rest)` is false.
+  The result's text is never read for this.
 
 ### Codex
+
+- **Exec mode.** `capabilities(spec)` returns `mcp_allowlist: "unenforced"` when `useExec(spec)` and the spec has
+  rules, so those runs are refused at admission. Exec mode has no thread to check.
 
 For every server with a rule, the adapter discovers its tools first, in the run's own launch context:
 - **Launch.** It uses the pinned `spec.binary`, `spec.cwd`, `spec.env`, `-p <profile>` when set, the login flags,
@@ -119,6 +127,13 @@ For every server with a rule, the adapter discovers its tools first, in the run'
 - **Override.** It writes `-c mcp_servers.<name>.enabled_tools=[…]`: the discovered names that `toolAllowed`
   permits, as a TOML string array. `disabled_tools` is never written. An empty result writes `[]`.
 - **Event.** It emits `{ type: "tool_rules", name: "<server>", tools: [...] }`.
+- **List failure.** For a run with rules, a failure of the existing `codex mcp list` step (line 618) throws
+  `tool_rules_unenforced: Codex MCP server discovery failed`.
+- **Thread check.** After `thread/start` or `thread/resume` and before the first `turn/start`, the adapter calls
+  `mcpServerStatus/list` with the run's `threadId` and no `serverName`, following `nextCursor`. Every row named
+  after a ruled server must have null `environmentId` and `pluginId`, and tools that are a subset of the
+  `enabled_tools` written for it. A ruled server with no row is allowed only when its list is `[]`. Anything
+  else ends the run with `tool_rules_unenforced` and no turn started.
 - **Types.** Discovery types and runtime validation live in a new hand-written file,
   src/backends/codex-mcp-status.ts. The generated `codex-protocol/0.172` closure is not touched: its README describes
   a generated closure, and 0.172.0 is not known to have the method. A missing method fails discovery, so the run is
@@ -151,9 +166,10 @@ For every server with a rule, the adapter discovers its tools first, in the run'
 ### Doctor
 
 - **Role lines.** These are printed once, before the per-backend loop, with backend `-`, check `tool-rules`, and
-  status `ok`. There is one line per role with rules, for example
+  status `ok`. There is one line per role with effective rules: `effectiveRules()`, the same result a run gets,
+  so a rule that delegation filtering drops is neither shown nor warned about, for example
   `roles.reviewer: github allow get_*, list_*; llm-index block reindex`.
-- **Warning.** One `warn` line is added when `backends.agy.transport` is `print` and any role has rules.
+- **Warning.** One `warn` line is added when `backends.agy.transport` is `print` and any role has effective rules.
 
 ### Loosening (src/configure.ts)
 
@@ -251,18 +267,19 @@ Under `roles.<role>.child_mcp_tools`:
        in the PR and don't reshape the code;
      - grep every caller of `childMcp()` before changing its signature.
 3. **Claude.**
-   - src/tool-gate.ts: `export async function toolGate(rulesPath: string, input: string): Promise<{ code: 0 | 2;
-     message?: string }>`, as decided.
+   - src/tool-gate.ts: `export function toolGate(encodedRules: string, input: string): { code: 0 | 2; message?:
+     string }`, as decided. The rules are validated with the same zod schema as the config key.
    - src/cli.ts: a `tool-gate` case that imports src/tool-gate.ts directly (not commands.ts), reads stdin, and
      exits with the code. It is not added to USAGE.
    - src/backends/claude.ts:
-     - `start` (line 145) writes `tool-rules.json` when rules exist;
      - `settings(spec)` (line 124) adds the hook entry after the guard entry, with the command as decided;
-     - the result parser (around line 248) emits `tool_denied` for an error result whose text starts with the
-       marker.
+     - the result parser (lines 241-250) emits `tool_denied` by the id-matched policy decision, as decided.
    - Tests:
      - test/claude.test.ts: the hook is present with rules and absent without; the guard entry is unchanged and
-       comes first; the rules file is written; a fixture error result with the marker gives `tool_denied`.
+       comes first; no file is written to the run directory for the rules. A blocked `tool_use` whose error result
+       has any text gives `tool_denied`. An allowed tool whose error result starts with
+       `blocked by child_mcp_tools:` gives no `tool_denied`. A tool name matching two ruled servers gives no
+       event.
      - test/cli.test.ts: run the exact generated hook command (taken from `settings()`) through `sh -c`, with
        fixture stdin:
        - allowed → 0;
@@ -272,7 +289,8 @@ Under `roles.<role>.child_mcp_tools`:
        - `mcp_server` missing → 2;
        - prefix mismatch → 2;
        - bad JSON → 2;
-       - a missing rules file → 2.
+       - an undecodable or schema-invalid rules argument → 2;
+       - after the hook command is generated, nothing on disk changes its decision (no file is read).
    - → red first; verify by `node --test test/claude.test.ts test/cli.test.ts`, then `npm run check`.
    - Deps: 1, 2.
    - Traps:
@@ -288,7 +306,10 @@ Under `roles.<role>.child_mcp_tools`:
      - `mcpOverrides` (line 607), after the server loop, runs discovery and pushes `enabled_tools` for each server
        with a rule, as decided;
      - the `tool_rules` events are emitted once the run's sink exists (`mcpOverrides` returns them and `start`
-       emits them).
+       emits them);
+     - the `mcp list` failure for a run with rules throws `tool_rules_unenforced: …`;
+     - `startAppServer` (line 436): the thread check after `thread/start` or `thread/resume`, before `startTurn`;
+     - `capabilities(spec)` (line 665): `"unenforced"` on exec mode with rules.
    - Tests in test/codex.test.ts, with a fake app-server following the existing fake pattern:
      - an owner-narrowed tool list (the fake lists only `status`, `get`) with `allow: ["*"]` gives exactly those
        two;
@@ -304,12 +325,19 @@ Under `roles.<role>.child_mcp_tools`:
        overrides built so far;
      - the refusal happens before any turn starts (the fake records no `turn/start`);
      - a tool name with `.` is quoted correctly in the `-c` value;
-     - no rules gives today's overrides and starts no discovery;
+     - `allow: ["nothing*"]` gives a child launch whose argv holds the literal
+       `mcp_servers.llm-index.enabled_tools=[]`, and the thread check accepts a missing row for it;
+     - a failing `codex mcp list` (non-zero exit and bad JSON) with rules ends the run as `tool_rules_unenforced`;
+     - the thread check: a row with tools outside `enabled_tools`, a row with an `environmentId`, a row with a
+       `pluginId`, and a missing row for a non-empty list each end the run with no `turn/start`; a clean
+       thread passes; on `thread/resume` the check runs too;
+     - `capabilities(spec)` is `"unenforced"` on exec mode with rules and `"enforced"` without rules;
+     - no rules gives today's overrides and starts no discovery and no thread check;
      - a `tool_rules` event is written.
    - → red first; verify by `node --test test/codex.test.ts`, then `npm run check`.
    - Deps: 1, 2.
    - Traps:
-     - exec mode (`profile_mode: "exec"`) uses the same `mcpOverrides`, and discovery still uses the app-server;
+     - exec mode with rules never reaches `mcpOverrides`: it is refused at admission;
      - server names match `^[a-zA-Z0-9_-]+$` (line 616).
 5. **agy.**
    - src/backends/agy-acp.ts `answerPermission` (line 49): add a `rules` parameter, passed at line 268 as
@@ -329,7 +357,8 @@ Under `roles.<role>.child_mcp_tools`:
    - Traps: `safeName` (agy-acp.ts) still guards the server name; don't widen it.
 6. **Doctor and docs.**
    - src/doctor.ts: the role lines and the print warning, pushed once before the backend loop (line 181).
-   - Test in test/cli.test.ts: two backends chosen give exactly one `tool-rules` line per role, plus the warning
+   - Test in test/cli.test.ts: a role whose only rule is for agent-mcp without `allow_delegate` gets no line and
+     no warning. Two backends chosen give exactly one `tool-rules` line per role, plus the warning
      with `transport: "print"`.
    - docs/config.md, docs/security.md and CHANGELOG.md, as decided.
    - → verify by `npm run check`.
@@ -396,3 +425,10 @@ None yet.
 - codex r2 F5 agy success was not observable and the live command lacked --prompt => fixed (agy ACP names MCP events server/tool by call id; step 7 --prompt and per-backend names)
 - codex r2 F6 the run_status projection dropped the new event names => fixed (step 2 projection plus test, 64-character limit)
 - codex r2 F7 step 1 failed the docs reference test and the no-rules dry reply was contradictory => fixed (minimal docs in step 1; no-rules reply is today's plus child_mcp)
+- codex r3: 6 findings
+- codex r3 F1 [blocker] discovery did not establish which registration the turn uses (environment registrations, resume) => fixed (spec c497765: thread-scoped check before the first turn on start and resume; exec mode with rules refused; step 4 tests; residual limit documented)
+- codex r3 F2 the Claude hook re-read a rules file the run could rewrite => fixed (spec c497765: rules carried in the hook command; step 3 tests)
+- codex r3 F3 a Claude denial could be inferred from a tool's own error text => fixed (spec c497765: id-matched policy decision only; step 3 negative fixture)
+- codex r3 F4 doctor showed rules a run never receives => fixed (spec c497765: effectiveRules in doctor; step 6 test)
+- codex r3 F5 the mcp list failure lost its public reason, and the empty enabled_tools had no test => fixed (step 4: list failure maps to tool_rules_unenforced; literal enabled_tools=[] argv test)
+- codex r3 F6 the spec still told the implementer to verify 0.172 or raise the tested version; stale approval heading => fixed (spec c497765 removes the instruction; heading updated)
