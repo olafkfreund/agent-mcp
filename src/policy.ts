@@ -499,16 +499,37 @@ export function stripSecrets(env: Record<string, string>): Record<string, string
 
 export type ToolRules = NonNullable<Role["child_mcp_tools"]>;
 
-// `*` matches any run of characters; the pattern must match the whole name (#114).
-const toolPattern = (pattern: string) =>
-  new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.-]/g, "\\$&")).join(".*")}$`);
+/**
+ * Whether `pattern` matches the whole of `name`, where `*` is any run of characters, line terminators included (#114).
+ * Linear backtracking over the last `*` only, so a pattern with many `*` can't stall the manager.
+ */
+function globMatch(pattern: string, name: string): boolean {
+  let p = 0;
+  let n = 0;
+  let star = -1;
+  let mark = 0;
+  while (n < name.length) {
+    if (pattern[p] === "*") {
+      star = p++;
+      mark = n;
+    } else if (p < pattern.length && pattern[p] === name[n]) {
+      p++;
+      n++;
+    } else if (star >= 0) {
+      p = star + 1;
+      n = ++mark;
+    } else return false;
+  }
+  while (pattern[p] === "*") p++;
+  return p === pattern.length;
+}
 
 /** Whether a role's tool rules let a run call `tool` on `server` (#114). A server without a rule allows every tool. */
 export function toolAllowed(rules: ToolRules | undefined, server: string, tool: string): boolean {
   const rule = rules && Object.hasOwn(rules, server) ? rules[server] : undefined;
   if (!rule) return true;
-  return "allow" in rule ? rule.allow.some((pattern) => toolPattern(pattern).test(tool))
-    : !rule.block.some((pattern) => toolPattern(pattern).test(tool));
+  return "allow" in rule ? rule.allow.some((pattern) => globMatch(pattern, tool))
+    : !rule.block.some((pattern) => globMatch(pattern, tool));
 }
 
 /**

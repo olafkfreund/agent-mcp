@@ -457,4 +457,10 @@ test("toolAllowed matches whole names with * as any run of characters (#114)", a
   ];
   for (const [server, tool, expected] of table) assert.equal(toolAllowed(rules, server, tool), expected, `${server}/${tool}`);
   assert.equal(toolAllowed(undefined, "github", "x"), true);
+  // * spans line terminators, and many * stay fast (#114 review).
+  assert.equal(toolAllowed({ s: { block: ["*"] } }, "s", "a\nb"), false);
+  assert.equal(toolAllowed({ s: { block: ["a*b"] } }, "s", "a\u2028b"), false);
+  const started = Date.now();
+  assert.equal(toolAllowed({ s: { allow: [`${"a*".repeat(30)}b`] } }, "s", "a".repeat(200)), false);
+  assert.ok(Date.now() - started < 200);
 });

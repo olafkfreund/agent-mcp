@@ -281,7 +281,11 @@ function readJsonBytes(file: string, kind: "config" | "overlay") {
   }
   let value: unknown;
   try {
-    value = JSON.parse(bytes.toString("utf8"));
+    // zod skips a __proto__ key without validating it, so a rule keyed by it would vanish (#114 review).
+    value = JSON.parse(bytes.toString("utf8"), (key, item) => {
+      if (key === "__proto__") throw new Error("__proto__ is not allowed as a key");
+      return item;
+    });
   } catch (error) {
     throw new ConfigError(kind, `${file}: invalid JSON: ${(error as Error).message}`);
   }

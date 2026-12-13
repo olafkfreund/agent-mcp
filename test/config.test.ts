@@ -266,3 +266,12 @@ test("child_mcp_tools: one allow or block list per listed server, patterns only 
   assert.match(JSON.stringify(outside.error?.issues), /child_mcp_tools.*b|names a server/);
   assert.equal(configSchema.parse({ roles: { reviewer: {} } }).roles.reviewer?.child_mcp_tools, undefined);
 });
+
+test("a config file with a __proto__ key is refused, since zod would drop it with its rule (#114)", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "agent-mcp-proto-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, "agent-mcp"));
+  writeFileSync(join(home, "agent-mcp", "config.json"),
+    '{"roles":{"reviewer":{"child_mcp":["__proto__"],"child_mcp_tools":{"__proto__":{"block":["*"]}}}}}');
+  assert.throws(() => loadConfig({ XDG_CONFIG_HOME: home }), /__proto__ is not allowed as a key/);
+});

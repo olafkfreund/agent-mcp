@@ -427,6 +427,10 @@ remove the key first.
   <stderr>`, so the denial message never *starts* the tool result. The adapter now takes the first occurrence of the
   nonce marker and accepts before it only nothing or that exact prefix shape. The command holds the nonce but not the
   marker's words. The test gains the real wrapping and an unrelated prefix that must not count.
+- Review fixes: test/fake-backend.ts changed in step 4 but is not in `files:`; the frontmatter is approved content,
+  so the owner adds it on re-approval if wanted.
+- Review fixes: a config file with a `__proto__` key anywhere is refused when read (zod drops such a key unvalidated),
+  and patterns match with a linear glob matcher instead of a regular expression.
 - Step 4: `codexAdapter` gets a test-only `discoveryTimeoutMs` option (default 15 s), like `approvalTimeoutMs`, so the
   timeout refusal test doesn't wait 15 s.
 - Step 4: no test passes `-p <profile>` to discovery. A profile selects exec mode, and exec mode with rules is refused
@@ -459,6 +463,8 @@ remove the key first.
 - O5: `node --test test/runs.test.ts test/server.test.ts test/cli.test.ts` (in `npm run check`) → dry-run fields, output schema and doctor lines pass
 - O6: live runs a536ba8c (claude), 25d026da (codex) and f01cffc5 (agy) on the owner's workstation → status allowed, search refused or hidden on each
 - 6: `git apply --check` of the nixos herdr-observation.patch after moving the doctor test off the end of test/cli.test.ts → applies (it failed at test/cli.test.ts:1376 with the test appended)
+- review fixes: `npm run check` → exit 0, 527 tests, 527 pass, 0 fail; `git apply --check` of the herdr patch → applies
+- review fixes red: `node --test --test-name-pattern="#114" test/config.test.ts test/policy.test.ts test/codex.test.ts` with the new tests on 2524674 → 3 fail, 5 pass
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
 - 2: `npm run check` → exit 0, 515 tests, 515 pass, 0 fail
 - 2 red: `node --test --test-name-pattern="#114" test/runs.test.ts` with the new tests on the step 1 code → 4 fail, 0 pass
@@ -496,3 +502,15 @@ remove the key first.
 - codex r4 F1 [blocker] the Codex thread check could accept a failed catalog (empty tools with toolsError) and parsing dropped environmentId/pluginId => fixed (spec and plan: toolsError must be null in the thread check; parseStatusPage keeps both fields; step 4 fixture)
 - codex r4 F2 [blocker] Claude could record a denial for an allowed call through the a / a__b name collision => fixed (spec: the hook names the server in a nonce-marked message, and the adapter checks the id match, the nonce, the flat name and the policy decision; step 3 negative fixtures)
 - codex r4 F3 the plan dropped the spec's docs/security.md disclosure of the Codex residual limit => fixed (Docs decisions and step 6)
+- codex-diff r1: 6 findings
+- codex-diff r1 F1 [blocker] a rule keyed __proto__ is dropped by zod, so the server stays listed with no rule => fixed (src/config.ts: readJsonBytes refuses a __proto__ key; test/config.test.ts)
+- codex-diff r1 F2 [blocker] * compiled to .* misses line terminators, so block ["*"] allows a name with a newline => fixed (src/policy.ts: globMatch; test/policy.test.ts)
+- codex-diff r1 F3 [blocker] an empty-string cursor ended the Codex catalog early, so a partial thread inventory passed => fixed (src/backends/codex.ts: only a null cursor ends it, a repeated one throws; test/codex.test.ts)
+- codex-diff r1 F4 the backtracking regex can stall the manager on many * => fixed (src/policy.ts: linear globMatch; test/policy.test.ts timing case)
+- codex-diff r1 F5 a thread-check RPC or parse failure surfaced as backend_error, not tool_rules_unenforced => fixed (src/backends/codex.ts: checkThreadTools wraps statusRows; test/codex.test.ts)
+- codex-diff r1 F6 ACP events are named server/tool for runs without rules too => rejected: the approved plan's agy decision names validated call_mcp_tool calls server/tool on every run, as the print transport already does; O3 covers servers and tools, not event names
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 a thread-check failure maps to backend_error instead of tool_rules_unenforced => fixed (src/backends/codex.ts, same fix as codex-diff r1 F5)
+- agy-diff r1 F2 * does not match line terminators => fixed (src/policy.ts, same fix as codex-diff r1 F2)
+- agy-diff r1 F3 test/fake-backend.ts is changed but missing from the plan's files: list => deferred: #114 (recorded under Deviations; the frontmatter is approved content, so adding it needs the owner's re-approval)
+

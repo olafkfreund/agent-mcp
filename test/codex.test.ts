@@ -688,6 +688,11 @@ test("Codex checks the thread's own MCP inventory before the first turn, on star
     ["pluginId", [page([row(["status"], { pluginId: "p" })])]],
     ["failed catalog", [page([row([], { toolsError: "gone" })])]],
     ["missing row", [page([])]],
+    ["error reply", [{ error: "unknown method" }]],
+    ["malformed page", [{ data: "x", nextCursor: null }]],
+    // An empty or repeated cursor is not the end of the catalog.
+    ["empty cursor", [page([row(["status"])], "")]],
+    ["repeated cursor", [page([row(["status"])], "0")]],
   ];
   for (const native of [false, true]) {
     for (const [label, thread] of failing) {

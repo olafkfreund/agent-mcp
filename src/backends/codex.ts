@@ -48,12 +48,16 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 /** Every row of mcpServerStatus/list, following nextCursor (#114). */
 async function statusRows(request: <T>(method: string, params: object) => Promise<T>, params: StatusParams) {
   const rows: StatusRow[] = [];
+  const seen = new Set<string>();
   let cursor: string | null = null;
+  // Only a null cursor ends the catalog; a repeated one would never end it.
   do {
-    const page = parseStatusPage(await request("mcpServerStatus/list", { ...params, ...(cursor && { cursor }) }));
+    const page = parseStatusPage(await request("mcpServerStatus/list", { ...params, ...(cursor !== null && { cursor }) }));
     rows.push(...page.rows);
     cursor = page.next;
-  } while (cursor);
+    if (cursor !== null && seen.has(cursor)) throw new Error("mcpServerStatus/list repeated a cursor");
+    if (cursor !== null) seen.add(cursor);
+  } while (cursor !== null);
   return rows;
 }
 
@@ -64,7 +68,9 @@ async function statusRows(request: <T>(method: string, params: object) => Promis
 async function checkThreadTools(
   request: <T>(method: string, params: object) => Promise<T>, threadId: string, enabled: Map<string, string[]>,
 ) {
-  const rows = await statusRows(request, { threadId, detail: "toolsAndAuthOnly" });
+  const rows = await statusRows(request, { threadId, detail: "toolsAndAuthOnly" }).catch(() => {
+    throw new Error("tool_rules_unenforced: Codex thread tool check failed");
+  });
   for (const [server, tools] of enabled) {
     const mine = rows.filter((row) => row.name === server);
     if (!mine.length && tools.length) throw new Error(`tool_rules_unenforced: ${server} is missing from the thread`);
