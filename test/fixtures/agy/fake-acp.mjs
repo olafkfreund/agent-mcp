@@ -105,8 +105,10 @@ async function runPrompt(id, params) {
     const reply = await answer;
     record({ permission: call.name, reply });
     const allowed = reply?.result?.outcome?.outcome === "selected" && reply.result.outcome.optionId === "allow";
-    send({ method: "session/update", params: { sessionId,
-      update: { ...toolCall, sessionUpdate: "tool_call_update", status: allowed ? "completed" : "failed" } } });
+    const update = call.bareUpdate
+      ? { sessionUpdate: "tool_call_update", toolCallId, status: allowed ? "completed" : "failed" }
+      : { ...toolCall, sessionUpdate: "tool_call_update", status: allowed ? "completed" : "failed" };
+    send({ method: "session/update", params: { sessionId, update } });
   }
   if (spec.stall) {
     await new Promise((resolve) => { wakePrompt = resolve; });

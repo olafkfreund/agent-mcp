@@ -4,11 +4,11 @@ import { constants as F, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { activeStateDir } from "../active.ts";
-import { git } from "../policy.ts";
+import { git, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { launch } from "./codex.ts";
-import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type Usage } from "./types.ts";
+import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type ToolRules, type Usage } from "./types.ts";
 
 /** The handshake agent-mcp was tested with; the gate compares this, not the CLI version (#87). */
 export const acpTestedHandshake = "acp-1";
@@ -29,6 +29,13 @@ export type PermissionAnswer = { outcome: { outcome: "selected"; optionId: strin
 
 const safeName = /^[\w.-]{1,64}$/;
 const nameOf = (call: ToolCall | undefined) => typeof call?.name === "string" && safeName.test(call.name) ? call.name : "tool";
+const mcpNameOf = (call: ToolCall | undefined) => {
+  if (call?.name !== "call_mcp_tool") return undefined;
+  const server = call.rawInput?.ServerName;
+  const tool = call.rawInput?.ToolName;
+  return typeof server === "string" && safeName.test(server) && typeof tool === "string" && safeName.test(tool)
+    ? `${server}/${tool}` : undefined;
+};
 
 /**
  * The answer to one `session/request_permission` (#87). review and ask: only MCP calls to a listed server are allowed.
@@ -47,15 +54,31 @@ function namesCredential(line: string, paths: string[], home: string): boolean {
 }
 
 export function answerPermission(
-  kind: RunSpec["kind"], params: unknown, childMcp: RunSpec["child_mcp"], credentialPaths: string[] = [], home = homedir(),
-): { answer: PermissionAnswer; allowed: boolean; name: string } {
+  kind: RunSpec["kind"],
+  params: unknown,
+  childMcp: RunSpec["child_mcp"],
+  credentialPaths: string[] = [],
+  home = homedir(),
+  rules?: ToolRules,
+): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
   const name = nameOf(call);
   let allowed = false;
+  let ruleDenied: string | undefined;
   if (call?.name === "call_mcp_tool") {
     const server = call.rawInput?.ServerName;
-    allowed = typeof server === "string" && safeName.test(server) && (childMcp === "inherit" || childMcp.includes(server));
+    const serverAllowed = typeof server === "string" && safeName.test(server)
+      && (childMcp === "inherit" || childMcp.includes(server));
+    if (serverAllowed) {
+      if (!rules || !Object.hasOwn(rules, server)) {
+        allowed = true;
+      } else {
+        const tool = call.rawInput?.ToolName;
+        if (typeof tool === "string" && toolAllowed(rules, server, tool)) allowed = true;
+        else if (typeof tool === "string" && safeName.test(tool)) ruleDenied = `${server}/${tool}`;
+      }
+    }
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     const line = call.rawInput?.CommandLine;
     allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home);
@@ -65,8 +88,13 @@ export function answerPermission(
   const allow = offered("allow_once");
   const reject = offered("reject_once");
   // A request agy does not let us refuse is not answered: cancelled, which agy treats as a refusal.
-  if (!reject || (allowed && !allow)) return { answer: { outcome: { outcome: "cancelled" } }, allowed: false, name };
-  return { answer: { outcome: { outcome: "selected", optionId: (allowed ? allow! : reject).optionId as string } }, allowed, name };
+  if (!reject || (allowed && !allow)) {
+    return { answer: { outcome: { outcome: "cancelled" } }, allowed: false, name, ...(ruleDenied && { ruleDenied }) };
+  }
+  return {
+    answer: { outcome: { outcome: "selected", optionId: (allowed ? allow! : reject).optionId as string } },
+    allowed, name, ...(ruleDenied && { ruleDenied }),
+  };
 }
 
 /** The handshake value for the gate: `acp-1` when agy answers `initialize` as tested, else undefined. */
@@ -229,7 +257,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let cancelTimer: NodeJS.Timeout | undefined;
   const denied: string[] = [];
   const queued: string[] = [];
-  const tools = new Set<string>();
+  const tools = new Map<string, string>();
+  const mcpCalls = new Map<string, string>();
   const pending = new Map<Id, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>();
   const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
 
@@ -265,12 +294,19 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
         const live = prompting && !closing && !cancelled && message.params?.sessionId === sessionId;
-        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths);
-        const { answer, allowed, name } = live ? decided
-          : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name };
+        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined, spec.child_mcp_tools);
+        if (live) {
+          const permCall = message.params?.toolCall as ToolCall | undefined;
+          const permId = typeof permCall?.toolCallId === "string" ? permCall.toolCallId.slice(0, 128) : undefined;
+          const permName = mcpNameOf(permCall);
+          if (permId && permName && !mcpCalls.has(permId)) mcpCalls.set(permId, permName);
+        }
+        const { answer, allowed, name, ruleDenied } = live ? decided
+          : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name, ruleDenied: undefined };
         if (!allowed) {
           denied.push(name);
           sink({ t, type: "warning", text: `denied ${name}` });
+          if (ruleDenied) sink({ t, type: "tool_denied", name: ruleDenied });
         }
         write({ id: message.id, result: answer });
       } else {
@@ -299,7 +335,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       const call = update as ToolCall;
       const id = typeof call.toolCallId === "string" ? call.toolCallId.slice(0, 128) : undefined;
       if (!id) return;
-      const name = nameOf(call);
+      const mcpName = mcpNameOf(call);
+      if (mcpName && !mcpCalls.has(id)) mcpCalls.set(id, mcpName);
+      const name = mcpCalls.get(id) ?? tools.get(id) ?? nameOf(call);
       if (implement && prompting && !cancelled && message.params?.sessionId === sessionId && typeof call.toolCallId === "string") {
         if (update.sessionUpdate === "tool_call") {
           imageStarts.delete(call.toolCallId);
@@ -309,7 +347,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         if (call.status === "failed" || call.status === "completed") imageStarts.delete(call.toolCallId);
       }
       if (!tools.has(id)) {
-        tools.add(id);
+        tools.set(id, name);
         sink({ t, type: "tool_call", name, id });
       }
       if (call.status === "completed" || call.status === "failed") sink({ t, type: "tool_result", name, id, ok: call.status === "completed" });

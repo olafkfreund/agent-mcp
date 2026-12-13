@@ -422,6 +422,7 @@ remove the key first.
 - Step 3: `toolGate(encodedRules, input, nonce)` takes the nonce as a third argument, since the message carries it.
 - Step 3: with rules, Claude's settings go inline as the `--settings` JSON argument instead of `settings.json`, so no
   file in the run directory holds the rules. Without rules the file is written as before.
+- Step 2 did step 5's src/backends/agy.ts `capabilities(spec)` change; step 5 adds only its test.
 - Step 4: `codexAdapter` gets a test-only `discoveryTimeoutMs` option (default 15 s), like `approvalTimeoutMs`, so the
   timeout refusal test doesn't wait 15 s.
 - Step 4: no test passes `-p <profile>` to discovery. A profile selects exec mode, and exec mode with rules is refused
@@ -440,6 +441,8 @@ remove the key first.
 - 3: `git apply --check` of the nixos herdr-observation.patch on the step 3 tree → applies
 - 4: `npm run check` → exit 0, 520 tests, 520 pass, 0 fail
 - 4 red: `node --test --test-name-pattern="#114" test/codex.test.ts` with the new tests and fake on the step 2 code → 5 fail, 0 pass
+- 5: `npm run check` → exit 0, 525 tests, 525 pass, 0 fail
+- 5 red: `node --test test/agy-acp.test.ts test/agy.test.ts` with the new tests and fake on the step 3 code → 3 fail, 50 pass
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
 - 2: `npm run check` → exit 0, 515 tests, 515 pass, 0 fail
 - 2 red: `node --test --test-name-pattern="#114" test/runs.test.ts` with the new tests on the step 1 code → 4 fail, 0 pass
