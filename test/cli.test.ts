@@ -1493,3 +1493,21 @@ test("runs why still prints debug entries when the event log can't be read; usag
     assert.ok(!usage.stderr.includes("\u001b"), JSON.stringify(usage.stderr));
     assert.match(usage.stderr, /\\u001bbad/);
   });
+
+test("doctor prints each role's effective tool rules once, and warns for agy print (#114)", async (t) => {
+  const { env, stateDir } = await home(t);
+  const roles = {
+    reviewer: { child_mcp: ["github", "llm-index"], child_mcp_tools: { github: { allow: ["get_*", "list_*"] }, "llm-index": { block: ["reindex"] } } },
+    // agent-mcp without allow_delegate is filtered out, and so is its rule.
+    worker: { child_mcp: ["agent-mcp"], child_mcp_tools: { "agent-mcp": { allow: ["run_status"] } } },
+  };
+  const adapters = () => new Map([["agy", { ...fakeAdapter(), testedVersion: "1.0.0" }], ["codex", { ...fakeAdapter({ id: "codex" }), testedVersion: "1.0.0" }]]);
+  const lines = async (config: ReturnType<typeof configSchema.parse>) =>
+    (await doctor({ config, adapters: adapters(), stateDir, env })).filter(({ check }) => check === "tool-rules");
+  assert.deepEqual(await lines(configSchema.parse({ roles })), [
+    { backend: "-", check: "tool-rules", status: "ok", message: "roles.reviewer: github allow get_*, list_*; llm-index block reindex" },
+  ]);
+  const print = await lines(configSchema.parse({ roles, backends: { agy: { transport: "print" } } }));
+  assert.deepEqual(print.map(({ status }) => status), ["ok", "warn"]);
+  assert.deepEqual(await lines(configSchema.parse({ roles: { worker: roles.worker }, backends: { agy: { transport: "print" } } })), []);
+});

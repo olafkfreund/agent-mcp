@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Added: `roles.<role>.child_mcp_tools` narrows a role's child MCP servers
+  to some of their tools, with one `allow` or `block` list of patterns per
+  server (#114). Claude enforces it with a `PreToolUse` hook (2.1.295 or
+  later), Codex with a discovered `enabled_tools` list checked against the
+  thread, and agy over ACP per permission request. A backend that can't
+  enforce the rules refuses the run (`tool_rules_unenforced`, including agy
+  print and Codex exec mode), and an unverified version is refused
+  (`tool_rules_unverified`) whatever `allow_unverified` says. Dry runs
+  return `child_mcp` and the effective `child_mcp_tools`; `doctor` prints
+  each role's rules. Packagers: `src/runs.ts`, `src/server.ts`,
+  `src/run-schemas.ts` and `src/cli.ts` changed.
+
 - Fixed: `agent-mcp install agy` no longer marks `run_start` eager, and
   removes that setting from an existing entry; agy dropped the tool when it
   was eager (#112).

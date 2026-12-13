@@ -218,6 +218,36 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 | agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
 | Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
 
+#### Per-tool rules (`child_mcp_tools`, #114)
+
+A role's `child_mcp_tools` narrows a listed server to some of its tools. A
+rule only narrows: it can't add a server, and a run whose backend can't
+enforce it is refused with `tool_rules_unenforced`.
+
+| Backend | How |
+| --- | --- |
+| Claude | a `PreToolUse` hook on `mcp__.*`, carrying the rules in its command. It blocks a refused call, and fails closed on any input it can't read |
+| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the thread's own inventory is checked against that list |
+| Codex (exec mode, or a profile) | refused: exec mode has no thread to check |
+| agy (ACP) | each `call_mcp_tool` permission request is checked by its `ToolName`; a ruled server's call without one is refused |
+| agy (`transport: "print"`) | refused: deny rules can't express an allow list |
+
+- **Codex hides tools** instead of refusing calls: the model never sees a
+  tool outside the list, so there is no `tool_denied` event. The
+  `tool_rules` event records the exact list each server got.
+- **Version rule.** Rules need a verified backend version, and
+  `allow_unverified` doesn't cover them: an unverified version is refused
+  with `tool_rules_unverified`. Claude also needs 2.1.295 or later, which
+  added the hook input and `onFailure: "block"` the gate relies on.
+- **Codex's residual limit.** An environment registration that the
+  thread-scoped `mcpServerStatus/list` doesn't report is outside what
+  agent-mcp can see. A registration it does report refuses the run.
+- **Claude's record.** The enforcement is the hook, which the run can't
+  rewrite: the rules travel only in the settings passed at launch. The
+  `tool_denied` record is read from the blocked call's result, which must
+  carry a per-run nonce, so a tool could forge one only by returning that
+  nonce.
+
 ### 6. Delegation depth
 
 Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is

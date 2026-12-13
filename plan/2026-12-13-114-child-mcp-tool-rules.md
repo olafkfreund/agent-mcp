@@ -443,6 +443,7 @@ remove the key first.
 - 4 red: `node --test --test-name-pattern="#114" test/codex.test.ts` with the new tests and fake on the step 2 code → 5 fail, 0 pass
 - 5: `npm run check` → exit 0, 525 tests, 525 pass, 0 fail
 - 5 red: `node --test test/agy-acp.test.ts test/agy.test.ts` with the new tests and fake on the step 3 code → 3 fail, 50 pass
+- 6: `npm run check` → exit 0, 526 tests, 526 pass, 0 fail
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
 - 2: `npm run check` → exit 0, 515 tests, 515 pass, 0 fail
 - 2 red: `node --test --test-name-pattern="#114" test/runs.test.ts` with the new tests on the step 1 code → 4 fail, 0 pass

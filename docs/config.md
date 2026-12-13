@@ -86,6 +86,22 @@ servers; under `"inherit"`, any server. Adding a rule, removing patterns
 from an `allow` list, or adding patterns to a `block` list is **safe**. Any
 other change is **loosening**.
 
+A rule for `agent-mcp` that delegation filtering drops (no
+`allow_delegate`) is dropped with it. Rules need a verified backend version,
+whatever `allow_unverified` says (`tool_rules_unverified`). A backend that
+can't enforce them refuses the run (`tool_rules_unenforced`):
+
+| Backend | Rules |
+| --- | --- |
+| Claude | enforced by a `PreToolUse` hook; needs 2.1.295 or later |
+| Codex (app-server) | enforced: only the allowed tools are enabled, and the thread is checked before the first turn |
+| Codex (exec mode, or a profile) | refused |
+| agy (ACP) | enforced per permission request |
+| agy (`transport: "print"`) | refused |
+
+A dry run returns the effective `child_mcp_tools`, and `agent-mcp doctor`
+prints each role's. See [security](security.md#5-child-mcp-allowlist).
+
 ### `allow_delegate`
 
 Allows `agent-mcp` itself in `child_mcp` and is required for `"inherit"`.
