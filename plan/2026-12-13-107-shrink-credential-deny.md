@@ -54,8 +54,8 @@ dependencies: []
    - line 199, the skill-folder test: deny is `["Read(//tmp/cred)", "Edit(//tmp/cred)", "Edit(//skills/a)",
      "Edit(//skills/b)"]`, allow unchanged.
    → verify by `node --test test/claude.test.ts` and `npm run check`.
-   Red: the changed tests fail on the old code (`git stash` of src only is not allowed here: commit the tests
-   first in the working tree, run them against the unchanged `src/backends/claude.ts`, record the failures).
+   Red: change the tests first and run `node --test test/claude.test.ts` against the unchanged
+   `src/backends/claude.ts`; the two changed tests fail. Record that as `- 1 red:`.
    Deps: none.
    Traps: settings JSON key order is asserted with `deepEqual`; keep `permissions` before `hooks`. The docs
    test rejects machine names and `/home/` paths in docs, not in tests.
