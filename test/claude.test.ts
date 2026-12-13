@@ -173,14 +173,12 @@ test("Claude adds the guard hook only for configured executable guards", { timeo
   ] }] } });
 });
 
-test("Claude denies Read, Edit and Write on each credential path in absolute // form, keeping the guard hook (#88)",
+test("Claude denies Read and Edit on each credential path in absolute // form, keeping the guard hook (#88, #107)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, ask, { policy: { required_guards: { claude: [{ path: "/opt/guard", kind: "executable" }] } } });
   await (await fake.start({ credential_paths: ["/tmp/cred", "/home/u/.claude.json"] })).done;
-  const deny = ["/tmp/cred", "/home/u/.claude.json"].flatMap((path) => ["Read", "Edit", "Write"]
-    .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]));
-  assert.deepEqual(deny.slice(0, 6), ["Read(//tmp/cred)", "Read(//tmp/cred/**)", "Edit(//tmp/cred)", "Edit(//tmp/cred/**)",
-    "Write(//tmp/cred)", "Write(//tmp/cred/**)"]);
+  // A Read deny also blocks Edit and Write; Edit covers NotebookEdit; Write(path) rules match nothing (#107).
+  const deny = ["Read(//tmp/cred)", "Edit(//tmp/cred)", "Read(//home/u/.claude.json)", "Edit(//home/u/.claude.json)"];
   assert.deepEqual(JSON.parse(await fake.read("settings.json")), {
     disableClaudeAiConnectors: true,
     permissions: { deny },
@@ -192,7 +190,8 @@ test("Claude denies Read, Edit and Write on each credential path in absolute // 
   await (await fake.start({ credential_paths: defaults })).done;
   const rules: string[] = JSON.parse(await fake.read("settings.json")).permissions.deny;
   assert.equal(fake.adapter.capabilities().credential_paths, "partial");
-  assert.equal(rules.length, 17 * 6);
+  assert.deepEqual(rules, defaults.flatMap((path) => [`Read(/${path})`, `Edit(/${path})`]));
+  assert.equal(rules.length, 17 * 2);
   assert.ok(!rules.some((rule) => /\(\/\/home\/u\/\.claude(\/\*\*)?\)$/.test(rule)));
 });
 
@@ -201,10 +200,7 @@ test("Claude may read assigned skill directories but never edit them, beside cre
   await (await fake.start({ skill_dirs: ["/skills/a", "/skills/b"], credential_paths: ["/tmp/cred"] })).done;
   assert.deepEqual(JSON.parse(await fake.read("settings.json")).permissions, {
     allow: ["Read(//skills/a)", "Read(//skills/a/**)", "Read(//skills/b)", "Read(//skills/b/**)"],
-    deny: ["Read(//tmp/cred)", "Read(//tmp/cred/**)", "Edit(//tmp/cred)", "Edit(//tmp/cred/**)",
-      "Write(//tmp/cred)", "Write(//tmp/cred/**)",
-      "Edit(//skills/a)", "Edit(//skills/a/**)", "Write(//skills/a)", "Write(//skills/a/**)",
-      "Edit(//skills/b)", "Edit(//skills/b/**)", "Write(//skills/b)", "Write(//skills/b/**)"],
+    deny: ["Read(//tmp/cred)", "Edit(//tmp/cred)", "Edit(//skills/a)", "Edit(//skills/b)"],
   });
   const [argv] = await fake.runs();
   assert.ok(!argv.includes("--add-dir"));

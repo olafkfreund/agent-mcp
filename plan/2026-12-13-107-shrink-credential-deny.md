@@ -112,6 +112,15 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/claude.test.ts` → pass 26, fail 0; `npm run check` → tests 527, pass 527, fail 0
+- 1 red: `node --test test/claude.test.ts` with the changed tests and the old src/backends/claude.ts → pass 24, fail 2 (the #88 credential test and the skill-folder test)
+- O1: `node --test test/claude.test.ts` → the defaults' deny array equals the Read(//p), Edit(//p) pair per default path, 34 rules
+- O1: scratch probes, Claude 2.1.346, settings `Read(//d)`, `Edit(//d)`, `Read(//f)`, `Edit(//f)` → Read d/secret, d/sub/deep/s and f denied; Read sibling dx/s allowed; Write new d/new and d/sub/deep/new, Write f, Edit f unread denied; with `Edit(//d)` only, NotebookEdit d/n.ipynb after a Read → "Permission to edit ... has been denied"
+- O1: controls → no rules: Read f allowed; only `Write(//f)`: Write f succeeded (Write(path) matches nothing); only `Read(//f/**)`: Read f denied; skill folder with `Read(//s)`, `Read(//s/**)` allowed and `Edit(//s)` denied: Read s/x allowed, Write s/new denied
+- O1: `node dist/cli.js run --backend claude --kind ask --role explorer --model haiku` reading a default credential path missing on the host → run f55cd5b2, verdict failed/denied_actions, Read tool_result ok:false, settings.json holds 34 rules; the probe with that settings file → "File is in a directory that is denied by your permission settings."; without rules → "File does not exist."
+- O2: run f55cd5b2's settings.json → 34 deny rules (installed build, run 6d30b8c9: 102)
+- O3: one-word ask, haiku, explorer, no tool calls and one message each → installed build (2159f69, 102 rules) run 6d30b8c9: 19,579 input tokens; branch build (34 rules) run 2d291276: 17,944; difference 1,635 (threshold 1,113); settings identical apart from the deny list, requests identical
+
 ## Review triage
 
 - codex-plan r1: 5 findings
