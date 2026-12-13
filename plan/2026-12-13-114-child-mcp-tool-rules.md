@@ -458,6 +458,7 @@ remove the key first.
 - O3: `npm run check` → exit 0; the existing adapter tests pass unchanged, and the no-rules cases (codex: no discovery; runs: no child_mcp_tools in dry run or meta) pass
 - O5: `node --test test/runs.test.ts test/server.test.ts test/cli.test.ts` (in `npm run check`) → dry-run fields, output schema and doctor lines pass
 - O6: live runs a536ba8c (claude), 25d026da (codex) and f01cffc5 (agy) on the owner's workstation → status allowed, search refused or hidden on each
+- 6: `git apply --check` of the nixos herdr-observation.patch after moving the doctor test off the end of test/cli.test.ts → applies (it failed at test/cli.test.ts:1376 with the test appended)
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
 - 2: `npm run check` → exit 0, 515 tests, 515 pass, 0 fail
 - 2 red: `node --test --test-name-pattern="#114" test/runs.test.ts` with the new tests on the step 1 code → 4 fail, 0 pass
