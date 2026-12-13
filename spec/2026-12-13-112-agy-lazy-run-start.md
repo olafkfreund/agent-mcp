@@ -25,11 +25,17 @@ Two lists replace the single `eagerTools` (line 16):
 The merge at line 214 keeps the user's other tool entries and drops only `eager` from `run_start`:
 
 ```ts
-const { eager: _dropped, ...runStart } = current?.tools?.run_start ?? {};
 const tools = { ...current?.tools, ...agyEntry.tools };
-delete tools.run_start;
-if (Object.keys(runStart).length) tools.run_start = runStart;
+const runStart = tools.run_start;
+if (isObject(runStart) && Object.hasOwn(runStart, "eager")) {
+  const { eager: _dropped, ...rest } = runStart;
+  // Replacing the value keeps the key's position; the key goes only when nothing else is left.
+  if (Object.keys(rest).length) tools.run_start = rest;
+  else delete tools.run_start;
+}
 ```
+
+A `run_start` entry without `eager` is left untouched, so a config already in the new shape is never rewritten.
 
 `run_start: { eager: true }` disappears; `run_start: { eager: true, other: 1 }` becomes `{ other: 1 }`, and
 key order elsewhere is unchanged. A `run_start` value that isn't an object is refused, like the other shape
@@ -52,7 +58,7 @@ The refusal list at line 904 gets `{ "agent-mcp": { tools: { run_start: 1 } } }`
 ### Docs and changelog
 
 - `docs/install.md`: the `<!-- output: agy --allow-tools -->` block is regenerated from
-  `agent-mcp install agy --allow-tools --print` (`test/package.test.ts:104` checks it). The paragraph after it
+  `agent-mcp install agy --allow-tools --print` (`test/package.test.ts:105` checks it). The paragraph after it
   gets one sentence: `run_start` is left lazy because agy drops it when eager; agy loads it on first use (O3).
 - `CHANGELOG.md`, under Unreleased: "Fixed: `agent-mcp install agy` no longer marks `run_start` eager, and
   removes that setting from an existing entry; agy dropped the tool when it was eager (#112)."

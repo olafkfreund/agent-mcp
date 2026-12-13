@@ -27,9 +27,13 @@ dependencies: []
   saying why: agy 1.5.29 drops an eager `run_start` and reaches a lazy one through `call_mcp_tool` (#112).
 - `agyEntry.tools` (line 27) is built from `eagerTools`: a new entry has five tools and no `run_start` key.
 - `--allow-tools` (line 218) builds its rules from `agyTools`: `mcp(agent-mcp/run_start)` stays.
-- The merge (line 214) keeps the user's other tool entries and removes only `eager` from `run_start`: an entry
-  that held only `eager` disappears; `{ eager: true, note: "x" }` becomes `{ note: "x" }`. Key order of the other
-  entries is kept.
+- The merge (line 214) keeps the user's other tool entries and removes only `eager` from `run_start`, in place:
+  - an entry that held only `eager` disappears;
+  - `{ eager: true, note: "x" }` becomes `{ note: "x" }` at the same key position, because the value is
+    replaced, not deleted and re-added;
+  - a `run_start` entry without `eager` is not touched at all.
+  Key order is kept everywhere, so a config already in the new shape serializes identically and is never
+  rewritten. (Codex plan review: the spec's first snippet moved the key; corrected in the spec too.)
 - A `run_start` value that is not an object is refused by the shape check (`expect(servers, …)`) before any
   file is written, like the other shapes.
 - A config already in the new shape is "already up to date".
@@ -55,9 +59,14 @@ dependencies: []
    `agyTools`. test/cli.test.ts:
    - line 904, the refusal list: add `{ "agent-mcp": { tools: { run_start: 1 } } }`;
    - lines 933-936: the written keys are the five eager tools in order, and `tools.run_start` is undefined;
-   - a new test seeds `mcp_config.json` with today's six-tool entry, with `run_start: { eager: true, note:
-     "x" }` and `custom: { eager: true }`. After `install agy --yes`: `run_start` is `{ note: "x" }`, `custom`
-     is kept, and the other five are unchanged. A second run prints "already up to date".
+   - a new test, three cases on a temp HOME:
+     a. today's generated six-tool entry (`run_start: { eager: true }`): after `install agy --yes` the
+        `run_start` key is gone and the other five are unchanged;
+     b. `run_start: { eager: true, note: "x" }` plus `custom: { eager: true }`: `run_start` becomes
+        `{ note: "x" }` at its original key position, `custom` is kept;
+     c. an already-clean entry with `run_start: { note: "x" }` between `agents_list` and `run_status`: the
+        FIRST `install agy --yes` prints "already up to date", and the file's bytes are unchanged and no
+        backup is written.
    - the `--allow-tools` assertions (seven rules, `mcp(agent-mcp/run_start)`) stay as they are.
    → red: the new test fails before the change; verify by `node --test test/cli.test.ts`.
    Deps: none. Traps:
@@ -77,7 +86,7 @@ dependencies: []
 1. Tell the nixos_config session (`nixos-97`) the merged commit and the new entry shape: five eager tools and
    no `run_start` key, with the allow rule kept. It bumps agent-mcp and mirrors the entry for p620 and razer.
 2. After that deploy, on p620: start an agy session and have it call `run_start` for a small claude `ask`
-   run. It gets the run's result. Tick O4 on #112 with the run id.
+   run. It gets the run's result. Tick O4 on #112 with the run id and the returned answer.
 
 ## Tests
 
@@ -95,3 +104,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 3 findings
+- codex r1 F1 [blocker] the merge deletes and re-adds run_start, moving the key, so an already-clean config is rewritten => fixed (plan Decisions and step 1 case c; spec snippet corrected)
+- codex r1 F2 no test for the ordinary upgrade from run_start {eager:true} leaving an empty object => fixed (step 1 case a)
+- codex r1 F3 O4 evidence omits the returned answer => fixed (Post-merge 2)
