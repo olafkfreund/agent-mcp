@@ -502,14 +502,48 @@ esac`);
     ["ok", "headless use as a subagent is permitted by Google's terms; see README#vendor-terms"]);
 });
 
-function exec(args: string[], env: Record<string, string>, cwd: string, input?: string) {
+function exec(args: string[], env: Record<string, string>, cwd: string, input?: string, binary = process.execPath) {
   return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
-    const child = execFile(process.execPath, args, { env, cwd }, (error, stdout, stderr) => {
+    const child = execFile(binary, args, { env, cwd }, (error, stdout, stderr) => {
       resolve({ code: error ? Number(error.code) : 0, stdout, stderr });
     });
     if (input !== undefined) child.stdin?.end(input);
   });
 }
+
+test("Claude's generated tool-gate command enforces embedded rules and rejects malformed input (#114)", async (t) => {
+  const { root, env, script } = await home(t);
+  const binary = await script("claude", `while [ "$1" != "--settings" ]; do shift; done
+printf '%s' "$2" > settings-arg
+read -r prompt
+echo '{"type":"result","subtype":"success","result":"ok"}'`);
+  const rules = { a: { allow: ["get_*"] }, a__b: { block: ["c__d"] } };
+  const adapter = backendAdapters(configSchema.parse({ backends: { claude: { binary } } })).get("claude")!;
+  await (await adapter.start({ kind: "ask", cwd: root, runDir: root, prompt: "x", model: "m",
+    timeout_s: 7, env, child_mcp: "inherit", child_mcp_tools: rules, depth: 1 }, () => {})).done;
+  const arg = await readFile(join(root, "settings-arg"), "utf8");
+  assert.ok(arg.startsWith("{"), "expected inline hook settings");
+  const command: string = JSON.parse(arg).hooks.PreToolUse[0].hooks[0].command;
+  const encoded = Buffer.from(JSON.stringify(rules)).toString("base64url");
+  assert.ok(command.includes(encoded));
+  await writeFile(join(root, "settings.json"), "{}");
+  const hook = (server: string, tool: string) => JSON.stringify({ mcp_server: { name: server }, tool_name: `mcp__${server}__${tool}` });
+  for (const [input, code, denied, cmd = command] of [
+    [hook("a", "get_x"), 0], [hook("a", "write"), 2, "a/write"], [hook("other", "write"), 0],
+    [hook("a__b", "c__d"), 2, "a__b/c__d"], ["{}", 2], ["{", 2],
+    [JSON.stringify({ mcp_server: { name: "a" }, tool_name: "mcp__b__write" }), 2],
+    [JSON.stringify({ mcp_server: { name: 1 }, tool_name: "mcp__1__write" }), 2],
+    [hook("a", "get_x"), 2, undefined, command.replace(encoded, encoded + "!")],
+    [hook("a", "get_x"), 2, undefined, command.replace(encoded, Buffer.from('{"a":{}}').toString("base64url"))],
+  ] as const) {
+    const result = await exec(["-c", cmd], env, root, input, "sh");
+    assert.equal(result.code, code, result.stderr);
+    if (denied) {
+      const nonce = command.match(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/)![0];
+      assert.equal(result.stderr, `blocked by child_mcp_tools [${nonce}]: ${denied}\n`);
+    }
+  }
+});
 
 async function configHome(t: TestContext) {
   const { root, env } = await home(t);

@@ -54,6 +54,12 @@ export function main(argv: string[]): number | Promise<number> {
       process.stdout.write(`${JSON.parse(pkg).version}\n`);
       return 0;
     }
+    case "tool-gate":
+      return import("./tool-gate.ts").then(({ toolGate }) => {
+        const { code, message } = toolGate(argv[1], readFileSync(0, "utf8"), argv[2]);
+        if (message) process.stderr.write(message + "\n");
+        return code;
+      });
     case "serve":
       // Resolves once the server is listening; stdin keeps the process alive from then on.
       return import("./server.ts").then(({ serve }) => serve()).then(() => 0, (error: Error) => {

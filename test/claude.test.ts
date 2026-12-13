@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -490,4 +490,43 @@ test("Claude gets no subagent tool unless the role allows delegation; review and
   assert.equal(valueOf(closed, "--disallowedTools"), "Task,Agent");
   const open = leanParts("implement", { tools: false }, true).flags;
   assert.ok(!open.includes("--tools") && !open.includes("--disallowedTools"));
+});
+
+test("Claude appends a command gate after Bash and records only matching hook denials (#114)", async (t) => {
+  const pairs = [
+    ["a", "write", "a/write", true, "NONCE"],
+    ["a", "write", "a/write", true, "wrong"],
+    ["a", "read", "a/read", true, "NONCE"],
+    ["a__b", "c", "", true, "NONCE"],
+    ["a", "write", "a/write", false, "NONCE"],
+    ["a", "write", "a/write_more", true, "NONCE"],
+  ] as const;
+  const records = pairs.flatMap(([server, tool, label, is_error, token], i) => [
+    { type: "assistant", message: { content: [{ type: "tool_use", id: String(i), name: `mcp__${server}__${tool}` }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: String(i), is_error,
+      content: label ? `blocked by child_mcp_tools [${token}]: ${label}\n` : "ordinary error" }] } },
+  ]);
+  const fake = await harness(t, [init(), ...records, answer("done")], {
+    policy: { required_guards: { claude: [{ path: "/opt/guard", kind: "executable" }] } },
+  });
+  // Echo the nonce supplied to this fake Claude process into the replayed hook results.
+  const binary = join(fake.cwd, "claude");
+  const script = await fake.read("claude");
+  await writeFile(binary, script.replace("export FAKE_BACKEND_ARGS", `nonce=$(printf '%s\\n' "$@" | sed -nE 's/.*([a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}).*/\\1/p')
+sed -i "s/NONCE/$nonce/g" ${quote(join(fake.cwd, "fixture.ndjson"))}
+export FAKE_BACKEND_ARGS`));
+  const runDir = join(fake.cwd, "run");
+  await mkdir(runDir);
+  await (await fake.start({ runDir, child_mcp_tools: { a: { allow: ["read"] } } })).done;
+  const arg = valueOf((await fake.runs())[0], "--settings");
+  assert.ok(arg.startsWith("{"), "ruled settings must travel in argv");
+  const [guard, gate] = JSON.parse(arg).hooks.PreToolUse;
+  assert.equal(guard.matcher, "Bash");
+  assert.deepEqual(guard.hooks, [{ type: "command", command: "'/opt/guard'", timeout: 5, onFailure: "block" }]);
+  assert.match(gate.hooks[0].command, /tool-gate.*[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/);
+  assert.deepEqual(gate, { matcher: "mcp__.*", hooks: [
+    { type: "command", command: gate.hooks[0].command, timeout: 5, onFailure: "block" },
+  ] });
+  assert.deepEqual(await readdir(runDir), []);
+  assert.deepEqual(fake.events.filter(e => e.type === "tool_denied").map(e => e.name), ["a/write"]);
 });

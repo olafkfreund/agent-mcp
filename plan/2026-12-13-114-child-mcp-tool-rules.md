@@ -419,6 +419,9 @@ remove the key first.
 
 ## Deviations
 
+- Step 3: `toolGate(encodedRules, input, nonce)` takes the nonce as a third argument, since the message carries it.
+- Step 3: with rules, Claude's settings go inline as the `--settings` JSON argument instead of `settings.json`, so no
+  file in the run directory holds the rules. Without rules the file is written as before.
 - Step 4: `codexAdapter` gets a test-only `discoveryTimeoutMs` option (default 15 s), like `approvalTimeoutMs`, so the
   timeout refusal test doesn't wait 15 s.
 - Step 4: no test passes `-p <profile>` to discovery. A profile selects exec mode, and exec mode with rules is refused
@@ -432,6 +435,9 @@ remove the key first.
 
 - 1: `npm run check` → exit 0, 511 tests, 511 pass, 0 fail
 - 1 red: `node --test test/config.test.ts test/policy.test.ts test/configure.test.ts` with the new tests on the pre-step code → 4 fail (child_mcp_tools shape, toolAllowed, narrowing rows, loosening table)
+- 3: `npm run check` → exit 0, 522 tests, 522 pass, 0 fail
+- 3 red: `node --test --test-name-pattern="#114" test/claude.test.ts test/cli.test.ts` with the new tests on the step 4 code → 2 fail, 0 pass
+- 3: `git apply --check` of the nixos herdr-observation.patch on the step 3 tree → applies
 - 4: `npm run check` → exit 0, 520 tests, 520 pass, 0 fail
 - 4 red: `node --test --test-name-pattern="#114" test/codex.test.ts` with the new tests and fake on the step 2 code → 5 fail, 0 pass
 - O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
