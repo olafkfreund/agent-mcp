@@ -67,6 +67,25 @@ for all servers. Removing names from an explicit list is **safe**. Adding
 names, deleting the setting, or switching to or from `"inherit"` is
 **loosening**.
 
+### `child_mcp_tools`
+
+Per-tool rules for the servers in `child_mcp`, keyed by server name. Each
+server gets exactly one list, `allow` or `block`, of 1 to 64 patterns:
+
+```json
+"child_mcp_tools": {
+  "github": { "allow": ["get_*", "list_*"] },
+  "llm-index": { "block": ["reindex"] }
+}
+```
+
+A pattern uses letters, digits, `_`, `.`, `-` and `*`, which matches any run
+of characters; it must match the whole tool name. A server without a rule
+keeps all its tools. Under a list `child_mcp`, a rule may name only listed
+servers; under `"inherit"`, any server. Adding a rule, removing patterns
+from an `allow` list, or adding patterns to a `block` list is **safe**. Any
+other change is **loosening**.
+
 ### `allow_delegate`
 
 Allows `agent-mcp` itself in `child_mcp` and is required for `"inherit"`.

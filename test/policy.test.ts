@@ -445,3 +445,16 @@ test("resolveSkills admits only allowed skills from trusted folders, bounded, an
   assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["over"], [one, two])), "skills_too_large");
   assert.equal(await reason(resolveSkills(config(["*"]), "worker", ["max", "alpha"], [one, two])), "skills_too_large");
 });
+
+test("toolAllowed matches whole names with * as any run of characters (#114)", async () => {
+  const { toolAllowed } = await import("../src/policy.ts");
+  const rules = { github: { allow: ["get_*", "list_issues", "a*z"] }, idx: { block: ["re*", "drop.table"] }, all: { allow: ["*"] } };
+  const table: [string, string, boolean][] = [
+    ["github", "get_issue", true], ["github", "get_", true], ["github", "forget_it", false], ["github", "list_issues", true],
+    ["github", "list_issues2", false], ["github", "abcz", true], ["github", "az", true], ["github", "abc", false],
+    ["idx", "reindex", false], ["idx", "search", true], ["idx", "drop.table", false], ["idx", "dropXtable", true],
+    ["all", "anything", true], ["none", "anything", true], ["__proto__", "x", true], ["constructor", "x", true],
+  ];
+  for (const [server, tool, expected] of table) assert.equal(toolAllowed(rules, server, tool), expected, `${server}/${tool}`);
+  assert.equal(toolAllowed(undefined, "github", "x"), true);
+});

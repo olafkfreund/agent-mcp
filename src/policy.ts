@@ -497,6 +497,20 @@ export function stripSecrets(env: Record<string, string>): Record<string, string
   return Object.fromEntries(Object.entries(env).filter(([name]) => !strippedEnv.test(name)));
 }
 
+export type ToolRules = NonNullable<Role["child_mcp_tools"]>;
+
+// `*` matches any run of characters; the pattern must match the whole name (#114).
+const toolPattern = (pattern: string) =>
+  new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.-]/g, "\\$&")).join(".*")}$`);
+
+/** Whether a role's tool rules let a run call `tool` on `server` (#114). A server without a rule allows every tool. */
+export function toolAllowed(rules: ToolRules | undefined, server: string, tool: string): boolean {
+  const rule = rules && Object.hasOwn(rules, server) ? rules[server] : undefined;
+  if (!rule) return true;
+  return "allow" in rule ? rule.allow.some((pattern) => toolPattern(pattern).test(tool))
+    : !rule.block.some((pattern) => toolPattern(pattern).test(tool));
+}
+
 export function childMcp(
   role: Pick<Role, "child_mcp" | "allow_delegate">,
   _kind: RunKind,

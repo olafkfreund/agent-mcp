@@ -423,6 +423,11 @@ None yet.
 
 ## Evidence
 
+- 1: `npm run check` → exit 0, 511 tests, 511 pass, 0 fail
+- 1 red: `node --test test/config.test.ts test/policy.test.ts test/configure.test.ts` with the new tests on the pre-step code → 4 fail (child_mcp_tools shape, toolAllowed, narrowing rows, loosening table)
+- O1: `node --test test/config.test.ts test/policy.test.ts` → shape refusals and the toolAllowed table pass
+- O4: `node --test test/configure.test.ts` → narrowing and loosening rows pass; the out-of-list server is a config error (test/config.test.ts)
+
 ## Review triage
 
 - codex r1: 9 findings

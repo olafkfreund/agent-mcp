@@ -73,6 +73,13 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
       if (field === "skills" && isDeepStrictEqual(before, ["*"])) return Array.isArray(after) && after.every((item) => isString(item) && item !== "*");
       if (field === "child_mcp" || field === "allowed_models" || field === "skills") return includesAll(before, after, isString);
     }
+    // Tool rules (#114): a new rule, a shorter allow list or a longer block list only narrows.
+    if (field === "child_mcp_tools") {
+      if (path.length === 3 || path.length === 4) return before === undefined && isObject(after);
+      if (path.length === 5 && path[4] === "allow") return includesAll(before, after, isString) && Array.isArray(after) && after.length > 0;
+      if (path.length === 5 && path[4] === "block") return includesAll(after, before, isString);
+      return false;
+    }
     if (path.length === 4 && !["allow_delegate", "allowed_models", "child_mcp", "skills"].includes(field)) {
       if (leaf === "effort") return after === undefined || isString(after);
       // A model is safe only when the role's resulting list admits it; no list admits nothing.
