@@ -323,7 +323,7 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 
 | Backend | How | Reported | Gap |
 | --- | --- | --- | --- |
-| Claude | `permissions.deny` in the generated settings: `Read`, `Edit` and `Write` on `//<path>` and `//<path>/**` | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
+| Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
 | Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
 | agy (ACP) | a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied; `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
@@ -426,7 +426,7 @@ only.
 
 ## Skills
 
-Assigned skills are instructions, not code, and only come from trusted folders (`skills.folders`). The skill's folder and its `SKILL.md`, and the real paths they link to, must all lie under the real path of a trusted folder or under `/nix/store/`, where home-manager puts the owner's skills, and never inside a credential path. The file is checked again once opened, read with a 64 KiB bound, and refused unless it is valid UTF-8. A trusted folder that cannot be searched refuses the name instead of falling back to a later folder. Each role's `skills` allowlist limits which names a run may request. On Claude, the skill folder is granted read-only through `Read` allow rules in the per-run settings (no `--add-dir`), and `Edit` and `Write` on it are denied, which holds in `bypassPermissions` too. Shell commands are not covered by these rules, the same limit as for credential paths. Skills assigned to the lightest Codex model may be ignored: `gpt-6-luna` at low effort did not follow developer instructions in testing.
+Assigned skills are instructions, not code, and only come from trusted folders (`skills.folders`). The skill's folder and its `SKILL.md`, and the real paths they link to, must all lie under the real path of a trusted folder or under `/nix/store/`, where home-manager puts the owner's skills, and never inside a credential path. The file is checked again once opened, read with a 64 KiB bound, and refused unless it is valid UTF-8. A trusted folder that cannot be searched refuses the name instead of falling back to a later folder. Each role's `skills` allowlist limits which names a run may request. On Claude, the skill folder is granted read-only through `Read` allow rules in the per-run settings (no `--add-dir`), and an `Edit` deny on it blocks every editing tool, which holds in `bypassPermissions` too. Shell commands are not covered by these rules, the same limit as for credential paths. Skills assigned to the lightest Codex model may be ignored: `gpt-6-luna` at low effort did not follow developer instructions in testing.
 
 ## What is not protected
 

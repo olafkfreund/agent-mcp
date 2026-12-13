@@ -114,6 +114,7 @@ None yet.
 
 - 1: `node --test test/claude.test.ts` → pass 26, fail 0; `npm run check` → tests 527, pass 527, fail 0
 - 1 red: `node --test test/claude.test.ts` with the changed tests and the old src/backends/claude.ts → pass 24, fail 2 (the #88 credential test and the skill-folder test)
+- 2: `npm run check` → tests 527, fail 0 (docs tests included)
 - O1: `node --test test/claude.test.ts` → the defaults' deny array equals the Read(//p), Edit(//p) pair per default path, 34 rules
 - O1: scratch probes, Claude 2.1.346, settings `Read(//d)`, `Edit(//d)`, `Read(//f)`, `Edit(//f)` → Read d/secret, d/sub/deep/s and f denied; Read sibling dx/s allowed; Write new d/new and d/sub/deep/new, Write f, Edit f unread denied; with `Edit(//d)` only, NotebookEdit d/n.ipynb after a Read → "Permission to edit ... has been denied"
 - O1: controls → no rules: Read f allowed; only `Write(//f)`: Write f succeeded (Write(path) matches nothing); only `Read(//f/**)`: Read f denied; skill folder with `Read(//s)`, `Read(//s/**)` allowed and `Edit(//s)` denied: Read s/x allowed, Write s/new denied
