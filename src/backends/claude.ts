@@ -134,11 +134,12 @@ export function claudeAdapter(config: Config): Adapter {
       preToolUse.push({ matcher: "mcp__.*", hooks: [{ type: "command", command, timeout: 5, onFailure: "block" }] });
     }
     // "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
-    const deny = (spec.credential_paths ?? []).flatMap((path) => ["Read", "Edit", "Write"]
-      .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]));
+    // A rule on a path covers everything under it; a Read deny also blocks Edit and Write; Edit covers
+    // NotebookEdit; Write(path) rules match nothing (#107).
+    const deny = (spec.credential_paths ?? []).flatMap((path) => [`Read(/${path})`, `Edit(/${path})`]);
     const allow = (spec.skill_dirs ?? []).flatMap((dir) => [`Read(/${dir})`, `Read(/${dir}/**)`]);
     // A skill folder holds instructions for later runs: no run may change it, even in bypassPermissions (#110).
-    deny.push(...(spec.skill_dirs ?? []).flatMap((dir) => ["Edit", "Write"].flatMap((tool) => [`${tool}(/${dir})`, `${tool}(/${dir}/**)`])));
+    deny.push(...(spec.skill_dirs ?? []).map((dir) => `Edit(/${dir})`));
     return {
       ...((deny.length || allow.length) && { permissions: {
         ...(deny.length && { deny }),

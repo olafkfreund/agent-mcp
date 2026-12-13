@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Changed: Claude children get two deny rules per credential path (`Read`
+  and `Edit` on `//<path>`) instead of six, with the same coverage: a rule
+  covers everything under its path, a `Read` deny also blocks Write, and the
+  `Write` rules matched nothing. Skill folders get one `Edit` deny. Plan-mode
+  review and ask runs save about 1,600 tokens per request (#107).
 - Added: `roles.<role>.child_mcp_tools` narrows a role's child MCP servers
   to some of their tools, with one `allow` or `block` list of patterns per
   server (#114). Claude enforces it with a `PreToolUse` hook (2.1.295 or
