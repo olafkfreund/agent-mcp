@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 114
 spec: spec/2026-12-13-114-child-mcp-tool-rules.md
 coders:
@@ -54,7 +54,7 @@ dependencies: []
 
 # Plan: Per-tool rules for a role's child MCP servers
 
-## Decisions (from the spec as amended after Codex plan review r4, pending re-approval)
+## Decisions (from the approved spec)
 
 ### Config and matcher
 
