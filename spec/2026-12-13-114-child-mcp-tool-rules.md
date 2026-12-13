@@ -142,6 +142,9 @@ doesn't prove which registration the turn will use. So, on the app-server path, 
 - A ruled server with no row is allowed only if its `enabled_tools` is `[]`, because then nothing can be called.
 - Anything else ends the run before any turn: `tool_rules_unenforced`, with no turn started.
 
+The thread check also requires each ruled row's `toolsError` to be null: a row with a non-null `toolsError` has no
+reliable catalog, and an empty `tools` there must not pass as "nothing callable".
+
 What remains: an environment registration that this thread-scoped listing doesn't report is outside what Codex
 exposes to agent-mcp. docs/security.md names it as a limit.
 
@@ -170,10 +173,21 @@ default, and its rule syntax can't express an allow list.
   published event shape `{ t, type, name }` (`src/server.ts:154`).
   - `tool_denied`, with `name: "<server>/<tool>"`, is recorded only for a denial the policy made, never because
     of text a tool returned.
-    - **Claude:** the adapter matches each `tool_result` to its `tool_use` by id. It emits `tool_denied` only when
-      the result is an error and the policy refuses that call. The policy decision uses the call's tool name, read
-      against the ruled server names; it must match exactly one ruled server, or no event is emitted. An allowed
-      tool that returns an error, whatever its text, produces no `tool_denied`.
+    - **Claude:** a flat tool name like `mcp__a__b__c` can't tell server `a` with tool `b__c` from server `a__b`
+      with tool `c`, so the adapter doesn't infer the server. Only the hook knows the server, from
+      `mcp_server.name`. It reports a denial in its stderr message, which Claude returns as the tool result:
+      `blocked by child_mcp_tools [<nonce>]: <server>/<tool>`.
+      - `<nonce>` is a random value made per run. It appears only in the hook command and in these messages.
+      - The adapter emits `tool_denied` for a `tool_result` only when all of these hold:
+        - it is an error;
+        - it matches its `tool_use` by id;
+        - its text starts with that exact marker and nonce;
+        - the flat name of the call equals `mcp__<server>__<tool>`;
+        - `toolAllowed` refuses that server and tool.
+      - An ordinary error from an allowed tool can't meet these. Forging one would take an MCP tool that returns
+        the run's nonce. The nonce is never sent to a tool unless the model copies it into a call. Even then the
+        result is a false entry in the record, never an allowed or refused call. The enforcement decision is the
+        hook's alone.
     - **agy ACP:** the adapter emits it when it rejects a `call_mcp_tool` because of a rule.
     - Both names have already passed the name checks.
   - `tool_rules`, with `name: "<server>"` and `tools: [...]`: Codex emits one per server with a rule.

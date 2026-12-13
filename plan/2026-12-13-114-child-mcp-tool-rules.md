@@ -54,7 +54,7 @@ dependencies: []
 
 # Plan: Per-tool rules for a role's child MCP servers
 
-## Decisions (from the spec as amended at c497765, pending re-approval)
+## Decisions (from the spec as amended after Codex plan review r4, pending re-approval)
 
 ### Config and matcher
 
@@ -101,14 +101,17 @@ dependencies: []
   - It requires `tool_name` to start with `mcp__<server>__`, and takes the tool as the rest.
   - It exits 2 for a missing or non-string `mcp_server.name`, a prefix mismatch, bad hook JSON, or a rules argument
     that doesn't decode or fails the config schema for `child_mcp_tools`. It fails closed.
-  - It exits 2 with `blocked by child_mcp_tools: <server>/<tool>` on stderr when `toolAllowed` says no, and exits 0
-    otherwise.
-- **Event.** The adapter matches each `tool_result` to its `tool_use` by id. It emits
-  `{ type: "tool_denied", name: "<server>/<tool>" }` only when:
-  - the result is an error;
-  - the call's tool name starts with `mcp__<s>__` for exactly one ruled server `s`;
-  - `toolAllowed(rules, s, rest)` is false.
-  The result's text is never read for this.
+  - It exits 2 with `blocked by child_mcp_tools [<nonce>]: <server>/<tool>` on stderr when `toolAllowed` says no,
+    and exits 0 otherwise. `<nonce>` is a per-run random value (`randomUUID()`), passed as an argument after the
+    rules.
+- **Event.** The adapter emits `{ type: "tool_denied", name: "<server>/<tool>" }` for a `tool_result` only when
+  all of these hold:
+  - it is an error;
+  - it matches its `tool_use` by id;
+  - its text starts with `blocked by child_mcp_tools [<this run's nonce>]: <server>/<tool>`;
+  - the call's flat name equals `mcp__<server>__<tool>`;
+  - `toolAllowed(rules, server, tool)` is false.
+  The server comes from the hook's message, never from splitting the flat name.
 
 ### Codex
 
@@ -133,7 +136,8 @@ For every server with a rule, the adapter discovers its tools first, in the run'
   `mcpServerStatus/list` with the run's `threadId` and no `serverName`, following `nextCursor`. Every row named
   after a ruled server must have null `environmentId` and `pluginId`, and tools that are a subset of the
   `enabled_tools` written for it. A ruled server with no row is allowed only when its list is `[]`. Anything
-  else ends the run with `tool_rules_unenforced` and no turn started.
+  else ends the run with `tool_rules_unenforced` and no turn started. Each ruled row also needs a null
+  `toolsError`: an empty `tools` with an error is a failed catalog, not an empty one.
 - **Types.** Discovery types and runtime validation live in a new hand-written file,
   src/backends/codex-mcp-status.ts. The generated `codex-protocol/0.172` closure is not touched: its README describes
   a generated closure, and 0.172.0 is not known to have the method. A missing method fails discovery, so the run is
@@ -188,7 +192,14 @@ Under `roles.<role>.child_mcp_tools`:
 ### Docs
 
 - docs/config.md: the key, the pattern rules, `"inherit"`, and the per-backend table.
-- docs/security.md: Codex hides tools rather than refusing them, the version rule, and the agy print refusal.
+- docs/security.md:
+  - Codex hides tools rather than refusing them;
+  - the version rule;
+  - the agy print refusal;
+  - Codex's residual limit: an environment registration that the thread-scoped `mcpServerStatus/list` doesn't
+    report is outside what agent-mcp can see;
+  - on Claude, the `tool_denied` record can be forged only by a tool that returns the run's nonce, and the
+    enforcement itself can't be.
 - CHANGELOG.md: an Unreleased entry.
 
 ## Done when
@@ -276,10 +287,14 @@ Under `roles.<role>.child_mcp_tools`:
      - the result parser (lines 241-250) emits `tool_denied` by the id-matched policy decision, as decided.
    - Tests:
      - test/claude.test.ts: the hook is present with rules and absent without; the guard entry is unchanged and
-       comes first; no file is written to the run directory for the rules. A blocked `tool_use` whose error result
-       has any text gives `tool_denied`. An allowed tool whose error result starts with
-       `blocked by child_mcp_tools:` gives no `tool_denied`. A tool name matching two ruled servers gives no
-       event.
+       comes first; no file is written to the run directory for the rules; the command carries a nonce. These
+       give `tool_denied`: a blocked call whose error result holds the hook's message with the run's nonce. These
+       give none:
+       - the same message with a different nonce;
+       - an allowed tool's error with the right nonce but a server and tool that `toolAllowed` permits;
+       - ruled server `a` plus unruled server `a__b`, where an ordinary error from `a__b`'s tool `c`
+         (flat name `mcp__a__b__c`) is recorded under neither server;
+       - a non-error result.
      - test/cli.test.ts: run the exact generated hook command (taken from `settings()`) through `sh -c`, with
        fixture stdin:
        - allowed → 0;
@@ -298,8 +313,9 @@ Under `roles.<role>.child_mcp_tools`:
      - print only server and tool names.
 4. **Codex.**
    - src/backends/codex-mcp-status.ts: minimal request and response types for `mcpServerStatus/list`, plus
-     `parseStatusPage(value): { rows: { name: string; tools: string[]; toolsError: string | null }[]; next: string |
-     null }`, which throws on any unexpected shape.
+     `parseStatusPage(value): { rows: { name: string; tools: string[]; toolsError: string | null; environmentId:
+     string | null; pluginId: string | null }[]; next: string | null }`, which throws on any unexpected shape. An
+     absent `environmentId` (older servers omit it) reads as null.
    - src/backends/codex.ts:
      - `inspect()` (line 634) gets optional `binary`, `args` (login, profile, overrides), `cwd` and `timeoutMs`
        parameters, keeping today's defaults for existing callers;
@@ -329,7 +345,8 @@ Under `roles.<role>.child_mcp_tools`:
        `mcp_servers.llm-index.enabled_tools=[]`, and the thread check accepts a missing row for it;
      - a failing `codex mcp list` (non-zero exit and bad JSON) with rules ends the run as `tool_rules_unenforced`;
      - the thread check: a row with tools outside `enabled_tools`, a row with an `environmentId`, a row with a
-       `pluginId`, and a missing row for a non-empty list each end the run with no `turn/start`; a clean
+       `pluginId`, a row with `tools: {}` and a non-null `toolsError` (after a clean pre-launch discovery), and a
+       missing row for a non-empty list each end the run with no `turn/start` and no `review/start`; a clean
        thread passes; on `thread/resume` the check runs too;
      - `capabilities(spec)` is `"unenforced"` on exec mode with rules and `"enforced"` without rules;
      - no rules gives today's overrides and starts no discovery and no thread check;
@@ -360,7 +377,8 @@ Under `roles.<role>.child_mcp_tools`:
    - Test in test/cli.test.ts: a role whose only rule is for agent-mcp without `allow_delegate` gets no line and
      no warning. Two backends chosen give exactly one `tool-rules` line per role, plus the warning
      with `transport: "print"`.
-   - docs/config.md, docs/security.md and CHANGELOG.md, as decided.
+   - docs/config.md, docs/security.md (including the Codex residual limit and the Claude record note) and
+     CHANGELOG.md, as decided.
    - → verify by `npm run check`.
    - Deps: 1-5.
    - Traps: the docs test rejects machine names (p510, p620) and `/home/` paths; the config reference test needs
@@ -432,3 +450,7 @@ None yet.
 - codex r3 F4 doctor showed rules a run never receives => fixed (spec c497765: effectiveRules in doctor; step 6 test)
 - codex r3 F5 the mcp list failure lost its public reason, and the empty enabled_tools had no test => fixed (step 4: list failure maps to tool_rules_unenforced; literal enabled_tools=[] argv test)
 - codex r3 F6 the spec still told the implementer to verify 0.172 or raise the tested version; stale approval heading => fixed (spec c497765 removes the instruction; heading updated)
+- codex r4: 3 findings
+- codex r4 F1 [blocker] the Codex thread check could accept a failed catalog (empty tools with toolsError) and parsing dropped environmentId/pluginId => fixed (spec and plan: toolsError must be null in the thread check; parseStatusPage keeps both fields; step 4 fixture)
+- codex r4 F2 [blocker] Claude could record a denial for an allowed call through the a / a__b name collision => fixed (spec: the hook names the server in a nonce-marked message, and the adapter checks the id match, the nonce, the flat name and the policy decision; step 3 negative fixtures)
+- codex r4 F3 the plan dropped the spec's docs/security.md disclosure of the Codex residual limit => fixed (Docs decisions and step 6)
