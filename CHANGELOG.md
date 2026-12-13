@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: `agent-mcp install agy` no longer marks `run_start` eager, and
+  removes that setting from an existing entry; agy dropped the tool when it
+  was eager (#112).
+
 - Added: `run_start`, `run_batch` and `agent-mcp run --skill` now accept
   `skills` (1 to 8 unique names), resolved from `skills.folders` and
   gated by `roles.<role>.skills` (#110).

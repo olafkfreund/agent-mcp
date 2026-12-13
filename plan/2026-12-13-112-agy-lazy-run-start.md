@@ -103,6 +103,15 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/cli.test.ts` → 46 pass, 0 fail (new test "install agy removes eager from run_start in place and leaves a clean entry alone (#112)")
+- 1 red: `node --test --test-name-pattern="install agy" test/cli.test.ts` on the unfixed src/install.ts with the new tests → 3 fail
+- 1: `git apply --check ~/.config/nixos/pkgs/agent-mcp/herdr-observation.patch` → applies
+- 2: `node --test test/package.test.ts` → 7 pass, 0 fail (docs output equals install output)
+- 2: `npm run check` → exit 0, 508 tests, 508 pass, 0 fail
+- O1: `node --test test/cli.test.ts` → the fresh entry has no run_start; cases a, b and c of the #112 test pass, c on the first run with no backup
+- O2: `node --test test/cli.test.ts` → "install agy merges its entry…" passes: seven allow rules including mcp(agent-mcp/run_start)
+- O3: `node --test test/package.test.ts` → the documented agy output matches; docs/install.md states why run_start is lazy
+
 ## Review triage
 
 - codex r1: 3 findings

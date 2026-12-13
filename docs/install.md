@@ -148,9 +148,6 @@ $HOME/.gemini/config/mcp_config.json:
         "agents_list": {
           "eager": true
         },
-        "run_start": {
-          "eager": true
-        },
         "run_status": {
           "eager": true
         },
@@ -170,7 +167,7 @@ $HOME/.gemini/config/mcp_config.json:
 
 --- $HOME/.gemini/config/mcp_config.json
 +++ $HOME/.gemini/config/mcp_config.json
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,28 @@
 +{
 +  "mcpServers": {
 +    "agent-mcp": {
@@ -181,9 +178,6 @@ $HOME/.gemini/config/mcp_config.json:
 +      "timeoutSeconds": 300,
 +      "tools": {
 +        "agents_list": {
-+          "eager": true
-+        },
-+        "run_start": {
 +          "eager": true
 +        },
 +        "run_status": {
@@ -243,6 +237,10 @@ Nothing was written. Run again with --yes to apply.
 agy asks before each tool call (or denies it in print mode). With it, those six
 tools are added to `permissions.allow`, which lets an agy session start runs
 without asking. Add it only if you want that.
+
+`run_start` is left lazy: agy drops it when it is marked eager, and loads it on first
+use instead. Running install again removes an `eager` setting from an existing
+`run_start` entry and keeps the rest of it.
 
 The new entry is merged with what is there, and the file is rewritten with
 two-space indentation. A file of an unexpected shape is refused before
