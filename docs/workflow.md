@@ -6,6 +6,8 @@ For each tool and setting, see [tools](tools.md) and [config](config.md).
 
 ## The loop
 
+![A manager at a desk hands a card to a worker at a workbench, and a third figure inspects the finished card with a magnifying glass](images/loop.webp)
+
 One task has one manager session. Everything else is a run the manager starts.
 
 | Who | Does | Writes to the repository |
@@ -19,6 +21,21 @@ One task has one manager session. Everything else is a run the manager starts.
 3. The manager reads the diff and reruns the check.
 4. A reviewer on another provider reviews the diff.
 5. The manager commits.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
+flowchart LR
+  plan["Manager: plan with checks"] --> handoff["handoff: run_start, kind implement"]
+  handoff --> worker["Worker run in its own worktree"]
+  worker --> check["Manager reruns the step's check"]
+  check -->|fails| triage["Triage, then label: model-fail, brief-fail or env-fail"]
+  triage -->|model-fail: runs next, next rung| worker
+  triage -->|env-fail: same rung| worker
+  triage -->|brief-fail or routing_blocked| back["Back to the manager"]
+  check -->|passes| label["Label the attempt pass"]
+  label --> review["Diff review on another provider"]
+  review --> commit["Manager commits"]
+```
 
 ## Roles and models
 

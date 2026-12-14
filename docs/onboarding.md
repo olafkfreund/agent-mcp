@@ -1,5 +1,7 @@
 # Getting started with agent-mcp
 
+![A laptop with a terminal beside a checklist of three ticked rows](images/first-run.webp)
+
 This guide takes you from nothing to everyday use in eleven steps. Each step
 has a goal, the command to run, the output it gave us, and what to do if it
 goes wrong. Every output here was copied from a real run on 6 December
@@ -11,6 +13,15 @@ use in December 2026; yours may differ.
 For a tour of what each feature does, see the [showcase](showcase.md). For
 every field and option, see the [tools](tools.md) and
 [configuration](config.md) references.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
+flowchart LR
+  install["1. Install"] --> check["2. Check: doctor"]
+  check --> register["3. Register with your client"]
+  register --> ask["4. First ask"]
+  ask --> handoff["6. Hand off an implementation"]
+```
 
 The examples use a tiny repository, `~/src/app`, holding one file:
 

@@ -8,6 +8,7 @@ picked per role.
 from source.
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
 flowchart LR
   caller["Caller: Claude Code, Codex or agy"] -->|MCP over stdio| server["agent-mcp"]
   server --> policy["Policy: workspace, environment, role, MCP allowlist, depth, guards"]
@@ -16,6 +17,8 @@ flowchart LR
   runs --> agy["agy stream-json"]
   runs --> claude["claude stream-json"]
 ```
+
+![A glowing hub linked to three different agent figures, with checked result cards flowing back along the links](docs/images/hero.webp)
 
 ## What you get
 

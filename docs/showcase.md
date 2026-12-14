@@ -1,5 +1,7 @@
 # agent-mcp feature tour
 
+![Five small stations on one platform joined by a teal path: a speech bubble, a magnifying glass, a branching tree, three figures at a round table and a signpost](images/tour.webp)
+
 agent-mcp is an MCP server and a command line that lets one coding agent hand
 work to another. Your Claude Code, Codex or agy session can ask a second agent
 a question, get a read-only review from a different provider, or give it a
@@ -10,6 +12,7 @@ Each section below says when to use a feature, shows one example and its real
 output, and links to the reference.
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
 flowchart LR
   M["Manager session<br/>(Claude Code, Codex or agy)"] -->|MCP over stdio| S["agent-mcp server"]
   U["You, in a terminal"] -->|agent-mcp run| K["agent-mcp CLI"]
@@ -156,6 +159,7 @@ review on that backend. Its prompt holds the task, the changed files and the
 diff, not the implementer's answer.
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
 sequenceDiagram
   participant M as Manager session
   participant S as agent-mcp
@@ -287,6 +291,7 @@ also adds commands:
 The run lifecycle, with the state names the server uses:
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
 stateDiagram-v2
   [*] --> queued
   queued --> running
