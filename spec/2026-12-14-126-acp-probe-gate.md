@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 126
 intent: intent/2026-12-14-126-acp-probe-gate.md
 ---
@@ -40,20 +40,24 @@ The cause and the experiment are recorded in the private advisory (GHSA-hv86-54q
 
 ### Layer 2, probe gate (O1, O2, O4): `src/runs.ts`, `src/probes.ts`, `src/doctor.ts`
 
-- `doctor --probe` records the ACP probe with a marker for the launch it tested: `acp: "isolated-1"` in the
-  `agy-acp` entry for that version.
+- `doctor --probe` records the ACP probe under its own key, `agy-acp-isolated`, for the version. Older
+  agent-mcp releases write only `agy-acp`, so they can never change the result this gate reads (codex-plan r1 F3).
+  The `agy-acp` key is no longer written or read.
 - **Admission.** After the handshake check, for a backend with `adapter.handshake` (agy on ACP), read
-  `probeFor(probes["agy-acp"], installed)`:
-  - **failed** (`ok: false`, marker `isolated-1`): refuse every kind with a new reason, `acp_probe_failed`. The
-    `gate` is `{ installed_version, state: "failed" }`, and the message names
-    `agent-mcp doctor --probe --backend agy`. `allow_unverified` doesn't lift it.
-  - **missing, or recorded without the marker:** admit as today, add a `warning` event `acp_unprobed` to the run,
-    and print one stderr warning per server and version. A record without the marker tested the old,
-    non-isolated launch, so it proves nothing about the new one, pass or fail.
-  - **passed** with the marker: admit, no warning.
+  `probeFor(probes["agy-acp-isolated"], installed)`:
+  - **failed** (`ok: false`): refuse every kind with a new reason, `acp_probe_failed`. The `gate` is
+    `{ installed_version, state: "failed" }`. `allow_unverified` doesn't lift it.
+  - **missing:** admit as today, add a `warning` event `acp_unprobed` to the run, and print one stderr warning per
+    server and version. An `agy-acp` record tested the old, non-isolated launch, so it proves nothing about the new
+    one, pass or fail.
+  - **passed:** admit, no warning.
+- **Recovery.** `doctor --probe`'s own probe run is exempt from this one check, so a failed result can be replaced
+  by a new probe (codex-plan r1 F1). Nothing else is exempt.
+- **The caller is told how to clear it.** The CLI and MCP renderers that print the `doctor --probe` hint for
+  `backend_unverified` print it for `acp_probe_failed` too (codex-plan r1 F2).
 - **`doctor` without `--probe`** reports the recorded state:
   - failed → `fail acp-probe … agy runs are refused until doctor --probe passes`;
-  - missing or unmarked → `warn acp-probe not probed for this launch; run doctor --probe --backend agy`;
+  - missing → `warn acp-probe not probed for this launch; run doctor --probe --backend agy`;
   - passed → `ok`.
 
 ### Docs and advisory (O5)
@@ -82,7 +86,7 @@ The cause and the experiment are recorded in the private advisory (GHSA-hv86-54q
 - **Something agy reads from the CLI settings directory is lost for the child.** The candidates are `model`,
   `trustedWorkspaces`, plugins, the MCP schema cache, and the image root (`brain/`, which `agy-acp.ts:228` reads
   under the app data directory). Verification runs every kind and one child-MCP call under isolation.
-- **Old probe records:** after the upgrade, every existing `agy-acp` record lacks the marker. agy then runs with a
+- **Old probe records:** after the upgrade, no `agy-acp-isolated` record exists yet. agy then runs with a
   warning until `doctor --probe` passes. That is today's behaviour plus a warning, not a refusal, so nothing stops
   working. The plan's post-merge step runs the probe.
 - **Hosts:** none directly. nixos_config picks this up through the flake bump that also lifts #3704's hold.
@@ -91,12 +95,12 @@ The cause and the experiment are recorded in the private advisory (GHSA-hv86-54q
 
 - **O1:**
   - **Unit tests:**
-    - admission refuses `ask`, `review` and `implement` on agy ACP with `acp_probe_failed` when the marked record
+    - admission refuses `ask`, `review` and `implement` on agy ACP with `acp_probe_failed` when the isolated record
       failed;
-    - admits on a marked pass;
-    - admits with an `acp_unprobed` warning when the record is missing or unmarked;
+    - admits on an isolated pass;
+    - admits with an `acp_unprobed` warning when the isolated record is missing;
     - both ACP launches carry `--cli_dir_name agent-mcp-child`.
-  - **Live:** `agent-mcp doctor --probe --backend agy` on 1.5.30 → `acp-probe` ok, recorded with the marker.
+  - **Live:** `agent-mcp doctor --probe --backend agy` on 1.5.30 → `acp-probe` ok, recorded under `agy-acp-isolated`.
 - **O2:** a unit test refuses with `allow_unverified: true`.
 - **O3:**
   - `npm run check` passes.

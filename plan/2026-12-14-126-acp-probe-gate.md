@@ -16,10 +16,13 @@ files:
   - src/probes.ts
   - src/doctor.ts
   - src/runs.ts
+  - src/commands.ts
+  - src/server.ts
   - test/agy-acp.test.ts
   - test/probes.test.ts
   - test/runs.test.ts
   - test/cli.test.ts
+  - test/server.test.ts
   - test/fixtures/agy/fake-acp.mjs
   - docs/security.md
   - docs/tools.md
@@ -37,16 +40,18 @@ and none names another provider.
 1. **Isolation.** Every `agy acp` launch that agent-mcp makes (the run and the handshake) passes
    `--cli_dir_name agent-mcp-child`, so agy's child reads its own CLI settings directory, not the owner's
    interactive one. The name is a constant, not a config option. The `print` transport is unchanged.
-2. **Probe gate.** `doctor --probe` records the ACP probe with the marker `acp: "isolated-1"` in the `agy-acp`
-   entry for the version. Admission of agy on ACP, for every kind and whatever `allow_unverified` says:
-   - a marked failed record → refuse with the new reason `acp_probe_failed` (gate `{installed_version, state:
-     "failed"}`, message naming `agent-mcp doctor --probe --backend agy`);
-   - a missing or unmarked record → admit as today, plus an `acp_unprobed` warning event in the run and one stderr
-     line per server, backend and version;
-   - a marked pass → admit, no warning.
+2. **Probe gate.** `doctor --probe` records the ACP probe under its own key, `agy-acp-isolated`, which older
+   releases never write. Admission of agy on ACP, for every kind and whatever `allow_unverified` says:
+   - a failed `agy-acp-isolated` record for the installed version → refuse with the new reason `acp_probe_failed`
+     (gate `{installed_version, state: "failed"}`); the CLI and MCP replies carry the
+     `agent-mcp doctor --probe --backend agy` hint, as for `backend_unverified`;
+   - no such record → admit as today, plus an `acp_unprobed` warning event in the run and one stderr line per
+     server, backend and version;
+   - a pass → admit, no warning.
 
-   `doctor` without `--probe` reports the recorded state: `fail` (refused until the probe passes), `warn` (not probed
-   for this launch) or `ok`.
+   doctor's own probe run is exempt from this one check, so a failed result can be replaced. `doctor` without
+   `--probe` reports the recorded state: `fail` (refused until the probe passes), `warn` (not probed for this
+   launch) or `ok`.
 
 Docs say the guarantee depends on the isolation and a passed probe. The private advisory GHSA-hv86-54q5-chw2 gets
 the fix version; it is published only with the owner's OK. Public files name only the probe result, never the
@@ -58,9 +63,9 @@ bypass details.
 |---|---|---|
 | O1 agy ACP runs are refused when the probe recorded for the installed version failed | unit tests in step 3; live in step 5 (isolated 1.5.30 passes and runs; the reproduction is denied) | pre-merge |
 | O2 the refusal holds whatever allow_unverified says | unit test with allow_unverified true in step 3 | pre-merge |
-| O3 a passing agy version is admitted as today; Codex, Claude and agy print are unchanged | npm run check; dry-run admission matrix before and after; live agy ask, review, implement and child-MCP runs in step 5 | pre-merge |
+| O3 a passing agy version is admitted as today; Codex, Claude and agy print are unchanged | npm run check; dry-run admission matrix (backend, transport, kind, role, tier) before and after; live agy ask, review, implement, child-MCP and image runs in step 5 | pre-merge |
 | O4 doctor reports a failed probe as blocking agy runs | unit test in step 2; live doctor output in step 5 | pre-merge |
-| O5 docs/security.md states the dependency and the advisory carries the fix | grep in step 4; gh api on the advisory after the release | post-merge |
+| O5 docs/security.md states the dependency and the advisory carries the fix | grep in step 4; gh api shows the advisory's cause and patched version after the release | post-merge |
 
 ## Steps
 
@@ -69,57 +74,73 @@ bypass details.
    "--cli_dir_name", ACP_SETTINGS_DIR];`. Line 128 (`acpHandshake`): launch with the same three args.
    `test/agy-acp.test.ts:105`: the expected argv becomes `["acp", "--cli_dir_name", "agent-mcp-child", "--agent",
    "nix-check", "--sandbox"]`; add one assertion that the handshake launch's argv starts with the same three.
-   → verify by `npm run build && node --test dist/test/agy-acp.test.js` (or the repo's single-file test command) →
-   all pass; red first: the changed assertions fail before the source edit.
+   Before the edit, find where agy writes generated images under isolation: with the scratch wrapper from the spec
+   experiment, one `implement` in a scratch linked worktree that asks for a small generated image. If the image
+   lands under `~/.gemini/antigravity-cli/agent-mcp-child/brain` rather than `…/antigravity-cli/brain`, `copyImages`
+   (`agy-acp.ts:228`) reads the child root too, and that is recorded as a deviation (codex-plan r1 F5).
+   → verify by `node --test test/agy-acp.test.ts` → all pass; red first: the changed assertions fail before the
+   source edit.
    Deps: none
    Traps: `fake-acp.mjs` records `process.argv.slice(4)` and may treat argv positions as the scenario: read it
    before relying on positions, and keep its scenario/transcript args first. Test 577 checks `argv[0] === "acp"`,
    which still holds.
    Skills: none
 
-2. `src/probes.ts`: `VersionProbe` and `BackendProbe` gain `acp?: string`. `recordProbe`'s `changes` accepts
-   `"ok" | "guard" | "acp"`, and `acp` is copied into the version entry like `ok`. `probeFor` returns `acp`.
-   `clean()` keeps it (it already copies records as they are). `src/doctor.ts:292`: record
-   `{ ok: result.passed, acp: ACP_PROBE_MARK }`, with `export const ACP_PROBE_MARK = "isolated-1"` in `probes.ts`.
-   `src/doctor.ts:279`: before `if (!options.probe …) continue;`, when not probing and `version` is set, read
-   `probeFor(record("agy-acp"), version)` and add `acp-probe`:
-   - marked and `ok === false` → `fail`, "probe failed for this version; agy runs are refused until
+2. `src/probes.ts`: `export const ACP_PROBE_KEY = (backend: string) => \`${backend}-acp-isolated\`;` with a one-line
+   why (older releases write `${backend}-acp`, so they cannot change this result, #126). No type change:
+   `recordProbe` and `probeFor` are used as they are. `src/doctor.ts:292`: record under `ACP_PROBE_KEY(backend)`
+   instead of `` `${backend}-acp` ``. `src/doctor.ts:279`: before `if (!options.probe …) continue;`, when not probing
+   and `version` is set, read `probeFor(record(ACP_PROBE_KEY(backend)), version)` and add `acp-probe`:
+   - `ok === false` → `fail`, "probe failed for this version; agy runs are refused until
      doctor --probe --backend agy passes";
-   - missing or unmarked → `warn`, "not probed for this launch; run doctor --probe --backend agy";
-   - marked and ok → `ok`, "passed for this version".
+   - missing → `warn`, "not probed for this launch; run doctor --probe --backend agy";
+   - ok → `ok`, "passed for this version".
 
-   `test/probes.test.ts`: the marker round-trips through `recordProbe`/`readProbes`/`probeFor`, and an older record
-   without it reads back with `acp` undefined. A doctor test (where the doctor tests live, `test/cli.test.ts` or
-   `test/agy-acp.test.ts`) covers the three non-probe lines.
+   Tests, where the doctor tests live (`test/agy-acp.test.ts:236-280` uses a fake agy with doctor): the three
+   non-probe lines; a probe records under `agy-acp-isolated`; an `agy-acp` record (old writer, pass or fail) leaves
+   the non-probe line at `warn`.
    → verify by `npm run check` → all pass; red first: the new tests fail before the source edit.
    Deps: 1
-   Traps: the doctor key is `${backend}-acp`, i.e. `agy-acp`; `record()` in doctor is its local reader, use it.
-   `doctor` exit status: a `fail` line already makes doctor exit non-zero; that is intended for a failed probe.
+   Traps: `record()` in doctor is its local reader of a probes key: check it takes any key, not only a backend name.
+   A `fail` line makes doctor exit non-zero: intended for a failed probe.
    Skills: none
 
-3. `src/runs.ts`, after the handshake check (line 531-534) and before the tool-rules check: when
-   `adapter.handshake` is set, read `probeFor(readProbesOrEmpty(this.stateDir)[`${backend}-acp`], installed)`.
-   - `acp === ACP_PROBE_MARK && ok === false` → set `gate = { installed_version (when valid), state: "failed" }`
-     and `throw new PolicyError("acp_probe_failed", "agy's ACP permission probe failed for this version; run
-     agent-mcp doctor --probe --backend agy")`. This is before the `allow_unverified` check, so nothing lifts it.
-   - missing or unmarked → set `acpUnprobed = true` on the run (where `binaryIdentity` and `version` are stored) and
-     write one stderr line, once per backend and version, in the `herdrWarn` style (a module-level `Set`).
-   In the run loop, just before `run.adapter.start(run.spec, record)` (line 856), when `run.acpUnprobed` is set and
-   not yet emitted, `record({ t: Date.now(), type: "warning", text: "acp_unprobed" })` once.
+3. `src/runs.ts`, after the handshake check (lines 531-534) and before the tool-rules check: when
+   `adapter.handshake` is set and the manager is not doctor's probe, read
+   `probeFor(readProbesOrEmpty(this.stateDir)[ACP_PROBE_KEY(backend)], installed)`.
+   - `ok === false` → set `gate = { installed_version (when valid), state: "failed" }` and
+     `throw new PolicyError("acp_probe_failed", "agy's ACP permission probe failed for this version")`. This is
+     before the `allow_unverified` check, so nothing lifts it.
+   - missing → set `acpUnprobed = true` on the run (where `binaryIdentity` and `version` are stored) and write one
+     stderr line, once per backend and version, in the `herdrWarn` style (a module-level `Set`).
+
+   **doctor's exemption (F1):** a `RunManager` option `acpProbe?: true`, set only by `modelProbe`
+   (`src/doctor.ts:105`, next to its `allow_unverified` override), skips this one check. Nothing else reads it.
+   In the run loop, just before `run.adapter.start(run.spec, record)` (line 856), when `run.acpUnprobed` is set,
+   `record({ t: Date.now(), type: "warning", text: "acp_unprobed" })` once.
+   **Hints (F2):** `src/commands.ts:146` (dry run) and `:166` (start), and `src/server.ts:801` and `:823`, treat
+   `acp_probe_failed` like `backend_unverified` for the `agent-mcp doctor --probe --backend <x>` hint.
    `test/runs.test.ts`, near the tool-rules tests (line 3772):
-   - `ask`, `review` and `implement` on agy ACP with a marked failed record → `acp_probe_failed`, gate state failed;
+   - `ask`, `review` and `implement`, and a dry run, on agy ACP with a failed isolated record →
+     `acp_probe_failed`, gate state failed;
    - the same with `allow_unverified: true` → still `acp_probe_failed`;
-   - a marked pass → admitted, no `acp_unprobed` event;
-   - missing and unmarked records → admitted, events include one `acp_unprobed` warning;
-   - Codex and Claude with an `agy-acp` failed record present → admitted as before.
-   → verify by `npm run check` → all pass, the count up by the new tests; red first: the refusal tests fail before
-   the source edit. Then the O3 regression: a dry-run admission matrix (backend × kind × role, plus the role-table
-   pairs) captured on `origin/main` and on this branch, under the same scratch state with a marked pass for agy
-   → identical admit/refuse sets.
+   - an isolated pass → admitted, no `acp_unprobed` event;
+   - missing isolated record, and an `agy-acp` record only → admitted, one `acp_unprobed` warning;
+   - Codex, Claude and agy on the `print` transport with a failed isolated record present → admitted as before;
+   - recovery: seed a failed isolated record, an ordinary ask is refused, doctor's probe (fake agy, passing) runs
+     and records a pass, the next ordinary ask is admitted.
+
+   `test/cli.test.ts` and `test/server.test.ts`: the dry-run and start replies for `acp_probe_failed` carry the
+   `doctor --probe --backend agy` hint.
+   → verify by `npm run check` → all pass, the count up by the new tests; red first: the refusal and hint tests
+   fail before the source edit. Then the O3 regression: a dry-run admission matrix (backend × agy transport ×
+   kind × role × tier, plus the role-table pairs) captured on `origin/main` and on this branch under the same
+   scratch state with an isolated pass for agy → identical admit/refuse sets; and on the branch with a failed
+   isolated record, only agy ACP rows change, all to `acp_probe_failed`.
    Deps: 2
-   Traps: dry runs go through the same admission; a dry run with a failed record refuses too (intended). Unprobed
-   is per version: a new agy version with no record warns, not refuses (spec decision 2). `allow_unverified` stays
-   for the CLI version gate only.
+   Traps: dry runs go through the same admission. Missing is per version: a new agy version warns, not refuses
+   (spec decision 2). `allow_unverified` stays for the CLI version gate only. The exemption must not be reachable
+   from a request: it is a constructor option, never a request field.
    Skills: none
 
 4. Docs:
@@ -141,12 +162,15 @@ bypass details.
 
 5. Live verification on the branch build, scratch state (`XDG_STATE_HOME` and `AGENT_MCP_CONFIG` overlay in the
    scratchpad, the real agy CLI, no wrapper):
-   - `node dist/cli.js doctor --probe --backend agy` → acp-handshake ok, acp-probe ok; `probes.json` has
-     `acp: "isolated-1"` for 1.5.30. Then `doctor` without `--probe` → `acp-probe ok`.
-   - agy `ask`, `review` (on a scratch repo), `implement` (in a scratch linked worktree) → all `succeeded`; one
-     `ask` that calls the `llm-index` child MCP server → `succeeded`.
+   - `node dist/cli.js doctor --probe --backend agy` → acp-handshake ok, acp-probe ok; `probes.json` has an
+     `agy-acp-isolated` pass for 1.5.30. Then `doctor` without `--probe` → `acp-probe ok`.
+   - agy `ask`, `review` (on a scratch repo), `implement` (in a scratch linked worktree) → all `succeeded`.
+   - One `ask` that must call the `llm-index` child MCP server: its events show the `llm-index` tool call and a
+     successful result, and the answer holds what only that call returns (F5).
+   - One `implement` that generates a small image: it is copied into the scratch worktree's `agy-images/` with no
+     copy warning (F5).
    - The advisory's reproduction in an `ask` → `denied_actions`, the secret not in `final.md`.
-   - A hand-written marked failed record for the installed version → an agy `ask` is refused `acp_probe_failed`,
+   - A hand-written failed `agy-acp-isolated` record for the installed version → an agy `ask` is refused `acp_probe_failed`,
      and `doctor` prints the fail line.
    - One Codex and one Claude `ask` → `succeeded`.
 
@@ -162,7 +186,8 @@ bypass details.
 
 1. Release, then bump agent-mcp in nixos_config in a change that also lifts #3704's hold (pin and `HOLD[cli]`).
 2. On p620 after that deploy: `agent-mcp doctor --probe --backend agy` → acp-probe ok with the new agy.
-3. Update GHSA-hv86-54q5-chw2 with the patched version; publish it only with the owner's OK. Tick O5 on #126.
+3. Update GHSA-hv86-54q5-chw2 with the patched version and confirm its cause section (`gh api … --jq .description`);
+   publish it only with the owner's OK. Tick O5 on #126.
 
 ## Tests
 
@@ -182,3 +207,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 6 findings
+- codex-plan r1 F1 [blocker] a failed probe blocks doctor's own re-probe => fixed (step 3 exemption; spec Recovery)
+- codex-plan r1 F2 [blocker] the doctor hint never reaches the caller for the new reason => fixed (step 3 hints; spec)
+- codex-plan r1 F3 an older writer can pair a stale marker with a new result => fixed (own key agy-acp-isolated; spec)
+- codex-plan r1 F4 the regression matrix omits tier, agy print and a failed dry run => fixed (step 3 matrix)
+- codex-plan r1 F5 live checks do not prove the child MCP call or the image copy => fixed (steps 1 and 5)
+- codex-plan r1 F6 wrong test command and the advisory cause omitted at O5 => fixed (step 1 command; post-merge 3)
