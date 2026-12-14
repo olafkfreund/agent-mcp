@@ -116,6 +116,9 @@ export const INITIALIZE_PARAMS = {
   clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 };
 
+// agent-mcp's child gets its own agy CLI settings, so the owner's interactive permission rules never answer for it (#126).
+const ACP_SETTINGS = ["--cli_dir_name", "agent-mcp-child"];
+
 /**
  * The gate's no-turn handshake (#87): `initialize` only, no session. Returns `acp-1` when agy answers as tested, else
  * undefined. The process group is killed after the answer or after `limitMs`.
@@ -125,7 +128,7 @@ export async function acpHandshake(binary: string, env: Record<string, string>, 
   const reply = new Promise<unknown>((resolve) => { answer = resolve; });
   let child: Awaited<ReturnType<typeof launch<Message>>>;
   try {
-    child = await launch<Message>(binary, ["acp"], { cwd: tmpdir(), env }, () => {}, (message) => {
+    child = await launch<Message>(binary, ["acp", ...ACP_SETTINGS], { cwd: tmpdir(), env }, () => {}, (message) => {
       if (message.id === 1 && message.method === undefined) answer(message.error === undefined ? message.result : undefined);
     });
   } catch {
@@ -238,7 +241,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   if (implement && !ACP_IMPLEMENT_MODES.includes(mode)) throw new UnsupportedError(`mode ${mode} is not supported by agy acp`);
   if (spec.effort && !ACP_EFFORTS.includes(spec.effort)) throw new UnsupportedError(`effort ${spec.effort} is not supported by agy acp`);
 
-  const argv = ["acp"];
+  const argv = ["acp", ...ACP_SETTINGS];
   if (spec.agent) argv.push("--agent", spec.agent);
   if (spec.sandbox === true) argv.push("--sandbox");
 

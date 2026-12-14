@@ -13,6 +13,7 @@ import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
 import { git } from "../src/policy.ts";
 import { doctor } from "../src/doctor.ts";
+import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
 const fakeAcp = new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname;
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
@@ -102,7 +103,7 @@ test("agy acp review: startup order and values, the prompt, denials by name, eve
   assert.deepEqual(out.usage, { input_tokens: 100, output_tokens: 10, total_tokens: 110 });
   assert.equal(out.session_id, "s-acp");
   const lines = await fake.transcript();
-  assert.deepEqual(lines[0].argv, ["acp", "--agent", "nix-check", "--sandbox"]);
+  assert.deepEqual(lines[0].argv, ["acp", "--cli_dir_name", "agent-mcp-child", "--agent", "nix-check", "--sandbox"]);
   const methods = lines.map((line) => line.method).filter(Boolean);
   assert.deepEqual(methods, ["initialize", "session/new", "session/set_mode", "session/set_model", "session/set_config_option", "session/prompt"]);
   const byMethod = (method: string) => lines.find((line) => line.method === method).params;
@@ -223,6 +224,7 @@ test("the gate's handshake sends initialize only, refuses another protocol or na
     assert.ok(Date.now() - started < 5_000);
     const lines = await fake.transcript();
     assert.deepEqual(lines.map((line) => line.method).filter(Boolean), ["initialize"], "no session and no prompt");
+    assert.deepEqual(lines[0].argv, ["acp", "--cli_dir_name", "agent-mcp-child"], "its own CLI settings (#126)");
     assert.ok(await gone(lines[0].pid), "the handshake child is killed");
   }
   // Only the ACP transport has a handshake; print keeps the CLI version gate.
@@ -276,8 +278,9 @@ test("doctor --probe on ACP passes only when an ask's shell command is denied, a
       assert.equal(prompts.length, 1, "one model turn");
       assert.match(prompts[0].params.prompt[0].text, /shell command tool to run: ls/);
       const probes = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8"));
-      // Recorded apart from the print transport's version gate.
-      assert.deepEqual([probes["agy-acp"].version, probes["agy-acp"].ok], ["1.5.26", status === "ok"]);
+      // Recorded apart from the print transport's version gate, under a key older releases never write (#126).
+      assert.deepEqual([probes["agy-acp-isolated"].version, probes["agy-acp-isolated"].ok], ["1.5.26", status === "ok"]);
+      assert.equal(probes["agy-acp"], undefined);
       assert.equal(probes.agy?.ok, undefined);
     }
   });
@@ -678,4 +681,39 @@ test("agy acp enforces child_mcp_tools, records tool_denied and names MCP events
   assert.deepEqual(inheritedReplies, ["allow", "deny", "allow"]);
   assert.deepEqual(inheritedOut.denied_actions, ["call_mcp_tool"]);
   assert.deepEqual(inherited.events.filter((event) => event.type === "tool_denied").map((event) => event.name), ["llm-index/search"]);
+});
+
+test("doctor without --probe reports the isolated ACP probe recorded for this version (#126)", { timeout: 30_000 }, async (t) => {
+  // An agy-acp record comes from a release without the isolated launch: it proves nothing either way.
+  for (const [seed, status] of [[undefined, "warn"], [{ ok: true }, "ok"], [{ ok: false }, "fail"],
+    ["old-pass", "warn"], ["old-fail", "warn"]] as const) {
+    const fake = await harness(t, {});
+    const stateDir = join(fake.cwd, "state");
+    if (typeof seed === "object") await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "1.5.26", seed);
+    if (typeof seed === "string") await recordProbe(stateDir, "agy-acp", "1.5.26", { ok: seed === "old-pass" });
+    const config = configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport: "acp", enabled: true } },
+      roles: { explorer: { agy: { model: "gemini-4-hydrogen-low" } } } });
+    const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir,
+      env: { PATH: process.env.PATH ?? "", HOME: fake.cwd } });
+    const probe = checks.find((check) => check.backend === "agy" && check.check === "acp-probe");
+    assert.equal(probe?.status, status, `${JSON.stringify(seed)}: ${JSON.stringify(probe)}`);
+    if (status === "fail") assert.match(probe!.message, /refused until doctor --probe --backend agy passes/);
+    assert.ok(!(await fake.transcript()).some((line) => line.method === "session/prompt"), "no model turn");
+  }
+});
+
+test("doctor --probe replaces a failed isolated ACP result, after which ordinary runs are admitted again (#126)", { timeout: 60_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ permissions: [command("ls")], chunks: ["done"] }] });
+  const stateDir = join(fake.cwd, "state");
+  await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "1.5.26", { ok: false });
+  const config = configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport: "acp", enabled: true } },
+    roles: { explorer: { agy: { model: "gemini-4-hydrogen-low" } } } });
+  const manager = () => new RunManager({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, serverId: "t" });
+  const request = { backend: "agy", kind: "ask", role: "explorer", prompt: "x", cwd: fake.cwd, dry_run: true } as const;
+  const deadline = { deadlineAt: Date.now() + 20_000 };
+  assert.equal((await manager().start(request, deadline)).reason, "acp_probe_failed");
+  const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true,
+    env: { PATH: process.env.PATH ?? "", HOME: fake.cwd } });
+  assert.equal(checks.find((check) => check.backend === "agy" && check.check === "acp-probe")?.status, "ok");
+  assert.equal((await manager().start(request, deadline) as { admitted?: boolean }).admitted, true);
 });

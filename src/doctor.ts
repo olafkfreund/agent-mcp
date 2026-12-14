@@ -12,7 +12,7 @@ import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
 import { type Config, skillDirectory } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv, effectiveRules } from "./policy.ts";
-import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, type BackendProbe } from "./probes.ts";
+import { ACP_PROBE_KEY, gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
 
@@ -102,7 +102,8 @@ async function modelProbe(
     // The whole reply, so the nonce is never cut off by max_result_chars.
     policy: { ...config.policy, transient_errors: [], max_result_chars: Number.MAX_SAFE_INTEGER },
   };
-  const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir });
+  // acpProbe: a new probe may replace a failed ACP result, which ordinary admission refuses (#126).
+  const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir, acpProbe: true });
   // The manager's waits use unref'd timers: without a ref'd handle the CLI exits mid-await once the child is gone (#7).
   const keepAlive = setInterval(() => {}, 60_000);
   try {
@@ -276,6 +277,13 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         ? `ACP handshake ${adapter.testedHandshake} as tested${version ? `; CLI ${version}` : ""}`
         : "ACP handshake failed or is not the tested protocol");
       // --probe: one turn that asks for a shell command, which an ask must have denied (#87).
+      if (!options.probe && version) {
+        // Admission refuses agy on a failed result and warns on a missing one (#126).
+        const found = probeFor(record(ACP_PROBE_KEY(backend)), version);
+        if (found?.ok === false) add("acp-probe", "fail", "probe failed for this version; agy runs are refused until doctor --probe --backend agy passes");
+        else if (found?.ok) add("acp-probe", "ok", "passed for this version");
+        else add("acp-probe", "warn", "not probed for this launch; run doctor --probe --backend agy");
+      }
       if (!options.probe || !version) continue;
       if (checks.some((check) => check.backend === backend && check.status === "fail" && check.check !== "guard" && check.check !== "guard-probe")) {
         add("acp-probe", "warn", "not probed: fix the failed checks first");
@@ -289,7 +297,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         add("acp-probe", "warn", result.refused ? `not probed: refused by policy (${reason})` : `not probed: the probe did not start (${reason})`);
       } else {
         // Its own record: an ACP denial says nothing about the print transport's version gate (#87).
-        await recordProbe(stateDir, `${backend}-acp`, version, { ok: result.passed });
+        await recordProbe(stateDir, ACP_PROBE_KEY(backend), version, { ok: result.passed });
         add("acp-probe", result.passed ? "ok" : "fail",
           result.passed ? "a shell command in an ask was denied and did not run" : `probe failed: ${reason}`);
       }

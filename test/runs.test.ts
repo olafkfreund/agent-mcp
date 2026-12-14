@@ -18,6 +18,7 @@ import { roleContract } from "../src/roles.ts";
 import { launch } from "../src/backends/codex.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
+import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
 const config = configSchema.parse({
@@ -3977,3 +3978,60 @@ test("routing: a chained review inherits the parent's tier and domain floors and
     assert.deepEqual((await manager.result(review.run_id, deadline()))?.floor, { rung: "r3", reasons });
   }
 });
+
+/** An ACP-like fake: the handshake passes, so only the isolated probe record decides (#126). */
+function acpLike(handshake = true) {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  adapter.version = async () => "9.9.9";
+  if (handshake) Object.assign(adapter, { testedHandshake: "acp-1", handshake: async () => "acp-1" });
+  return adapter;
+}
+const acpEvents = async (stateDir: string, id: string) =>
+  (await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    .filter((event: { text?: string }) => event.text === "acp_unprobed").length;
+
+test("a failed isolated ACP probe refuses every kind and dry runs, whatever allow_unverified says (#126)", { skip: !linux }, async (t) => {
+  for (const allow_unverified of [false, true]) {
+    const loose = configSchema.parse({ ...config, backends: { agy: { enabled: true, allow_unverified } } });
+    const { root, stateDir, cwd, manager, request } = await setup(t, acpLike(), { config: loose });
+    await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "9.9.9", { ok: false });
+    const linked = join(root, "linked");
+    await git(cwd, "init", "-b", "base");
+    await git(cwd, "commit", "--allow-empty", "-m", "base");
+    await git(cwd, "worktree", "add", "-b", "worker", linked);
+    for (const input of [request, { ...request, kind: "review" as const }, { ...request, kind: "implement" as const, cwd: linked },
+      { ...request, dry_run: true }]) {
+      const refused = await manager.start(input, deadline());
+      assert.deepEqual([refused.reason, (refused as { gate?: unknown }).gate], ["acp_probe_failed", { state: "failed", installed_version: "9.9.9" }],
+        `${input.kind}${"dry_run" in input ? " dry" : ""} allow_unverified ${allow_unverified}`);
+    }
+  }
+});
+
+test("an isolated ACP pass admits with no warning; a missing or old-key record admits with one acp_unprobed warning (#126)",
+  { skip: !linux }, async (t) => {
+    for (const [seed, warnings] of [["pass", 0], ["missing", 1], ["old-fail", 1], ["old-pass", 1]] as const) {
+      const { stateDir, manager, request } = await setup(t, acpLike());
+      if (seed === "pass") await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "9.9.9", { ok: true });
+      if (seed.startsWith("old")) await recordProbe(stateDir, "agy-acp", "9.9.9", { ok: seed === "old-pass" });
+      const started = await manager.start({ ...request, wait_s: 3 }, deadline());
+      assert.equal(started.state, "succeeded", seed);
+      assert.equal(await acpEvents(stateDir, idOf(started)), warnings, seed);
+    }
+  });
+
+test("a failed isolated ACP record leaves backends without a handshake alone, and doctor's probe manager may replace it (#126)",
+  { skip: !linux }, async (t) => {
+    // Codex, Claude and agy on print have no handshake.
+    const plain = await setup(t, acpLike(false), { config: configSchema.parse({ ...config, backends: { agy: { enabled: true, allow_unverified: true } } }) });
+    await recordProbe(plain.stateDir, ACP_PROBE_KEY("agy"), "9.9.9", { ok: false });
+    assert.equal((await plain.manager.start({ ...plain.request, dry_run: true }, deadline()) as { admitted?: boolean }).admitted, true);
+    // Only the acpProbe option, which doctor sets for its own probe run, passes a failed record.
+    const { stateDir, manager, request } = await setup(t, acpLike());
+    await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "9.9.9", { ok: false });
+    assert.equal((await manager.start({ ...request, dry_run: true }, deadline())).reason, "acp_probe_failed");
+    const probing = new RunManager({ config, adapters: new Map([["agy", acpLike()]]), stateDir, serverId: "doctor", acpProbe: true });
+    assert.equal((await probing.start({ ...request, dry_run: true }, deadline()) as { admitted?: boolean }).admitted, true);
+    await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "9.9.9", { ok: true });
+    assert.equal((await manager.start({ ...request, dry_run: true }, deadline()) as { admitted?: boolean }).admitted, true);
+  });

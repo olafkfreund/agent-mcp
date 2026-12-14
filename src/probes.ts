@@ -18,6 +18,9 @@ type VersionProbe = { ok?: boolean; at: number; guard?: { passed: boolean } };
 export type HerdrProbe = { wrapper: string; at: number; labels: Record<string, boolean> };
 export type Probes = { herdr?: HerdrProbe; [backend: string]: BackendProbe | HerdrProbe | undefined };
 
+/** The ACP probe of the isolated launch (#126). Older releases write `${backend}-acp`, so they cannot change this result. */
+export const ACP_PROBE_KEY = (backend: string) => `${backend}-acp-isolated`;
+
 const STALE_MS = 60_000;
 const KEPT_VERSIONS = 8;
 

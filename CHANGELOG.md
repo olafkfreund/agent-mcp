@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Security: agy runs on the ACP transport no longer read the owner's
+  interactive agy CLI settings: `agy acp` gets its own settings directory
+  (`--cli_dir_name agent-mcp-child`). They are refused with `acp_probe_failed`
+  when `doctor --probe` failed for the installed agy version, whatever
+  `allow_unverified` says; a version not yet probed runs with an
+  `acp_unprobed` warning. `doctor` reports the recorded result without
+  `--probe` (#126).
 - Added: cheapest-first routing (#118). An optional `routing` config holds a
   ladder of model and effort rungs per backend, cold-start rungs per tier and
   floors per role, tier and domain. `run_start` and `run_batch` take `route`

@@ -18,7 +18,7 @@ import { appendLabel, readAll, readLabels } from "./route-memory.ts";
 import { floorOf, next, pick, rungOf, type RouteAttempt, type RouteOutcome, type RoutingBackend } from "./routing.ts";
 import { skillFolders } from "./config.ts";
 import { debugLog } from "./debuglog.ts";
-import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
+import { ACP_PROBE_KEY, gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 import { within } from "./deadline.ts";
@@ -96,6 +96,8 @@ type Run = {
   version?: string;
   /** The identity of the gated binary file (#59). */
   binaryIdentity?: string;
+  /** No ACP probe of the isolated launch for this version: the run carries an acp_unprobed warning (#126). */
+  acpUnprobed?: boolean;
   release?: () => Promise<void>;
   handle?: RunHandle;
   stop?: Stopped;
@@ -171,6 +173,15 @@ function redactPrompt(value: unknown, prompt: string): unknown {
   return value;
 }
 
+const acpWarned = new Set<string>();
+/** Once per backend and version: the run is admitted as before, but nothing shows the isolated launch denies (#126). */
+function acpWarn(backend: string, version: string): void {
+  const key = `${backend}@${version}`;
+  if (acpWarned.has(key)) return;
+  acpWarned.add(key);
+  process.stderr.write(`agent-mcp: ${backend} ${version} has no ACP probe for this launch; run agent-mcp doctor --probe --backend ${backend}\n`);
+}
+
 export class RunManager {
   private setup: { readonly config: Config; readonly adapters: ReadonlyMap<string, Adapter> };
   private readonly directory: string;
@@ -188,6 +199,7 @@ export class RunManager {
   /** Runs already announced (#40): every exit path may call announce(), only the first one counts. */
   private readonly announced = new Set<string>();
   private readonly onFinished?: (fields: Fields) => void;
+  private readonly acpProbe: boolean;
   /** Active runs per `backend:<id>` and `role:<role>`, for the per-backend and per-role caps (#38). */
   private readonly runningBy = new Map<string, number>();
   private reaping?: Promise<void>;
@@ -214,8 +226,11 @@ export class RunManager {
     createStore?: boolean;
     /** Called once per finished run this manager owns, with fixed fields only (#40). */
     onFinished?: (fields: Fields) => void;
+    /** doctor --probe only: its own probe run may replace a failed ACP probe result (#126). Never a request field. */
+    acpProbe?: true;
   }) {
     this.onFinished = options.onFinished;
+    this.acpProbe = options.acpProbe === true;
     this.setup = { config: options.config, adapters: options.adapters };
     this.stateDir = options.stateDir;
     this.directory = join(options.stateDir, "runs");
@@ -532,6 +547,19 @@ export class RunManager {
         gate = { ...(installed && validVersion.test(installed) && { installed_version: installed }), state: "failed" };
         throw new PolicyError("backend_unverified", "backend handshake did not pass the gate");
       }
+      // The ACP probe of the isolated launch: a failure refuses every kind, and allow_unverified does not lift it (#126).
+      let acpUnprobed = false;
+      if (adapter.handshake && !this.acpProbe) {
+        const acp = probeFor(readProbesOrEmpty(this.stateDir)[ACP_PROBE_KEY(backend)] as BackendProbe | undefined, installed ?? undefined);
+        if (acp?.ok === false) {
+          gate = { ...(installed && validVersion.test(installed) && { installed_version: installed }), state: "failed" };
+          throw new PolicyError("acp_probe_failed", "agy's ACP permission probe failed for this version");
+        }
+        if (!acp?.ok) {
+          acpUnprobed = true;
+          acpWarn(backend, installed ?? "unknown");
+        }
+      }
       const state = adapter.handshake ? "verified" : gateState(installed, adapter.testedVersion, probes);
       // Tool rules need a version known to enforce them: allow_unverified does not stretch that far (#114).
       // A missing role is refused later, by resolveModel.
@@ -658,7 +686,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, transientErrors: [], toolCalls: 0, policy, project,
+        meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, policy, project,
         writes: Promise.resolve(), pending: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -853,6 +881,10 @@ export class RunManager {
             break;
           }
           if (run.stop) break;
+          if (run.acpUnprobed) {
+            run.acpUnprobed = false;
+            record({ t: Date.now(), type: "warning", text: "acp_unprobed" });
+          }
           const handle = await run.adapter.start(run.spec, record);
           run.handle = handle;
           void handle.done.catch(() => {});
