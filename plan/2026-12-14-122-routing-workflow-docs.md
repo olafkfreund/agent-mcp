@@ -348,6 +348,10 @@ deleted.
   luna/low on docs/security → below_floor
 - 2: `tail -1 route-memory.ndjson` (live) → only run 61f201d0's step-1 label was added; no capture reached it
 - O2: docs/onboarding.md
+- 5: `grep -c` in README.md → docs/workflow.md 2, docs/tools.md#routing 1, docs/config.md#child_mcp_tools 1,
+  codex login 1, "routing` is optional" 1, ten steps 0
+- 5: link check → links ok; privacy check on README.md → privacy ok
+- O3: README.md
 
 ## Review triage
 
