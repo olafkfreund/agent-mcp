@@ -316,6 +316,10 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 - 1: `npm run check` → 529 tests, 529 pass, 0 fail
 - 1: `node --test test/config.test.ts` → 20 pass (routing: example ladder, unknown/duplicate ids, empty rung, 1 and 17 rungs)
 - O1: `node --test test/config.test.ts` → routing tests pass
+- 2: `node --test test/routing.test.ts` → 18 pass (implemented by Codex run c351854d, reviewed and rerun by the manager)
+- 2: `npm run check` → 547 tests, 547 pass, 0 fail
+- O3: `node --test test/routing.test.ts` → pick cases pass
+- O4: `node --test test/routing.test.ts` → next cases pass, incl. expired failures still blocking
 - 3: `npm run check` → 529 tests, 529 pass, 0 fail
 - 3: `node --test test/server.test.ts` → 61 pass (route round trip through run_start, run_result, runs_list and run_batch; bad routes refused; no `$schema`)
 - 3: measured input schema bytes → run_start 943 (+21 description = 964 of 1,000), run_batch 543

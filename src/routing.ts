@@ -1,0 +1,149 @@
+import type { RunKind } from "./backends/types.ts";
+import type { Routing } from "./config.ts";
+
+type Ladder = Routing["ladder"];
+export type RoutingBackend = Exclude<keyof Ladder[number], "id">;
+type Pair = NonNullable<Ladder[number][RoutingBackend]>;
+type Role = keyof Routing["floors"]["roles"];
+
+export type RouteOutcome = "pass" | "model-fail" | "brief-fail" | "env-fail";
+export type RouteEntry = {
+  date: string;
+  run_id: string;
+  root: string;
+  attempt_at: string;
+  backend: RoutingBackend;
+  rung: string;
+  work_class: string;
+  domain?: string;
+  outcome: RouteOutcome;
+};
+export type RouteAttempt = Omit<RouteEntry, "date" | "outcome"> & Partial<Pick<RouteEntry, "date" | "outcome">>;
+export type RouteFloor = { rung: string; reasons: string[] };
+
+type RouteChoice = Pair & { rung: string; floor: RouteFloor | undefined; reasons: string[] };
+type RouteRefusal = { reason: "no_rung" | "routing_blocked" | "label_missing"; floor: RouteFloor | undefined };
+
+export function rungOf(ladder: readonly Ladder[number][], backend: RoutingBackend, model: string, effort?: string): number | undefined {
+  const index = ladder.findLastIndex((rung) => {
+    const pair = rung[backend];
+    return pair?.model === model && (pair.effort === undefined || pair.effort === effort);
+  });
+  return index < 0 ? undefined : index;
+}
+
+export function floorOf(
+  { ladder, floors }: Routing,
+  { role, kind, tier, domain }: { role: Role; kind: RunKind; tier?: string; domain?: string },
+): RouteFloor | undefined {
+  const candidates = [
+    [floors.roles[role], `role:${role}`],
+    [kind === "review" ? floors.roles.reviewer : undefined, "kind:review"],
+    [tier !== undefined && Object.hasOwn(floors.tiers, tier) ? floors.tiers[tier] : undefined, `tier:${tier}`],
+    [domain !== undefined && Object.hasOwn(floors.domains, domain) ? floors.domains[domain] : undefined, `domain:${domain}`],
+  ] as const;
+  let index = -1;
+  const reasons: string[] = [];
+  for (const [id, reason] of candidates) {
+    if (id === undefined) continue;
+    index = Math.max(index, ladder.findIndex((rung) => rung.id === id));
+    reasons.push(`${reason} requires ${id}`);
+  }
+  return index < 0 ? undefined : { rung: ladder[index].id, reasons };
+}
+
+function differentPair(ladder: Ladder, backend: RoutingBackend, index: number, direction: -1 | 1): number {
+  const from = ladder[index][backend];
+  for (let i = index + direction; i >= 0 && i < ladder.length; i += direction) {
+    const pair = ladder[i][backend];
+    if (pair && (pair.model !== from?.model || pair.effort !== from?.effort)) return i;
+  }
+  return direction === 1 ? ladder.length : -1;
+}
+
+function resolveChoice(
+  ladder: Ladder, backend: RoutingBackend, index: number, floor: RouteFloor | undefined,
+  reasons: string[], exhausted: "no_rung" | "routing_blocked",
+): RouteChoice | RouteRefusal {
+  const minimum = ladder.findIndex((rung) => rung.id === floor?.rung);
+  if (index < minimum) reasons.push(`raised to floor ${floor?.rung}`);
+  const start = Math.max(index, minimum);
+  for (let i = start; i < ladder.length; i++) {
+    const pair = ladder[i][backend];
+    if (!pair) continue;
+    if (i > start) reasons.push(`first available ${backend} pair is at ${ladder[i].id}`);
+    return { rung: ladder[i].id, ...pair, floor, reasons };
+  }
+  return { reason: exhausted, floor };
+}
+
+function historyChoice(ladder: Ladder, backend: RoutingBackend, entries: readonly RouteEntry[]) {
+  const counts = ladder.map(() => ({ passes: 0, failures: 0 }));
+  for (const { rung, outcome } of entries) {
+    const i = ladder.findIndex(({ id }) => id === rung);
+    if (!ladder[i]?.[backend]) continue;
+    if (outcome === "pass") counts[i].passes++;
+    if (outcome === "model-fail") counts[i].failures++;
+  }
+
+  const tooWeak = ({ passes, failures }: typeof counts[number]) => failures >= 2 && failures >= passes;
+  const good = counts.findIndex(({ passes, failures }) => passes >= 2 && passes > failures);
+  if (good >= 0) {
+    const lower = differentPair(ladder, backend, good, -1);
+    if (lower >= 0 && counts[lower].passes < 2 && !tooWeak(counts[lower])) {
+      return { index: lower, reason: `probe below ${ladder[good].id}` };
+    }
+    return { index: good, reason: `passes at ${ladder[good].id}` };
+  }
+  const weak = counts.findLastIndex(tooWeak);
+  if (weak >= 0) {
+    return { index: differentPair(ladder, backend, weak, 1), reason: `model failures at ${ladder[weak].id}` };
+  }
+}
+
+export function pick(
+  routing: Routing,
+  entries: readonly RouteEntry[],
+  { backend, work_class, domain, tier, floor }: {
+    backend: RoutingBackend; work_class: string; domain?: string; tier?: string; floor?: RouteFloor;
+  },
+  now: number,
+): RouteChoice | RouteRefusal {
+  const { ladder, floors, start, memory_days } = routing;
+  const since = now - memory_days * 86_400_000;
+  const recent = entries.filter((entry) =>
+    entry.backend === backend && entry.work_class === work_class && Date.parse(entry.date) >= since);
+  const domainChoice = domain === undefined ? undefined
+    : historyChoice(ladder, backend, recent.filter((entry) => entry.domain === domain));
+  if (domainChoice) {
+    return resolveChoice(ladder, backend, domainChoice.index, floor, [`${work_class}/${domain}: ${domainChoice.reason}`], "no_rung");
+  }
+  if (domain === undefined || !Object.hasOwn(floors.domains, domain)) {
+    const choice = historyChoice(ladder, backend, recent);
+    if (choice) return resolveChoice(ladder, backend, choice.index, floor, [`${work_class}: ${choice.reason}`], "no_rung");
+  }
+
+  const tierStart = tier === "light" || tier === "standard" || tier === "heavy" ? start[tier] : undefined;
+  const id = tierStart ?? start.standard ?? floor?.rung ?? ladder[0].id;
+  return resolveChoice(ladder, backend, ladder.findIndex((rung) => rung.id === id), floor, [`cold start at ${id}`], "no_rung");
+}
+
+export function next(
+  { ladder }: Routing, chain: readonly RouteAttempt[], backend: RoutingBackend, floor: RouteFloor | undefined, _now: number,
+): RouteChoice | RouteRefusal {
+  const latest = chain.at(-1);
+  if (!latest?.outcome) return { reason: "label_missing", floor };
+
+  // Chain limits apply even after a label has aged out of pick's history.
+  let failures = 0;
+  let modelFailures = 0;
+  for (const { outcome } of chain) {
+    if (outcome && outcome !== "pass") failures++;
+    if (outcome === "model-fail") modelFailures++;
+  }
+  const index = ladder.findIndex((rung) => rung.id === latest.rung);
+  if (failures >= 3 || modelFailures >= 2 || index < 0) return { reason: "routing_blocked", floor };
+
+  const target = latest.outcome === "model-fail" ? differentPair(ladder, backend, index, 1) : index;
+  return resolveChoice(ladder, backend, target, floor, [`${latest.outcome} at ${latest.rung}`], "routing_blocked");
+}
