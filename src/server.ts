@@ -16,7 +16,7 @@ import type { Adapter } from "./backends/types.ts";
 import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
-import { gateState, readProbes, type BackendProbe } from "./probes.ts";
+import { ACP_PROBE_KEY, gateState, guardFor, probeFor, readProbes, type BackendProbe, type Probes } from "./probes.ts";
 import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
@@ -114,6 +114,10 @@ const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind",
   "would_queue", "project_policy", "worktree", "review_by", "child_mcp", "child_mcp_tools", "rung", "floor", "reasons"];
 const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy", "floor"];
 
+const probeStatus = z.enum(["ok", "failed", "missing", "not_needed"]);
+const recordedStatus = (passed: boolean | undefined): "ok" | "failed" | "missing" =>
+  passed === true ? "ok" : passed === false ? "failed" : "missing";
+
 export const outputSchemas = {
   agents_list: z.strictObject({ ...ignoredInput,
     backends: z.array(z.strictObject({
@@ -121,6 +125,7 @@ export const outputSchemas = {
       models: names, efforts: names, modes: names, agents: names,
       delegation_allowed: z.boolean(), mcp_allowlist: z.enum(["enforced", "unenforced"]),
       doctor: z.enum(["verified", "unverified", "failed"]),
+      probes: z.strictObject({ model: probeStatus, guard: probeStatus, acp: probeStatus.optional() }),
       capabilities: z.strictObject({
         steer: capability, follow_up: capability, resume: capability, native_review: capability,
         output_schema: capability, interrupt: capability, mcp_allowlist: z.enum(["enforced", "unenforced"]),
@@ -131,7 +136,7 @@ export const outputSchemas = {
     max_depth: z.number(),
     reason: maybe,
     server: z.strictObject({
-      version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional(),
+      version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional(), notice: maybe,
       waiting_on: z.strictObject({
         calls: z.int().nonnegative(), held: z.int().nonnegative(), runs: z.int().nonnegative(), preparing: z.int().nonnegative(),
       }),
@@ -502,18 +507,29 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       const raw = process.env.AGENT_MCP_DEPTH ?? "0";
       const depth = /^\d+$/.test(raw) ? Number(raw) : config.policy.max_depth;
       const chosen = [...adapters].filter(([id]) => !backend || id === backend);
+      // An unreadable probes file verifies nothing.
+      let records: Probes = {};
+      try {
+        if (chosen.length) records = readProbes(stateDir());
+      } catch (error) {
+        log(error);
+      }
       const backends = await Promise.all(chosen.map(async ([id, adapter]) => {
         const enabled = config.backends[id]?.enabled !== false;
         const described = await describeBackend(id, adapter, enabled, at);
-        // An unreadable probes file verifies nothing.
-        let record: BackendProbe | undefined;
-        try {
-          record = readProbes(stateDir())[id] as BackendProbe | undefined;
-        } catch (error) {
-          log(error);
-        }
+        const installed = described.version;
+        const record = records[id] as BackendProbe | undefined;
+        const guard = guardFor(record, installed);
         return {
           ...described,
+          probes: {
+            model: adapter.handshake || installed === adapter.testedVersion
+              ? "not_needed" as const : recordedStatus(probeFor(record, installed)?.ok),
+            guard: config.policy.guard_probe[id] ? recordedStatus(guard?.passed) : "not_needed" as const,
+            ...(adapter.handshake && {
+              acp: recordedStatus(probeFor(records[ACP_PROBE_KEY(id)] as BackendProbe | undefined, installed)?.ok),
+            }),
+          },
           // A transport with a handshake (agy on ACP) is gated by it, not by the CLI version (#87).
           doctor: adapter.handshake && enabled
             ? await within(adapter.handshake().catch(() => undefined), at, () => undefined) === adapter.testedHandshake ? "verified" : "failed"
@@ -522,10 +538,19 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
           mcp_allowlist: described.capabilities.mcp_allowlist,
         };
       }));
+      const notice = backends.flatMap(({ id, version, probes }) => {
+        // A backend that is off, or whose CLI is not installed here, needs no probe.
+        if (config.backends[id]?.enabled === false || version === undefined) return [];
+        const statuses = Object.values(probes);
+        const issue = statuses.includes("failed") ? "failed" : statuses.includes("missing") ? "missing" : undefined;
+        if (!issue) return [];
+        const command = issue === "failed" ? `--probe --backend ${id}` : "--probe-if-changed";
+        return [`${id} ${version ?? "unknown"} probe ${issue}: run \`agent-mcp doctor ${command}\``];
+      }).join("; ");
       return {
         backends, depth, max_depth: config.policy.max_depth,
         reason: chosen.length ? undefined : "backend_unavailable",
-        server: { version, stale: stale(), config_error: error, waiting_on: waitingOn() },
+        server: { version, stale: stale(), config_error: error, waiting_on: waitingOn(), notice: notice || undefined },
       };
     },
     (_input, reason, { config, error }) => ({
@@ -791,7 +816,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       `depth ${output.depth} of ${output.max_depth}`, output.reason,
       ...output.backends.map((backend: Record<string, unknown>) =>
         `${String(backend.id)} available=${String(backend.available)} delegation_allowed=${String(backend.delegation_allowed)}`),
-    ].filter(Boolean).join("; ") + reconnect;
+    ].filter(Boolean).join("; ") + (output.server?.notice ? `\n${output.server.notice}` : "") + reconnect;
   }
   if (name === "run_start" && output.dry_run) {
     // Never the model: it can be caller text (#65). backend is a configured adapter id; kind and role are enums.
