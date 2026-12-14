@@ -190,6 +190,16 @@ Revert the PR. Docs and images only.
 - 1: `privacy check docs/images/prompts.md` → privacy ok
 - 2: agent-mcp run 0145ab6c (agy, tier light, gemini-4-hydrogen-low) → succeeded; five images, each viewed by the manager: no lettering, faces or logos, palette as specified
 - 3: `size check` → 5 files, largest 27172 bytes, total 102218 bytes
+- 4: `mermaid-cli 12.0.0 (mmdc) on all 7 diagrams` → 7 render, exit 0; viewed on white and on #0d1117: labels readable, refusals labelled and coral-edged
+- 4: security diagram order checked against src/runs.ts (project policy 508, backend and depth 510-519, version gate 529-583, workspace 595, model 618, caps 634, child MCP 646, guards 647, env 648)
+- 5: `alt and diagram check` → no `![](`; images=1 on README, showcase, onboarding, workflow; security images=3 (the image and two prose mentions); init equals mermaid count on each file
+- 5: `link check` → links ok; `privacy check` (prompts.md, workflow, showcase, onboarding, security, README) → privacy ok
+- 5: `git diff --name-only origin/main` → only the files in `files:` plus this task's intent and spec
+- O1: `grep -n images/hero.webp README.md` → line 20, above "What you get"; the README diagram has the theme block
+- O2: `alt and diagram check` → each of showcase, onboarding, workflow and security has an illustration and a themed diagram
+- O3: one style block in docs/images/prompts.md; diagrams viewed rendered on light and dark backgrounds
+- O4: diagram order checked against src/runs.ts; `alt and diagram check` → no empty alt
+- O6: `link check` → links ok; `privacy check` → privacy ok; `git diff --stat origin/main` → 0 deletions
 - O5: `size check` → each ≤ 200 KB, total 102218 bytes
 
 ## Review triage
