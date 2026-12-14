@@ -170,7 +170,9 @@ Start with [getting started](onboarding.md). The
 - [ ] Share a config with `roles`, `routing.ladder`, `routing.start` and
       `routing.floors.domains`.
 - [ ] Register the server: `agent-mcp install <client> --print`, then
-      `agent-mcp install <client> --yes`.
+      `agent-mcp install <client> --yes`. For Claude Code, `install claude`
+      only links the skills; register the server with
+      `claude mcp add --scope user agent-mcp -- agent-mcp serve`.
 - [ ] Add the `agent-mcp-delegate` and `agent-mcp-review` skills.
 - [ ] Run a first `ask`, a first review and a first `implement`.
 - [ ] Run a first routed task and label it.

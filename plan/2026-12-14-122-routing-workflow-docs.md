@@ -325,6 +325,11 @@ deleted.
   the two-rung ladder lacks). The tool rule moved from `explorer` to `manager`: on the installed Codex 0.177.4
   (tested 0.172.0) and Claude 2.1.346 (tested 2.1.332) any tool rule refuses the run with
   `tool_rules_unverified`, which would have blocked the routing captures. Section 12 shows that refusal.
+- Step 3: section 12's refusal came from the scratch state directory, which has no probe results; with the
+  machine's probes the same rule is admitted on Codex, Claude and agy. The text now says so and names
+  `agent-mcp doctor --probe` (manager finding M1). Section 13's `run_result` has no `reasons` (only dry runs return
+  them), so it is shown without them; a `Reference:` line was added (agy-diff r1 F3).
+- Step 1: the onboarding checklist adds `claude mcp add`, because `install claude` only links skills (agy-diff r1 F2).
 
 ## Evidence
 
@@ -363,6 +368,9 @@ deleted.
 - O4: `python3 -I linkcheck.py` → links ok
 - O4: `npm run check` → 566 tests, 566 pass, 0 fail
 - O4: `git diff --stat main -- . ':!intent' ':!spec' ':!plan'` → only README.md and docs/ (4 files)
+- 3: `AGENT_MCP_CONFIG=rules-only.json run --dry-run --kind ask --role manager` (live probes) → codex, claude,
+  agy admitted with child_mcp_tools
+- 3: link check → links ok; privacy check (4 files) → privacy ok, after the review fixes
 
 ## Review triage
 
@@ -374,3 +382,7 @@ deleted.
 - codex-plan r1 F5 weak step checks; section 13 had no real output => fixed (plan steps 1, 3, 4, 5, 6)
 - codex-plan r1 F6 privacy grep dropped whole lines; anchors read from fences => fixed (plan Tests)
 - codex-plan r1 F7 "ten steps" in README and guide; guide capture date => fixed (plan steps 4, 5)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 guide step 10 "whatever you ask for" is ambiguous for an explicit pair => fixed (docs/onboarding.md)
+- agy-diff r1 F2 `install claude --yes` does not register the server => fixed (docs/workflow.md)
+- agy-diff r1 F3 section 13 lacks a Reference line; run_result has no reasons => fixed (docs/showcase.md)

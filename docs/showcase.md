@@ -610,15 +610,18 @@ agent-mcp run --dry-run --backend agy --kind ask --role manager
 {"dry_run":true,"admitted":true,"backend":"agy","kind":"ask","role":"manager","model":"gemini-4-neon-high",…,"child_mcp":["llm-index"],"child_mcp_tools":{"llm-index":{"allow":["search","get"]}}}
 ```
 
-Rules need a verified backend version, whatever `allow_unverified` says. Here
-the installed Codex is newer than the tested one, so the run is refused rather
+Rules need a verified backend version, whatever `allow_unverified` says. A
+version is verified when it is the tested one, or when `agent-mcp doctor --probe`
+has passed for it on this machine. This capture ran with an empty state
+directory, so the newer Codex had no probe result and the run was refused rather
 than started without its rules:
 
 ```json
 {"dry_run":true,"admitted":false,"reason":"tool_rules_unverified","gate":{"installed_version":"0.177.4","tested_version":"0.172.0","state":"unverified"}}
 ```
 
-A backend that can't enforce rules at all (Codex in exec mode, agy with
+After `agent-mcp doctor --probe` passes for that version, the same request is
+admitted with its rules. A backend that can't enforce rules at all (Codex in exec mode, agy with
 `transport: "print"`) refuses the run with `tool_rules_unenforced`.
 
 Captured at agent-mcp 029226b, 14 December 2026.
@@ -653,6 +656,8 @@ missing sentence, reran the step's checks and labelled the attempt:
 
 Roles, tiers, labels, retries, reviews and gates are in the
 [team workflow](workflow.md).
+
+Reference: [team workflow](workflow.md), [routing](tools.md#routing).
 
 ## 14. Upgrades
 

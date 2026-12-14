@@ -408,8 +408,8 @@ agent-mcp runs report --since 2026-12-14T00:00:00Z --by route
 ```
 
 Once a cheaper rung has at least two labelled passes, and more passes than
-model failures, the same kind of work starts there. A `docs/security` route is raised to the `r1` floor whatever you ask
-for.
+model failures, the same kind of work starts there. A `docs/security` route is raised to the `r1` floor whatever tier you ask
+for; a pair you name below it is refused.
 
 **If it goes wrong:**
 
