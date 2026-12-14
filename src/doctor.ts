@@ -12,11 +12,21 @@ import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
 import { type Config, skillDirectory } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv, effectiveRules } from "./policy.ts";
-import { ACP_PROBE_KEY, gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, type BackendProbe } from "./probes.ts";
+import { ACP_PROBE_KEY, gateState, guardFor, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, tryProbeLock, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
 
 export type Check = { backend: string; check: string; status: "ok" | "warn" | "fail"; message: string };
+/** What `doctor --probe-if-changed` did for one backend (#124). */
+export type Probed = {
+  backend: string;
+  version: string | null;
+  result: "probed" | "not_run" | "skipped";
+  probes: { kind: "guard" | "acp" | "model"; result: "ok" | "failed" | "not_run" | "recorded" }[];
+};
+// A probe that ended like this says nothing about the version, so --probe-if-changed records nothing (#124).
+const cannotRun = (result: { reason?: string; error?: string }) => result.error === "quota_exhausted"
+  || result.error === "auth_required" || ["backend_failed", "backend_unavailable", "timed_out"].includes(result.reason ?? "");
 
 const exec = promisify(execFile);
 const versionShape = /^\d+\.\d+\.\d+[\w.+-]{0,40}$/;
@@ -73,7 +83,7 @@ async function login(binary: () => string, backend: string, env: Record<string, 
  */
 async function modelProbe(
   config: Config, backend: string, adapter: Adapter, stateDir: string, version: string, denial = false,
-): Promise<{ passed: boolean; reason?: string; read: boolean; refused?: boolean; unstarted?: boolean }> {
+): Promise<{ passed: boolean; reason?: string; error?: string; read: boolean; refused?: boolean; unstarted?: boolean }> {
   // The turn runs on the very file whose version is recorded (#59): bind it, and refuse if it changes meanwhile.
   let path: string;
   try {
@@ -134,9 +144,9 @@ async function modelProbe(
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
     if (denial) {
       const denied = reason === "denied_actions" && shellDenied;
-      return { passed: denied, reason: denied ? undefined : reason ?? "not_denied", read: false };
+      return { passed: denied, reason: denied ? undefined : reason ?? "not_denied", error: result?.error, read: false };
     }
-    return { passed: state === "succeeded", reason, read: result?.final_text.includes(nonce) === true };
+    return { passed: state === "succeeded", reason, error: result?.error, read: result?.final_text.includes(nonce) === true };
   } finally {
     clearInterval(keepAlive);
     await manager.shutdown({ deadlineAt: Date.now() + 1_500 });
@@ -151,6 +161,10 @@ export interface DoctorOptions {
   backend?: string;
   /** Run the guard probe, and spend a model turn on versions that are not tested. */
   probe?: boolean;
+  /** Run only the probes whose result for the installed version is missing; never repeat a recorded one (#124). */
+  probeIfChanged?: boolean;
+  /** Filled under probeIfChanged, one entry per backend. */
+  probed?: Probed[];
   env?: NodeJS.ProcessEnv;
   herdrTimeoutMs?: number;
   /** Add a project-policy check for the git work tree holding this directory (#38). */
@@ -194,13 +208,21 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       message: "agy print cannot enforce child_mcp_tools; agy runs of these roles are refused" });
   }
 
+  // --probe wins when both are given: it probes everything.
+  const auto = !!options.probeIfChanged && !options.probe;
+  let release: (() => Promise<void>) | undefined;
+  // A throw must not leave a probe lock held, nor its heartbeat running (#124 review).
+  try {
   // One at a time: a probe spends a model turn, and the output stays in order.
   for (const [backend, adapter] of chosen) {
+    await release?.();
+    release = undefined;
     const add = (check: string, status: Check["status"], message: string) => {
       checks.push({ backend, check, status, message });
     };
     if (config.backends[backend]?.enabled === false) {
       add("backend", "warn", "disabled in config");
+      if (auto) options.probed?.push({ backend, version: null, result: "skipped", probes: [] });
       continue;
     }
     const probe = await adapter.probe().catch(() => undefined);
@@ -246,15 +268,53 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       add("guard", usable ? "ok" : "fail", `guard ${i + 1} ${usable ? "present" : "missing"}`);
     }
     const command = config.policy.guard_probe[backend];
-    if (command && version && options.probe) {
+    let probeGuard = !!options.probe, probeAcp = !!options.probe, probeModel = !!options.probe;
+    const kinds: Probed["probes"] = [];
+    const mark = (kind: Probed["probes"][number]["kind"], result: Probed["probes"][number]["result"]) => {
+      const found = kinds.find((item) => item.kind === kind);
+      if (found) found.result = result;
+    };
+    if (auto) {
+      // Read again under the lock: another caller may have recorded the result meanwhile.
+      const needs = () => ({
+        guard: !!command && !!version && !guardFor(record(backend), version),
+        acp: !!adapter.handshake && !!version && probeFor(record(ACP_PROBE_KEY(backend)), version)?.ok === undefined,
+        model: !adapter.handshake && !!version && gateState(version, adapter.testedVersion, record(backend)) === "unverified",
+      });
+      let need = needs();
+      let held = false;
+      if (need.guard || need.acp || need.model) {
+        release = await tryProbeLock(stateDir, backend);
+        held = !!release;
+        if (held) need = needs();
+        else add("probe-lock", "fail", "not probed: another probe of this backend is running");
+      }
+      // Without a version nothing can be looked up, so nothing is listed.
+      if (version && command) kinds.push({ kind: "guard", result: need.guard ? "not_run" : "recorded" });
+      if (version && adapter.handshake) kinds.push({ kind: "acp", result: need.acp ? "not_run" : "recorded" });
+      else if (version && version !== adapter.testedVersion) kinds.push({ kind: "model", result: need.model ? "not_run" : "recorded" });
+      probeGuard = held && need.guard;
+      probeAcp = held && need.acp;
+      probeModel = held && need.model;
+      const result = !version || (!held && (need.guard || need.acp || need.model)) ? "not_run"
+        : need.guard || need.acp || need.model ? "probed" : "skipped";
+      options.probed?.push({ backend, version: version ?? null, result, probes: kinds });
+    }
+    if (command && version && probeGuard) {
+      // A guard command that cannot start says nothing about the version: under --probe-if-changed nothing is recorded.
       const passed = await exec(command[0]!, command.slice(1), { env: childVars, cwd: tmpdir(), timeout: 600_000 })
-        .then(() => true, () => false);
-      await recordProbe(stateDir, backend, version, { guard: { version, passed } });
-      add("guard-probe", passed ? "ok" : "fail", passed ? "passed" : "failed");
+        .then(() => true, (error: { code?: unknown }) => auto && typeof error.code !== "number" ? undefined : false);
+      if (passed === undefined) {
+        add("guard-probe", "fail", "not probed: the guard command could not run");
+      } else {
+        await recordProbe(stateDir, backend, version, { guard: { version, passed } });
+        add("guard-probe", passed ? "ok" : "fail", passed ? "passed" : "failed");
+        mark("guard", passed ? "ok" : "failed");
+      }
     } else if (command && version) {
       const found = record(backend);
       // This version's guard result, else the newest one recorded, which is then reported as stale.
-      const cached = probeFor(found, version)?.guard ?? found?.guard;
+      const cached = guardFor(found, version) ?? found?.guard;
       if (!cached) add("guard-probe", "warn", "missing: run doctor --probe");
       else if (cached.version !== version) add("guard-probe", "warn", "stale: recorded for another version; run doctor --probe");
       else add("guard-probe", cached.passed ? "ok" : "fail", `present: ${cached.passed ? "passed" : "failed"} (recorded)`);
@@ -277,29 +337,35 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         ? `ACP handshake ${adapter.testedHandshake} as tested${version ? `; CLI ${version}` : ""}`
         : "ACP handshake failed or is not the tested protocol");
       // --probe: one turn that asks for a shell command, which an ask must have denied (#87).
-      if (!options.probe && version) {
+      if (!probeAcp && version) {
         // Admission refuses agy on a failed result and warns on a missing one (#126).
         const found = probeFor(record(ACP_PROBE_KEY(backend)), version);
         if (found?.ok === false) add("acp-probe", "fail", "probe failed for this version; agy runs are refused until doctor --probe --backend agy passes");
         else if (found?.ok) add("acp-probe", "ok", "passed for this version");
         else add("acp-probe", "warn", "not probed for this launch; run doctor --probe --backend agy");
       }
-      if (!options.probe || !version) continue;
+      if (!probeAcp || !version) continue;
+      // Under --probe-if-changed a probe that did not run is a failure: the owner must hear of it (#124).
+      const skipped = auto ? "fail" : "warn";
       if (checks.some((check) => check.backend === backend && check.status === "fail" && check.check !== "guard" && check.check !== "guard-probe")) {
-        add("acp-probe", "warn", "not probed: fix the failed checks first");
+        add("acp-probe", skipped, "not probed: fix the failed checks first");
         continue;
       }
       const result = await modelProbe(config, backend, adapter, stateDir, version, true);
       const reason = result.reason && /^[a-z_]{1,40}$/.test(result.reason) ? result.reason : "unknown";
       if (result.reason === "binary_changed") {
-        add("acp-probe", "warn", "not probed: the backend binary changed during the probe; run doctor --probe again");
+        add("acp-probe", skipped, "not probed: the backend binary changed during the probe; run doctor --probe again");
       } else if (result.refused || result.unstarted) {
-        add("acp-probe", "warn", result.refused ? `not probed: refused by policy (${reason})` : `not probed: the probe did not start (${reason})`);
+        add("acp-probe", skipped, result.refused ? `not probed: refused by policy (${reason})` : `not probed: the probe did not start (${reason})`);
+      } else if (auto && cannotRun(result)) {
+        const why = result.error && /^[a-z_]{1,40}$/.test(result.error) ? result.error : reason;
+        add("acp-probe", "fail", `not probed: the probe could not run (${why})`);
       } else {
         // Its own record: an ACP denial says nothing about the print transport's version gate (#87).
         await recordProbe(stateDir, ACP_PROBE_KEY(backend), version, { ok: result.passed });
         add("acp-probe", result.passed ? "ok" : "fail",
           result.passed ? "a shell command in an ask was denied and did not run" : `probe failed: ${reason}`);
+        mark("acp", result.passed ? "ok" : "failed");
       }
       continue;
     }
@@ -309,20 +375,24 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     const previous = record(backend);
     if (version === adapter.testedVersion) add("version-gate", "ok", "tested version");
     else if (state === "verified") add("version-gate", "ok", "probe passed for this version");
-    else if (options.probe) {
+    else if (probeModel) {
+      const skipped = auto ? "fail" : "warn";
+      const reason = (text?: string) => text && /^[a-z_]{1,40}$/.test(text) ? text : "unknown";
       if (checks.some((check) => check.backend === backend && check.status === "fail" && check.check !== "guard" && check.check !== "guard-probe")) {
-        add("version-gate", "warn", "not probed: fix the failed checks first");
+        add("version-gate", skipped, "not probed: fix the failed checks first");
       } else {
         const result = await modelProbe(config, backend, adapter, stateDir, version);
         // A binary that changed under the probe says nothing about this version: record nothing.
         if (result.reason === "binary_changed") {
-          add("version-gate", "warn", "not probed: the backend binary changed during the probe; run doctor --probe again");
+          add("version-gate", skipped, "not probed: the backend binary changed during the probe; run doctor --probe again");
         } else if (result.refused || result.unstarted) {
-          const reason = result.reason && /^[a-z_]{1,40}$/.test(result.reason) ? result.reason : "unknown";
-          add("version-gate", "warn", result.refused ? `not probed: refused by policy (${reason})`
-            : `not probed: the probe did not start (${reason})`);
+          add("version-gate", skipped, result.refused ? `not probed: refused by policy (${reason(result.reason)})`
+            : `not probed: the probe did not start (${reason(result.reason)})`);
+        } else if (auto && cannotRun(result)) {
+          add("version-gate", "fail", `not probed: the probe could not run (${reason(result.error ?? result.reason)})`);
         } else {
           await recordProbe(stateDir, backend, version, { ok: result.passed });
+          mark("model", result.passed ? "ok" : "failed");
           add("version-gate", result.passed ? "ok" : "fail",
             result.passed ? "probe passed for this version" : `probe failed: ${result.reason ?? "no result"}`);
           add("tools", result.read ? "ok" : "warn", result.read ? "read the probe file"
@@ -341,6 +411,13 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       const tested = version === adapter.testedVersion;
       add("interrupt", tested ? "ok" : "warn", tested ? "interrupt control message supported" : "untested on this version");
     }
+  }
+  } finally {
+    await release?.();
+  }
+  // A probe that was needed and did not run leaves its backend not_run.
+  for (const entry of options.probed ?? []) {
+    if (entry.result === "probed" && entry.probes.some((probe) => probe.result === "not_run")) entry.result = "not_run";
   }
   if (chosen.some(([id]) => id === "claude")) {
     for (const role of leanRoles) {

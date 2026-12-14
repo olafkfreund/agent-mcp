@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added: `agent-mcp doctor --probe-if-changed` runs only the probes the
+  installed version has no result for, at most one caller per backend at a
+  time, and records nothing when a probe could not run. `agents_list` gains
+  per-backend `probes` and a `server.notice` naming the command that fixes a
+  missing or failed probe (#124).
 - Security: agy runs on the ACP transport no longer read the owner's
   interactive agy CLI settings: `agy acp` gets its own settings directory
   (`--cli_dir_name agent-mcp-child`). They are refused with `acp_probe_failed`

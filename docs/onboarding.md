@@ -96,6 +96,12 @@ failed. Run one probe, which spends one model turn:
 agent-mcp doctor --probe --backend agy
 ```
 
+After a CLI update, `agent-mcp doctor --probe-if-changed` runs only the
+probes the new version is missing and spends nothing when they are all
+recorded. Where your system configuration installs a re-probe unit, it runs
+this by itself after each update; elsewhere, run it yourself. `agents_list`
+says when a probe is missing.
+
 > [!WARNING]
 > **From real use: agy updated itself, and agy runs were refused.**
 > agy auto-updated to 1.5.22. Its guard probe failed, and `doctor` then

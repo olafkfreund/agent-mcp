@@ -70,9 +70,17 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `version?`, `problems`, `models`, `efforts`, `modes`, `agents`,
 `capabilities` (`steer`, `follow_up`, `resume`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
-`delegation_allowed` and `doctor` (`verified`, `unverified` or `failed`).
+`delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and
+`probes`. `probes` gives the recorded probe results for the installed
+version: `model`, `guard` and, for agy on ACP, `acp`, each `ok`, `failed`,
+`missing` or `not_needed` (a tested version, an ACP backend's model, or no
+guard command) (#124).
 
-`server` has `version`, `stale`, `config_error?` and `waiting_on`. `stale` is
+`server` has `version`, `stale`, `config_error?`, `notice?` and `waiting_on`.
+`notice` names each enabled backend with a `missing` or `failed` probe and the
+command that fixes it: `agent-mcp doctor --probe-if-changed`, or
+`agent-mcp doctor --probe --backend <name>` for a failure. The text answer
+carries it as its own line. `stale` is
 true once the `agent-mcp` on the server's `PATH` has been replaced by another
 file (an upgrade); reconnect the client to use the new version. `config_error`
 is `invalid_config` while the last change to the config files does not load.
