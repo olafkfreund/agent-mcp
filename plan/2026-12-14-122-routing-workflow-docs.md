@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 122
 spec: spec/2026-12-14-122-routing-workflow-docs.md
 coders:
