@@ -3819,3 +3819,161 @@ test("tool rules: an adapter's tool_rules_unenforced start failure is the public
     { t: named[2]!.t, type: "tool_denied" },
   ]);
 });
+
+// ---- Cheapest-first routing (#118) ----
+
+/** agy pairs carry no effort: a model-only rung matches at any effort. */
+const routingConfig = (routing: Record<string, unknown> = {}, roles: Record<string, unknown> = {}) => configSchema.parse({
+  ...config,
+  backends: { agy: { enabled: true }, codex: { enabled: true } },
+  roles: {
+    explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } },
+    worker: { agy: { model: "fake-model" } },
+    reviewer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } },
+    ...roles,
+  },
+  routing: {
+    ladder: [
+      { id: "r0", agy: { model: "cheap" }, codex: { model: "cheap" } },
+      { id: "r1", agy: { model: "mid" }, codex: { model: "mid" } },
+      { id: "r2", agy: { model: "fake-model" }, codex: { model: "fake-model" } },
+      { id: "r3", agy: { model: "big" }, codex: { model: "big" } },
+    ],
+    start: { light: "r0", standard: "r1", heavy: "r2" },
+    ...routing,
+  },
+});
+
+/** A routed setup whose adapter counts the runs it starts. */
+async function routed(t: TestContext, routing: Record<string, unknown> = {}, roles: Record<string, unknown> = {}) {
+  let starts = 0;
+  const base = fakeAdapter({ args: ["--replay", replay] });
+  const adapter: Adapter = { ...base, start: (spec, sink) => { starts++; return base.start(spec, sink); } };
+  const context = await setup(t, adapter, { config: routingConfig(routing, roles) });
+  context.adapters.set("codex", fakeAdapter({ args: ["--replay", replay] }));
+  return { ...context, starts: () => starts };
+}
+
+/** A route-memory line, as runs label writes it. */
+async function remember(stateDir: string, run_id: string, fields: Record<string, unknown>) {
+  await appendFile(join(stateDir, "route-memory.ndjson"), `\n${JSON.stringify({
+    date: new Date().toISOString(), run_id, root: run_id, attempt_at: new Date().toISOString(), backend: "agy", rung: "r0",
+    work_class: "ask", outcome: "pass", ...fields,
+  })}\n`, { mode: 0o600 });
+}
+
+test("routing: an explicit pair below the floor or off the ladder is refused with the floor, and never starts", async (t) => {
+  const { manager, request, starts } = await routed(t, { floors: { roles: { explorer: "r2" } } });
+  const floor = { rung: "r2", reasons: ["role:explorer requires r2"] };
+  assert.deepEqual(await dryStart(manager, { ...request, model: "cheap" }), { dry_run: true, admitted: false, reason: "below_floor", floor });
+  assert.deepEqual(await dryStart(manager, { ...request, model: "unknown" }), { dry_run: true, admitted: false, reason: "off_ladder", floor });
+  const real = wire(await manager.start({ ...request, model: "cheap" }, deadline()));
+  assert.deepEqual([real.state, real.reason, real.refused, real.floor], ["failed", "below_floor", true, floor]);
+  assert.deepEqual((await manager.result(real.run_id as string, deadline()))?.floor, floor);
+  assert.equal(starts(), 0, "a refused run never starts its adapter");
+  // A pair at the floor is admitted and records its rung.
+  const admitted = await dryStart(manager, { ...request, model: "big" });
+  assert.deepEqual([admitted.admitted, admitted.rung, admitted.floor], [true, "r3", floor]);
+});
+
+test("routing: review kind takes the reviewer floor whatever the role, and a resumed run is checked too", async (t) => {
+  const { manager, request } = await routed(t, { floors: { roles: { reviewer: "r3" } } });
+  const review = await dryStart(manager, { ...request, kind: "review", role: "worker", model: "fake-model" });
+  assert.deepEqual([review.reason, review.floor], ["below_floor", { rung: "r3", reasons: ["kind:review requires r3"] }]);
+  const resumed = await dryStart(manager, { ...request, kind: "review", model: "fake-model", resume_session: "s1" });
+  assert.equal(resumed.reason, "below_floor");
+  // An automatic review on cold history is admitted at the reviewer floor, not refused.
+  const auto = await dryStart(manager, { ...request, kind: "review", route: "review" });
+  assert.deepEqual([auto.admitted, auto.model, auto.rung, auto.effort], [true, "big", "r3", undefined]);
+  assert.match((auto.reasons as string[]).join(), /cold start at r1,raised to floor r3/);
+});
+
+test("routing: an automatic pick starts per tier, clamps to the floor, and needs a routing block", async (t) => {
+  const { manager, request, stateDir } = await routed(t, { floors: { domains: { security: "r2" } } });
+  assert.deepEqual([(await dryStart(manager, { ...request, route: "ask", tier: "light" })).model], ["cheap"]);
+  assert.deepEqual([(await dryStart(manager, { ...request, route: "ask" })).model], ["mid"]);
+  const clamped = await dryStart(manager, { ...request, route: "ask/security", tier: "light" });
+  assert.deepEqual([clamped.model, clamped.floor], ["fake-model", { rung: "r2", reasons: ["domain:security requires r2"] }]);
+  // A run that merely succeeded, unlabelled, teaches nothing; two labelled passes without usage do.
+  const done = wire(await manager.start({ ...request, route: "ask", tier: "light" }, deadline()));
+  await statusIs(manager, done.run_id as string, "succeeded");
+  assert.equal((await dryStart(manager, { ...request, route: "ask" })).model, "mid");
+  await remember(stateDir, "p1", { rung: "r0" });
+  await remember(stateDir, "p2", { rung: "r0" });
+  assert.equal((await dryStart(manager, { ...request, route: "ask" })).model, "cheap");
+  manager.useConfig(configSchema.parse({ ...config }), new Map([["agy", fakeAdapter({ args: ["--replay", replay] })]]));
+  assert.equal((await dryStart(manager, { ...request, route: "ask" })).reason, "routing_unconfigured");
+});
+
+test("routing: an automatic run records route, root, rung and picked, and runs label sets its label", async (t) => {
+  const { manager, request } = await routed(t);
+  const id = idOf(await manager.start({ ...request, route: "ask/docs", tier: "light" }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const before = await manager.result(id, deadline());
+  assert.deepEqual([before?.work_class, before?.domain, before?.root, before?.rung, before?.picked], ["ask", "docs", id, "r0", "r0"]);
+  assert.equal((await manager.label(id, "pass")).outcome, "pass");
+  assert.equal((await manager.result(id, deadline()))?.label?.outcome, "pass");
+  const [listed] = await manager.list(deadline());
+  assert.deepEqual([listed.rung, listed.label?.outcome], ["r0", "pass"]);
+});
+
+test("routing: retries follow the chain by root, rise to a raised floor and stop after model failures", async (t) => {
+  const { manager, request, stateDir } = await routed(t, { floors: { tiers: { heavy: "r3" } } });
+  const plant = async (id: string, meta: Partial<Meta>) => {
+    await mkdir(join(stateDir, "runs", id), { recursive: true, mode: 0o700 });
+    await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
+      run_id: id, request: { backend: "agy", kind: "ask", cwd: request.cwd, timeout_s: 60 }, model: "cheap", state: "succeeded",
+      created_at: 1_000, owner: { pid: 1, start_time: 1, boot_id: "b" }, server_id: "old", work_class: "ask", rung: "r0", ...meta,
+    }));
+  };
+  // Directory names sort opposite to attempt order: z-a first, then m-b, then a-c.
+  await plant("z-a", { created_at: 1_000 });
+  await plant("m-b", { created_at: 2_000, root: "z-a", escalated_from: "z-a" });
+  await plant("a-c", { created_at: 3_000, root: "z-a", escalated_from: "m-b" });
+  await remember(stateDir, "z-a", { outcome: "brief-fail", attempt_at: new Date(1_000).toISOString() });
+  await remember(stateDir, "m-b", { root: "z-a", outcome: "brief-fail", attempt_at: new Date(2_000).toISOString() });
+  // The newest attempt is unlabelled.
+  assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: "a-c" })).reason, "label_missing");
+  // A brief failure stays on its rung, unless the retry's floor is higher.
+  await remember(stateDir, "a-c", { root: "z-a", outcome: "brief-fail", rung: "r0", attempt_at: new Date(3_000).toISOString() });
+  assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: "a-c" })).reason, "routing_blocked");
+  // Pruned attempts: only their log lines remain, and they still count.
+  await remember(stateDir, "gone-a", { root: "gone-a", outcome: "model-fail" });
+  await remember(stateDir, "gone-b", { root: "gone-a", outcome: "brief-fail", rung: "r1" });
+  const raised = await dryStart(manager, { ...request, route: "ask", escalated_from: "gone-b", tier: "heavy" });
+  assert.deepEqual([raised.model, raised.rung], ["big", "r3"]);
+  await remember(stateDir, "gone-c", { root: "gone-a", outcome: "model-fail", rung: "r1" });
+  assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: "gone-c" })).reason, "routing_blocked");
+});
+
+test("routing: batch members, routed or tier-only, meet the floor", async (t) => {
+  const { manager, request } = await routed(t, { floors: { tiers: { heavy: "r3" }, domains: { data: "r3" } } });
+  const base = { kind: "ask", prompt: "p", cwd: request.cwd, backends: ["agy", "codex"], wait_s: 0 };
+  const refused = wire(await manager.startBatch({ ...base, tier: "heavy" }, deadline()));
+  const members = refused.members as Record<string, any>[];
+  assert.deepEqual(members.map((m) => m.reason), ["below_floor", "below_floor"]);
+  assert.deepEqual(members[0].result.floor, { rung: "r3", reasons: ["tier:heavy requires r3"] });
+  const clamped = wire(await manager.startBatch({ ...base, route: "ask/data" }, deadline()));
+  for (const member of clamped.members as Record<string, any>[]) {
+    assert.ok(member.run_id && !member.reason, JSON.stringify(member));
+    const result = await until(() => manager.result(member.run_id, deadline()), Boolean);
+    assert.deepEqual([result?.rung, result?.picked, result?.domain], ["r3", "r3", "data"]);
+  }
+});
+
+test("routing: a chained review inherits the parent's tier and domain floors and keeps its reviewer pair", { skip: !linux }, async (t) => {
+  for (const [parent, floors, reasons] of [
+    [{ tier: "heavy" }, { tiers: { heavy: "r3" } }, ["tier:heavy requires r3"]],
+    [{ route: "fix/data" }, { domains: { data: "r3" } }, ["domain:data requires r3"]],
+  ] as const) {
+    const { manager, input, adapters } = await chained(t);
+    const routedConfig = routingConfig({ floors }, { worker: { agy: { model: "fake-model" } } });
+    manager.useConfig(configSchema.parse({ ...routedConfig, roles: { ...routedConfig.roles, reviewer: { codex: { model: "fake-model" } } } }), adapters);
+    const id = idOf(await manager.start({ ...input, ...parent, model: "big" }, deadline()));
+    await statusIs(manager, id, "succeeded");
+    const review = (await manager.result(id, deadline()))?.review;
+    assert.deepEqual([review?.state, review?.reason], ["failed", "below_floor"], JSON.stringify(review));
+    assert.ok(review?.run_id && !Object.hasOwn(review, "floor"), "the review object keeps today's fields");
+    assert.deepEqual((await manager.result(review.run_id, deadline()))?.floor, { rung: "r3", reasons });
+  }
+});

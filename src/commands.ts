@@ -12,6 +12,7 @@ import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
 import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
+import type { RouteOutcome } from "./routing.ts";
 import { backendAdapters } from "./server.ts";
 import { BACKENDS, FINAL_STATES, KINDS, UNFINISHED, validId } from "./states.ts";
 import { cleanWorktrees } from "./worktrees.ts";
@@ -111,7 +112,7 @@ async function runOnce(args: string[]): Promise<number> {
   const text = { type: "string" } as const;
   const { values } = parse(args, {
     backend: text, kind: text, prompt: text, "prompt-file": text, cwd: text, role: text, model: text, effort: text,
-    tier: text, "escalated-from": text,
+    tier: text, route: text, "escalated-from": text,
     mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
     "timeout-s": text, "wait-s": text, "dry-run": { type: "boolean" }, skill: { type: "string", multiple: true },
   });
@@ -130,7 +131,7 @@ async function runOnce(args: string[]): Promise<number> {
   const request = {
     backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
     role: values.role, model: values.model, effort: values.effort, mode: values.mode, agent: values.agent,
-    tier: values.tier, escalated_from: values["escalated-from"], skills: values.skill,
+    tier: values.tier, route: values.route, escalated_from: values["escalated-from"], skills: values.skill,
     review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
     timeout_s: integer(values["timeout-s"], "timeout-s"),
     // Omitted: the manager uses config.defaults.wait_s, as for an MCP call (#38).
@@ -356,14 +357,15 @@ async function runsCommand(args: string[]): Promise<number> {
     return 0;
   }
   if (action === "report") {
-    const { values } = parse(rest, { since: { type: "string" }, until: { type: "string" } });
+    const { values } = parse(rest, { since: { type: "string" }, until: { type: "string" }, by: { type: "string" } });
     if (values.since === undefined) throw new UsageError("runs report needs --since");
+    if (values.by !== undefined && values.by !== "route") throw new UsageError("--by takes route");
     const since = utcTimestamp(values.since, "since");
     const until = values.until === undefined ? Date.now() : utcTimestamp(values.until, "until");
     if (since >= until) throw new UsageError("--since must be before --until");
     const { manager } = manage({ reconcileOnStart: false });
     try {
-      print(await manager.report({ since, until }));
+      print(values.by === "route" ? await manager.routeReport({ since, until }) : await manager.report({ since, until }));
       return 0;
     } catch {
       process.stderr.write("agent-mcp runs report: could not read the run store\n");
@@ -389,7 +391,53 @@ async function runsCommand(args: string[]): Promise<number> {
     return news(rest).catch(() => 0);
   }
   if (action === "why") return runsWhy(rest);
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, news, report, prune or why");
+  if (action === "pick" || action === "next") {
+    // What routing would choose (#118), without starting anything.
+    const { manager } = manage({ reconcileOnStart: false });
+    let answer: Awaited<ReturnType<RunManager["routeNext"]>>;
+    try {
+      if (action === "next") {
+        const [id] = parse(rest, {}, 1).positionals;
+        if (!id) throw new UsageError("runs next needs a run id");
+        answer = await manager.routeNext(id);
+      } else {
+        const text = { type: "string" } as const;
+        const { values } = parse(rest, { backend: text, "work-class": text, domain: text, tier: text, role: text, kind: text });
+        if (!values.backend || !values["work-class"]) throw new UsageError("runs pick needs --backend and --work-class");
+        if (!(BACKENDS as readonly string[]).includes(values.backend)) throw new UsageError("--backend is not a backend");
+        const { role, kind } = values;
+        if (role !== undefined && !["manager", "reviewer", "worker", "explorer"].includes(role)) throw new UsageError("--role is not a role");
+        if (kind !== undefined && !(KINDS as readonly string[]).includes(kind)) throw new UsageError("--kind is not a run kind");
+        answer = await manager.routePick({
+          backend: values.backend, work_class: values["work-class"], domain: values.domain, tier: values.tier,
+          role: role as "worker" | undefined, kind: kind as "implement" | undefined,
+        });
+      }
+    } catch (error) {
+      if (!(error instanceof PolicyError)) throw error;
+      process.stderr.write(`agent-mcp runs ${action}: ${error.reason}\n`);
+      return 1;
+    }
+    print(answer);
+    return "reason" in answer ? 1 : 0;
+  }
+  if (action === "label") {
+    // The manager's verdict on a finished attempt, for route memory (#118).
+    const { values, positionals: [id] } = parse(rest, { outcome: { type: "string" }, cause: { type: "string" } }, 1);
+    if (!id) throw new UsageError("runs label needs a run id");
+    if (!["pass", "model-fail", "brief-fail", "env-fail"].includes(values.outcome ?? "")) {
+      throw new UsageError("--outcome must be pass, model-fail, brief-fail or env-fail");
+    }
+    try {
+      print({ run_id: id, label: await manage({ reconcileOnStart: false }).manager.label(id, values.outcome as RouteOutcome, values.cause) });
+      return 0;
+    } catch (error) {
+      if (!(error instanceof PolicyError)) throw error;
+      process.stderr.write(`agent-mcp runs label: ${error.reason}\n`);
+      return 1;
+    }
+  }
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, label, pick, next, news, report, prune or why");
   const [id] = parse(rest, {}, 1).positionals;
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {

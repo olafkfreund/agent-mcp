@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { configSchema } from "../src/config.ts";
+import { floorOf, next, pick, rungOf, type RouteEntry, type RouteOutcome } from "../src/routing.ts";
+
+const now = Date.parse("2026-12-14T00:00:00Z");
+const ladder = [
+  { id: "light", codex: { model: "small", effort: "low" } },
+  { id: "standard", codex: { model: "small", effort: "medium" }, agy: { model: "flash" } },
+  { id: "repeat", codex: { model: "large", effort: "high" } },
+  { id: "heavy", codex: { model: "large", effort: "high" } },
+  { id: "top", codex: { model: "largest" }, agy: { model: "pro" } },
+];
+const start = { light: "light", standard: "standard", heavy: "heavy" };
+const routing = configSchema.parse({ routing: { ladder, start, memory_days: 7 } }).routing!;
+const request = { backend: "codex", work_class: "implement" } as const;
+
+function entry(rung: string, outcome: RouteOutcome, fields: Partial<RouteEntry> = {}): RouteEntry {
+  const date = fields.date ?? "2026-12-13T00:00:00Z";
+  return {
+    date, run_id: `${rung}-${outcome}`, root: "root", attempt_at: date,
+    ...request, rung, outcome, ...fields,
+  };
+}
+
+function twice(rung: string, outcome: RouteOutcome, fields?: Partial<RouteEntry>): RouteEntry[] {
+  const first = entry(rung, outcome, fields);
+  return [first, { ...first, run_id: `${first.run_id}-2` }];
+}
+
+function selected(result: ReturnType<typeof pick>, rung: string) {
+  assert.ok("rung" in result, JSON.stringify(result));
+  assert.equal(result.rung, rung);
+  return result;
+}
+
+test("cold starts use the tier, then standard, then the floor or first rung", () => {
+  for (const [tier, rung] of Object.entries(start)) selected(pick(routing, [], { ...request, tier }, now), rung);
+  selected(pick(routing, [], request, now), "standard");
+  selected(pick(routing, [], { ...request, tier: "custom" }, now), "standard");
+  const withoutStart = configSchema.parse({ routing: { ladder } }).routing!;
+  selected(pick(withoutStart, [], request, now), "light");
+  const floor = { rung: "heavy", reasons: ["role:worker requires heavy"] };
+  const choice = selected(pick(withoutStart, [], { ...request, floor }, now), "heavy");
+  assert.equal(choice.floor, floor);
+  assert.deepEqual(choice.reasons, ["cold start at heavy"]);
+});
+
+test("one pass at the domain level gives way to class history", () => {
+  const history = [entry("standard", "pass", { domain: "db" }), ...twice("light", "pass", { domain: "ui" })];
+  const choice = selected(pick(routing, history, { ...request, domain: "db" }, now), "light");
+  assert.deepEqual(choice.reasons, ["implement: passes at light"]);
+});
+
+test("a second pass promotes a rung and the lowest good rung wins", () => {
+  const history = twice("light", "pass");
+  selected(pick(routing, history.slice(0, 1), request, now), "standard");
+  selected(pick(routing, [...history, ...twice("heavy", "pass")], request, now), "light");
+});
+
+test("a good rung probes the next lower distinct pair when untested", () => {
+  const passes = twice("heavy", "pass");
+  const choice = selected(pick(routing, passes, request, now), "standard");
+  assert.deepEqual(choice.reasons, ["implement: probe below heavy"]);
+  selected(pick(routing, [...passes, ...twice("standard", "model-fail")], request, now), "heavy");
+});
+
+test("without a good rung, climb above the highest too-weak rung", () => {
+  const history = [...twice("light", "model-fail"), ...twice("repeat", "model-fail"), ...twice("repeat", "pass")];
+  selected(pick(routing, history, request, now), "top");
+  assert.deepEqual(pick(routing, twice("top", "model-fail"), request, now), { reason: "no_rung", floor: undefined });
+});
+
+test("only matching class and backend outcomes count toward a pick", () => {
+  const history = [
+    ...twice("top", "pass", { work_class: "review" }), ...twice("top", "pass", { backend: "agy" }),
+    ...twice("standard", "brief-fail"), ...twice("standard", "env-fail"),
+  ];
+  const choice = selected(pick(routing, history, request, now), "standard");
+  assert.deepEqual(choice.reasons, ["cold start at standard"]);
+});
+
+test("a domain uses its own history first and a floored domain stays at that level", () => {
+  const db = { ...request, domain: "db", tier: "light" };
+  const elsewhere = twice("repeat", "model-fail", { domain: "ui" });
+  selected(pick(routing, elsewhere, db, now), "top");
+  selected(pick(routing, [...elsewhere, ...twice("light", "pass", { domain: "db" })], db, now), "light");
+
+  const withFloor = configSchema.parse({ routing: { ladder, start, floors: { domains: { db: "standard" } } } }).routing!;
+  const floor = floorOf(withFloor, { ...db, kind: "implement", role: "worker" });
+  selected(pick(withFloor, elsewhere, { ...db, floor }, now), "standard");
+});
+
+test("picks clamp both history and a configured cold start to the floor", () => {
+  const floor = { rung: "heavy", reasons: ["role:worker requires heavy"] };
+  const options = { ...request, tier: "light", floor };
+  for (const history of [[], twice("light", "pass")]) {
+    const choice = selected(pick(routing, history, options, now), "heavy");
+    assert.equal(choice.floor, floor);
+    assert.ok(choice.reasons.includes("raised to floor heavy"));
+  }
+});
+
+test("sparse backend rungs skip upward, and exhaustion returns no_rung", () => {
+  const options = { ...request, backend: "agy", tier: "light" } as const;
+  selected(pick(routing, [], options, now), "standard");
+  const floor = { rung: "repeat", reasons: ["tier:standard requires repeat"] };
+  selected(pick(routing, [], { ...options, floor }, now), "top");
+  assert.deepEqual(pick(routing, [], { ...options, backend: "claude", floor }, now), { reason: "no_rung", floor });
+});
+
+test("a configured pair without effort leaves effort absent", () => {
+  const floor = { rung: "top", reasons: [] };
+  const choice = selected(pick(routing, [], { ...request, floor }, now), "top");
+  assert.equal(choice.model, "largest");
+  assert.equal(Object.hasOwn(choice, "effort"), false);
+});
+
+test("rungOf returns the highest matching index and allows any effort on a model-only rung", () => {
+  assert.equal(rungOf(ladder, "codex", "large", "high"), 3);
+  assert.equal(rungOf(ladder, "codex", "large", "low"), undefined);
+  assert.equal(rungOf(ladder, "codex", "largest", "low"), 4);
+  assert.equal(rungOf(ladder, "agy", "flash"), 1);
+  assert.equal(rungOf(ladder, "claude", "flash"), undefined);
+});
+
+test("floorOf applies the reviewer floor to review kind with a worker role", () => {
+  const withFloors = configSchema.parse({
+    routing: { ladder, floors: { roles: { worker: "light", reviewer: "heavy" } } },
+  }).routing!;
+  assert.deepEqual(floorOf(withFloors, { role: "worker", kind: "review" }), {
+    rung: "heavy", reasons: ["role:worker requires light", "kind:review requires heavy"],
+  });
+  assert.equal(floorOf(withFloors, { role: "worker", kind: "implement" })?.rung, "light");
+});
+
+test("floorOf retains every applicable reason and uses ladder order", () => {
+  const withFloors = configSchema.parse({
+    routing: { ladder, floors: { roles: { worker: "light" }, tiers: { custom: "repeat" }, domains: { db: "heavy" } } },
+  }).routing!;
+  const worker = { role: "worker", kind: "implement" } as const;
+  assert.deepEqual(floorOf(withFloors, { ...worker, tier: "custom", domain: "db" }), {
+    rung: "heavy", reasons: ["role:worker requires light", "tier:custom requires repeat", "domain:db requires heavy"],
+  });
+  assert.equal(floorOf(withFloors, { ...worker, tier: "custom" })?.rung, "repeat");
+  assert.equal(floorOf(routing, { ...worker, tier: "constructor", domain: "toString" }), undefined);
+});
+
+test("retry stays after a brief or environment failure and skips a repeated pair after a model failure", () => {
+  for (const outcome of ["brief-fail", "env-fail"] as const) {
+    selected(next(routing, [entry("repeat", outcome)], "codex", undefined, now), "repeat");
+  }
+  selected(next(routing, [entry("repeat", "model-fail")], "codex", undefined, now), "top");
+  selected(next(routing, [entry("light", "model-fail")], "codex", undefined, now), "standard");
+});
+
+test("retry stops after three labelled failures, two model failures or past the top", () => {
+  const briefFailures = twice("standard", "brief-fail");
+  selected(next(routing, briefFailures, "codex", undefined, now), "standard");
+  for (const chain of [
+    [...briefFailures, entry("standard", "env-fail")],
+    twice("standard", "model-fail"),
+    [entry("top", "model-fail")],
+  ]) {
+    assert.deepEqual(next(routing, chain, "codex", undefined, now), { reason: "routing_blocked", floor: undefined });
+  }
+});
+
+test("retry requires a label on the newest attempt", () => {
+  const chain = [entry("standard", "brief-fail"), { ...entry("standard", "pass"), outcome: undefined }];
+  assert.deepEqual(next(routing, chain, "codex", undefined, now), { reason: "label_missing", floor: undefined });
+});
+
+test("retry raises a brief failure to the current floor", () => {
+  const floor = { rung: "heavy", reasons: ["tier:heavy requires heavy"] };
+  const choice = selected(next(routing, [entry("light", "brief-fail")], "codex", floor, now), "heavy");
+  assert.equal(choice.floor, floor);
+  assert.ok(choice.reasons.includes("raised to floor heavy"));
+});
+
+test("expired model failures drop out of picks and still block retries", () => {
+  const expired = twice("standard", "model-fail", { date: "2026-12-06T23:59:59Z" });
+  const boundary = expired.map((attempt) => ({ ...attempt, date: "2026-12-07T00:00:00Z" }));
+  selected(pick(routing, boundary, request, now), "repeat");
+  const choice = selected(pick(routing, expired, request, now), "standard");
+  assert.deepEqual(choice.reasons, ["cold start at standard"]);
+  assert.deepEqual(next(routing, expired, "codex", undefined, now), { reason: "routing_blocked", floor: undefined });
+});

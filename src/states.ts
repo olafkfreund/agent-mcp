@@ -43,6 +43,12 @@ export type SummaryInput = {
   effort?: unknown;
   tier?: unknown;
   escalated_from?: unknown;
+  work_class?: unknown;
+  domain?: unknown;
+  root?: unknown;
+  rung?: unknown;
+  picked?: unknown;
+  label?: unknown;
   created_at: number;
   started_at?: unknown;
   finished_at?: unknown;
@@ -72,6 +78,12 @@ export function summary<T extends SummaryInput>(meta: T): {
   project_policy?: T["project_policy"];
   review_of?: T["review_of"];
   review_run?: string;
+  work_class?: T["work_class"];
+  domain?: T["domain"];
+  root?: T["root"];
+  rung?: T["rung"];
+  picked?: T["picked"];
+  label?: T["label"];
 } {
   const waiting = meta.state === "queued" ? validWaiting(meta.waiting_on) : undefined;
   const reviewId = meta.review && typeof meta.review === "object" ? (meta.review as { run_id?: string }).run_id : undefined;
@@ -93,5 +105,12 @@ export function summary<T extends SummaryInput>(meta: T): {
     ...(meta.project_policy ? { project_policy: meta.project_policy } : {}),
     ...(meta.review_of ? { review_of: meta.review_of } : {}),
     ...(reviewId ? { review_run: reviewId } : {}),
+    // Route labels (#118): only when set, so old records list unchanged.
+    ...(meta.work_class ? { work_class: meta.work_class } : {}),
+    ...(meta.domain ? { domain: meta.domain } : {}),
+    ...(meta.root ? { root: meta.root } : {}),
+    ...(meta.rung ? { rung: meta.rung } : {}),
+    ...(meta.picked ? { picked: meta.picked } : {}),
+    ...(meta.label ? { label: meta.label } : {}),
   };
 }

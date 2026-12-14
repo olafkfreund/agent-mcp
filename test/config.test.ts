@@ -275,3 +275,38 @@ test("a config file with a __proto__ key is refused, since zod would drop it wit
     '{"roles":{"reviewer":{"child_mcp":["__proto__"],"child_mcp_tools":{"__proto__":{"block":["*"]}}}}}');
   assert.throws(() => loadConfig({ XDG_CONFIG_HOME: home }), /__proto__ is not allowed as a key/);
 });
+
+// The spec's example ladder (#118).
+const routing = {
+  ladder: [
+    { id: "r0", claude: { model: "haiku", effort: "low" }, codex: { model: "gpt-6-luna", effort: "low" }, agy: { model: "gemini-4-hydrogen-low" } },
+    { id: "r1", claude: { model: "haiku", effort: "medium" }, codex: { model: "gpt-6-luna", effort: "medium" }, agy: { model: "gemini-4-hydrogen-low" } },
+    { id: "r3", claude: { model: "sonnet", effort: "medium" }, codex: { model: "gpt-6.2-sol", effort: "medium" }, agy: { model: "gemini-4-hydrogen-medium" } },
+    { id: "r5", claude: { model: "opus", effort: "medium" }, codex: { model: "gpt-6.2-astra", effort: "medium" }, agy: { model: "gemini-4-neon-medium" } },
+    { id: "r6", claude: { model: "opus", effort: "high" }, codex: { model: "gpt-6.2-astra", effort: "high" }, agy: { model: "gemini-4-neon-high" } },
+  ],
+  start: { light: "r0", standard: "r3", heavy: "r6" },
+  floors: { roles: { reviewer: "r5", manager: "r5" }, tiers: { standard: "r3", heavy: "r5" }, domains: { security: "r5", data: "r5" } },
+};
+
+test("routing: the example ladder parses with memory_days 90, and no routing parses as before", () => {
+  const parsed = configSchema.parse({ routing }).routing!;
+  assert.equal(parsed.memory_days, 90);
+  assert.equal(parsed.ladder.length, 5);
+  assert.deepEqual(configSchema.parse({ routing }).policy, configSchema.parse({}).policy);
+  assert.equal(configSchema.parse({}).routing, undefined);
+});
+
+test("routing: unknown and duplicate ids, a rung with no backend and a bad ladder length are rejected", () => {
+  const issues = (value: unknown) => {
+    const result = configSchema.safeParse({ routing: value });
+    assert.equal(result.success, false);
+    return result.error!.issues.map(({ path, message }) => `${path.join(".")}: ${message}`);
+  };
+  assert.deepEqual(issues({ ...routing, start: { heavy: "r9" } }), ["routing.start.heavy: unknown rung id"]);
+  assert.deepEqual(issues({ ...routing, floors: { domains: { security: "r7" } } }), ["routing.floors.domains.security: unknown rung id"]);
+  assert.deepEqual(issues({ ...routing, ladder: [...routing.ladder, { id: "r0", claude: { model: "x" } }] }), ["routing.ladder.5.id: duplicate rung id"]);
+  assert.deepEqual(issues({ ladder: [{ id: "a" }, { id: "b", codex: { model: "x" } }] }), ["routing.ladder.0: a rung needs at least one backend"]);
+  issues({ ladder: [routing.ladder[0]] });
+  issues({ ladder: Array.from({ length: 17 }, (_, i) => ({ id: `r${i}`, claude: { model: "x" } })) });
+});

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Added: cheapest-first routing (#118). An optional `routing` config holds a
+  ladder of model and effort rungs per backend, cold-start rungs per tier and
+  floors per role, tier and domain. `run_start` and `run_batch` take `route`
+  (`work_class[/domain]`), and `run_batch` takes `tier`. Every run is checked
+  against its floor (`below_floor`, `off_ladder`, with `floor` in the reply);
+  a `route` without a model picks a rung from route memory, and a retry
+  follows its task by `root`. The manager labels attempts with
+  `agent-mcp runs label`, kept in an append-only `route-memory.ndjson` that
+  pruning never touches. `runs pick`, `runs next`, `run --route` and
+  `runs report --by route` explain and measure it. Tool input schemas no
+  longer carry `$schema`. Packagers: `src/routing.ts` and
+  `src/route-memory.ts` are new; `src/runs.ts`, `src/server.ts`,
+  `src/run-schemas.ts`, `src/config.ts`, `src/commands.ts` and `src/cli.ts`
+  changed.
 - Changed: Claude children get two deny rules per credential path (`Read`
   and `Edit` on `//<path>`) instead of six, with the same coverage: a rule
   covers everything under its path, a `Read` deny also blocks Write, and the

@@ -170,6 +170,35 @@ const notifications = z.strictObject({
   timeout_s: z.int().min(1).max(60).default(10),
 });
 
+// Cheapest-first routing (#118): rungs cheapest first; agy puts the effort in its model name.
+const rungPair = z.strictObject({ model: name, effort: name.optional() });
+const routing = z.strictObject({
+  ladder: z.array(z.strictObject({ id: name, claude: rungPair.optional(), codex: rungPair.optional(), agy: rungPair.optional() })
+    .refine((rung) => rung.claude || rung.codex || rung.agy, "a rung needs at least one backend")).min(2).max(16),
+  start: z.strictObject({ light: name.optional(), standard: name.optional(), heavy: name.optional() }).prefault({}),
+  floors: z.strictObject({
+    roles: z.strictObject({ manager: name.optional(), reviewer: name.optional(), worker: name.optional(), explorer: name.optional() }).prefault({}),
+    tiers: z.record(name, name).prefault({}),
+    domains: z.record(name, name).prefault({}),
+  }).prefault({}),
+  memory_days: z.int().min(1).max(3650).default(90),
+}).superRefine((routing, ctx) => {
+  const ids = new Set<string>();
+  routing.ladder.forEach(({ id }, i) => {
+    if (ids.has(id)) ctx.addIssue({ code: "custom", path: ["ladder", i, "id"], message: "duplicate rung id" });
+    ids.add(id);
+  });
+  const refs: [PropertyKey[], string | undefined][] = [
+    ...Object.entries(routing.start).map(([k, id]): [PropertyKey[], string | undefined] => [["start", k], id]),
+    ...(["roles", "tiers", "domains"] as const).flatMap((group) => Object.entries(routing.floors[group])
+      .map(([k, id]): [PropertyKey[], string | undefined] => [["floors", group, k], id])),
+  ];
+  for (const [path, id] of refs) {
+    if (id !== undefined && !ids.has(id)) ctx.addIssue({ code: "custom", path, message: "unknown rung id" });
+  }
+});
+export type Routing = z.infer<typeof routing>;
+
 export const configSchema = z
   .strictObject({
     $schema: z.string().optional(),
@@ -190,6 +219,7 @@ export const configSchema = z
     herdr: z
       .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
       .prefault({}),
+    routing: routing.optional(),
   })
   .superRefine((config, ctx) => {
     const { policy } = config;
