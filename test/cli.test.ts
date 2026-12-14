@@ -15,7 +15,7 @@ import { doctor, type Probed } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
 import { childEnv, PolicyError } from "../src/policy.ts";
-import { ACP_PROBE_KEY, guardFor, probeFor, readProbes, recordHerdr, recordProbe, type BackendProbe } from "../src/probes.ts";
+import { ACP_PROBE_KEY, guardFor, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -1837,4 +1837,19 @@ esac`);
   const gone = await exec([cli, "doctor", "--backend", "claude", "--json", "--probe-if-changed"], env, root);
   assert.equal(gone.code, 1);
   assert.deepEqual(JSON.parse(gone.stdout).probed, [{ backend: "claude", version: null, result: "not_run", probes: [] }]);
+});
+
+test("doctor --probe-if-changed releases the probe lock when a check throws, and refuses --probe with it (#124 review)", { timeout: 30_000 }, async (t) => {
+  const { env, stateDir } = await home(t);
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  // An ACP backend with no ACP result takes the lock, then its handshake throws.
+  const adapter = { ...fakeAdapter(), handshake: () => Promise.reject(new Error("boom")), testedHandshake: "1" };
+  await assert.rejects(doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probeIfChanged: true, env }), /boom/);
+  const release = await tryProbeLock(stateDir, "agy");
+  assert.ok(release, "the lock was left held");
+  await release();
+
+  const err = t.mock.method(process.stderr, "write", () => true);
+  assert.equal(await main(["doctor", "--probe", "--probe-if-changed"]), 2);
+  err.mock.restore();
 });

@@ -15,6 +15,7 @@ Commands:
   project   Check a repository's .agent-mcp.json
 
   doctor  [--backend X] [--json] [--probe | --probe-if-changed]
+          --probe-if-changed: only the probes this CLI version has no result for
   install <claude|codex|agy> [--print] [--yes] [--allow-tools]
   config  show | preview <patch.json> | apply <preview_id> [--yes]
   run     [--backend X] --kind implement|review|ask (--prompt P | --prompt-file F)

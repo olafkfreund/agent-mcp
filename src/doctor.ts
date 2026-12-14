@@ -211,6 +211,8 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
   // --probe wins when both are given: it probes everything.
   const auto = !!options.probeIfChanged && !options.probe;
   let release: (() => Promise<void>) | undefined;
+  // A throw must not leave a probe lock held, nor its heartbeat running (#124 review).
+  try {
   // One at a time: a probe spends a model turn, and the output stays in order.
   for (const [backend, adapter] of chosen) {
     await release?.();
@@ -356,7 +358,8 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       } else if (result.refused || result.unstarted) {
         add("acp-probe", skipped, result.refused ? `not probed: refused by policy (${reason})` : `not probed: the probe did not start (${reason})`);
       } else if (auto && cannotRun(result)) {
-        add("acp-probe", "fail", `not probed: the probe could not run (${result.error ?? reason})`);
+        const why = result.error && /^[a-z_]{1,40}$/.test(result.error) ? result.error : reason;
+        add("acp-probe", "fail", `not probed: the probe could not run (${why})`);
       } else {
         // Its own record: an ACP denial says nothing about the print transport's version gate (#87).
         await recordProbe(stateDir, ACP_PROBE_KEY(backend), version, { ok: result.passed });
@@ -409,7 +412,9 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       add("interrupt", tested ? "ok" : "warn", tested ? "interrupt control message supported" : "untested on this version");
     }
   }
-  await release?.();
+  } finally {
+    await release?.();
+  }
   // A probe that was needed and did not run leaves its backend not_run.
   for (const entry of options.probed ?? []) {
     if (entry.result === "probed" && entry.probes.some((probe) => probe.result === "not_run")) entry.result = "not_run";

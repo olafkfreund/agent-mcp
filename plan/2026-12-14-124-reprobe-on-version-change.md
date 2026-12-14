@@ -241,6 +241,9 @@ Steps 3 to 5 are sequential and stay with the manager.
 
 ## Deviations
 
+- Step 1: the lock is `tryProbeLock(stateDir, backend)`, which returns a release, not `withProbeLock(..., task)`: the
+  probes sit at three places in doctor's backend loop, so doctor holds the lock across them and releases it in a
+  `finally`.
 - Step 1: the probe lock is touched every 20 s while held, since a turn outlasts the 60 s stale expiry; a second
   caller still never waits.
 - Step 1: "cannot run" also covers `backend_unavailable` and `timed_out`, which say nothing about the version either.
@@ -262,6 +265,7 @@ Steps 3 to 5 are sequential and stay with the manager.
 - 3: `node src/cli.ts --help | grep -c probe-if-changed` → 1
 - 3: `grep -c probe-if-changed docs/install.md docs/onboarding.md CHANGELOG.md` → 1 each; `grep -c notice docs/tools.md` → 2
 - 3: `link check` → links ok
+- 1: `npm run check` (after the agy-diff r1 fixes) → 581 tests, 581 pass, 0 fail
 
 ## Review triage
 
@@ -274,3 +278,9 @@ Steps 3 to 5 are sequential and stay with the manager.
 - codex-plan r1 F6 step 4 cannot show activation, disabled agy, outage and duplicate behaviour => fixed (plan step 4: script test with fakes, effective enablement)
 - codex-plan r1 F7 the evidence would not prove O1, O4 or O5 => fixed (plan step 5 a-d; O5 moved to post-merge)
 - codex-plan r1 F8 CLI usage and doctor docs are outside the plan; the grep is too weak => fixed (plan step 3: src/cli.ts, docs/install.md, per-file greps)
+- agy-diff r1: not obtained (agy run ba8c4c55 failed: denied_actions, empty answer; it tried a shell command)
+- agy-diff r2: 4 findings
+- agy-diff r2 F1 [blocker] a throw while the probe lock is held leaks the lock and its heartbeat => fixed (doctor loop in try/finally; test "releases the probe lock when a check throws")
+- agy-diff r2 F2 the ACP cannot-run message interpolates an unsanitised error => fixed (same /^[a-z_]{1,40}$/ check as the model branch)
+- agy-diff r2 F3 --probe with --probe-if-changed prints an empty probed => fixed (usage error, exit 2; tested)
+- agy-diff r2 F4 the usage text lacks the step's one line of help => fixed (src/cli.ts help line)

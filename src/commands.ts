@@ -62,6 +62,7 @@ async function doctorCommand(args: string[]): Promise<number> {
   });
   const config = loadConfig();
   const changed = values["probe-if-changed"];
+  if (values.probe && changed) throw new UsageError("--probe and --probe-if-changed exclude each other");
   const probed: Probed[] = [];
   const checks = await doctor({
     config, adapters: backendAdapters(config), stateDir: stateDir(), backend: values.backend, probe: values.probe,
