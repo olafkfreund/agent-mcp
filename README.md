@@ -29,6 +29,14 @@ flowchart LR
   providers review the same thing, with comparable findings.
 - Defaults per kind and role, so `backend` is optional, and concurrency
   caps per backend and role.
+- Cheapest-first routing: a `route` instead of a model picks the cheapest
+  rung of a ladder that has passed this kind of work before. Floors keep
+  risky domains on stronger models, `agent-mcp runs label` records each
+  attempt's outcome, and `agent-mcp runs report --by route` shows passes,
+  failures and tokens per kind of work ([routing](docs/tools.md#routing)).
+- Per-tool rules for a role's child MCP servers: `child_mcp_tools` allows
+  or blocks single tools, and a backend that can't enforce them refuses the
+  run ([`child_mcp_tools`](docs/config.md#child_mcp_tools)).
 - Per-project policy: a repository's `.agent-mcp.json` can only tighten
   the rules, and `agent-mcp project check` explains it.
 - Finished-run notices in replies, and an optional `on_finish` command for
@@ -45,15 +53,19 @@ flowchart LR
 ## Start here
 
 1. [Getting started](docs/onboarding.md): from install to everyday use in
-   ten steps.
+   eleven steps.
 2. [Feature tour](docs/showcase.md): what each feature does, with real
    output.
+3. [Team workflow](docs/workflow.md): how a manager hands plan steps to
+   cheaper workers, labels them and keeps the gates.
 
 ## Requirements
 
 - Node 22 or newer, and git.
 - At least one of the three CLIs, installed and logged in with a
-  subscription. API keys are never passed to a child.
+  subscription: `codex login` (ChatGPT), `claude` (your Claude account) or
+  agy's sign-in. API keys are never passed to a child.
+- A config with at least one role; `routing` is optional.
 - Linux. Other systems are untested; reaping orphaned runs and the herdr
   probe work on Linux only.
 
@@ -170,6 +182,7 @@ vendor's current terms before relying on a subscription login.
 
 - [Getting started](docs/onboarding.md)
 - [Feature tour](docs/showcase.md)
+- [Team workflow](docs/workflow.md)
 - [Install](docs/install.md)
 - [Tools, resources and prompts](docs/tools.md)
 - [Configuration](docs/config.md)
