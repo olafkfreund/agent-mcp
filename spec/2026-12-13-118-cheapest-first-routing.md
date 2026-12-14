@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 118
 intent: intent/2026-12-13-118-cheapest-first-routing.md
 ---
@@ -66,7 +66,8 @@ No I/O; unit-tested on their own.
   any effort (agy puts the effort in the model name).
 - `floorOf(routing, { role, kind, tier, domain })`: the highest of the role floor, a reviewer floor for
   `kind: "review"` whatever the role says, the tier floor and the domain floor; each reason is kept.
-- `pick(routing, entries, { backend, work_class, domain, tier })`, bossy's `choose` per backend:
+- `pick(routing, entries, { backend, work_class, domain, tier, floor })`, bossy's `choose` per backend; `floor`
+  is the rung `floorOf` gave for the run's role, kind, tier and domain:
   - Look back `memory_days`. Try `work_class + domain`, then `work_class` alone; a domain with a floor uses only
     the first level.
   - Per rung: passes, and model failures. Brief and environment failures don't count.
@@ -79,7 +80,7 @@ No I/O; unit-tested on their own.
     `start.standard`, else the floor rung, else the lowest rung.
   - Raise to the floor, then skip upward past rungs with no pair for the backend. If no rung at or above the
     floor has a pair, refuse with `no_rung`. Return `{ rung, model, effort?, floor, reasons[] }`.
-- `next(routing, chain, backend)`: the chain is ordered oldest first. Stop with `routing_blocked` after 3
+- `next(routing, chain, backend)`: the chain is every attempt with the same `root`, oldest first. Stop with `routing_blocked` after 3
   labelled failures or 2 model failures in the chain. A model failure goes to the next higher rung with a
   **different** pair for the backend. A brief or environment failure stays on the same rung. Past the top rung
   it is `routing_blocked`, and an unlabelled newest attempt is `label_missing`.
@@ -99,13 +100,17 @@ No I/O; unit-tested on their own.
 - The server stops advertising the `$schema` key in tool input schemas (57 bytes of `run_start`; clients don't
   read it). With `route` added, `run_start` drops to about 964 bytes. The fixture
   `test/fixtures/tool-input-schemas.json` is regenerated.
-- `run_batch` gains `route` too: its members are reviews or asks, and a domain floor must reach them.
+- `run_batch` gains `route` and `tier` too (it is at 549 bytes): its members are reviews or asks, and domain and
+  tier floors must reach them.
 
-`Meta` gains `work_class`, `domain`, `rung` and `picked` (the rung the pick returned) at the top level, beside
-`tier`. It also gains `label: { outcome, cause?, at }`. The projections in `src/states.ts` (`summary`) and the
-result builder in `src/runs.ts`, and the strict output schemas for `run_result` and `runs_list`, gain the same
-optional fields. Old records simply lack them; the old reader ignores these top-level keys (`src/states.ts:78`),
-so a rollback still lists them.
+`Meta` gains `work_class`, `domain`, `root`, `rung` and `picked` (the rung the pick returned) at the top level,
+beside `tier`. `root` is fixed at admission: the `root` of the `escalated_from` run when that run is retained,
+else the `escalated_from` id itself, else the run's own id. So a chain A ← B ← C, each linking to the one
+before, shares one root, and a pruned ancestor still groups its descendants. It also gains
+`label: { outcome, cause?, at }`. The projections in `src/states.ts` (`summary`) and the result builder in
+`src/runs.ts`, and the strict output schemas for `run_result` and `runs_list`, gain the same optional fields.
+Old records simply lack them; the old reader ignores these top-level keys (`src/states.ts:78`), so a rollback
+still lists them.
 
 ### Admission (`src/runs.ts` `prepareRun`, after `resolveModel` at line 560)
 
@@ -113,40 +118,49 @@ Every start path (`start`, `run_batch` members and chained `review_by` reviews) 
 the floor is checked once there.
 
 1. For an automatic pick, resolve the rung before `resolveModel`:
-   - With `escalated_from`, use `next()` over the chain. The chain is the root plus every retained run whose
-     `escalated_from` is the root, ordered by `created_at` and then `run_id`. Labels come from the memory log.
-   - Otherwise use `pick()` over the memory log.
+   - With `escalated_from`, use `next()` over the chain. The chain is every retained run with the same `root`,
+     ordered by `created_at` and then `run_id`. Labels come from the memory log.
+   - Otherwise use `pick()` over the memory log, with the floor from `floorOf` for this run's effective role,
+     kind, tier and domain, so the pick starts at or above it.
    - Pass the rung's model to `resolveModel` as the request's, and use the rung's effort exactly. When the rung
      has no effort, the run gets none: the role's effort is not filled in, so `runs pick`, the dry run and the
      admitted run all agree on the pair. `allowed_models` still applies.
 2. With routing configured, compute `floorOf` and `rungOf` for the effective pair. Refuse with `below_floor`
    when the pair is under the floor. Refuse with `off_ladder` when a floor applies and the pair is not on the
    ladder. The refusal record keeps the resolved model.
-3. A chained `review_by` review inherits the parent's `domain` and takes `work_class` `review`. The reviewer
-   floor applies, and so does the parent's domain floor. A `resume_session` run is admitted the same way.
+3. A chained `review_by` review inherits the parent's `tier` and `domain` and takes `work_class` `review`. The
+   reviewer floor applies, and so do the parent's tier and domain floors. A `resume_session` run is admitted the
+   same way.
 4. The reply: a refusal for `below_floor`, `off_ladder`, `no_rung`, `routing_blocked`, `label_missing` or
    `routing_unconfigured` carries `floor: { rung, reasons[] }` where it applies. `PolicyError` gains an
-   optional `detail`, and the catch at `src/runs.ts:632` keeps it. A dry run returns `rung`, `floor` and the
-   pick's `reasons` with the resolved model and effort. `DryReply`, the server's strict output schemas and its
-   property allowlists (`src/server.ts:105`, `:132`) gain these fields, checked through the MCP server, not
-   only through `RunManager`.
+   optional `detail`, and the catch at `src/runs.ts:632` keeps it. The caller reads it in the `run_start` reply;
+   on a `run_batch` member in `batch_status` and the persisted batch record (`batchFailure` at
+   `src/runs.ts:332` copies `floor` as it copies `project_policy`); on a chained review in the parent's
+   `review` result (`src/runs.ts:969`). A dry run returns `rung`, `floor` and the pick's `reasons` with the
+   resolved model and effort. `DryReply`, the server's strict output schemas and its property allowlists
+   (`src/server.ts:105`, `:132`) gain these fields, checked through the MCP server, not only through
+   `RunManager`.
 5. Floors guard against mistakes, not against a hostile caller: `role`, `tier` and `route` are caller labels.
    `kind: "review"` always takes the reviewer floor.
 
 ### Labels and the memory log
 
 - `agent-mcp runs label <run-id> --outcome pass|model-fail|brief-fail|env-fail [--cause <text>]` first appends
-  one line to `<state>/route-memory.ndjson` (mode 0600): `{ date, run_id, root, backend, rung, work_class,
-  domain, outcome, tokens? }`. Then it writes `label` into the run's meta with `atomicMeta`.
-- **The log is the single source of truth** for `pick` and `next`; the meta label is for display. If the meta
-  write fails after the append, the command reports the error, and running it again is harmless.
-- The log is append-only. One `appendFile` of a line under 4 KiB with `O_APPEND` is atomic across processes on
-  a local filesystem, so the CLI and the server need no lock. Nothing rewrites the file: `runs prune` leaves it
-  alone (also when `retain_days` is 0), and readers ignore lines older than `memory_days`. A malformed line is
-  skipped.
+  one line to `<state>/route-memory.ndjson` (mode 0600): `{ date, run_id, root, attempt_at, backend, rung,
+  work_class, domain, outcome, tokens? }`, where `attempt_at` is the run's `created_at`. Then it writes a copy of
+  the label into the run's meta with `atomicMeta`.
+- **The log is the single source of truth** for `pick`, `next` and the route report; the meta label is a
+  display copy. If the meta write fails after the append, the command reports the error, and running it again
+  is harmless.
+- The log is append-only. Each record is written as `"\n" + json + "\n"` in one `write` on a file descriptor
+  opened with `O_APPEND`, so the CLI and the server need no lock. A short write is reported as an error, never
+  retried in a loop, and the leading newline keeps a torn record from swallowing the next one. Nothing rewrites
+  the file: `runs prune` leaves it alone (also when `retain_days` is 0), and readers skip blank lines, malformed
+  lines and lines older than `memory_days`.
 - There is no prompt, path or cause text in the log, so it is safe to keep beyond `retain_days`.
 - Labelling a run twice replaces the first label; readers take the last line per `run_id`.
-- Only a terminal run that is not refused can be labelled.
+- Only a terminal, non-refused run with a `rung` and a `work_class` can be labelled; otherwise `runs label`
+  refuses with `not_routed`. A refused retry has no rung, so it never enters a chain.
 - Only labelled lines feed `pick`, so an unlabelled run, an old run or a run that merely `succeeded` never
   teaches it. Tokens are stored for the report only: no backend reports dollars, so the pick never orders by
   cost.
@@ -155,13 +169,16 @@ the floor is checked once there.
 
 ### CLI and report (`src/commands.ts`, `src/report.ts`)
 
-- `runs pick --backend <b> --work-class <c> [--domain <d>] [--tier <t>]` prints the pick and its reasons.
-- `runs next <run-id>` resolves the root (`escalated_from ?? run_id`) and prints the next rung or the stop
-  reason.
-- `runs report --since … --by route`: one row per backend, work class, start rung and pass rung, built from the
-  memory log within the time window. The columns are tasks, passes, model failures, escalations and tokens
-  where they were observed. The default report is unchanged; it already skips refused records
-  (`src/runs.ts:1369`).
+- `runs pick --backend <b> --work-class <c> [--domain <d>] [--tier <t>] [--role <r>] [--kind <k>]` prints
+  the pick and its reasons for that floor context; role and kind default as `run_start` defaults them.
+- `runs next <run-id>` reads the run's `root` and prints the next rung or the stop reason.
+- `agent-mcp run` gains `--route`, so CLI starts and dry runs reach the same admission.
+- `runs report --since … --by route`: one row per backend, work class, start rung and pass rung. A task is a
+  `root`. It is in the window when its newest attempt is. Its start rung is the `rung` of its oldest attempt by
+  `attempt_at`, read from all its log lines whatever their date, so a first attempt before `--since` still
+  counts. The columns are tasks, passes, model failures, escalations, tokens where they were observed, and
+  `unlabelled`: retained routed runs in the window with no log line. The default report is unchanged; it already
+  skips refused records (`src/runs.ts:1369`).
 
 ## Alternatives rejected
 
@@ -189,6 +206,8 @@ the floor is checked once there.
   recorded.
 - **The log grows without bound** (about 200 bytes per label, so roughly 2 MB per 10,000 labels). Readers
   filter by date. Rotation is left for later, if it ever matters.
+- **Concurrent relabels of one run** can leave the meta copy showing the other outcome. The log decides; running
+  `runs label` again resyncs the copy. Labelling the same run twice at once is a manager mistake, not a flow.
 - **Floors depend on honest labels:** a caller that omits `route` or `tier` gets only the role and review
   floors.
 
@@ -198,23 +217,34 @@ All of this is local to the host running agent-mcp; nothing deploys.
 
 - O1: `test/config.test.ts` accepts the example `routing` block and rejects an unknown rung id, duplicate ids
   and a rung with no backends. A config without `routing` parses as before, and the existing suite passes.
-- O2: `test/server.test.ts` round-trips `route` → `work_class`, `domain`, `rung`, `picked` and `label` through
-  `run_start` → `run_result` and `runs_list`. An old fixture record without them still lists and reports.
-  `run_start` stays within the 1,000-byte budget, and `run_batch` still initialises.
+- O2: `test/server.test.ts` round-trips `route` → `work_class`, `domain`, `root`, `rung` and `picked` through
+  `run_start` → `run_result` and `runs_list`, and `label` after `runs label`. An old fixture record without them
+  still lists and reports. Every tool stays within the 1,000-byte budget, `run_batch` accepts `route` and `tier`,
+  and an MCP client lists and calls `run_start` and `run_batch` without `$schema` (the repo's SDK client in
+  `test/server.test.ts`; agy and Codex by hand, recorded as post-merge evidence).
 - O3: `test/routing.test.ts` covers cold start per tier and with no tier, a single pass (no answer, next
   level), promotion after 2 passes, the probe one rung down, too-weak climbing, domain-level fallback, the floor
-  clamp, `no_rung`, a sparse or repeated agy pair, and a rung without effort that stays without one. `runs pick`
-  prints the same answer in `test/cli.test.ts`.
+  clamp, `no_rung`, a sparse or repeated agy pair, and a rung without effort that stays without one.
+  `test/runs.test.ts` admits an automatic `kind: "review"` at the reviewer floor on cold history, while an
+  explicit pair below it is refused. `runs pick` prints the same answer in `test/cli.test.ts`.
 - O4: `test/routing.test.ts` covers the same rung after a brief failure, the next different pair after a model
   failure, the stop after 3 failures and after 2 model failures, `label_missing` and the top rung.
-  `test/runs.test.ts` resolves an automatic pick with `escalated_from` through the chain, with run directories
-  listed in a different order from the attempts and an unlabelled newest attempt.
+  `test/runs.test.ts` resolves an automatic pick through a chain A ← B ← C where each attempt links to the one
+  before, with run directories listed in a different order from the attempts; through a chain whose root was
+  pruned; and with an unlabelled newest attempt.
 - O5: `test/runs.test.ts` and `test/server.test.ts` (through the MCP wire) refuse with `below_floor` and
-  `off_ladder` on `run_start`, on a `run_batch` member, on a chained `review_by` review (where a domain floor
-  above the reviewer floor applies) and on a `resume_session` run. `kind: "review"` with `role: "worker"` still
-  gets the reviewer floor. The refusal and the dry run both show the floor and its reasons.
+  `off_ladder` on `run_start`, on a `run_batch` member (read back through `batch_status`), on a chained
+  `review_by` review (read back through the parent's `run_result`) and on a `resume_session` run, each once with
+  a domain floor and once with a `heavy` tier floor above the reviewer floor. The batch and chained-review
+  fixtures use an explicit pair from a pinned role model, so no automatic clamp hides the refusal. `kind:
+  "review"` with `role: "worker"` still gets the reviewer floor. Every refusal and the dry run show the floor
+  and its reasons where the caller reads them.
 - O6: `test/runs.test.ts` shows a run that `succeeded` without a label, and an old record, leave the pick
-  unchanged. Two labelled passes without usage data change it. Labelling a refused or running run is refused.
-  A meta write failing after the append leaves the log line, and a relabel is harmless.
+  unchanged. Two labelled passes without usage data change it. Labelling a refused, running or unrouted run is
+  refused. A meta write failing after the append leaves the log line, and a relabel is harmless.
+  `test/route-memory.test.ts` appends from two processes at once and reads whole lines only; a torn final line
+  is skipped without swallowing the next record.
 - O7: `test/cli.test.ts` checks `runs report --since … --by route` over a fixture log with an escalated task:
-  start rung, pass rung, counts, observed tokens and lines outside the window left out.
+  start rung, pass rung, counts and observed tokens; a task whose first attempt falls before `--since` and whose
+  pass falls inside still shows its start rung; a late relabel does not change attempt order; a routed run with
+  no label counts as `unlabelled`.
