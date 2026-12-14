@@ -37,7 +37,9 @@ const text = z.string();
 const maybe = text.optional();
 const count = z.number().optional();
 // Route memory labels (#118).
+const routeFloor = z.strictObject({ rung: text, reasons: z.array(text) }).optional();
 const routeLabels = {
+  floor: routeFloor,
   work_class: maybe, domain: maybe, root: maybe, rung: maybe, picked: maybe,
   label: z.strictObject({ outcome: z.enum(["pass", "model-fail", "brief-fail", "env-fail"]), cause: maybe, at: z.number() }).optional(),
 };
@@ -105,12 +107,12 @@ const batchOutput = z.strictObject({
  */
 const SHARED_KEYS = ["stale_server", "ignored_input", "finished"];
 const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "refused", "gate", "worktree", "review", "project_policy",
-  "waiting_on"];
+  "waiting_on", "floor"];
 /** Why a queued run waits (#66). */
 const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
 const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "timeout_s", "caps",
-  "would_queue", "project_policy", "worktree", "review_by", "child_mcp", "child_mcp_tools"];
-const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy"];
+  "would_queue", "project_policy", "worktree", "review_by", "child_mcp", "child_mcp_tools", "rung", "floor", "reasons"];
+const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy", "floor"];
 
 export const outputSchemas = {
   agents_list: z.strictObject({ ...ignoredInput,
@@ -143,6 +145,8 @@ export const outputSchemas = {
     dry_run: z.literal(true).optional(), admitted: z.boolean().optional(), backend: maybe, kind: maybe, role: maybe, model: maybe,
     effort: maybe, timeout_s: count, caps: z.record(z.string(), z.unknown()).optional(), would_queue: z.boolean().optional(),
     review_by: maybe,
+    // Routing (#118): the rung, the floor and why the pick chose it; a refusal names the floor it missed.
+    rung: maybe, floor: routeFloor, reasons: z.array(text).optional(),
     // The child's MCP servers and tool rules after delegation filtering (#114).
     child_mcp: z.union([z.array(z.string()), z.literal("inherit")]).optional(),
     child_mcp_tools: z.record(z.string(), z.union([

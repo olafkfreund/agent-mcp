@@ -312,6 +312,10 @@ and parent `review` objects gain no field, so the old strict output schemas stil
   is unchanged.
 - Step 4: `src/cli.ts` (not in `files:`) gains the `runs label` usage line, asserted by the existing `--help`
   test. The label logic lives in `RunManager.label` (`src/runs.ts`), which already owns run meta reads and writes.
+- Step 5: `src/cli.ts` (not in `files:`) adds `[--route C[/D]]` to the `run` usage line. Two step-3 tests
+  changed: the `run_start` label round trip now passes an explicit model (a bare `route` is an automatic pick,
+  refused without routing), and the batch test checks `tier` passthrough plus `routing_unconfigured` for a routed
+  batch; routed batch members are covered by the step-5 routing tests.
 
 ## Evidence
 
@@ -326,6 +330,14 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 - 4: `node --test test/cli.test.ts` (runs label) → refusals, log first, meta failure after append, relabel resync, prune keeps the log
 - 4: `npm run check` → 554 tests, 554 pass, 0 fail
 - O6: `node --test test/route-memory.test.ts test/cli.test.ts` → only labelled, routed, finished runs enter the log
+- 5: `node --test --test-name-pattern=routing test/runs.test.ts` → 7 routing tests pass (explicit below_floor/off_ladder with floor, never starts; reviewer floor for kind review; resume; cold start per tier and clamp; unlabelled success vs two labelled passes; root/rung/picked/label round trip; chain A←B←C out of directory order, label_missing, pruned roots, raised floor, routing_blocked; tier-only and routed batch members; chained review under tier and domain floors with no nested floor)
+- 5 red: `node --test --test-name-pattern="batch members, routed or tier-only" test/runs.test.ts` with the below_floor throw disabled → 1 fail (the tier-only batch members were admitted)
+- 5: `node --test --test-name-pattern="routing over the wire" test/server.test.ts` → 1 pass (refusal, dry refusal and dry admit carry floor, rung and reasons through MCP; run_result keeps floor)
+- 5: `node --test --test-name-pattern="run --route" test/cli.test.ts` → 1 pass
+- 5: `npm run check` → 563 tests, 563 pass, 0 fail
+- O5: `node --test test/runs.test.ts test/server.test.ts` → floor refusals on run_start, batch members, chained reviews and resumed runs
+- O4: `node --test --test-name-pattern=routing test/runs.test.ts` → chain by root, pruned roots and stop rules
+- O6: `node --test --test-name-pattern=routing test/runs.test.ts` → unlabelled success leaves the pick; two labelled passes without usage change it
 - O4: `node --test test/routing.test.ts` → next cases pass, incl. expired failures still blocking
 - 3: `npm run check` → 529 tests, 529 pass, 0 fail
 - 3: `node --test test/server.test.ts` → 61 pass (route round trip through run_start, run_result, runs_list and run_batch; bad routes refused; no `$schema`)

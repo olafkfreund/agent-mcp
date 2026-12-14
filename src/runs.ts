@@ -14,8 +14,8 @@ import {
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
-import { appendLabel } from "./route-memory.ts";
-import type { RouteOutcome, RoutingBackend } from "./routing.ts";
+import { appendLabel, readAll, readLabels } from "./route-memory.ts";
+import { floorOf, next, pick, rungOf, type RouteAttempt, type RouteOutcome, type RoutingBackend } from "./routing.ts";
 import { skillFolders } from "./config.ts";
 import { debugLog } from "./debuglog.ts";
 import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
@@ -24,7 +24,7 @@ import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./projec
 import { within } from "./deadline.ts";
 import { captureDiff, changedFiles } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
-import { aggregate, progress } from "./report.ts";
+import { aggregate, compare, progress } from "./report.ts";
 import {
   batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
@@ -430,7 +430,11 @@ export class RunManager {
 
   private async prepareRun(
     request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean,
-    link?: { review_of: string; exclude: string[]; policy?: ProjectPolicy; project?: Run["project"]; project_policy?: Meta["project_policy"] },
+    link?: {
+      review_of: string; exclude: string[]; policy?: ProjectPolicy; project?: Run["project"]; project_policy?: Meta["project_policy"];
+      /** A chained review's labels, inherited from its parent: never an automatic pick (#118). */
+      labels?: { work_class: string; domain?: string };
+    },
   ) {
     const review_of = link?.review_of;
     const { adapters } = this.setup;
@@ -455,6 +459,8 @@ export class RunManager {
     let cwd = "";
     let model: ReturnType<typeof resolveModel> = { model: "" };
     let gate: Refusal["gate"];
+    let floor: RouteLabels["floor"];
+    let routed: { root?: string; rung?: string; picked?: string; reasons?: string[] } = {};
     let reason: string;
     let release: Run["release"];
     let made: Created | undefined;
@@ -559,7 +565,40 @@ export class RunManager {
       const workspace = dry && request.worktree !== undefined ? { workspace_unverified: false as const, lock: undefined, release: undefined }
         : await checkWorkspace(kind, cwd, config, { ...this.owner, run_id }, dry ? { probe: true } : undefined);
       release = workspace.workspace_unverified ? undefined : workspace.release;
-      model = resolveModel(config, role, backend, request);
+      const labels = link?.labels ?? (request.route ? parseRoute(request.route) : undefined);
+      // A route without a pair asks for the automatic pick (#118); a chained review only inherits labels.
+      const auto = request.route !== undefined && request.model === undefined && request.effort === undefined && !link?.labels;
+      const routing = config.routing;
+      if (auto && !routing) throw new PolicyError("routing_unconfigured", "the config has no routing block");
+      let picked: { rung: string; model: string; effort?: string; reasons: string[] } | undefined;
+      if (routing) {
+        floor = floorOf(routing, { role, kind, tier: request.tier, domain: labels?.domain });
+        routed.root = await this.rootOf(request.escalated_from, run_id);
+        if (auto) {
+          const target = backend as RoutingBackend;
+          const now = this.now();
+          const choice = request.escalated_from !== undefined
+            ? next(routing, await this.chain(routed.root), target, floor, now)
+            : pick(routing, await readLabels(this.stateDir, now - routing.memory_days * 86_400_000),
+              { backend: target, work_class: labels!.work_class, domain: labels!.domain, tier: request.tier, floor }, now);
+          if ("reason" in choice) throw new PolicyError(choice.reason, "routing gave no rung", { ...(choice.floor && { floor: choice.floor }) });
+          picked = choice;
+          routed = { ...routed, picked: choice.rung, reasons: choice.reasons };
+        }
+      }
+      model = resolveModel(config, role, backend, picked ? { ...request, model: picked.model, effort: picked.effort } : request);
+      // The rung's effort exactly: a rung without one leaves the role's effort out too, so pick and run agree.
+      if (picked) model = { model: picked.model, ...(picked.effort !== undefined && { effort: picked.effort }) };
+      if (routing) {
+        // Every run's effective pair, picked or explicit; for a picked pair this is a guard.
+        const index = rungOf(routing.ladder, backend as RoutingBackend, model.model, model.effort);
+        if (index !== undefined) routed.rung = routing.ladder[index].id;
+        if (floor) {
+          const minimum = routing.ladder.findIndex((rung) => rung.id === floor!.rung);
+          if (index === undefined) throw new PolicyError("off_ladder", "the model and effort are not on the routing ladder", { floor });
+          if (index < minimum) throw new PolicyError("below_floor", "the model and effort are below the routing floor", { floor });
+        }
+      }
       const skills = request.skills && await resolveSkills(config, role, request.skills, skillFolders(config, process.env));
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
@@ -585,6 +624,7 @@ export class RunManager {
           dry_run: true, admitted: true, backend, kind, role, ...model, timeout_s, caps, would_queue: this.wouldQueue(backend, role, project),
           ...(project_policy && { project_policy }), ...(request.worktree !== undefined && { worktree: "new" as const }),
           ...(review_by && { review_by }), child_mcp: spec.child_mcp, ...(rules && { child_mcp_tools: rules }),
+          ...(routed.rung && { rung: routed.rung }), ...(floor && { floor }), ...(routed.reasons && { reasons: routed.reasons }),
         } satisfies DryReply as DryReply;
       }
       // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
@@ -593,7 +633,8 @@ export class RunManager {
       if (expired()) return;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
-        tier: request.tier, escalated_from: request.escalated_from, ...(request.route && parseRoute(request.route)),
+        tier: request.tier, escalated_from: request.escalated_from, ...(labels), ...(routed.root && { root: routed.root }),
+        ...(routed.rung && { rung: routed.rung }), ...(routed.picked && { picked: routed.picked }),
         ...(skills && { skills: skills.record }),
         ...(rules && { child_mcp_tools: rules }), caps, state: "queued",
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
@@ -633,6 +674,7 @@ export class RunManager {
         return { reason: "preflight_failed" };
       }
       reason = error.reason;
+      floor = error.detail?.floor;
     } finally {
       if (!accepted) {
         if (marked) await clearActive(this.stateDir, run_id).catch(() => {});
@@ -646,14 +688,14 @@ export class RunManager {
     if (this.closed) return { reason: "server_exiting" };
     if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason };
     if (dry) {
-      return { dry_run: true, admitted: false, reason, ...(gate && { gate }), ...(project_policy && { project_policy }) } satisfies DryReply as DryReply;
+      return { dry_run: true, admitted: false, reason, ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) } satisfies DryReply as DryReply;
     }
     const now = this.now();
     try {
       await this.refuse(runDir, {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, model: model.model,
         state: "failed", reason, refused: true, gate, ...(review_of && { review_of }), ...(project_policy && { project_policy }),
-        created_at: now, finished_at: now,
+        ...(floor && { floor }), created_at: now, finished_at: now,
         owner: this.owner, server_id: this.serverId,
       });
     } catch (error) {
@@ -664,7 +706,7 @@ export class RunManager {
       await rm(runDir, { recursive: true, force: true });
       return expired() ? undefined : { reason: "server_exiting" };
     }
-    return { run_id, reason, refused: true as const, ...(gate && { gate }), ...(project_policy && { project_policy }) };
+    return { run_id, reason, refused: true as const, ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) };
   }
 
   private async refuse(runDir: string, meta: Meta): Promise<void> {
@@ -959,12 +1001,13 @@ export class RunManager {
         const prompt = reviewPrompt(run.spec.prompt, run.meta.result?.changed_files ?? [], diff);
         const at = this.now() + 45_000;
         const request = runRequestSchema.parse({
-          backend, kind: "review", role: "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0,
+          backend, kind: "review", role: "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0, tier: run.meta.tier,
         });
         // A stop asked for meanwhile counts as expiry, so the review is never queued.
         const prepared = await this.prepare(request, at, () => this.now() >= at || !!run.reviewStop, {
           review_of: run.meta.run_id, exclude: run.exclude,
           policy: run.policy, project: run.project, project_policy: run.meta.project_policy,
+          labels: { work_class: "review", ...(run.meta.domain && { domain: run.meta.domain }) },
         });
         if (!prepared && run.reviewStop) review = { backend, state: "cancelled", reason: "cancelled" };
         else if (!prepared || "reason" in prepared) {
@@ -1076,6 +1119,32 @@ export class RunManager {
   }
 
   /** Undefined means there is no such run; a read that is too slow throws instead. */
+  /** A run's task root (#118): its parent's root, from the parent's record or its last log line, else the parent. */
+  private async rootOf(escalated_from: string | undefined, run_id: string): Promise<string> {
+    if (escalated_from === undefined) return run_id;
+    const parent = await this.meta(escalated_from);
+    if (parent) return parent.root ?? parent.run_id;
+    return (await readAll(this.stateDir)).find((line) => line.run_id === escalated_from)?.root ?? escalated_from;
+  }
+
+  /**
+   * Every attempt of a task, oldest first (#118): its log lines whatever their age, so pruning never resets the count,
+   * plus its retained routed runs without a line, which count as unlabelled.
+   */
+  private async chain(root: string): Promise<RouteAttempt[]> {
+    const lines: RouteAttempt[] = (await readAll(this.stateDir)).filter((line) => line.root === root);
+    const logged = new Set(lines.map(({ run_id }) => run_id));
+    for (const meta of await this.records()) {
+      if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id)) continue;
+      if ((meta.root ?? meta.run_id) !== root) continue;
+      lines.push({
+        run_id: meta.run_id, root, attempt_at: new Date(meta.created_at).toISOString(), backend: meta.request.backend as RoutingBackend,
+        rung: meta.rung, work_class: meta.work_class, ...(meta.domain && { domain: meta.domain }),
+      });
+    }
+    return lines.sort((a, b) => compare(a.attempt_at, b.attempt_at) || compare(a.run_id, b.run_id));
+  }
+
   /**
    * Labels a finished, routed run for route memory (#118). The log line is appended first and is the source of truth;
    * the meta label is a display copy, so a failure after the append is fixed by labelling again.
@@ -1291,7 +1360,7 @@ export class RunManager {
   }
 
   private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy, skills,
-    work_class, domain, root, rung, picked, label }:
+    work_class, domain, root, rung, picked, label, floor }:
     Pick<Meta, "run_id" | "verdict" | "reason" | "refused" | "gate" | "session_id" | "tier" | "escalated_from" |
       "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy" | "skills" | keyof RouteLabels>, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
@@ -1305,7 +1374,7 @@ export class RunManager {
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(prompt_ignored && { prompt_ignored }),
       ...(worktree && { worktree }), ...(review && { review }), ...(skills && { skills }),
       ...(work_class && { work_class }), ...(domain && { domain }), ...(root && { root }), ...(rung && { rung }),
-      ...(picked && { picked }), ...(label && { label }),
+      ...(picked && { picked }), ...(label && { label }), ...(floor && { floor }),
     };
   }
 

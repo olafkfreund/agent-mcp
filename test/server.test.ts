@@ -419,8 +419,8 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
   assert.equal((await server.call("agents_list", { backend: "nope" })).reason, "backend_unavailable");
 
   const labels = { tier: "small.v1_preview-1", escalated_from: "retired-run_1" };
-  const started = await server.call("run_start", server.request("claude", { ...labels, route: "bugfix/security", wait_s: 4 }));
-  // A route beside no routing config is only a label (#118).
+  const started = await server.call("run_start", server.request("claude", { ...labels, route: "bugfix/security", model: "m", wait_s: 4 }));
+  // A route beside an explicit model is only a label (#118).
   const routeLabels = { work_class: "bugfix", domain: "security" };
   assert.deepEqual({ work_class: started.result.work_class, domain: started.result.domain }, routeLabels);
   assert.equal(started.state, "succeeded");
@@ -1166,7 +1166,7 @@ test("batch tools refuse unsupported input before admission, reload config and p
     shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" }, serve: { configTtlMs: 0 },
   });
   const input = { backends: ["codex", "claude", "agy", "SENTINEL-BACKEND"], cwd, prompt: "inspect", kind: "ask", findings: true,
-    route: "review/data", tier: "standard" };
+    tier: "standard" };
   const refused = await call("run_batch", { ...input, review_target: "uncommitted" }, undefined, true);
   assert.equal(refused.reason, "review_target_unsupported");
   assert.equal(refused.ignored_input, true);
@@ -1182,9 +1182,10 @@ test("batch tools refuse unsupported input before admission, reload config and p
   assert.deepEqual(batch.members.map((m: Output) => m.reason ?? m.state),
     ["succeeded", "backend_unavailable", "backend_unverified", "backend_unavailable"]);
   assert.deepEqual(batch.members[0].result.structured_output, structured_output);
-  // run_batch carries route and tier to its members (#118).
-  assert.deepEqual([batch.members[0].result.work_class, batch.members[0].result.domain, batch.members[0].result.tier],
-    ["review", "data", "standard"]);
+  // run_batch carries tier to its members; a route asks for the automatic pick, refused without routing (#118).
+  assert.equal(batch.members[0].result.tier, "standard");
+  const routed = await call("run_batch", { ...input, backends: ["codex", "agy"], route: "review/data" });
+  assert.deepEqual(routed.members.map((m: Output) => m.reason), ["routing_unconfigured", "backend_unverified"]);
   assert.ok(batch.members[2].result.gate && batch.members[2].result.refused);
   assert.deepEqual(await call("batch_status", { batch_id: batch.batch_id }), batch);
   assert.ok(text().startsWith(batch.batch_id + "\n"));
@@ -1490,4 +1491,21 @@ test("skills travel through run_start, run_batch, run_status and run_result, rec
   for (let i = 0; i < 200 && done.state !== "done"; i++) done = await server.call("batch_status", { batch_id: batch.batch_id, wait_s: 1 });
   for (const member of done.members) assert.deepEqual(pick(member.result.skills), record, member.backend);
   assert.ok(!server.seen.some((message) => message.includes("SKILL-TEXT-SENTINEL")));
+});
+
+test("routing over the wire: refusals and dry runs name the floor, and run_result keeps it (#118)", async (t) => {
+  const routing = {
+    ladder: [{ id: "r0", claude: { model: "cheap" } }, { id: "r1", claude: { model: "m" } }],
+    floors: { roles: { explorer: "r1" } },
+  };
+  const server = await setup(t, { config: { routing } });
+  const floor = { rung: "r1", reasons: ["role:explorer requires r1"] };
+  const refused = await server.call("run_start", server.request("claude", { model: "cheap" }), undefined, true);
+  assert.deepEqual([refused.state, refused.reason, refused.refused, refused.floor], ["failed", "below_floor", true, floor]);
+  assert.deepEqual((await server.call("run_result", { run_id: refused.run_id })).floor, floor);
+  const dryRefused = await server.call("run_start", server.request("claude", { model: "cheap", dry_run: true }));
+  assert.deepEqual(dryRefused, { dry_run: true, admitted: false, reason: "below_floor", floor });
+  const dry = await server.call("run_start", server.request("claude", { route: "ask", dry_run: true }));
+  assert.deepEqual([dry.admitted, dry.model, dry.rung, dry.floor], [true, "m", "r1", floor]);
+  assert.ok(dry.reasons.length > 0);
 });

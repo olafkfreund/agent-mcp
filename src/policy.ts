@@ -136,11 +136,14 @@ export type Snapshot = Unverified | {
 
 export class PolicyError extends Error {
   readonly reason: string;
+  /** Structured context for the refusal, such as a routing floor (#118). */
+  readonly detail?: { floor?: { rung: string; reasons: string[] } };
 
-  constructor(reason: string, message: string) {
+  constructor(reason: string, message: string, detail?: PolicyError["detail"]) {
     super(message);
     this.name = "PolicyError";
     this.reason = reason;
+    if (detail) this.detail = detail;
   }
 }
 

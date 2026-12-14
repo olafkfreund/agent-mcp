@@ -96,6 +96,8 @@ export type RouteLabels = {
   rung?: string;
   picked?: string;
   label?: { outcome: "pass" | "model-fail" | "brief-fail" | "env-fail"; cause?: string; at: number };
+  /** Only on a refusal: the floor the run's pair missed (#118). */
+  floor?: { rung: string; reasons: string[] };
 };
 type RunLabels = Pick<RunRequest, "tier" | "escalated_from"> & RouteLabels;
 
@@ -137,7 +139,8 @@ export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refu
   admitted: true; reason?: undefined; backend: string; kind: RunSpec["kind"]; role: string; model: string; effort?: string;
   timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
   child_mcp: RunSpec["child_mcp"]; child_mcp_tools?: RunSpec["child_mcp_tools"];
-} | { admitted: false; reason: string; gate?: Refusal["gate"] });
+  rung?: string; floor?: RouteLabels["floor"]; reasons?: string[];
+} | { admitted: false; reason: string; gate?: Refusal["gate"]; floor?: RouteLabels["floor"] });
 /** The review chained to an implement run (#35). */
 export type Review = {
   run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;

@@ -39,7 +39,7 @@ export function progress() {
   };
 }
 
-const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
+export const compare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
 
 export function aggregate(metas: Meta[], since: number, until: number) {
   const groups = new Map<string, UsageGroup>();

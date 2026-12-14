@@ -42,7 +42,7 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
   assert.match(usage, /runs +why <id> \| --last \[n\]/);
   assert.match(usage, /runs +label <id> --outcome pass\|model-fail\|brief-fail\|env-fail \[--cause <text>\]/);
-  assert.match(usage, /\[--tier T\] \[--escalated-from ID\]/);
+  assert.match(usage, /\[--tier T\] \[--route C\[\/D\]\] \[--escalated-from ID\]/);
   assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
 });
 
@@ -1457,6 +1457,14 @@ test("run --dry-run exits 0 when admitted, 1 when refused, 2 on a usage error (#
   assert.equal((await exec([cli, "run", "--dry-run"], env, root)).code, 2);
   // Ordinary `run` keeps its contract: a usage error is its JSON line and exit 1.
   assert.equal((await exec([cli, "run"], env, root)).code, 1);
+});
+
+test("run --route reaches routing admission: without a routing block it is refused (#118)", { timeout: 30_000 }, async (t) => {
+  const { dry } = await dryHome(t);
+  const refused = await dry("--route", "ask/docs");
+  assert.equal(refused.code, 1, refused.stdout + refused.stderr);
+  assert.deepEqual(JSON.parse(refused.stdout), { dry_run: true, admitted: false, reason: "routing_unconfigured" });
+  assert.equal(JSON.parse((await dry("--route", "a/b/c")).stdout).reason, "invalid_request");
 });
 
 test("run --skill passes each name; a role without skills refuses them (#110)", { timeout: 30_000 }, async (t) => {
