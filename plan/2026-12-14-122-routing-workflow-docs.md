@@ -342,6 +342,12 @@ deleted.
   workflow, 14 Upgrades, in order
 - 3: `python3 -I linkcheck.py` → links ok; `python3 -I privacy.py docs/showcase.md` → privacy ok
 - O1: docs/showcase.md
+- 4: `grep -n '^## 1[01]\. ' docs/onboarding.md` → 10 Route to the cheapest model, then 11 Day to day
+- 4: `grep -c 'step 10\|ten steps' docs/onboarding.md` → 0; link check → links ok; privacy check → privacy ok
+- 4: replayed under the scratch env → dry run r0 "cold start at r0"; label pass; report docs 1 task 1 pass;
+  luna/low on docs/security → below_floor
+- 2: `tail -1 route-memory.ndjson` (live) → only run 61f201d0's step-1 label was added; no capture reached it
+- O2: docs/onboarding.md
 
 ## Review triage
 
