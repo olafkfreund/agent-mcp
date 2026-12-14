@@ -259,6 +259,9 @@ Steps 3 to 5 are sequential and stay with the manager.
 - 2: `node --test test/server.test.ts` → 64 pass, 0 fail
 - 2: `npm run check` → 580 tests, 580 pass, 0 fail
 - O3: `node --test test/server.test.ts` → 64 pass, 0 fail
+- 3: `node src/cli.ts --help | grep -c probe-if-changed` → 1
+- 3: `grep -c probe-if-changed docs/install.md docs/onboarding.md CHANGELOG.md` → 1 each; `grep -c notice docs/tools.md` → 2
+- 3: `link check` → links ok
 
 ## Review triage
 
