@@ -102,7 +102,7 @@ test("agy acp review: startup order and values, the prompt, denials by name, eve
   assert.deepEqual(out.usage, { input_tokens: 100, output_tokens: 10, total_tokens: 110 });
   assert.equal(out.session_id, "s-acp");
   const lines = await fake.transcript();
-  assert.deepEqual(lines[0].argv, ["acp", "--agent", "nix-check", "--sandbox"]);
+  assert.deepEqual(lines[0].argv, ["acp", "--cli_dir_name", "agent-mcp-child", "--agent", "nix-check", "--sandbox"]);
   const methods = lines.map((line) => line.method).filter(Boolean);
   assert.deepEqual(methods, ["initialize", "session/new", "session/set_mode", "session/set_model", "session/set_config_option", "session/prompt"]);
   const byMethod = (method: string) => lines.find((line) => line.method === method).params;
@@ -223,6 +223,7 @@ test("the gate's handshake sends initialize only, refuses another protocol or na
     assert.ok(Date.now() - started < 5_000);
     const lines = await fake.transcript();
     assert.deepEqual(lines.map((line) => line.method).filter(Boolean), ["initialize"], "no session and no prompt");
+    assert.deepEqual(lines[0].argv, ["acp", "--cli_dir_name", "agent-mcp-child"], "its own CLI settings (#126)");
     assert.ok(await gone(lines[0].pid), "the handshake child is killed");
   }
   // Only the ACP transport has a handshake; print keeps the CLI version gate.

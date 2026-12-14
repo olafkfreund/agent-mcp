@@ -206,6 +206,10 @@ None yet.
 
 ## Evidence
 
+- 1 red: `node --test test/agy-acp.test.ts` (tests changed, source not yet) → pass 35, fail 2
+- 1: `node --test test/agy-acp.test.ts` → pass 37, fail 0
+- 1: `agent-mcp run --backend agy --kind implement` (scratch wrapper with --cli_dir_name, scratch worktree, image prompt) → succeeded; changed_files agy-images/circle_1797268676498.jpg, no copy warning: the image root is unchanged under isolation, so copyImages needs no change
+
 ## Review triage
 
 - codex-plan r1: 6 findings
