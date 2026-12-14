@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -41,6 +41,8 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   assert.match(usage, /config +show \| preview <patch\.json> \| apply <preview_id> \[--yes\]/);
   assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
   assert.match(usage, /runs +why <id> \| --last \[n\]/);
+  assert.match(usage, /runs +pick --backend B --work-class C \[--domain D\] \[--tier T\] \[--role R\] \[--kind K\] \| next <id>/);
+  assert.match(usage, /\[--by route\]/);
   assert.match(usage, /runs +label <id> --outcome pass\|model-fail\|brief-fail\|env-fail \[--cause <text>\]/);
   assert.match(usage, /\[--tier T\] \[--route C\[\/D\]\] \[--escalated-from ID\]/);
   assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
@@ -1581,3 +1583,73 @@ test("runs label appends to route memory first, refuses unfinished, refused and 
     assert.match((await exec([cli, "runs", "prune"], env, root)).stdout, /^pruned [1-9]/);
     assert.equal(readFileSync(log, "utf8"), before);
   });
+
+test("runs pick, runs next and runs report --by route read route memory and retained routed runs (#118)", { timeout: 60_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const run = async (...args: string[]) => {
+    const result = await exec([cli, "runs", ...args], env, root);
+    return { ...result, json: result.stdout ? JSON.parse(result.stdout) : undefined };
+  };
+  const config = join(root, "config", "agent-mcp", "config.json");
+  await mkdir(dirname(config), { recursive: true });
+  await writeFile(config, "{}");
+  assert.deepEqual([(await run("pick", "--backend", "codex", "--work-class", "w")).stderr], ["agent-mcp runs pick: routing_unconfigured\n"]);
+  await writeFile(config, JSON.stringify({ routing: {
+    ladder: [
+      { id: "r0", codex: { model: "luna", effort: "low" } }, { id: "r1", codex: { model: "luna", effort: "medium" } },
+      { id: "r3", codex: { model: "sol", effort: "medium" } },
+    ],
+    start: { light: "r0", standard: "r1" },
+  } }));
+  const at = (day: number) => new Date(Date.UTC(2026, 11, day)).toISOString();
+  const lines: object[] = [];
+  const line = (run_id: string, rootId: string, day: number, rung: string, outcome: string, extra: object = {}) =>
+    lines.push({ date: at(day), run_id, root: rootId, attempt_at: at(day), backend: "codex", rung, work_class: "w", outcome, ...extra });
+  const plant = async (id: string, day: number, rung: string, extra: object = {}) => {
+    await mkdir(join(stateDir, "runs", id), { recursive: true, mode: 0o700 });
+    await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
+      run_id: id, created_at: Date.parse(at(day)), finished_at: Date.parse(at(day)), model: "luna", state: "succeeded",
+      request: { backend: "codex", kind: "implement", cwd: root, timeout_s: 60 }, work_class: "w", rung, ...extra,
+    }));
+  };
+  // T1, escalated inside the window: r0 model-fail, then r1 pass; relabelled later, which leaves attempt order alone.
+  line("t1", "t1", 10, "r0", "model-fail", { tokens: 5 });
+  line("t1b", "t1", 11, "r1", "pass", { tokens: 7 });
+  line("t1", "t1", 10, "r0", "model-fail", { date: at(20), tokens: 5 });
+  // T2: the first attempt is before --since, the pass inside.
+  line("t2", "t2", 1, "r0", "model-fail");
+  line("t2b", "t2", 12, "r1", "pass");
+  // T4: a retained unlabelled first attempt at r0, then a labelled pass at r3.
+  await plant("t4", 13, "r0");
+  line("t4b", "t4", 14, "r3", "pass");
+  // T5: the unlabelled first attempt was pruned; the pass B names it as root.
+  line("t5b", "t5", 15, "r3", "pass");
+  // T3: a routed run with no label.
+  await plant("t3", 16, "r0");
+  await writeFile(join(stateDir, "route-memory.ndjson"), lines.map((l) => `\n${JSON.stringify(l)}\n`).join(""), { mode: 0o600 });
+
+  const report = await run("report", "--since", "2026-12-05T00:00:00Z", "--until", "2026-12-31T00:00:00Z", "--by", "route");
+  assert.equal(report.code, 0, report.stderr);
+  const rows = report.json.groups.map((g: Record<string, string | number | null>) =>
+    `${g.start_rung}>${String(g.pass_rung)}:${g.tasks}t ${g.passes}p ${g.model_failures}m ${g.escalations}e ${g.unlabelled}u`);
+  assert.deepEqual(rows, ["r0>null:1t 0p 0m 0e 1u", "r0>r1:2t 2p 2m 2e 0u", "r0>r3:1t 1p 0m 1e 1u", "unknown>r3:1t 1p 0m 0e 0u"]);
+  assert.deepEqual(report.json.groups[1].tokens, { sum: 12, observed_attempts: 2 });
+  assert.equal((await run("report", "--since", "2026-12-05T00:00:00Z", "--by", "model")).code, 2);
+
+  // r1 has two passes for w; r0 below it has two model failures, too weak to probe, so the pick is r1.
+  const picked = await run("pick", "--backend", "codex", "--work-class", "w");
+  assert.equal(picked.code, 0, picked.stderr);
+  assert.deepEqual([picked.json.rung, picked.json.model, picked.json.effort, picked.json.reasons], ["r1", "luna", "medium", ["w: passes at r1"]]);
+  const cold = await run("pick", "--backend", "codex", "--work-class", "new", "--tier", "standard");
+  assert.deepEqual([cold.json.rung, cold.json.reasons], ["r1", ["cold start at r1"]]);
+  assert.equal((await run("pick", "--backend", "codex")).code, 2);
+
+  // runs next on T3 (unlabelled): label_missing; after a model failure, the next different pair.
+  const missing = await run("next", "t3");
+  assert.deepEqual([missing.code, missing.json.reason], [1, "label_missing"]);
+  await appendFile(join(stateDir, "route-memory.ndjson"), `\n${JSON.stringify({ date: at(17), run_id: "t3", root: "t3",
+    attempt_at: at(16), backend: "codex", rung: "r0", work_class: "w", outcome: "model-fail" })}\n`);
+  const climbed = await run("next", "t3");
+  assert.deepEqual([climbed.code, climbed.json.rung], [0, "r1"]);
+  assert.equal((await run("next", "absent")).stderr, "agent-mcp runs next: run_not_found\n");
+});

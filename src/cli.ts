@@ -27,10 +27,11 @@ Commands:
   runs    [list [--state S] [--limit N]] | show <id>
   runs    --active [--short] | result <id> | news --project <dir>
   runs    --follow [<id>]
-  runs    report --since <UTC timestamp> [--until <UTC timestamp>]
+  runs    report --since <UTC timestamp> [--until <UTC timestamp>] [--by route]
   runs    prune [--dry-run]
   runs    why <id> | --last [n]
   runs    label <id> --outcome pass|model-fail|brief-fail|env-fail [--cause <text>]
+  runs    pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K] | next <id>
   worktree clean [--dry-run]
   project check [dir]
 

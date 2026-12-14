@@ -316,6 +316,9 @@ and parent `review` objects gain no field, so the old strict output schemas stil
   changed: the `run_start` label round trip now passes an explicit model (a bare `route` is an automatic pick,
   refused without routing), and the batch test checks `tier` passthrough plus `routing_unconfigured` for a routed
   batch; routed batch members are covered by the step-5 routing tests.
+- Step 6: `src/cli.ts` (not in `files:`) gains the `runs pick | next` usage line and `[--by route]`. The pick, next
+  and report entry points live on `RunManager` (`src/runs.ts`), which owns the run store and the chain reader;
+  `src/report.ts` holds the pure `routeReport` aggregation.
 
 ## Evidence
 
@@ -338,6 +341,10 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 - O5: `node --test test/runs.test.ts test/server.test.ts` → floor refusals on run_start, batch members, chained reviews and resumed runs
 - O4: `node --test --test-name-pattern=routing test/runs.test.ts` → chain by root, pruned roots and stop rules
 - O6: `node --test --test-name-pattern=routing test/runs.test.ts` → unlabelled success leaves the pick; two labelled passes without usage change it
+- 6: `node --test --test-name-pattern="runs pick, runs next" test/cli.test.ts` → 1 pass (pick with history and cold start, next label_missing then climb, report groups incl. cross-window start, late relabel, mixed chain start r0, pruned root start unknown, unlabelled run, tokens)
+- 6: `npm run check` → 564 tests, 564 pass, 0 fail
+- O7: `node --test --test-name-pattern="runs pick, runs next" test/cli.test.ts` → runs report --by route shows start and pass rungs per work class
+- O3: `node --test --test-name-pattern="runs pick, runs next" test/cli.test.ts` → runs pick prints the admission pick
 - O4: `node --test test/routing.test.ts` → next cases pass, incl. expired failures still blocking
 - 3: `npm run check` → 529 tests, 529 pass, 0 fail
 - 3: `node --test test/server.test.ts` → 61 pass (route round trip through run_start, run_result, runs_list and run_batch; bad routes refused; no `$schema`)

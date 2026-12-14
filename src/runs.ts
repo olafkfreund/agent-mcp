@@ -24,7 +24,7 @@ import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./projec
 import { within } from "./deadline.ts";
 import { captureDiff, changedFiles } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
-import { aggregate, compare, progress } from "./report.ts";
+import { aggregate, compare, progress, routeReport } from "./report.ts";
 import {
   batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
@@ -37,6 +37,7 @@ import {
 
 export { captureDiff } from "./diff.ts";
 export { batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema } from "./run-schemas.ts";
+type Role = NonNullable<z.output<typeof runRequestSchema>["role"]>;
 export type { Meta, RunRequest, RunState, WaitingOn } from "./run-schemas.ts";
 
 export function nextDelay(previousMs: number, changed: boolean): number {
@@ -1132,17 +1133,56 @@ export class RunManager {
    * plus its retained routed runs without a line, which count as unlabelled.
    */
   private async chain(root: string): Promise<RouteAttempt[]> {
-    const lines: RouteAttempt[] = (await readAll(this.stateDir)).filter((line) => line.root === root);
+    return (await this.routeAttempts()).filter((attempt) => attempt.root === root)
+      .sort((a, b) => compare(a.attempt_at, b.attempt_at) || compare(a.run_id, b.run_id));
+  }
+
+  private async routeAttempts(): Promise<RouteAttempt[]> {
+    const lines: RouteAttempt[] = await readAll(this.stateDir);
     const logged = new Set(lines.map(({ run_id }) => run_id));
     for (const meta of await this.records()) {
       if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id)) continue;
-      if ((meta.root ?? meta.run_id) !== root) continue;
       lines.push({
-        run_id: meta.run_id, root, attempt_at: new Date(meta.created_at).toISOString(), backend: meta.request.backend as RoutingBackend,
-        rung: meta.rung, work_class: meta.work_class, ...(meta.domain && { domain: meta.domain }),
+        run_id: meta.run_id, root: meta.root ?? meta.run_id, attempt_at: new Date(meta.created_at).toISOString(),
+        backend: meta.request.backend as RoutingBackend, rung: meta.rung, work_class: meta.work_class,
+        ...(meta.domain && { domain: meta.domain }),
       });
     }
-    return lines.sort((a, b) => compare(a.attempt_at, b.attempt_at) || compare(a.run_id, b.run_id));
+    return lines;
+  }
+
+  private routing() {
+    const { routing } = this.setup.config;
+    if (!routing) throw new PolicyError("routing_unconfigured", "the config has no routing block");
+    return routing;
+  }
+
+  /** runs pick (#118): the rung admission would pick, with its floor and reasons. */
+  async routePick(input: { backend: string; work_class: string; domain?: string; tier?: string; role?: Role; kind?: RunSpec["kind"] }) {
+    const routing = this.routing();
+    const kind = input.kind ?? "implement";
+    const role = input.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer");
+    const floor = floorOf(routing, { role, kind, tier: input.tier, domain: input.domain });
+    const now = this.now();
+    return pick(routing, await readLabels(this.stateDir, now - routing.memory_days * 86_400_000), {
+      backend: input.backend as RoutingBackend, work_class: input.work_class, domain: input.domain, tier: input.tier, floor,
+    }, now);
+  }
+
+  /** runs next (#118): the rung a retry of this run's task would get, or why it stops. */
+  async routeNext(id: string) {
+    const routing = this.routing();
+    const meta = await this.meta(id);
+    if (!meta) throw new PolicyError("run_not_found", "unknown run id");
+    const { kind } = meta.request;
+    const role = (meta.request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer")) as Role;
+    const floor = floorOf(routing, { role, kind, tier: meta.tier, domain: meta.domain });
+    return next(routing, await this.chain(meta.root ?? meta.run_id), meta.request.backend as RoutingBackend, floor, this.now());
+  }
+
+  /** runs report --by route (#118). */
+  async routeReport({ since, until }: { since: number; until: number }) {
+    return routeReport(await this.routeAttempts(), since, until);
   }
 
   /**

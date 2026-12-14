@@ -357,14 +357,15 @@ async function runsCommand(args: string[]): Promise<number> {
     return 0;
   }
   if (action === "report") {
-    const { values } = parse(rest, { since: { type: "string" }, until: { type: "string" } });
+    const { values } = parse(rest, { since: { type: "string" }, until: { type: "string" }, by: { type: "string" } });
     if (values.since === undefined) throw new UsageError("runs report needs --since");
+    if (values.by !== undefined && values.by !== "route") throw new UsageError("--by takes route");
     const since = utcTimestamp(values.since, "since");
     const until = values.until === undefined ? Date.now() : utcTimestamp(values.until, "until");
     if (since >= until) throw new UsageError("--since must be before --until");
     const { manager } = manage({ reconcileOnStart: false });
     try {
-      print(await manager.report({ since, until }));
+      print(values.by === "route" ? await manager.routeReport({ since, until }) : await manager.report({ since, until }));
       return 0;
     } catch {
       process.stderr.write("agent-mcp runs report: could not read the run store\n");
@@ -390,6 +391,35 @@ async function runsCommand(args: string[]): Promise<number> {
     return news(rest).catch(() => 0);
   }
   if (action === "why") return runsWhy(rest);
+  if (action === "pick" || action === "next") {
+    // What routing would choose (#118), without starting anything.
+    const { manager } = manage({ reconcileOnStart: false });
+    let answer: Awaited<ReturnType<RunManager["routeNext"]>>;
+    try {
+      if (action === "next") {
+        const [id] = parse(rest, {}, 1).positionals;
+        if (!id) throw new UsageError("runs next needs a run id");
+        answer = await manager.routeNext(id);
+      } else {
+        const text = { type: "string" } as const;
+        const { values } = parse(rest, { backend: text, "work-class": text, domain: text, tier: text, role: text, kind: text });
+        if (!values.backend || !values["work-class"]) throw new UsageError("runs pick needs --backend and --work-class");
+        const { role, kind } = values;
+        if (role !== undefined && !["manager", "reviewer", "worker", "explorer"].includes(role)) throw new UsageError("--role is not a role");
+        if (kind !== undefined && !(KINDS as readonly string[]).includes(kind)) throw new UsageError("--kind is not a run kind");
+        answer = await manager.routePick({
+          backend: values.backend, work_class: values["work-class"], domain: values.domain, tier: values.tier,
+          role: role as "worker" | undefined, kind: kind as "implement" | undefined,
+        });
+      }
+    } catch (error) {
+      if (!(error instanceof PolicyError)) throw error;
+      process.stderr.write(`agent-mcp runs ${action}: ${error.reason}\n`);
+      return 1;
+    }
+    print(answer);
+    return "reason" in answer ? 1 : 0;
+  }
   if (action === "label") {
     // The manager's verdict on a finished attempt, for route memory (#118).
     const { values, positionals: [id] } = parse(rest, { outcome: { type: "string" }, cause: { type: "string" } }, 1);
@@ -406,7 +436,7 @@ async function runsCommand(args: string[]): Promise<number> {
       return 1;
     }
   }
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, label, news, report, prune or why");
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, label, pick, next, news, report, prune or why");
   const [id] = parse(rest, {}, 1).positionals;
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {
