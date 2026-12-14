@@ -24,9 +24,9 @@ import { captureDiff, changedFiles } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, progress } from "./report.ts";
 import {
-  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema, tokenFields, validVersion,
+  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
-  type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
+  type RouteLabels, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
 import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./run-store.ts";
 import {
@@ -591,7 +591,8 @@ export class RunManager {
       if (expired()) return;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
-        tier: request.tier, escalated_from: request.escalated_from, ...(skills && { skills: skills.record }),
+        tier: request.tier, escalated_from: request.escalated_from, ...(request.route && parseRoute(request.route)),
+        ...(skills && { skills: skills.record }),
         ...(rules && { child_mcp_tools: rules }), caps, state: "queued",
         // Codex's native review takes a target or instructions, never both (ReviewTarget), so the prompt is dropped.
         ...(backend === "codex" && kind === "review" && request.review_target && { prompt_ignored: true as const }),
@@ -1263,9 +1264,10 @@ export class RunManager {
     }
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy, skills }:
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy, skills,
+    work_class, domain, root, rung, picked, label }:
     Pick<Meta, "run_id" | "verdict" | "reason" | "refused" | "gate" | "session_id" | "tier" | "escalated_from" |
-      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy" | "skills">, full: string): RunResult {
+      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy" | "skills" | keyof RouteLabels>, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
@@ -1276,6 +1278,8 @@ export class RunManager {
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(prompt_ignored && { prompt_ignored }),
       ...(worktree && { worktree }), ...(review && { review }), ...(skills && { skills }),
+      ...(work_class && { work_class }), ...(domain && { domain }), ...(root && { root }), ...(rung && { rung }),
+      ...(picked && { picked }), ...(label && { label }),
     };
   }
 

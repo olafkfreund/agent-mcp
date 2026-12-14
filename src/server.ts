@@ -36,6 +36,11 @@ const state = z.enum(RUN_STATES);
 const text = z.string();
 const maybe = text.optional();
 const count = z.number().optional();
+// Route memory labels (#118).
+const routeLabels = {
+  work_class: maybe, domain: maybe, root: maybe, rung: maybe, picked: maybe,
+  label: z.strictObject({ outcome: z.enum(["pass", "model-fail", "brief-fail", "env-fail"]), cause: maybe, at: z.number() }).optional(),
+};
 const verdict = z.strictObject({ status: state, reason: maybe, workspace_unverified: z.boolean() });
 const refused = z.literal(true).optional();
 /** A repository's .agent-mcp.json was found (#38). */
@@ -57,6 +62,7 @@ const runResult = {
   session_id: maybe,
   tier: maybe,
   escalated_from: maybe,
+  ...routeLabels,
   prompt_ignored: z.literal(true).optional(),
   truncated: z.literal(true).optional(),
   final: maybe,
@@ -171,6 +177,7 @@ export const outputSchemas = {
     runs: z.array(z.strictObject({
       run_id: text, state, reason: maybe, model: text, effort: maybe, refused,
       tier: maybe, escalated_from: maybe, review_of: maybe, review_run: maybe, project_policy: projectPolicy, waiting_on: waitingOn,
+      ...routeLabels,
       request: z.strictObject({ backend: text, kind: text, cwd: text, role: maybe, timeout_s: z.number(), review_by: maybe }),
       created_at: z.number(), started_at: count, finished_at: count, retried: z.boolean().optional(),
     })),
@@ -374,7 +381,8 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   ) {
     const outputSchema: z.ZodObject = outputSchemas[name];
     // Accept unknown keys so they can be reported, without publishing additionalProperties (#12, #32).
-    const accepting = inputSchema.loose().meta({ additionalProperties: undefined });
+    // No $schema either: clients don't read it, and it costs agy's per-tool byte budget (#17, #118).
+    const accepting = inputSchema.loose().meta({ additionalProperties: undefined, $schema: undefined });
     const config = { description, inputSchema: accepting as z.ZodObject, outputSchema, annotations: annotations[name] };
     const known = Object.keys(inputSchema.shape);
     server.registerTool(name, config, async (raw: Record<string, unknown>, ctx: ServerContext) => {

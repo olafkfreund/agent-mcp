@@ -222,6 +222,8 @@ test("the tools carry exact annotations, output schemas and small input schemas"
   }
   // Published input schemas must not drift, e.g. accepting unknown keys must not publish additionalProperties (#12, #32).
   const published = Object.fromEntries(tools.map((tool) => [tool.name, tool.inputSchema]));
+  // No tool advertises $schema; clients default it and it costs agy's byte budget (#118).
+  for (const tool of tools) assert.ok(!Object.hasOwn(tool.inputSchema, "$schema"), tool.name);
   const fixture = fileURLToPath(new URL("fixtures/tool-input-schemas.json", import.meta.url));
   if (process.env.UPDATE_TOOL_SCHEMAS === "1") await writeFile(fixture, `${JSON.stringify(published, null, 2)}\n`);
   assert.deepEqual(published, JSON.parse(await readFile(fixture, "utf8")));
@@ -417,7 +419,10 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
   assert.equal((await server.call("agents_list", { backend: "nope" })).reason, "backend_unavailable");
 
   const labels = { tier: "small.v1_preview-1", escalated_from: "retired-run_1" };
-  const started = await server.call("run_start", server.request("claude", { ...labels, wait_s: 4 }));
+  const started = await server.call("run_start", server.request("claude", { ...labels, route: "bugfix/security", wait_s: 4 }));
+  // A route beside no routing config is only a label (#118).
+  const routeLabels = { work_class: "bugfix", domain: "security" };
+  assert.deepEqual({ work_class: started.result.work_class, domain: started.result.domain }, routeLabels);
   assert.equal(started.state, "succeeded");
   assert.equal(started.result.final_text, "ok\n");
   assert.deepEqual({ tier: started.result.tier, escalated_from: started.result.escalated_from }, labels);
@@ -427,6 +432,7 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
   const result = await server.call("run_result", { run_id });
   assert.equal(result.final_text, "ok\n");
   assert.deepEqual({ tier: result.tier, escalated_from: result.escalated_from }, labels);
+  assert.deepEqual({ work_class: result.work_class, domain: result.domain }, routeLabels);
   assert.equal(result.verdict.status, "succeeded");
   assert.equal(server.text(), `succeeded, run_id: ${run_id}\nok\n`);
   const status = await server.call("run_status", { run_id, wait_s: 0 });
@@ -441,6 +447,7 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
   assert.equal(run.run_id, run_id);
   assert.equal(run.model, "m");
   assert.deepEqual({ tier: run.tier, escalated_from: run.escalated_from }, labels);
+  assert.deepEqual({ work_class: run.work_class, domain: run.domain }, routeLabels);
   assert.ok(!Object.hasOwn(run, "retried"));
 
   for (const [name, input] of [
@@ -883,6 +890,7 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
     { kind: "SENTINEL-VALUE" }, { review_target: "SENTINEL-VALUE" }, { role: "SENTINEL-VALUE" },
     { wait_s: "SENTINEL-VALUE" }, { timeout_s: 1.5 }, { output_schema: "SENTINEL-VALUE" },
     { tier: "SENTINEL/VALUE" }, { escalated_from: "../SENTINEL" },
+    { route: "SENTINEL/VALUE/x" }, { route: "SENTINEL VALUE" }, { route: "/SENTINEL" },
   ]) {
     const result = await server.client.callTool({ name: "run_start", arguments: server.request("claude", input) });
     assert.equal(result.isError, true, JSON.stringify(input));
@@ -1157,7 +1165,8 @@ test("batch tools refuse unsupported input before admission, reload config and p
     fakes: [fake("codex", { args: ["--replay", trace] }), fake("claude")], real: ["agy"],
     shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" }, serve: { configTtlMs: 0 },
   });
-  const input = { backends: ["codex", "claude", "agy", "SENTINEL-BACKEND"], cwd, prompt: "inspect", kind: "ask", findings: true };
+  const input = { backends: ["codex", "claude", "agy", "SENTINEL-BACKEND"], cwd, prompt: "inspect", kind: "ask", findings: true,
+    route: "review/data", tier: "standard" };
   const refused = await call("run_batch", { ...input, review_target: "uncommitted" }, undefined, true);
   assert.equal(refused.reason, "review_target_unsupported");
   assert.equal(refused.ignored_input, true);
@@ -1173,6 +1182,9 @@ test("batch tools refuse unsupported input before admission, reload config and p
   assert.deepEqual(batch.members.map((m: Output) => m.reason ?? m.state),
     ["succeeded", "backend_unavailable", "backend_unverified", "backend_unavailable"]);
   assert.deepEqual(batch.members[0].result.structured_output, structured_output);
+  // run_batch carries route and tier to its members (#118).
+  assert.deepEqual([batch.members[0].result.work_class, batch.members[0].result.domain, batch.members[0].result.tier],
+    ["review", "data", "standard"]);
   assert.ok(batch.members[2].result.gate && batch.members[2].result.refused);
   assert.deepEqual(await call("batch_status", { batch_id: batch.batch_id }), batch);
   assert.ok(text().startsWith(batch.batch_id + "\n"));

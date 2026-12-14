@@ -12,6 +12,12 @@ export const waitSeconds = z.number().min(0).max(50);
 
 const name = z.string().min(1);
 export const validTier = /^[A-Za-z0-9._-]{1,64}$/;
+/** "<work_class>" or "<work_class>/<domain>" (#118); each part follows the tier rule. */
+export const parseRoute = (route: string): { work_class: string; domain?: string } => {
+  const [work_class, domain] = route.split("/");
+  return { work_class, ...(domain !== undefined && { domain }) };
+};
+const validRoute = (route: string) => route.split("/").length <= 2 && route.split("/").every((part) => validTier.test(part));
 // A skill is a direct entry of a trusted folder: no "/" and no "..", so a name never walks out of one (#110).
 export const skillName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 export const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
@@ -27,6 +33,8 @@ export const runRequestSchema = z.strictObject({
   model: name.optional(),
   effort: name.optional(),
   tier: z.string().refine((value) => validTier.test(value)).optional(),
+  // Without model and effort it asks for the automatic pick (#118). Refined on the field so .pick() keeps working.
+  route: z.string().refine(validRoute).optional(),
   escalated_from: z.string().refine((value) => validId.test(value)).optional(),
   mode: name.optional(),
   agent: name.optional(),
@@ -60,7 +68,7 @@ export const FINDINGS_SCHEMA = {
   },
 };
 export const batchRequestSchema = runRequestSchema.pick({
-  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true, skills: true,
+  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true, skills: true, route: true, tier: true,
 }).extend({
   prompt: runRequestSchema.shape.prompt.unwrap(),
   kind: z.enum(["review", "ask"]),
@@ -80,7 +88,16 @@ export function batchReply(batch_id: string, members: BatchMember[]) {
 }
 
 export type RunRequest = z.input<typeof runRequestSchema>;
-type RunLabels = Pick<RunRequest, "tier" | "escalated_from">;
+/** Route memory labels (#118): all top-level and optional, so old records and readers keep working. */
+export type RouteLabels = {
+  work_class?: string;
+  domain?: string;
+  root?: string;
+  rung?: string;
+  picked?: string;
+  label?: { outcome: "pass" | "model-fail" | "brief-fail" | "env-fail"; cause?: string; at: number };
+};
+type RunLabels = Pick<RunRequest, "tier" | "escalated_from"> & RouteLabels;
 
 export type Verdict = ReturnType<typeof verdict>;
 // reviewing: the implement run has its verdict and waits for its chained review (#35).
