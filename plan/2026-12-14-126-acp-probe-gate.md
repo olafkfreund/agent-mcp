@@ -256,3 +256,4 @@ a fixed release, so revert only together with keeping that hold.
 - codex-plan r1 F4 the regression matrix omits tier, agy print and a failed dry run => fixed (step 3 matrix)
 - codex-plan r1 F5 live checks do not prove the child MCP call or the image copy => fixed (steps 1 and 5)
 - codex-plan r1 F6 wrong test command and the advisory cause omitted at O5 => fixed (step 1 command; post-merge 3)
+- agy-diff r1: 0 findings
