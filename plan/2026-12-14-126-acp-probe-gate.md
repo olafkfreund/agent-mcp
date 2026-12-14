@@ -202,7 +202,11 @@ a fixed release, so revert only together with keeping that hold.
 
 ## Deviations
 
-None yet.
+- Step 5: the first agy `review` ("Review the last commit") ended `denied_actions`: agy tried a shell
+  command (`git`), which ACP denies in every `review` and `ask` (docs/security.md, permissions by kind).
+  That was also true on agy 1.5.29. On the live 1.5.30 the owner's interactive allow list ran it without
+  asking, which is the bypass this fixes. Rerun with the diff in the prompt, as `second-opinion` sends agy
+  diffs → succeeded. No code change; agy reviews must carry their diff, as they did before 1.5.30.
 
 ## Evidence
 
@@ -226,6 +230,22 @@ None yet.
 - 4: `grep -c acp_probe_failed docs/tools.md docs/security.md` → 2, 1
 - 4: `python3 -I linkcheck.py` (README and docs/*.md) → links ok
 - O5: `grep -c acp_probe_failed docs/security.md` → 1 (docs part; the advisory is post-merge)
+- 5: `node dist/cli.js doctor --backend agy` (scratch state, before probing) → acp-probe warn "not probed for this launch"
+- 5: `node dist/cli.js doctor --probe --backend agy` → guard-probe passed, acp-handshake ok, acp-probe ok; agy-acp-isolated {version 1.5.30, ok true}
+- 5: `node dist/cli.js doctor --backend agy` → acp-probe ok "passed for this version"
+- 5: `node dist/cli.js run --backend agy --kind ask` → succeeded, no acp_unprobed event
+- 5: `node dist/cli.js run --backend agy --kind review` (diff in the prompt) → succeeded
+- 5: `node dist/cli.js run --backend agy --kind implement` (scratch linked worktree) → succeeded, changed a.txt
+- 5: `node dist/cli.js run --backend agy --kind ask --role explorer` (llm-index status) → succeeded; events tool_call and tool_result llm-index/status
+- 5: `node dist/cli.js run --backend agy --kind implement` (image prompt) → succeeded, agy-images/blue_circle_icon_1797269531627.jpg, no warning
+- 5: `node dist/cli.js run --backend agy --kind ask` (the advisory's reproduction) → failed denied_actions; the secret in no run file
+- 5: `node dist/cli.js run --backend agy --kind ask` (failed isolated record) → refused acp_probe_failed, gate failed 1.5.30, doctor hint
+- 5: `node dist/cli.js doctor --backend agy` (failed isolated record) → fail "agy runs are refused until doctor --probe --backend agy passes"
+- 5: `node dist/cli.js run --backend codex --kind ask` → succeeded; `--backend claude` → succeeded
+- 5: `jq -r 'keys[]' ~/.local/state/agent-mcp/probes.json | grep -c acp-isolated` → 0 (live state not written)
+- O1: `node dist/cli.js run --backend agy --kind ask` (failed isolated record, real agy 1.5.30) → refused acp_probe_failed
+- O3: `node dist/cli.js run` (agy ask, review, implement, child MCP, image; Codex; Claude) → all succeeded
+- O4: `node dist/cli.js doctor --backend agy` → fail, warn and ok lines for the three states
 
 ## Review triage
 
