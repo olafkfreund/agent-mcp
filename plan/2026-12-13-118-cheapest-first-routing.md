@@ -310,6 +310,8 @@ and parent `review` objects gain no field, so the old strict output schemas stil
   `test/configure.test.ts:36` requires the `config_apply` loosening table to cover every config schema path.
   Every `routing` change is classed as loosening (owner approval through `config_apply`), so `src/configure.ts`
   is unchanged.
+- Step 4: `src/cli.ts` (not in `files:`) gains the `runs label` usage line, asserted by the existing `--help`
+  test. The label logic lives in `RunManager.label` (`src/runs.ts`), which already owns run meta reads and writes.
 
 ## Evidence
 
@@ -319,6 +321,11 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 - 2: `node --test test/routing.test.ts` → 18 pass (implemented by Codex run c351854d, reviewed and rerun by the manager)
 - 2: `npm run check` → 547 tests, 547 pass, 0 fail
 - O3: `node --test test/routing.test.ts` → pick cases pass
+- 4: `node --test test/route-memory.test.ts` → 6 pass (0600, 4 KiB cap, torn line, last label wins, 2 processes × 50 appends → 100 whole lines)
+- 4 red: `node --test --test-name-pattern=torn test/route-memory.test.ts` with records written without the leading newline → 1 fail (the torn line swallows the next record)
+- 4: `node --test test/cli.test.ts` (runs label) → refusals, log first, meta failure after append, relabel resync, prune keeps the log
+- 4: `npm run check` → 554 tests, 554 pass, 0 fail
+- O6: `node --test test/route-memory.test.ts test/cli.test.ts` → only labelled, routed, finished runs enter the log
 - O4: `node --test test/routing.test.ts` → next cases pass, incl. expired failures still blocking
 - 3: `npm run check` → 529 tests, 529 pass, 0 fail
 - 3: `node --test test/server.test.ts` → 61 pass (route round trip through run_start, run_result, runs_list and run_batch; bad routes refused; no `$schema`)

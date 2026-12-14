@@ -14,6 +14,8 @@ import {
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
+import { appendLabel } from "./route-memory.ts";
+import type { RouteOutcome, RoutingBackend } from "./routing.ts";
 import { skillFolders } from "./config.ts";
 import { debugLog } from "./debuglog.ts";
 import { gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
@@ -1074,6 +1076,30 @@ export class RunManager {
   }
 
   /** Undefined means there is no such run; a read that is too slow throws instead. */
+  /**
+   * Labels a finished, routed run for route memory (#118). The log line is appended first and is the source of truth;
+   * the meta label is a display copy, so a failure after the append is fixed by labelling again.
+   */
+  async label(id: string, outcome: RouteOutcome, cause?: string): Promise<NonNullable<Meta["label"]>> {
+    if (!this.setup.config.routing) throw new PolicyError("routing_unconfigured", "the config has no routing block");
+    const meta = await this.meta(id);
+    if (!meta) throw new PolicyError("run_not_found", "unknown run id");
+    if (!terminal(meta.state)) throw new PolicyError("run_not_finished", "only a finished run can be labelled");
+    if (meta.refused) throw new PolicyError("run_refused", "a refused run cannot be labelled");
+    if (!meta.rung || !meta.work_class) throw new PolicyError("not_routed", "the run has no rung or work class");
+    const now = this.now();
+    const tokens = meta.result?.usage?.total_tokens;
+    await appendLabel(this.stateDir, {
+      date: new Date(now).toISOString(), run_id: meta.run_id, root: meta.root ?? meta.run_id,
+      attempt_at: new Date(meta.created_at).toISOString(), backend: meta.request.backend as RoutingBackend,
+      rung: meta.rung, work_class: meta.work_class, ...(meta.domain && { domain: meta.domain }), outcome,
+      ...(typeof tokens === "number" && { tokens }),
+    });
+    const label = { outcome, ...(cause && { cause }), at: now };
+    await atomicMeta(this.dir(id), { ...meta, label });
+    return label;
+  }
+
   async get(id: string, options?: Partial<Deadline>) {
     if (!validId.test(id)) return;
     const read = async () => {

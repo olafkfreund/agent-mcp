@@ -12,6 +12,7 @@ import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
 import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
+import type { RouteOutcome } from "./routing.ts";
 import { backendAdapters } from "./server.ts";
 import { BACKENDS, FINAL_STATES, KINDS, UNFINISHED, validId } from "./states.ts";
 import { cleanWorktrees } from "./worktrees.ts";
@@ -389,7 +390,23 @@ async function runsCommand(args: string[]): Promise<number> {
     return news(rest).catch(() => 0);
   }
   if (action === "why") return runsWhy(rest);
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, news, report, prune or why");
+  if (action === "label") {
+    // The manager's verdict on a finished attempt, for route memory (#118).
+    const { values, positionals: [id] } = parse(rest, { outcome: { type: "string" }, cause: { type: "string" } }, 1);
+    if (!id) throw new UsageError("runs label needs a run id");
+    if (!["pass", "model-fail", "brief-fail", "env-fail"].includes(values.outcome ?? "")) {
+      throw new UsageError("--outcome must be pass, model-fail, brief-fail or env-fail");
+    }
+    try {
+      print({ run_id: id, label: await manage({ reconcileOnStart: false }).manager.label(id, values.outcome as RouteOutcome, values.cause) });
+      return 0;
+    } catch (error) {
+      if (!(error instanceof PolicyError)) throw error;
+      process.stderr.write(`agent-mcp runs label: ${error.reason}\n`);
+      return 1;
+    }
+  }
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, label, news, report, prune or why");
   const [id] = parse(rest, {}, 1).positionals;
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {

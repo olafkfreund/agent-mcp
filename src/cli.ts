@@ -30,6 +30,7 @@ Commands:
   runs    report --since <UTC timestamp> [--until <UTC timestamp>]
   runs    prune [--dry-run]
   runs    why <id> | --last [n]
+  runs    label <id> --outcome pass|model-fail|brief-fail|env-fail [--cause <text>]
   worktree clean [--dry-run]
   project check [dir]
 

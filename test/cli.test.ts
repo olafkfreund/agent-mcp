@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -41,6 +41,7 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   assert.match(usage, /config +show \| preview <patch\.json> \| apply <preview_id> \[--yes\]/);
   assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
   assert.match(usage, /runs +why <id> \| --last \[n\]/);
+  assert.match(usage, /runs +label <id> --outcome pass\|model-fail\|brief-fail\|env-fail \[--cause <text>\]/);
   assert.match(usage, /\[--tier T\] \[--escalated-from ID\]/);
   assert.deepEqual(JSON.parse(runLine), { state: "failed", reason: "invalid_input" });
 });
@@ -1510,4 +1511,65 @@ test("runs why still prints debug entries when the event log can't be read; usag
     assert.equal(usage.code, 2);
     assert.ok(!usage.stderr.includes("\u001b"), JSON.stringify(usage.stderr));
     assert.match(usage.stderr, /\\u001bbad/);
+  });
+
+test("runs label appends to route memory first, refuses unfinished, refused and unrouted runs, and prune keeps the log (#118)",
+  { timeout: 60_000 }, async (t) => {
+    const { root, env, stateDir } = await home(t);
+    const label = (...args: string[]) => exec([cli, "runs", "label", ...args], env, root);
+    const log = join(stateDir, "route-memory.ndjson");
+    const config = join(root, "config", "agent-mcp", "config.json");
+    const routing = { ladder: [{ id: "r0", codex: { model: "luna", effort: "low" } }, { id: "r3", codex: { model: "sol", effort: "medium" } }] };
+    const old = Date.now() - 60 * 86_400_000;
+    const plant = async (id: string, meta: object) => {
+      await mkdir(join(stateDir, "runs", id), { recursive: true, mode: 0o700 });
+      await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
+        run_id: id, created_at: old, finished_at: old, model: "sol", request: { backend: "codex", kind: "implement", cwd: root, timeout_s: 60 },
+        state: "succeeded", ...meta,
+      }));
+    };
+    const meta = async (id: string) => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    await plant("routed", { rung: "r3", work_class: "implement-step", domain: "security", root: "first", result: { changed_files: [], usage: { total_tokens: 7 } } });
+    await plant("running", { state: "running", rung: "r3", work_class: "implement-step" });
+    await plant("refused", { state: "failed", refused: true, rung: "r3", work_class: "implement-step" });
+    await plant("unrouted", {});
+
+    assert.equal((await label("routed")).code, 2, "--outcome is required");
+    assert.equal((await label("routed", "--outcome", "great")).code, 2);
+    await mkdir(dirname(config), { recursive: true });
+    await writeFile(config, "{}");
+    assert.deepEqual([(await label("routed", "--outcome", "pass")).stderr], ["agent-mcp runs label: routing_unconfigured\n"]);
+    await writeFile(config, JSON.stringify({ routing }));
+    for (const [id, reason] of [["running", "run_not_finished"], ["refused", "run_refused"], ["unrouted", "not_routed"], ["absent", "run_not_found"]]) {
+      const refused = await label(id, "--outcome", "pass");
+      assert.deepEqual([refused.code, refused.stderr], [1, `agent-mcp runs label: ${reason}\n`]);
+    }
+    assert.ok(!existsSync(log), "a refused label writes nothing");
+
+    const first = await label("routed", "--outcome", "model-fail", "--cause", "SENTINEL-CAUSE");
+    assert.equal(first.code, 0, first.stderr);
+    const lines = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((raw) => JSON.parse(raw));
+    assert.deepEqual(lines().map(({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend }) =>
+      ({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend })),
+    [{ run_id: "routed", root: "first", rung: "r3", work_class: "implement-step", domain: "security", outcome: "model-fail", tokens: 7, backend: "codex" }]);
+    assert.ok(!readFileSync(log, "utf8").includes("SENTINEL"), "no cause text in the log");
+    assert.deepEqual([(await meta("routed")).label.outcome, (await meta("routed")).label.cause], ["model-fail", "SENTINEL-CAUSE"]);
+
+    // The meta copy fails after the append: the log line stays, and labelling again resyncs the copy.
+    await chmod(join(stateDir, "runs", "routed"), 0o500);
+    const failed = await label("routed", "--outcome", "pass");
+    await chmod(join(stateDir, "runs", "routed"), 0o700);
+    assert.notEqual(failed.code, 0);
+    assert.deepEqual(lines().map(({ outcome }) => outcome), ["model-fail", "pass"]);
+    assert.equal((await meta("routed")).label.outcome, "model-fail");
+    assert.equal((await label("routed", "--outcome", "pass")).code, 0);
+    assert.equal((await meta("routed")).label.outcome, "pass");
+
+    // Pruning never touches the log, with retain_days 0 or with old runs removed.
+    const before = readFileSync(log, "utf8");
+    await writeFile(config, JSON.stringify({ routing, policy: { retain_days: 0 } }));
+    assert.equal((await exec([cli, "runs", "prune"], env, root)).code, 0);
+    await writeFile(config, JSON.stringify({ routing }));
+    assert.match((await exec([cli, "runs", "prune"], env, root)).stdout, /^pruned [1-9]/);
+    assert.equal(readFileSync(log, "utf8"), before);
   });
