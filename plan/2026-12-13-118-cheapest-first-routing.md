@@ -345,6 +345,8 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 - 6: `npm run check` → 564 tests, 564 pass, 0 fail
 - O7: `node --test --test-name-pattern="runs pick, runs next" test/cli.test.ts` → runs report --by route shows start and pass rungs per work class
 - O3: `node --test --test-name-pattern="runs pick, runs next" test/cli.test.ts` → runs pick prints the admission pick
+- 7: `npm run check` → 564 tests, 564 pass, 0 fail (incl. test/package.test.ts: every config key documented, skill within 150 lines)
+- 7: docs/tools.md, docs/config.md, skills/agent-mcp-delegate/SKILL.md, CHANGELOG.md
 - O4: `node --test test/routing.test.ts` → next cases pass, incl. expired failures still blocking
 - 3: `npm run check` → 529 tests, 529 pass, 0 fail
 - 3: `node --test test/server.test.ts` → 61 pass (route round trip through run_start, run_result, runs_list and run_batch; bad routes refused; no `$schema`)

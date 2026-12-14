@@ -509,6 +509,38 @@ is **loosening**.
 ### `memory_days`
 
 How far back route memory is read when picking a rung. Defaults to `90`.
+Retries count every label of their task whatever its age.
+
+A worked example: the managed role table as a ladder. Every model the roles
+use is on it, so no current role pair is `off_ladder`.
+
+```json
+"routing": {
+  "ladder": [
+    { "id": "r0", "claude": { "model": "haiku", "effort": "low" }, "codex": { "model": "gpt-6-luna", "effort": "low" },
+      "agy": { "model": "gemini-4-hydrogen-low" } },
+    { "id": "r1", "claude": { "model": "haiku", "effort": "medium" }, "codex": { "model": "gpt-6-luna", "effort": "medium" },
+      "agy": { "model": "gemini-4-hydrogen-low" } },
+    { "id": "r3", "claude": { "model": "sonnet", "effort": "medium" }, "codex": { "model": "gpt-6.2-sol", "effort": "medium" },
+      "agy": { "model": "gemini-4-hydrogen-medium" } },
+    { "id": "r5", "claude": { "model": "opus", "effort": "medium" }, "codex": { "model": "gpt-6.2-astra", "effort": "medium" },
+      "agy": { "model": "gemini-4-neon-medium" } },
+    { "id": "r6", "claude": { "model": "opus", "effort": "high" }, "codex": { "model": "gpt-6.2-astra", "effort": "high" },
+      "agy": { "model": "gemini-4-neon-high" } }
+  ],
+  "start": { "light": "r0", "standard": "r3", "heavy": "r6" },
+  "floors": {
+    "roles": { "reviewer": "r5", "manager": "r5" },
+    "tiers": { "standard": "r3", "heavy": "r5" },
+    "domains": { "security": "r5", "data": "r5" }
+  },
+  "memory_days": 90
+}
+```
+
+Labels go to `route-memory.ndjson` in the state directory (mode 0600), one line
+per `agent-mcp runs label`, with no prompt, path or cause text. Run pruning
+never touches it. See [routing](tools.md#routing).
 
 ## Per-project policy (`.agent-mcp.json`)
 

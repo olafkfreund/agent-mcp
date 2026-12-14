@@ -102,7 +102,8 @@ Listing entries that aren't plain names are dropped.
 | `role` | no | `manager`, `reviewer`, `worker`, `explorer`; default `worker`, `reviewer` or `explorer` by kind |
 | `model`, `effort` | no | override the role; `model` must be in `allowed_models` when that is set |
 | `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
-| `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained |
+| `route` | no | `"<work_class>"` or `"<work_class>/<domain>"`, each part like `tier`. Without `model` and `effort` it asks for the [automatic pick](#routing); with either it only labels the run and sets its floors |
+| `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names |
 | `mode` | no | can only lower the role's permissions |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
@@ -117,7 +118,8 @@ Listing entries that aren't plain names are dropped.
 
 Output: `run_id?`, `state`, `reason?`, `worktree?`, `review?`, `result?` (as `run_result`),
 `stale_server?` (`true` when the server is stale, refusals included) and, for
-a refusal, `refused` and `gate?`. See [refusals](#refusals).
+a refusal, `refused`, `gate?` and `floor?`. See [refusals](#refusals). A dry run
+also returns `rung?`, `floor?` and `reasons?` when routing is configured.
 
 A refused request has `state: failed`, a `reason`, a `run_id` and `refused:
 true`. A failure before a run exists has `state: failed` and no `run_id`.
@@ -241,7 +243,9 @@ verdicts as before.
 
 Call `run_batch` with two to five distinct IDs in `backends`, a shared
 `kind` (`review` or `ask`), `prompt` and absolute `cwd`. Optional fields
-are `role`, `skills`, `timeout_s`, `wait_s` and `findings`. Batch members all get the same skills. Name the diff or plan
+are `role`, `skills`, `timeout_s`, `wait_s`, `findings`, `tier` and `route`. Batch members all get the same skills.
+A `route` is an automatic pick for every member; a `tier` alone keeps the role's pair and is checked against the
+tier floor. A member refused by a floor carries `floor` in its `result`. Name the diff or plan
 in the prompt. Each provider runs independently and uses its own quota.
 
 The reply includes a `batch_id`, a state of `running` or `done`, and
@@ -395,7 +399,8 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
-`skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`.
+`skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
+`no_rung`, `routing_blocked`, `label_missing`, `routing_unconfigured` (see [routing](#routing)).
 
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
@@ -455,6 +460,26 @@ A refusal keeps a metadata-only run record: `state: failed`, `reason`,
 `refused`, `gate` and the request's backend, kind, role and timeout. `cwd`
 is the resolved path, or `""` when the request was refused before its
 `cwd` was resolved. No prompt, environment or config is written.
+
+## Routing
+
+With a [`routing`](config.md#routing) block (#118), every run's model and effort are checked against a floor:
+the highest of its role's floor, the reviewer floor for `kind: review`, its tier's floor and its domain's floor.
+A pair below it is refused with `below_floor`; a pair not on the ladder, when a floor applies, with `off_ladder`.
+The refusal carries `floor: { rung, reasons }`, and so does `run_result` for the refused run. A chained review
+keeps its reviewer pair and inherits the parent's `tier` and domain; its refusal is in the parent's `review`
+(`reason` and `run_id`), and `run_result` on that `run_id` gives the floor.
+
+A `route` without `model` and `effort` picks a rung from route memory: the cheapest rung with at least two
+passes and more passes than model failures, one rung lower if that is untested, else the tier's start rung,
+always raised to the floor. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
+the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
+three failures or two model failures. An unlabelled newest attempt is `label_missing`. Without a routing block
+the pick is `routing_unconfigured`.
+
+Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
+A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
+`picked`, and a labelled run its `label`, on `run_result` and `runs_list`.
 
 ## Tool errors
 
@@ -607,3 +632,10 @@ has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
 integers separately, including recorded zeroes. A field with no observations
 has a `null` sum. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
+
+`runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`
+(#118). A task is one `root` and is in the window when its newest attempt is. Its start rung is the root
+attempt's own, or `unknown` once that attempt is neither retained nor labelled. Columns: `tasks`, `passes`,
+`model_failures`, `escalations`, `unlabelled` (attempts with no label) and `tokens` (`sum`, `observed_attempts`).
+`runs pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K]` prints the pick with its
+floor and reasons; `runs next <id>` prints the rung a retry of that run's task would get, or why it stops.
