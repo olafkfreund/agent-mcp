@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
 import { herdrWrap } from "../src/herdr.ts";
 import { checkGuards } from "../src/policy.ts";
-import { gateState, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, type BackendProbe } from "../src/probes.ts";
+import { gateState, guardFor, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 
 async function stateDir(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "agent-mcp-probes-"));
@@ -119,4 +119,35 @@ test("herdr falls back to a direct spawn when the probes file is corrupt (#62)",
   const config = configSchema.parse({ herdr: { enabled: true, wrapper: "herdr-run" } });
   assert.equal(herdrWrap(config, "probe-62", env), undefined);
   assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes("probe has not passed")));
+});
+
+test("tryProbeLock admits one holder at a time and takes over a stale lock (#124)", async (t) => {
+  const dir = await stateDir(t);
+  const first = await tryProbeLock(dir, "agy");
+  assert.ok(first);
+  assert.equal(await tryProbeLock(dir, "agy"), undefined);
+  // Another backend has its own lock.
+  const other = await tryProbeLock(dir, "codex");
+  assert.ok(other);
+  await other();
+  await first();
+  const again = await tryProbeLock(dir, "agy");
+  assert.ok(again);
+  // A lock left by a killed process expires.
+  const old = new Date(Date.now() - 120_000);
+  await utimes(join(dir, "probe-agy.lock"), old, old);
+  const taken = await tryProbeLock(dir, "agy");
+  assert.ok(taken);
+  await taken();
+  await again();
+});
+
+test("guardFor returns a guard result only when it names this version (#124)", () => {
+  const legacy: BackendProbe = { version: "1.0.0", ok: true, at: 1, guard: { version: "0.9.0", passed: true } };
+  assert.equal(guardFor(legacy, "1.0.0"), undefined);
+  assert.deepEqual(guardFor({ ...legacy, guard: { version: "1.0.0", passed: false } }, "1.0.0"), { version: "1.0.0", passed: false });
+  const current: BackendProbe = { version: "1.0.0", at: 1, versions: { "1.0.0": { at: 1, guard: { passed: true } }, "0.9.0": { at: 1 } } };
+  assert.deepEqual(guardFor(current, "1.0.0"), { version: "1.0.0", passed: true });
+  assert.equal(guardFor(current, "0.9.0"), undefined);
+  assert.equal(guardFor(current, undefined), undefined);
 });

@@ -241,9 +241,18 @@ Steps 3 to 5 are sequential and stay with the manager.
 
 ## Deviations
 
-None yet.
+- Step 1: the probe lock is touched every 20 s while held, since a turn outlasts the 60 s stale expiry; a second
+  caller still never waits.
+- Step 1: "cannot run" also covers `backend_unavailable` and `timed_out`, which say nothing about the version either.
+- Step 1: tests (a)-(h) call `doctor()` with the counting fake adapter and assert the same `probed` array the CLI
+  prints; the CLI test covers the flag, `--json` shape, `--backend` and exit status. (i) compares `doctor --json`
+  with and without the flag on one state, and the existing doctor tests keep `doctor` and `--probe` unchanged.
 
 ## Evidence
+
+- 1: `node --test test/cli.test.ts test/probes.test.ts` (probe-if-changed, tryProbeLock, guardFor) → 6 new tests pass
+- 1 red: `node --test --test-name-pattern="probe-if-changed|tryProbeLock|guardFor" test/cli.test.ts test/probes.test.ts` → fail 2 (SyntaxError: no export named 'guardFor') on the source before the change
+- 1: `npm run check` → 580 tests, 580 pass, 0 fail
 
 ## Review triage
 
