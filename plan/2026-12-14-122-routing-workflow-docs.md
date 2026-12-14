@@ -317,9 +317,15 @@ deleted.
 
 ## Deviations
 
-None yet.
+- Step 1: the worker's run ended `failed` / `denied_actions` (a Claude permission denial; agent-mcp records only the
+  tool name, so the blocked call is unknown). The file was complete; the manager reviewed it, added the
+  `routing_blocked` stop condition from `docs/tools.md#routing`, reran the checks and labelled the attempt `pass`.
 
 ## Evidence
+
+- 1: `agent-mcp runs result 61f201d0` → Claude worker, route docs, tier standard, rung r1 (sonnet, medium), label pass
+- 1: `grep -c '^## ' docs/workflow.md` → 8, the plan's headings in order
+- 1: `python3 -I linkcheck.py` → links ok; `python3 -I privacy.py docs/workflow.md` → privacy ok
 
 ## Review triage
 

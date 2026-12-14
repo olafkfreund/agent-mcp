@@ -1,0 +1,178 @@
+# The team workflow
+
+This page shows one way to run a coding team on agent-mcp: who does what,
+how tiers pick a model, how results are labelled, and where a person decides.
+For each tool and setting, see [tools](tools.md) and [config](config.md).
+
+## The loop
+
+One task has one manager session. Everything else is a run the manager starts.
+
+| Who | Does | Writes to the repository |
+|---|---|---|
+| Manager | Plans, reviews and commits | Yes |
+| Worker | Implements one plan step, with `run_start` and `kind: implement` in a linked worktree | Only in its worktree |
+| Reviewer | Reads the diff or plan, on a provider other than the implementer | No |
+
+1. The manager writes a plan with small steps, each with a check.
+2. A worker implements one step.
+3. The manager reads the diff and reruns the check.
+4. A reviewer on another provider reviews the diff.
+5. The manager commits.
+
+## Roles and models
+
+agent-mcp has four roles. Each role binds a model to each backend.
+
+| Role | Does | Claude | Codex | agy |
+|---|---|---|---|---|
+| `manager` | Plans, reviews, commits | `<claude-model>` | `<codex-model>` | `<agy-model>` |
+| `reviewer` | Read-only reviews | `<claude-model>` | `<codex-model>` | `<agy-model>` |
+| `worker` | Implements plan steps | `<claude-model>` | `<codex-model>` | `<agy-model>` |
+| `explorer` | Looks things up | `<claude-model>` | `<codex-model>` | `<agy-model>` |
+
+The placeholders are the ones in `examples/config.example.json`.
+[Config](config.md#roles) describes every role setting.
+
+**Example: the owner's table in December 2026.** Your models will differ.
+
+| Role | Claude | Codex | agy |
+|---|---|---|---|
+| `manager` | `opus` (high) | `gpt-6.2-astra` (high) | `gemini-4-neon-high` |
+| `reviewer` | `opus` (medium) | `gpt-6.2-astra` (medium) | `gemini-4-neon-medium` |
+| `worker` | `sonnet` (medium) | `gpt-6.2-sol` (medium) | `gemini-4-hydrogen-medium` |
+| `explorer` | `haiku` (low) | `gpt-6-luna` (low) | `gemini-4-hydrogen-low` |
+
+## Tiers and routing
+
+Each plan step gets a tier. The tier names a rung on the
+[`routing`](config.md#routing) ladder through `routing.start`.
+
+| Tier | Use it for |
+|---|---|
+| `light` | Mechanical edits and small documentation changes with a check |
+| `standard` | Local new logic or routine changes with a regression check |
+| `heavy` | Security, secrets, money, migration, concurrency or deployment changes |
+
+A tiered handoff passes `tier` and `route: "<work class>[/<domain>]"`, with no
+`model` or `effort`. agent-mcp then picks the rung. The pick rule, from
+[tools](tools.md#routing):
+
+> A `route` without `model` and `effort` picks a rung from route memory: the
+> cheapest rung with at least two passes and more passes than model failures,
+> one rung lower if that is untested, else the tier's start rung, always raised
+> to the floor.
+
+Floors stop a run from going too low. Set domain floors, in
+`routing.floors.domains`, for risky work such as security, secrets and deploys.
+
+Without `route` there is no automatic pick. The given pair is still checked
+against any role, kind or tier floor that applies, and can be refused
+(`below_floor`, `off_ladder`). Only a run that no floor covers is left as it
+was.
+
+## Labels and retries
+
+Route memory holds only the manager's labels. A run that succeeded teaches
+nothing until the manager labels it.
+
+The manager reruns the step's check, then labels the attempt once:
+
+```sh
+agent-mcp runs label <id> --outcome pass
+```
+
+A failed attempt is triaged first. The class decides the label.
+
+| Triage class | Label |
+|---|---|
+| Capability: the model could not do it | `model-fail` |
+| Plan gap: the brief was wrong or incomplete | `brief-fail` |
+| Environment or flaky check | `env-fail` |
+
+Before a retry, ask for the next rung:
+
+```sh
+agent-mcp runs next <id>
+```
+
+A model failure climbs to the next different pair; a brief or environment
+failure stays on the same rung. `runs next` answers `routing_blocked` after
+three failures or two model failures. A `routing_blocked` answer or a
+`brief-fail` returns the step to the manager.
+There are at most three attempts per step. A retry passes `escalated_from`, so
+agent-mcp can follow the task's attempts.
+
+## Reviews
+
+| Review | How | Use it for |
+|---|---|---|
+| Quick | `review_by` on an `implement` run chains a review on another backend | One worker's diff |
+| Council | `run_batch` with `kind: review` asks two or more backends | A plan or diff that needs several opinions |
+
+Plan and diff reviews run under a reviewer contract: a fixed set of rules for
+what the reviewer reads and how it reports. See
+[tools](tools.md#run_batch-and-batch_status) for the batch fields.
+
+Review output is advice. It never approves a plan, a diff or a merge. The
+manager verifies each finding before acting on it.
+
+## Gates stay with a person
+
+agent-mcp approves nothing. A verdict says what a run did, not that you want it.
+
+Keep the gates in the repository, where they have history:
+
+1. **Intent:** why the change is needed. A person approves it.
+2. **Spec:** what will be built. A person approves it.
+3. **Plan:** the steps and their checks. A person approves it.
+
+No implementation starts before the plan is approved. One example is the
+owner's NixOS setup, which puts these rules in its `handoff` and
+`second-opinion` skills.
+
+## Watching cost
+
+`runs report` counts finished runs. Always pass `--since`, as a UTC timestamp
+ending in `Z`. Add `--by route` to group routed tasks instead.
+
+```sh
+agent-mcp runs report --since 2026-11-14T00:00:00Z
+agent-mcp runs report --since 2026-11-14T00:00:00Z --by route
+```
+
+A 30-day sample, summed per backend. The source is:
+
+```sh
+agent-mcp runs report --since 2026-11-14T00:00:00Z --until 2026-12-14T15:51:26Z
+```
+
+| Backend | Runs | Verdict passed |
+|---|---|---|
+| Codex | 1,190 | 1,101 |
+| Claude | 390 | 307 |
+| agy | 367 | 244 |
+
+"Passed" is the run's verdict. It is not a person's acceptance.
+
+Token sums cover only runs that reported usage. Each token field has an
+`observed_runs` count, so compare it with `runs` before you read a sum.
+[Tools](tools.md#usage-reports) lists every column.
+
+## Onboarding a teammate
+
+Start with [getting started](onboarding.md). The
+[feature tour](showcase.md) shows each feature.
+
+- [ ] Install the CLIs and use their subscription logins: `codex login`,
+      `claude` and agy's sign-in.
+- [ ] Run `agent-mcp doctor`.
+- [ ] Share a config with `roles`, `routing.ladder`, `routing.start` and
+      `routing.floors.domains`.
+- [ ] Register the server: `agent-mcp install <client> --print`, then
+      `agent-mcp install <client> --yes`.
+- [ ] Add the `agent-mcp-delegate` and `agent-mcp-review` skills.
+- [ ] Run a first `ask`, a first review and a first `implement`.
+- [ ] Run a first routed task and label it.
+
+Read [security](security.md) before you widen what a role may do.
