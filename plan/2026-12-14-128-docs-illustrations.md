@@ -180,8 +180,16 @@ Revert the PR. Docs and images only.
 
 ## Deviations
 
-None yet.
+- Step 2: agy's image tool draws at most 16:9, so the hero is 16:9, not 2.5:1. Cropping it would cut the card's rounded
+  border, so the hero is 1200×675 like the others; prompts.md says so.
+- Step 2: agy's own hook stopped it copying its images into `docs/images/src/` (it may not touch its own state
+  directory). The manager took them from agent-mcp's copy in the run's `agy-images/` instead.
 
 ## Evidence
+
+- 1: `privacy check docs/images/prompts.md` → privacy ok
+- 2: agent-mcp run 0145ab6c (agy, tier light, gemini-4-hydrogen-low) → succeeded; five images, each viewed by the manager: no lettering, faces or logos, palette as specified
+- 3: `size check` → 5 files, largest 27172 bytes, total 102218 bytes
+- O5: `size check` → each ≤ 200 KB, total 102218 bytes
 
 ## Review triage
