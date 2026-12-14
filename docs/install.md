@@ -60,6 +60,16 @@ guards, herdr when enabled, the skill directory and the version gate.
   sometimes does, though it may also have read the file and not quoted it.
   Check `tool_calls` on its runs, and use a higher effort for asks that must
   read files (#62).
+- `agent-mcp doctor --probe-if-changed` runs only the probes this version has
+  no result for yet: the guard probe, the isolated ACP probe, and the model
+  turn for an untested version. A recorded result, passed or failed, is never
+  probed again, and a disabled backend is skipped. A probe that could not run
+  (out of quota, signed out, a guard command that would not start) fails and
+  records nothing, so the next call tries again. Only one caller probes a
+  backend at a time; another reports `probe-lock` and spends nothing. With
+  `--json` the reply adds `probed`: per backend its `version`, a `result`
+  (`probed`, `not_run` or `skipped`) and each probe's result (`ok`, `failed`,
+  `not_run` or `recorded`). The exit status is as for `--probe` (#124).
 
 ## Register with a client
 

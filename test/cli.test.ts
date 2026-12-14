@@ -11,11 +11,11 @@ import { agyAdapter, agyTestedVersion } from "../src/backends/agy.ts";
 import { pinnedBinary } from "../src/binary.ts";
 import { main } from "../src/cli.ts";
 import { configSchema } from "../src/config.ts";
-import { doctor } from "../src/doctor.ts";
+import { doctor, type Probed } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
 import { childEnv, PolicyError } from "../src/policy.ts";
-import { ACP_PROBE_KEY, readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
+import { ACP_PROBE_KEY, guardFor, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -1688,4 +1688,168 @@ test("a failed isolated ACP probe is refused with the doctor hint, in run and ru
     assert.equal(JSON.parse(ran.stdout).reason, "acp_probe_failed");
     assert.match(ran.stderr, /hint: run `agent-mcp doctor --probe --backend agy`/);
   }
+});
+
+/** An untested fake backend that counts its turns; `quota` ends every turn out of quota (#124). */
+async function changing(t: TestContext, options: { quota?: boolean; startDelayMs?: number; guard?: string[]; enabled?: boolean } = {}) {
+  const { root, env, stateDir } = await home(t);
+  const fixture = join(root, "reply.ndjson");
+  await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok\n" } }));
+  const turns = { n: 0 };
+  const settings = (guard = options.guard) => configSchema.parse({
+    backends: { agy: { enabled: options.enabled ?? true } }, roles: { explorer: { agy: { model: "fake-model" } } },
+    ...(guard && { policy: { guard_probe: { agy: guard } } }),
+  });
+  const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[] } = {}) => {
+    const base = { ...fakeAdapter({ args: ["--replay", fixture], startDelayMs: options.startDelayMs }), testedVersion: "1.0.0" };
+    const quota = extra.quota ?? options.quota;
+    const adapter: typeof base = {
+      ...base,
+      version: async () => version ?? "",
+      probe: async () => ({ available: !!version, version, auth: "subscription" as const, problems: [] }),
+      start: async (spec, sink) => {
+        turns.n++;
+        const handle = await base.start(spec, sink);
+        if (!quota) return handle;
+        return Object.assign(Object.create(Object.getPrototypeOf(handle)), handle,
+          { done: handle.done.then((outcome) => ({ ...outcome, status: "failed" as const, failure: "quota_exhausted" as const })) });
+      },
+    };
+    const probed: Probed[] = [];
+    const checks = await doctor({ config: settings(extra.guard), adapters: new Map([["agy", adapter]]), stateDir, probeIfChanged: true, probed, env });
+    return { checks, probed, failed: checks.some(({ status }) => status === "fail") };
+  };
+  return { stateDir, turns, run, probes: () => readProbes(stateDir).agy as BackendProbe | undefined };
+}
+
+test("doctor --probe-if-changed probes a missing result once and never repeats a recorded one (#124)", { timeout: 60_000 }, async (t) => {
+  const { stateDir, turns, run, probes } = await changing(t);
+  // (a) missing: one turn, recorded.
+  const first = await run("0.0.1");
+  assert.equal(turns.n, 1);
+  assert.deepEqual(first.probed, [{ backend: "agy", version: "0.0.1", result: "probed", probes: [{ kind: "model", result: "ok" }] }]);
+  assert.equal(probeFor(probes(), "0.0.1")?.ok, true);
+  // (b) recorded ok: no turn.
+  const again = await run("0.0.1");
+  assert.equal(turns.n, 1);
+  assert.deepEqual(again.probed[0]!.result, "skipped");
+  assert.deepEqual(again.probed[0]!.probes, [{ kind: "model", result: "recorded" }]);
+  // (b) recorded failed: no turn, and the failure still fails.
+  await recordProbe(stateDir, "agy", "0.0.2", { ok: false });
+  const failed = await run("0.0.2");
+  assert.equal(turns.n, 1);
+  assert.equal(failed.failed, true);
+  // (c) a new version is probed; a downgrade to a recorded one is not.
+  await run("0.0.3");
+  assert.equal(turns.n, 2);
+  await run("0.0.1");
+  assert.equal(turns.n, 2);
+  // (c) a version evicted from the eight kept is missing again.
+  for (let i = 0; i < 8; i++) await recordProbe(stateDir, "agy", `0.1.${i}`, { ok: true });
+  assert.equal(probeFor(probes(), "0.0.1"), undefined);
+  await run("0.0.1");
+  assert.equal(turns.n, 3);
+  // The tested version needs no model probe.
+  const tested = await run("1.0.0");
+  assert.deepEqual(tested.probed, [{ backend: "agy", version: "1.0.0", result: "skipped", probes: [] }]);
+  assert.equal(turns.n, 3);
+});
+
+test("doctor --probe-if-changed skips a disabled backend and fails without recording when a probe cannot run (#124)", { timeout: 60_000 }, async (t) => {
+  // (d) disabled: today's line, and skipped.
+  const off = await changing(t, { enabled: false });
+  const disabled = await off.run("0.0.1");
+  assert.deepEqual(disabled.checks.map(({ check, status }) => [check, status]), [["backend", "warn"]]);
+  assert.deepEqual(disabled.probed, [{ backend: "agy", version: null, result: "skipped", probes: [] }]);
+  assert.equal(off.turns.n, 0);
+
+  // (e) out of quota: fail, nothing recorded, and a later call that can run records the result.
+  const { turns, run, probes } = await changing(t);
+  const quota = await run("0.0.1", { quota: true });
+  assert.equal(turns.n, 1);
+  assert.equal(quota.failed, true);
+  assert.equal(quota.checks.find(({ check }) => check === "version-gate")?.message, "not probed: the probe could not run (quota_exhausted)");
+  assert.deepEqual(quota.probed[0], { backend: "agy", version: "0.0.1", result: "not_run", probes: [{ kind: "model", result: "not_run" }] });
+  assert.equal(probes(), undefined);
+  const later = await run("0.0.1");
+  assert.equal(turns.n, 2);
+  assert.equal(later.probed[0]!.result, "probed");
+  assert.equal(probeFor(probes(), "0.0.1")?.ok, true);
+
+  // (e) a guard command that cannot start: fail, nothing recorded; one that runs records its result.
+  const guarded = await changing(t);
+  await recordProbe(guarded.stateDir, "agy", "0.0.1", { ok: true });
+  const missing = await guarded.run("0.0.1", { guard: [join(guarded.stateDir, "no-such-guard")] });
+  assert.equal(missing.checks.find(({ check }) => check === "guard-probe")?.message, "not probed: the guard command could not run");
+  assert.equal(missing.failed, true);
+  assert.equal(guardFor(guarded.probes(), "0.0.1"), undefined);
+  const present = await guarded.run("0.0.1", { guard: [process.execPath, "-e", "0"] });
+  assert.equal(present.failed, false, JSON.stringify(present.checks));
+  assert.deepEqual(guardFor(guarded.probes(), "0.0.1"), { version: "0.0.1", passed: true });
+  assert.equal(guarded.turns.n, 0);
+
+  // (f) no readable version: not_run and a failure.
+  const unknown = await (await changing(t)).run(undefined);
+  assert.equal(unknown.failed, true);
+  assert.deepEqual(unknown.probed, [{ backend: "agy", version: null, result: "not_run", probes: [] }]);
+});
+
+test("doctor --probe-if-changed probes only a legacy record's stale guard, and one of two callers probes (#124)", { timeout: 60_000 }, async (t) => {
+  // (g) a file from before per-version entries: model ok for this version, guard for an older one.
+  const legacy = await changing(t, { guard: [process.execPath, "-e", "0"] });
+  await mkdir(legacy.stateDir, { recursive: true });
+  await writeFile(join(legacy.stateDir, "probes.json"),
+    JSON.stringify({ agy: { version: "0.0.1", ok: true, at: 1, guard: { version: "0.0.0", passed: true } } }));
+  const repaired = await legacy.run("0.0.1");
+  assert.equal(legacy.turns.n, 0);
+  assert.deepEqual(repaired.probed[0]!.probes, [{ kind: "guard", result: "ok" }, { kind: "model", result: "recorded" }]);
+  assert.deepEqual(guardFor(legacy.probes(), "0.0.1"), { version: "0.0.1", passed: true });
+
+  // (h) two overlapping calls on one missing result spend one turn.
+  const racing = await changing(t, { startDelayMs: 500 });
+  const [one, two] = await Promise.all([racing.run("0.0.1"), racing.run("0.0.1")]);
+  assert.equal(racing.turns.n, 1);
+  const results = [one.probed[0]!.result, two.probed[0]!.result].sort();
+  assert.equal(results[1], "probed", JSON.stringify(results));
+  const busy = [one, two].find(({ probed }) => probed[0]!.result !== "probed")!;
+  if (busy.probed[0]!.result === "not_run") {
+    assert.equal(busy.checks.find(({ check }) => check === "probe-lock")?.message, "not probed: another probe of this backend is running");
+  }
+});
+
+test("doctor --probe-if-changed --json adds probed and keeps the exit status; plain --json is unchanged (#124)", { timeout: 30_000 }, async (t) => {
+  const { root, env, script } = await home(t);
+  const claude = await script("claude", `case "$1" in
+  --version) echo "2.1.332 (Claude Code)" ;;
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
+esac`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  const write = (backends: object) => writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ backends }));
+  await write({ claude: { binary: claude } });
+  const plain = await exec([cli, "doctor", "--backend", "claude", "--json"], env, root);
+  const changed = await exec([cli, "doctor", "--backend", "claude", "--json", "--probe-if-changed"], env, root);
+  assert.deepEqual(Object.keys(JSON.parse(plain.stdout)), ["checks"]);
+  assert.deepEqual(JSON.parse(changed.stdout).checks, JSON.parse(plain.stdout).checks);
+  assert.deepEqual(JSON.parse(changed.stdout).probed, [{ backend: "claude", version: "2.1.332", result: "skipped", probes: [] }]);
+  assert.equal(changed.code, plain.code);
+  // A backend whose binary is missing: version null, not_run, exit 1.
+  await write({ claude: { binary: join(root, "no-such-claude") } });
+  const gone = await exec([cli, "doctor", "--backend", "claude", "--json", "--probe-if-changed"], env, root);
+  assert.equal(gone.code, 1);
+  assert.deepEqual(JSON.parse(gone.stdout).probed, [{ backend: "claude", version: null, result: "not_run", probes: [] }]);
+});
+
+test("doctor --probe-if-changed releases the probe lock when a check throws, and refuses --probe with it (#124 review)", { timeout: 30_000 }, async (t) => {
+  const { env, stateDir } = await home(t);
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  // An ACP backend with no ACP result takes the lock, then its handshake throws.
+  const adapter = { ...fakeAdapter(), handshake: () => Promise.reject(new Error("boom")), testedHandshake: "1" };
+  await assert.rejects(doctor({ config, adapters: new Map([["agy", adapter]]), stateDir, probeIfChanged: true, env }), /boom/);
+  const release = await tryProbeLock(stateDir, "agy");
+  assert.ok(release, "the lock was left held");
+  await release();
+
+  const err = t.mock.method(process.stderr, "write", () => true);
+  assert.equal(await main(["doctor", "--probe", "--probe-if-changed"]), 2);
+  err.mock.restore();
 });

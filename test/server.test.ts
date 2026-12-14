@@ -102,7 +102,10 @@ async function setup(
     assert.equal(warned === base, !parsed.finished?.length);
     if (parsed.ignored_input) assert.notEqual(base, latest);
     if (!answers && !base.includes("\nhint: agent-mcp was upgraded")) {
-      assert.ok(!base.includes("\n") && base.length < 300);
+      const notice = name === "agents_list" && parsed.server.notice;
+      if (notice) assert.ok(base.endsWith(`\n${notice}`));
+      const summary = notice ? base.slice(0, -notice.length - 1) : base;
+      assert.ok(!summary.includes("\n") && summary.length < 300);
     }
     return parsed;
   }
@@ -823,12 +826,16 @@ test("a Codex native review flags prompt_ignored on every result path; other run
 
 test("agents_list reports delegation and drops listings that are not names", { timeout: 20_000 }, async (t) => {
   const fakes = [fake("claude", { models: ["ok-model:1", "user@host/x", "ACCOUNT ID 42", "a\nb"] }), fake("codex")];
-  const server = await setup(t, { fakes, config: { backends: { codex: { enabled: false } } } });
+  const server = await setup(t, { fakes, config: {
+    backends: { codex: { enabled: false } }, policy: { guard_probe: { codex: ["unused"] } },
+  } });
   const listed = await server.call("agents_list");
   assert.deepEqual(listed.backends[0].models, ["ok-model:1", "user@host/x"]);
   assert.deepEqual(listed.backends.map((b: Output) => [b.id, b.delegation_allowed, b.mcp_allowlist]),
     [["claude", true, "enforced"], ["codex", false, "enforced"]]);
   assert.deepEqual(listed.backends.map((b: Output) => [b.id, b.capabilities.credential_paths]), [["claude", "partial"], ["codex", "partial"]]);
+  assert.deepEqual(listed.backends[1].probes, { model: "missing", guard: "missing" });
+  assert.equal(listed.server.notice, undefined);
   assert.equal(server.text(),
     "depth 0 of 2; claude available=true delegation_allowed=true; codex available=false delegation_allowed=false");
 
@@ -842,16 +849,37 @@ test("agents_list reports the doctor state from the version gate and the probes 
     fakes: [fake("claude")], real: ["agy"], shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" },
   });
   const states = async () => Object.fromEntries(
-    (await server.call("agents_list")).backends.map((backend: Output) => [backend.id, backend.doctor]));
-  assert.deepEqual(await states(), { agy: "unverified", claude: "verified" });
+    (await server.call("agents_list")).backends.map((backend: Output) => [backend.id, [backend.doctor, backend.probes.model]]));
+  assert.deepEqual(await states(), { agy: ["unverified", "missing"], claude: ["verified", "not_needed"] });
   const probes = join(server.root, "state", "agent-mcp", "probes.json");
-  for (const [ok, version, expected] of [[false, "9.9.9", "failed"], [true, "9.9.9", "verified"], [true, "9.9.8", "unverified"]]) {
+  for (const [ok, version, doctor, model] of [
+    [false, "9.9.9", "failed", "failed"], [true, "9.9.9", "verified", "ok"], [true, "9.9.8", "unverified", "missing"],
+  ]) {
     await writeFile(probes, JSON.stringify({ agy: { version, ok, at: 0 } }));
-    assert.equal((await states()).agy, expected);
+    assert.deepEqual((await states()).agy, [doctor, model]);
   }
   await writeFile(probes, "{SENTINEL");
-  assert.equal((await states()).agy, "unverified");
+  assert.deepEqual((await states()).agy, ["unverified", "missing"]);
   assert.ok(!server.seen.join().includes("SENTINEL"));
+});
+
+test("agents_list reports a missing guard until it has a result for this version", async (t) => {
+  const server = await setup(t, { config: { policy: { guard_probe: { claude: ["unused"] } } } });
+  const dir = join(server.root, "state", "agent-mcp");
+  await writeFile(join(dir, "probes.json"), JSON.stringify({
+    claude: { version: "0.0.0", at: 0, guard: { version: "9.9.8", passed: true } },
+  }));
+  const missing = await server.call("agents_list");
+  assert.deepEqual(missing.backends[0].probes, { model: "not_needed", guard: "missing" });
+  assert.match(missing.server.notice, /claude 0\.0\.0 .*agent-mcp doctor --probe-if-changed/);
+  assert.equal(server.text().split("\n")[1], missing.server.notice);
+
+  await recordProbe(dir, "claude", "0.0.0", { guard: { version: "0.0.0", passed: true } });
+  await recordProbe(dir, "claude", "9.9.9", { guard: { version: "9.9.9", passed: false } });
+  const recorded = await server.call("agents_list");
+  assert.deepEqual(recorded.backends[0].probes, { model: "not_needed", guard: "ok" });
+  assert.equal(recorded.server.notice, undefined);
+  assert.equal(server.text(), "depth 0 of 2; claude available=true delegation_allowed=true");
 });
 
 test("progress is sent while any tool is held open", { timeout: 20_000 }, async (t) => {
@@ -973,14 +1001,23 @@ test("a server whose launcher was upgraded says so and keeps working", { timeout
   const link = join(bin, "agent-test-launcher");
   await symlink(join(bin, "a"), link);
   const env = { PATH: `${bin}:${process.env.PATH}` };
-  const { call, request, text } = await setup(t, { env, serve: { launcherName: "agent-test-launcher", staleTtlMs: 0 } });
-  assert.equal((await call("agents_list")).server.stale, false);
+  const { call, request, text } = await setup(t, {
+    env, serve: { launcherName: "agent-test-launcher", staleTtlMs: 0 },
+    config: { policy: { guard_probe: { claude: ["unused"] } } },
+  });
+  const fresh = await call("agents_list");
+  assert.equal(fresh.server.stale, false);
+  assert.equal(fresh.backends[0].doctor, "verified");
   assert.equal((await call("run_start", request())).stale_server, undefined);
   await rm(link);
   await symlink(join(bin, "b"), link);
   const listed = await call("agents_list");
   assert.equal(listed.server.stale, true);
-  assert.match(text(), /reconnect this client/);
+  assert.equal(listed.backends[0].doctor, fresh.backends[0].doctor);
+  assert.deepEqual(text().split("\n").slice(1), [
+    listed.server.notice,
+    "hint: agent-mcp was upgraded; reconnect this client to use it (Claude Code: /mcp → agent-mcp → Reconnect)",
+  ]);
   const started = await call("run_start", request());
   assert.equal(started.stale_server, true);
   assert.match(text(), /hint: agent-mcp was upgraded; reconnect this client/);
@@ -1520,6 +1557,10 @@ test("a failed isolated ACP probe carries the doctor hint: a tool error when sta
     shims: { agy: `exec ${quote(process.execPath)} ${quote(new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname)} ${quote(join(dir, "scenario.json"))} ${quote(join(dir, "t.ndjson"))} "$@"` },
   });
   await recordProbe(join(server.root, "state", "agent-mcp"), ACP_PROBE_KEY("agy"), "1.5.26", { ok: false });
+  const listed = await server.call("agents_list");
+  assert.deepEqual(listed.backends[0].probes, { model: "not_needed", guard: "not_needed", acp: "failed" });
+  assert.match(listed.server.notice, /agy 1\.5\.26 .*agent-mcp doctor --probe --backend agy/);
+  assert.equal(server.text().split("\n")[1], listed.server.notice);
   const started = await server.call("run_start", server.request("agy"), undefined, true);
   assert.equal(started.reason, "acp_probe_failed");
   assert.match(server.text(), /agent-mcp doctor --probe --backend agy/);

@@ -7,7 +7,7 @@ import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { readDebugLog, type DebugEntry } from "./debuglog.ts";
-import { doctor } from "./doctor.ts";
+import { doctor, type Probed } from "./doctor.ts";
 import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
 import { PolicyError } from "./policy.ts";
@@ -57,13 +57,18 @@ function manage({ reconcileOnStart, createStore }: { reconcileOnStart?: boolean;
 }
 
 async function doctorCommand(args: string[]): Promise<number> {
-  const { values } = parse(args, { backend: { type: "string" }, json: { type: "boolean" }, probe: { type: "boolean" } });
+  const { values } = parse(args, {
+    backend: { type: "string" }, json: { type: "boolean" }, probe: { type: "boolean" }, "probe-if-changed": { type: "boolean" },
+  });
   const config = loadConfig();
+  const changed = values["probe-if-changed"];
+  if (values.probe && changed) throw new UsageError("--probe and --probe-if-changed exclude each other");
+  const probed: Probed[] = [];
   const checks = await doctor({
     config, adapters: backendAdapters(config), stateDir: stateDir(), backend: values.backend, probe: values.probe,
-    cwd: process.cwd(),
+    probeIfChanged: changed, probed, cwd: process.cwd(),
   });
-  if (values.json) print({ checks });
+  if (values.json) print(changed ? { checks, probed } : { checks });
   else {
     for (const { status, backend, check, message } of checks) {
       process.stdout.write(`${status.padEnd(4)}  ${backend}  ${check}  ${message}\n`);

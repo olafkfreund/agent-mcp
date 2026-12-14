@@ -1,7 +1,7 @@
 // What doctor learnt about this machine, in <stateDir>/probes.json. Nothing identifying goes in it.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, rename, rmdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, rename, rmdir, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -104,6 +104,12 @@ export function probeFor(record: BackendProbe | undefined, version: string | und
   return record.version === version ? record : undefined;
 }
 
+/** This version's guard result, and only when it names this version: a legacy top level may hold an older one. */
+export function guardFor(record: BackendProbe | undefined, version: string | undefined): BackendProbe["guard"] {
+  const guard = probeFor(record, version)?.guard;
+  return guard?.version === version ? guard : undefined;
+}
+
 /** Whether runs may use this backend version. */
 export function gateState(
   version: string | undefined, testedVersion: string, record: BackendProbe | undefined,
@@ -118,30 +124,55 @@ async function staleDirectory(path: string): Promise<boolean> {
   return stat(path).then((found) => Date.now() - found.mtimeMs > STALE_MS, () => false);
 }
 
+const take = (path: string) => mkdir(path).then(() => true, (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EEXIST") throw error;
+  return false;
+});
+
+/** Removes a lock left by a killed process. Only the holder of the reaper may, so a fresh lock is never removed. */
+async function reapStale(lock: string): Promise<boolean> {
+  const reaper = `${lock}.reap`;
+  if (!(await staleDirectory(lock))) return false;
+  if (await take(reaper)) {
+    try {
+      if (await staleDirectory(lock)) await rmdir(lock);
+    } finally {
+      await rmdir(reaper);
+    }
+    return true;
+  }
+  if (await staleDirectory(reaper)) await rmdir(reaper).catch(() => {});
+  return false;
+}
+
+/**
+ * One probe of a backend at a time, across processes (#124): `undefined` when another holds it, so a second caller
+ * spends no turn. Held through the probe, so the record is read and written under it; touched while held, since a
+ * turn outlasts the stale expiry.
+ */
+export async function tryProbeLock(stateDir: string, backend: string): Promise<(() => Promise<void>) | undefined> {
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  const lock = join(stateDir, `probe-${encodeURIComponent(backend)}.lock`);
+  if (!(await take(lock)) && !((await reapStale(lock)) && (await take(lock)))) return undefined;
+  const touch = setInterval(() => {
+    const now = new Date();
+    void utimes(lock, now, now).catch(() => {});
+  }, STALE_MS / 3);
+  touch.unref();
+  return async () => {
+    clearInterval(touch);
+    await rmdir(lock).catch(() => {});
+  };
+}
+
 /** One writer at a time, across processes. A lock left by a killed process expires. */
 async function locked<T>(stateDir: string, task: () => Promise<T>): Promise<T> {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   const lock = join(stateDir, "probes.json.lock");
-  const reaper = `${lock}.reap`;
-  const take = (path: string) => mkdir(path).then(() => true, (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EEXIST") throw error;
-    return false;
-  });
   const giveUpAt = Date.now() + STALE_MS + 5_000;
   while (!(await take(lock))) {
     if (Date.now() > giveUpAt) throw new ProbesError("the probes file is locked");
-    // Only the holder of the reaper may remove a stale lock, so a fresh one is never removed.
-    if (await staleDirectory(lock)) {
-      if (await take(reaper)) {
-        try {
-          if (await staleDirectory(lock)) await rmdir(lock);
-        } finally {
-          await rmdir(reaper);
-        }
-        continue;
-      }
-      if (await staleDirectory(reaper)) await rmdir(reaper).catch(() => {});
-    }
+    if (await reapStale(lock)) continue;
     await sleep(20);
   }
   try {
