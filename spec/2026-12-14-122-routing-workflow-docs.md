@@ -108,6 +108,9 @@ Insert "10. Route to the cheapest model" before "Day to day", which becomes 11.
 The step reuses the guide's own scratch repository and its style. It points to tour section 11 for the full
 picture.
 
+Two lines in the guide refer to "step 10" for upgrades and worktree cleanup (`docs/onboarding.md:114` and `:246`).
+They become "step 11".
+
 ### `README.md` (O3)
 
 - **"What you get":** add one bullet each for:
