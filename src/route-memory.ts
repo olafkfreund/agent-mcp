@@ -33,7 +33,7 @@ const valid = (line: unknown): line is RouteLine => {
   const { date, run_id, root, attempt_at, backend, rung, work_class, domain, outcome } = line as Record<string, unknown>;
   return [date, run_id, root, attempt_at, backend, rung, work_class].every((value) => typeof value === "string")
     && (domain === undefined || typeof domain === "string") && OUTCOMES.includes(outcome as RouteOutcome)
-    && !Number.isNaN(Date.parse(date as string));
+    && !Number.isNaN(Date.parse(date as string)) && !Number.isNaN(Date.parse(attempt_at as string));
 };
 
 /** Every label, the last line per run_id winning; blank, malformed and torn lines are skipped. */

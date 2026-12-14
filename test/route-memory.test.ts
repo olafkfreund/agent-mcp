@@ -73,3 +73,14 @@ await Promise.all(Array.from({ length: 50 }, (_, i) => appendLabel(dir, {
   for (const raw of lines) JSON.parse(raw);
   assert.equal((await readAll(dir)).length, 100);
 });
+
+test("a line whose attempt_at is not a date is skipped (#118)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "route-memory-"));
+  try {
+    const good = { date: "2026-12-01T00:00:00Z", run_id: "a", root: "a", attempt_at: "2026-12-01T00:00:00Z", backend: "codex", rung: "r0", work_class: "w", outcome: "pass" };
+    writeFileSync(routeLog(dir), `\n${JSON.stringify(good)}\n\n${JSON.stringify({ ...good, run_id: "b", attempt_at: "soon" })}\n`);
+    assert.deepEqual((await readAll(dir)).map(({ run_id }) => run_id), ["a"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

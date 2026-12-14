@@ -1469,6 +1469,25 @@ test("run --route reaches routing admission: without a routing block it is refus
   assert.equal(JSON.parse((await dry("--route", "a/b/c")).stdout).reason, "invalid_request");
 });
 
+test("run --route --dry-run prints the same pick as runs pick, even before the store exists (#118)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, dry } = await dryHome(t);
+  const config = join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json");
+  const current = JSON.parse(await readFile(config, "utf8")) as Record<string, unknown>;
+  await writeFile(config, JSON.stringify({ ...current, routing: {
+    ladder: [{ id: "r0", agy: { model: "cheap" } }, { id: "r1", agy: { model: "m" } }], start: { standard: "r1" },
+  } }));
+  // A retry of an unknown, never-stored attempt reads an empty chain instead of failing on the missing store.
+  const retry = JSON.parse((await dry("--route", "ask", "--escalated-from", "gone")).stdout);
+  assert.notEqual(retry.reason, "preflight_failed", JSON.stringify(retry));
+  assert.equal(existsSync(stateDir), false, "a dry run created the store");
+  const admitted = await dry("--route", "ask");
+  assert.equal(admitted.code, 0, admitted.stdout + admitted.stderr);
+  const picked = JSON.parse((await exec([cli, "runs", "pick", "--backend", "agy", "--work-class", "ask", "--kind", "ask"], env, root)).stdout);
+  assert.deepEqual([JSON.parse(admitted.stdout).model, JSON.parse(admitted.stdout).rung], [picked.model, picked.rung]);
+  // An unknown backend is a usage error, not a pick.
+  assert.equal((await exec([cli, "runs", "pick", "--backend", "id", "--work-class", "ask"], env, root)).code, 2);
+});
+
 test("run --skill passes each name; a role without skills refuses them (#110)", { timeout: 30_000 }, async (t) => {
   const { dry } = await dryHome(t);
   const refused = await dry("--skill", "alpha", "--skill", "beta");

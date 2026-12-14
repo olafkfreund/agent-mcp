@@ -347,6 +347,9 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 - O3: `node --test --test-name-pattern="runs pick, runs next" test/cli.test.ts` → runs pick prints the admission pick
 - 7: `npm run check` → 564 tests, 564 pass, 0 fail (incl. test/package.test.ts: every config key documented, skill within 150 lines)
 - 7: docs/tools.md, docs/config.md, skills/agent-mcp-delegate/SKILL.md, CHANGELOG.md
+- 5 red: `node --test --test-name-pattern="prints the same pick" test/cli.test.ts` before the agy-diff r2 F1 fix → 1 fail (`{"state":"failed","reason":"preflight_failed"}` for a dry-run retry before the store exists)
+- 5: `node --test --test-name-pattern="prints the same pick" test/cli.test.ts` → 1 pass (run --route --dry-run matches runs pick; retry with no store; unknown backend exits 2)
+- 5: `npm run check` → 566 tests, 566 pass, 0 fail (after the agy-diff r2 fixes)
 - O4: `node --test test/routing.test.ts` → next cases pass, incl. expired failures still blocking
 - 3: `npm run check` → 529 tests, 529 pass, 0 fail
 - 3: `node --test test/server.test.ts` → 61 pass (route round trip through run_start, run_result, runs_list and run_batch; bad routes refused; no `$schema`)
@@ -385,3 +388,9 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 - codex r4: 2 findings
 - codex r4 F1 [blocker] step 2 applied the memory_days filter to next, so expired failures could reset the stop count => fixed (plan/2026-12-13-118-cheapest-first-routing.md)
 - codex r4 F2 [blocker] the report rule gave r3, not unknown, when a pruned unlabelled root was followed by a labelled pass => fixed (spec/2026-12-13-118-cheapest-first-routing.md)
+- agy-diff r1: not obtained (denied_actions: the prompt asked agy to run git diff, which its read-only review mode denies; run 2eb08df9)
+- agy-diff r2: 4 findings
+- agy-diff r2 F1 routeAttempts reads the run store without awaiting ready or tolerating a missing store, so a dry run retry before the store exists fails with preflight_failed => fixed (src/runs.ts routeAttempts awaits ready and treats ENOENT as no runs; test/cli.test.ts "prints the same pick")
+- agy-diff r2 F2 runs pick accepts an unknown --backend and prints a garbage pick => fixed (src/commands.ts usage error; test/cli.test.ts "prints the same pick")
+- agy-diff r2 F3 a route-memory line with an unparseable attempt_at is kept and lands in every report window => fixed (src/route-memory.ts valid(); test/route-memory.test.ts)
+- agy-diff r2 F4 no test that run --route --dry-run prints the same pick as runs pick with routing configured => fixed (test/cli.test.ts "prints the same pick")

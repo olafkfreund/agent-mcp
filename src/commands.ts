@@ -404,6 +404,7 @@ async function runsCommand(args: string[]): Promise<number> {
         const text = { type: "string" } as const;
         const { values } = parse(rest, { backend: text, "work-class": text, domain: text, tier: text, role: text, kind: text });
         if (!values.backend || !values["work-class"]) throw new UsageError("runs pick needs --backend and --work-class");
+        if (!(BACKENDS as readonly string[]).includes(values.backend)) throw new UsageError("--backend is not a backend");
         const { role, kind } = values;
         if (role !== undefined && !["manager", "reviewer", "worker", "explorer"].includes(role)) throw new UsageError("--role is not a role");
         if (kind !== undefined && !(KINDS as readonly string[]).includes(kind)) throw new UsageError("--kind is not a run kind");

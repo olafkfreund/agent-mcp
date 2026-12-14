@@ -1140,7 +1140,13 @@ export class RunManager {
   private async routeAttempts(): Promise<RouteAttempt[]> {
     const lines: RouteAttempt[] = await readAll(this.stateDir);
     const logged = new Set(lines.map(({ run_id }) => run_id));
-    for (const meta of await this.records()) {
+    await this.ready;
+    // A dry run never creates the store, so it may not exist yet.
+    const records = await this.records().catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    for (const meta of records) {
       if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id)) continue;
       lines.push({
         run_id: meta.run_id, root: meta.root ?? meta.run_id, attempt_at: new Date(meta.created_at).toISOString(),
