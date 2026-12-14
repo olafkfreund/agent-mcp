@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 118
 intent: intent/2026-12-13-118-cheapest-first-routing.md
 ---
@@ -185,9 +185,9 @@ the floor is checked once there.
 - `runs report --since … --by route`: one row per backend, work class, start rung and pass rung. A task is a
   `root`. Its attempts are the union of its log lines (whatever their date) and its retained routed runs,
   deduplicated by `run_id` and ordered by `attempt_at` (`created_at` for a run with no line), then `run_id`. It
-  is in the window when its newest attempt is. Its start rung is the `rung` of its oldest attempt; when the
-  oldest known attempt is unlabelled and its parent `escalated_from` is neither retained nor logged, the start
-  rung is `unknown`. The columns are tasks, passes, model failures, escalations, tokens where they were observed,
+  is in the window when its newest attempt is. Its start rung is the `rung` of the root attempt itself (the
+  attempt whose `run_id` is the `root`), from its retained record or its log line; when the root attempt is in
+  neither, the start rung is `unknown`. The columns are tasks, passes, model failures, escalations, tokens where they were observed,
   and `unlabelled`: retained routed runs in the window with no log line. The default report is unchanged; it
   already skips refused records (`src/runs.ts:1369`).
 
@@ -263,4 +263,4 @@ All of this is local to the host running agent-mcp; nothing deploys.
   pass falls inside still shows its start rung; a late relabel does not change attempt order; a routed run with
   no label counts as `unlabelled`; a retained unlabelled first attempt at r0 followed by a labelled pass at r3
   shows start r0; a task whose newest attempt is an unlabelled run inside the window is in the window; a task
-  whose unlabelled first attempt was pruned shows start `unknown`.
+  whose unlabelled first attempt A was pruned, while its labelled pass B carries `root` A, shows start `unknown`.

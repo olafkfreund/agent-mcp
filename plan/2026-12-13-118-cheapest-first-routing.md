@@ -111,8 +111,8 @@ and `runs report --by route` expose it. No new MCP tool.
   stale, and running `runs label` again resyncs it. Only a terminal, non-refused run with a `rung` and a
   `work_class` can be labelled, else `not_routed`. Tokens are for the report only and never steer a pick.
 - Route report: a task is a `root`; its attempts are found as for a chain; it is in the window when its newest
-  attempt is; its start rung is the `rung` of its oldest attempt, or `unknown` when the oldest known attempt is
-  unlabelled and its `escalated_from` is neither retained nor logged; `unlabelled` counts retained routed runs
+  attempt is; its start rung is the `rung` of the root attempt (`run_id` equal to `root`) from its retained
+  record or log line, or `unknown` when the root attempt is in neither; `unlabelled` counts retained routed runs
   in the window with no log line.
 - Without `routing`: no floors, no log writes, an automatic-pick `route` is refused with
   `routing_unconfigured`, a `route` beside an explicit model is only a label.
@@ -159,8 +159,10 @@ and `runs report --by route` expose it. No new MCP tool.
    moving up to that floor.
    → verify by `node --test test/routing.test.ts` and `npm run check`.
    Deps: 1
-   Traps: rung order is the ladder's array order, never cost; entries outside `memory_days` are ignored here
-   too, whatever the reader passes.
+   Traps: rung order is the ladder's array order, never cost; `pick` ignores entries outside `memory_days`
+   whatever the reader passes, but `next` counts every entry in the chain regardless of age (pruning and expiry
+   never reset a task's failure count). Test: the same two expired model failures give `pick` its cold start and
+   `next` `routing_blocked`.
    Skills: none
 
 3. Run fields and record types. `src/run-schemas.ts`: add `route: z.string().refine(...)` to `runRequestSchema`
@@ -266,7 +268,7 @@ and `runs report --by route` expose it. No new MCP tool.
    whose pass is inside (start rung still shown), a late relabel (attempt order unchanged), a routed run with no
    label (`unlabelled`), a retained unlabelled first attempt at r0 then a labelled pass at r3 (start r0), a task
    whose only in-window attempt is unlabelled (in the window), and a task whose unlabelled first attempt was
-   pruned (start `unknown`).
+   pruned and whose labelled pass B carries `root` A (start `unknown`, pass r3).
    → verify by `node --test test/cli.test.ts` and `npm run check`.
    Deps: 2, 4, 5
    Traps: none
@@ -337,3 +339,6 @@ None yet.
 - codex r3 F5 O_APPEND|O_CREAT without a write flag fails with EBADF => fixed (plan/2026-12-13-118-cheapest-first-routing.md)
 - codex r3 F6 the report gets the start rung wrong for partially labelled chains => fixed (aa03087)
 - codex r3 F7 a nested floor in batch records and review objects breaks the old strict schemas on rollback => fixed (aa03087)
+- codex r4: 2 findings
+- codex r4 F1 [blocker] step 2 applied the memory_days filter to next, so expired failures could reset the stop count => fixed (plan/2026-12-13-118-cheapest-first-routing.md)
+- codex r4 F2 [blocker] the report rule gave r3, not unknown, when a pruned unlabelled root was followed by a labelled pass => fixed (spec/2026-12-13-118-cheapest-first-routing.md)
