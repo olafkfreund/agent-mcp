@@ -320,12 +320,28 @@ deleted.
 - Step 1: the worker's run ended `failed` / `denied_actions` (a Claude permission denial; agent-mcp records only the
   tool name, so the blocked call is unknown). The file was complete; the manager reviewed it, added the
   `routing_blocked` stop condition from `docs/tools.md#routing`, reran the checks and labelled the attempt `pass`.
+- Step 2: `AGENT_MCP_CONFIG` is an overlay merged over the live config, so the scratch overlay also set
+  `start.standard`/`heavy` and the `secrets`/`deploy` floors to r1 (the live values named rungs r2 and r3, which
+  the two-rung ladder lacks). The tool rule moved from `explorer` to `manager`: on the installed Codex 0.177.4
+  (tested 0.172.0) and Claude 2.1.346 (tested 2.1.332) any tool rule refuses the run with
+  `tool_rules_unverified`, which would have blocked the routing captures. Section 12 shows that refusal.
 
 ## Evidence
 
 - 1: `agent-mcp runs result 61f201d0` → Claude worker, route docs, tier standard, rung r1 (sonnet, medium), label pass
 - 1: `grep -c '^## ' docs/workflow.md` → 8, the plan's headings in order
 - 1: `python3 -I linkcheck.py` → links ok; `python3 -I privacy.py docs/workflow.md` → privacy ok
+- 2: `agent-mcp run --backend codex --kind ask --route docs --tier light` → run e238687b succeeded at r0
+- 2: `agent-mcp runs next e238687b` → label_missing (exit 1); `runs label … --outcome pass` → recorded
+- 2: `agent-mcp runs report --since <today> --by route` → docs: 1 task, 1 pass at r0
+- 2: `run --dry-run … --route docs/security --tier light` → r1, "raised to floor r1"; with luna/low → below_floor
+- 2: `run --dry-run --backend agy --kind ask --role manager` → admitted with child_mcp_tools; codex, claude →
+  tool_rules_unverified
+- 2: `sha256sum -c before.sha` → live config and route-memory.ndjson OK (unchanged); agent-mcp at 029226b
+- 3: `grep -n '^## 1[1-4]\. ' docs/showcase.md` → 11 Cheapest-first routing, 12 Per-tool rules…, 13 A team
+  workflow, 14 Upgrades, in order
+- 3: `python3 -I linkcheck.py` → links ok; `python3 -I privacy.py docs/showcase.md` → privacy ok
+- O1: docs/showcase.md
 
 ## Review triage
 

@@ -476,7 +476,185 @@ server, and each child gets them stripped.
 Reference: [security](security.md), [`policy`](config.md#policy),
 [install: check the backends](install.md#check-the-backends).
 
-## 11. Upgrades
+## 11. Cheapest-first routing
+
+**Use it when** you hand out the same kind of work again and again, and want it
+to start on the cheapest model that has already done it well. Add a ladder of
+rungs, cheapest first, then pass `route` instead of a model. agent-mcp picks the
+rung from the labels you gave earlier attempts.
+
+The config used below, trimmed to Codex. Each rung holds one pair per backend;
+the full fields are in the [reference](config.md#routing):
+
+```json
+"routing": {
+  "ladder": [
+    { "id": "r0", "codex": { "model": "gpt-6-luna", "effort": "low" } },
+    { "id": "r1", "codex": { "model": "gpt-6.2-astra", "effort": "medium" } }
+  ],
+  "start": { "light": "r0", "standard": "r1", "heavy": "r1" },
+  "floors": { "domains": { "security": "r1" } }
+}
+```
+
+With no labels yet, a light step starts on the tier's start rung:
+
+```sh
+agent-mcp run --dry-run --backend codex --kind ask --route docs --tier light
+```
+
+```json
+{"dry_run":true,"admitted":true,"backend":"codex","kind":"ask","role":"explorer","model":"gpt-6-luna","effort":"low",…,"rung":"r0","reasons":["cold start at r0"]}
+```
+
+The same request without `--dry-run` runs on that rung. `agent-mcp runs result`
+shows it, trimmed:
+
+```json
+{"run_id":"e238687b-…","state":"succeeded","verdict":{"status":"succeeded","workspace_unverified":false},"final_text":"`calc.py` defines `average(xs)`: it divides the sum of the items by the number of items. With an empty list, `len(xs)` is zero, so it raises a `ZeroDivisionError`.","usage":{"input_tokens":44042,"output_tokens":96,"total_tokens":44138},"tool_calls":1,"rung":"r0","picked":"r0","work_class":"docs"}
+```
+
+A succeeded run teaches nothing until you check it and label it. Asking for the
+next rung first says so:
+
+```sh
+agent-mcp runs next e238687b-…
+```
+
+```json
+{"reason":"label_missing"}
+```
+
+Label the attempt once, after your own check:
+
+```sh
+agent-mcp runs label e238687b-… --outcome pass
+```
+
+```json
+{"run_id":"e238687b-…","label":{"outcome":"pass","at":1797266591499}}
+```
+
+The report groups routed tasks by backend and work class:
+
+```sh
+agent-mcp runs report --since 2026-12-14T00:00:00Z --by route
+```
+
+```json
+{"backend":"codex","work_class":"docs","start_rung":"r0","pass_rung":"r0","tasks":1,"passes":1,"model_failures":0,"escalations":0,"unlabelled":0,"tokens":{"sum":44138,"observed_attempts":1}}
+```
+
+Risky work gets a floor. A route with the `security` domain starts on the
+light rung, then is raised:
+
+```sh
+agent-mcp run --dry-run --backend codex --kind ask --route docs/security --tier light
+```
+
+```json
+{"dry_run":true,"admitted":true,…,"model":"gpt-6.2-astra","effort":"medium",…,"rung":"r1","floor":{"rung":"r1","reasons":["domain:security requires r1"]},"reasons":["cold start at r0","raised to floor r1"]}
+```
+
+Asking for a cheaper pair by name doesn't get round it:
+
+```sh
+agent-mcp run --dry-run --backend codex --kind ask --route docs/security --tier light --model gpt-6-luna --effort low
+```
+
+```json
+{"dry_run":true,"admitted":false,"reason":"below_floor","floor":{"rung":"r1","reasons":["domain:security requires r1"]}}
+```
+
+The pick is the cheapest rung with at least two passes and more passes than
+model failures, one rung lower if that is untested, else the tier's start rung,
+always raised to the floor. A model failure moves the retry
+(`agent-mcp runs next`) up to the next different pair.
+
+Without `route` there is no automatic pick. The given pair is still checked
+against any role, kind or tier floor that applies, and can be refused
+(`below_floor`, `off_ladder`). Only a run that no floor covers is left as it
+was.
+
+Captured at agent-mcp 029226b, 14 December 2026, under a scratch config and a
+scratch state directory.
+
+Reference: [routing](tools.md#routing), [`routing` config](config.md#routing).
+
+## 12. Per-tool rules for child MCP servers
+
+**Use it when** a role's child needs an MCP server but only some of its tools,
+such as search without reindex. `child_mcp` chooses the servers;
+`child_mcp_tools` narrows each one to an `allow` or a `block` list:
+
+```json
+"manager": {
+  "child_mcp": ["llm-index"],
+  "child_mcp_tools": { "llm-index": { "allow": ["search", "get"] } }
+}
+```
+
+`agent-mcp doctor` prints each role's rules:
+
+```text
+ok    -  tool-rules  roles.manager: llm-index allow search, get
+```
+
+A dry run shows the servers and the effective rules:
+
+```sh
+agent-mcp run --dry-run --backend agy --kind ask --role manager
+```
+
+```json
+{"dry_run":true,"admitted":true,"backend":"agy","kind":"ask","role":"manager","model":"gemini-4-neon-high",…,"child_mcp":["llm-index"],"child_mcp_tools":{"llm-index":{"allow":["search","get"]}}}
+```
+
+Rules need a verified backend version, whatever `allow_unverified` says. Here
+the installed Codex is newer than the tested one, so the run is refused rather
+than started without its rules:
+
+```json
+{"dry_run":true,"admitted":false,"reason":"tool_rules_unverified","gate":{"installed_version":"0.177.4","tested_version":"0.172.0","state":"unverified"}}
+```
+
+A backend that can't enforce rules at all (Codex in exec mode, agy with
+`transport: "print"`) refuses the run with `tool_rules_unenforced`.
+
+Captured at agent-mcp 029226b, 14 December 2026.
+
+Reference: [`child_mcp_tools`](config.md#child_mcp_tools),
+[child MCP allowlist](security.md#5-child-mcp-allowlist).
+
+## 13. A team workflow
+
+**Use it when** one manager session runs a task and hands its steps out. The
+manager writes a plan with small steps, each with a check. A worker implements
+one step through `run_start` with `kind: implement`, `tier` and `route`. The
+manager reruns the check, labels the attempt, and has the diff reviewed by
+another provider before it commits.
+
+This page was made that way. Its workflow page was step 1 of a plan, handed to
+a Claude worker with `route: "docs"` and `tier: "standard"`. The run's result,
+trimmed:
+
+```json
+{"run_id":"61f201d0-…","state":"failed","verdict":{"status":"failed","reason":"denied_actions","workspace_unverified":false},"changed_files":[{"status":"A","path":"docs/workflow.md"}],"rung":"r1","picked":"r1","work_class":"docs","tier":"standard"}
+```
+
+The verdict failed because a permission rule denied one of the worker's tool
+calls. The file itself was complete. The verdict reports what the run did; it
+doesn't decide whether you accept it. The manager reviewed the page, added one
+missing sentence, reran the step's checks and labelled the attempt:
+
+```json
+{"run_id":"61f201d0-…","label":{"outcome":"pass","at":1797266683053}}
+```
+
+Roles, tiers, labels, retries, reviews and gates are in the
+[team workflow](workflow.md).
+
+## 14. Upgrades
 
 **Use it when** you update agent-mcp while a session is open.
 
