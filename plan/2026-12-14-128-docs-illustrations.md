@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 128
 spec: spec/2026-12-14-128-docs-illustrations.md
 coders:
