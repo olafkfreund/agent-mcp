@@ -15,7 +15,7 @@ import { doctor } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
 import { childEnv, PolicyError } from "../src/policy.ts";
-import { readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
+import { ACP_PROBE_KEY, readProbes, recordHerdr, recordProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -1671,4 +1671,21 @@ test("runs pick, runs next and runs report --by route read route memory and reta
   const climbed = await run("next", "t3");
   assert.deepEqual([climbed.code, climbed.json.rung], [0, "r1"]);
   assert.equal((await run("next", "absent")).stderr, "agent-mcp runs next: run_not_found\n");
+});
+
+test("a failed isolated ACP probe is refused with the doctor hint, in run and run --dry-run (#126)", { timeout: 30_000 }, async (t) => {
+  const { root, env, script, stateDir } = await home(t);
+  await writeFile(join(root, "scenario.json"), "{}");
+  const binary = await script("agy", `exec ${quote(process.execPath)} ${quote(new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname)} ${quote(join(root, "scenario.json"))} ${quote(join(root, "t.ndjson"))} "$@"`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "acp", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "1.5.26", { ok: false });
+  for (const extra of [[], ["--dry-run"]]) {
+    const ran = await exec([cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "x", "--cwd", root, ...extra], env, root);
+    assert.equal(ran.code, 1, extra.join(" "));
+    assert.equal(JSON.parse(ran.stdout).reason, "acp_probe_failed");
+    assert.match(ran.stderr, /hint: run `agent-mcp doctor --probe --backend agy`/);
+  }
 });

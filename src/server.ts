@@ -798,7 +798,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     const head = output.admitted
       ? `admitted: ${output.kind} as ${output.role} on ${output.backend}, timeout ${output.timeout_s}s${output.would_queue ? ", would queue" : ""}`
       : `refused: ${output.reason}`;
-    const hint = output.reason === "project_policy_invalid" ? PROJECT_HINT : output.reason !== "backend_unverified" ? ""
+    const hint = output.reason === "project_policy_invalid" ? PROJECT_HINT : !["backend_unverified", "acp_probe_failed"].includes(output.reason ?? "") ? ""
       : backend && safeName.test(backend) ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
       : "\nhint: run `agent-mcp doctor --probe` for this backend";
     return `${head}${hint}${reconnect}`;
@@ -820,7 +820,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const fixedHint = classifiedHint(output) ?? classifiedHint(output.result);
   const failureHint = fixedHint ? `\nhint: ${fixedHint}` : "";
   const hint = reason === "project_policy_invalid" ? PROJECT_HINT : failureHint ? failureHint
-    : reason !== "backend_unverified" ? "" : backend && safeName.test(backend)
+    : !["backend_unverified", "acp_probe_failed"].includes(reason ?? "") ? "" : backend && safeName.test(backend)
     ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
     : "\nhint: run `agent-mcp doctor --probe` for this backend";
   // A text-only client must see the chained review too, not only the implementer's answer (#35).

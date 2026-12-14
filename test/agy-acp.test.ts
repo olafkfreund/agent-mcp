@@ -701,3 +701,19 @@ test("doctor without --probe reports the isolated ACP probe recorded for this ve
     assert.ok(!(await fake.transcript()).some((line) => line.method === "session/prompt"), "no model turn");
   }
 });
+
+test("doctor --probe replaces a failed isolated ACP result, after which ordinary runs are admitted again (#126)", { timeout: 60_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ permissions: [command("ls")], chunks: ["done"] }] });
+  const stateDir = join(fake.cwd, "state");
+  await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "1.5.26", { ok: false });
+  const config = configSchema.parse({ backends: { agy: { binary: fake.adapter.binary(), transport: "acp", enabled: true } },
+    roles: { explorer: { agy: { model: "gemini-4-hydrogen-low" } } } });
+  const manager = () => new RunManager({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, serverId: "t" });
+  const request = { backend: "agy", kind: "ask", role: "explorer", prompt: "x", cwd: fake.cwd, dry_run: true } as const;
+  const deadline = { deadlineAt: Date.now() + 20_000 };
+  assert.equal((await manager().start(request, deadline)).reason, "acp_probe_failed");
+  const checks = await doctor({ config, adapters: new Map([["agy", agyAdapter(config)]]), stateDir, probe: true,
+    env: { PATH: process.env.PATH ?? "", HOME: fake.cwd } });
+  assert.equal(checks.find((check) => check.backend === "agy" && check.check === "acp-probe")?.status, "ok");
+  assert.equal((await manager().start(request, deadline) as { admitted?: boolean }).admitted, true);
+});

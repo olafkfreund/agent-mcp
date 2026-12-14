@@ -102,7 +102,8 @@ async function modelProbe(
     // The whole reply, so the nonce is never cut off by max_result_chars.
     policy: { ...config.policy, transient_errors: [], max_result_chars: Number.MAX_SAFE_INTEGER },
   };
-  const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir });
+  // acpProbe: a new probe may replace a failed ACP result, which ordinary admission refuses (#126).
+  const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir, acpProbe: true });
   // The manager's waits use unref'd timers: without a ref'd handle the CLI exits mid-await once the child is gone (#7).
   const keepAlive = setInterval(() => {}, 60_000);
   try {

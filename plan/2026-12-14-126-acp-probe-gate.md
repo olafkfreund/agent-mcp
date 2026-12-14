@@ -212,6 +212,16 @@ None yet.
 - 2 red: `node --test test/agy-acp.test.ts` (tests changed, source not yet) → SyntaxError: no export ACP_PROBE_KEY, fail 1
 - 2: `node --test test/agy-acp.test.ts` → pass 38, fail 0
 - 2: `npm run check` → pass 567, fail 0
+- 3 red: `node --test --test-name-pattern="#126" test/{runs,agy-acp,cli,server}.test.ts` (new tests on the step 2 source) → fail 3, 1, 1, 1
+- 3: `node --test --test-name-pattern="#126" test/{runs,agy-acp,cli,server}.test.ts` → pass 3, 2, 1, 1
+- 3: `npm run check` → pass 573, fail 0
+- 3: `matrix.sh` (dry runs, backend × kind × role × tier, 144 rows) → ACP: origin/main and branch identical
+- 3: `matrix.sh` with the print overlay → origin/main and branch identical, 0 unparsed
+- 3: `matrix.sh` with a failed agy-acp-isolated record → only the 48 agy ACP rows change, all acp_probe_failed
+- O1: `node --test --test-name-pattern="#126" test/runs.test.ts` → ask, review, implement and dry run refused
+- O2: `node --test --test-name-pattern="#126" test/runs.test.ts` → refused with allow_unverified true too
+- O3: `matrix.sh` → admission identical on origin/main and the branch, ACP and print
+- O4: `node --test --test-name-pattern="#126" test/agy-acp.test.ts` → doctor prints fail, warn and ok
 
 ## Review triage
 

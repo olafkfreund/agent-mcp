@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -1508,4 +1509,21 @@ test("routing over the wire: refusals and dry runs name the floor, and run_resul
   const dry = await server.call("run_start", server.request("claude", { route: "ask", dry_run: true }));
   assert.deepEqual([dry.admitted, dry.model, dry.rung, dry.floor], [true, "m", "r1", floor]);
   assert.ok(dry.reasons.length > 0);
+});
+
+test("a failed isolated ACP probe carries the doctor hint: a tool error when started, a refusal when dry (#126)", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-acp-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "scenario.json"), "{}");
+  const server = await setup(t, {
+    fakes: [], real: ["agy"], backendExtra: { agy: { transport: "acp" } },
+    shims: { agy: `exec ${quote(process.execPath)} ${quote(new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname)} ${quote(join(dir, "scenario.json"))} ${quote(join(dir, "t.ndjson"))} "$@"` },
+  });
+  await recordProbe(join(server.root, "state", "agent-mcp"), ACP_PROBE_KEY("agy"), "1.5.26", { ok: false });
+  const started = await server.call("run_start", server.request("agy"), undefined, true);
+  assert.equal(started.reason, "acp_probe_failed");
+  assert.match(server.text(), /agent-mcp doctor --probe --backend agy/);
+  const dry = await server.call("run_start", { ...server.request("agy"), dry_run: true });
+  assert.equal(dry.reason, "acp_probe_failed");
+  assert.match(server.text(), /agent-mcp doctor --probe --backend agy/);
 });
