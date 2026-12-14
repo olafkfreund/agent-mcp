@@ -352,6 +352,17 @@ deleted.
   codex login 1, "routing` is optional" 1, ten steps 0
 - 5: link check → links ok; privacy check on README.md → privacy ok
 - O3: README.md
+- 6: pick rule (workflow, tour 11, guide 10, README) → docs/tools.md:473-475, quoted verbatim in workflow.md
+- 6: retry climbs on model-fail, stays on brief/env, routing_blocked after 3 or 2 model fails → docs/tools.md:475-477
+- 6: label_missing, routing_unconfigured → docs/tools.md:477-478; label outcomes → docs/tools.md:480
+- 6: floors, below_floor, off_ladder, unrouted runs still floor-checked → docs/tools.md:466-469
+- 6: ladder rungs, start per tier, floors by roles, tiers, domains → docs/config.md:490-507
+- 6: report needs --since …Z, counts finished runs, observed_runs → docs/tools.md:616-631; --by route → :636
+- 6: child_mcp_tools allow/block, doctor, dry run, tool_rules_unverified/unenforced → docs/config.md:70-103
+- 6: guide 10 "two passes" omitted "more passes than model failures" → fixed in docs/onboarding.md
+- O4: `python3 -I linkcheck.py` → links ok
+- O4: `npm run check` → 566 tests, 566 pass, 0 fail
+- O4: `git diff --stat main -- . ':!intent' ':!spec' ':!plan'` → only README.md and docs/ (4 files)
 
 ## Review triage
 
