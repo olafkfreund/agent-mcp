@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 128
 intent: intent/2026-12-14-128-docs-illustrations.md
 ---
