@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 122
 intent: intent/2026-12-14-122-routing-workflow-docs.md
 ---
@@ -24,12 +24,15 @@ Docs only. Nothing under `src/`, `test/` or `skills/` changes.
 The tour's rule stays: output comes from real runs, and a block that wasn't captured is marked "example shape".
 
 - Captures run in the tour's existing scratch repository, `~/src/app`, which holds one file, `calc.py`.
+- Captures use a scratch state directory (`XDG_STATE_HOME`), so the cold start is real and no tutorial label
+  reaches the owner's route memory.
 - A scratch config, passed with `AGENT_MCP_CONFIG`, adds the following. The live config is not touched.
   - A two-rung ladder for Codex: the explorer pair, then the reviewer pair.
   - `start: { light: "r0" }`.
   - `floors.domains: { security: "r1" }`.
   - A `child_mcp_tools` rule on the explorer role.
 - Run ids are cut to 8 characters, and long output is trimmed with `…`, as the tour does now.
+- `runs report` needs `--since` with a UTC timestamp ending in `Z`. Every report command in the docs carries it.
 - Home paths are shown as `~`. The output names no host and no private repository.
 
 ### `docs/showcase.md` (O1)
@@ -49,7 +52,9 @@ so renumbering breaks no link.
     - a dry run on a floored domain that is raised to the floor;
     - an explicit pair below the floor, refused with `below_floor`.
   - The pick rule in one paragraph, using the same wording as `docs/tools.md#routing`.
-  - A note that a run without `route` is not checked against the ladder.
+  - A note on runs without `route`: there is no automatic pick, but the given pair is still checked against any
+    role, kind or tier floor that applies, and can be refused with `below_floor` or `off_ladder`. Only a run
+    that no floor covers is left as it was. This is the wording of `docs/tools.md#routing`.
   - Reference links to `tools.md#routing` and `config.md#routing`.
 - **12. Per-tool rules for child MCP servers.** The section has:
   - when to use it;
@@ -58,7 +63,9 @@ so renumbering breaks no link.
   - the `doctor` line for the role;
   - the refusal reasons (`tool_rules_unenforced`, `tool_rules_unverified`), quoted from `docs/config.md`;
   - a reference link to `config.md#child_mcp_tools`.
-- **13. A team workflow.** About ten lines: the manager, worker and reviewer loop in one paragraph, then a link to
+- **13. A team workflow.** The manager, worker and reviewer loop in one paragraph, then real output from this
+  change's own handed-off step: the routed `implement` run's result, with its rung and pick reasons, and its
+  label. Then a link to
   `workflow.md`.
 
 ### `docs/workflow.md` (new, O1)
@@ -85,7 +92,9 @@ so renumbering breaks no link.
 - **Gates stay with a person.** agent-mcp approves nothing. A team that uses intent, spec and plan gates keeps them
   in the repository and outside agent-mcp. The owner's NixOS setup is named once as an example, with its `handoff`
   and `second-opinion` skills.
-- **Watching cost.** The 30-day `runs report` sample (decision 2), and how to read pass rate and tokens per backend.
+- **Watching cost.** The 30-day `runs report` sample (decision 2), with both bounds pinned and `runs` and `passed`
+  summed per backend. How to read pass rate, and that token sums cover only runs that reported usage
+  (`observed_runs`).
 - **Onboarding a teammate.** A checklist:
   - the CLIs and subscription logins;
   - `agent-mcp doctor`;
@@ -109,7 +118,8 @@ The step reuses the guide's own scratch repository and its style. It points to t
 picture.
 
 Two lines in the guide refer to "step 10" for upgrades and worktree cleanup (`docs/onboarding.md:114` and `:246`).
-They become "step 11".
+They become "step 11". The guide's "ten steps" (`docs/onboarding.md:3`) and the README's (`README.md:48`)
+become "eleven steps", and the guide's capture line adds the new step's date and commit.
 
 ### `README.md` (O3)
 
@@ -118,8 +128,8 @@ They become "step 11".
   - per-tool child MCP rules.
 - **"Start here":** add "3. [Team workflow](docs/workflow.md)".
 - **"Requirements":**
-  - name the login command for each CLI (`codex login`, Claude Code's login, agy's login), as the existing docs
-    name them;
+  - name each CLI's subscription login as `docs/onboarding.md` words it (`codex login`, `claude`, agy's sign-in),
+    not `docs/install.md`, which only checks logins;
   - state that a config with roles is required, and that `routing` is optional.
 - **"Documentation":** add the workflow page.
 
