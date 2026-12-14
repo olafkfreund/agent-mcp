@@ -195,7 +195,7 @@ Revert the PR. Docs and images only.
 - 5: `alt and diagram check` → no `![](`; images=1 on README, showcase, onboarding, workflow; security images=3 (the image and two prose mentions); init equals mermaid count on each file
 - 5: `link check` → links ok; `privacy check` (prompts.md, workflow, showcase, onboarding, security, README) → privacy ok
 - 5: `git diff --name-only origin/main` → only the files in `files:` plus this task's intent and spec
-- O1: `grep -n images/hero.webp README.md` → line 20, above "What you get"; the README diagram has the theme block
+- O1: `grep -n images/hero.webp README.md` → line 21, above "What you get"; the README diagram has the theme block
 - O2: `alt and diagram check` → each of showcase, onboarding, workflow and security has an illustration and a themed diagram
 - O3: one style block in docs/images/prompts.md; diagrams viewed rendered on light and dark backgrounds
 - O4: diagram order checked against src/runs.ts; `alt and diagram check` → no empty alt
