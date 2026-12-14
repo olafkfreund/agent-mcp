@@ -1,10 +1,11 @@
 # Getting started with agent-mcp
 
-This guide takes you from nothing to everyday use in ten steps. Each step
+This guide takes you from nothing to everyday use in eleven steps. Each step
 has a goal, the command to run, the output it gave us, and what to do if it
 goes wrong. Every output here was copied from a real run on 6 December
 2026 (agent-mcp 0.1.0, commit 2946650), trimmed with `…`, with ids
-shortened and paths replaced by `~/src/app`. Model names are the ones in
+shortened and paths replaced by `~/src/app`. Step 10 was captured later, on 14
+December 2026 (commit 029226b). Model names are the ones in
 use in December 2026; yours may differ.
 
 For a tour of what each feature does, see the [showcase](showcase.md). For
@@ -111,7 +112,7 @@ stale:
 ```
 
 **If it goes wrong:** `"stale": true` means `agent-mcp` on your `PATH` now
-points to a different build than the running server. Reconnect the client. See step 10 for upgrades.
+points to a different build than the running server. Reconnect the client. See step 11 for upgrades.
 
 ## 4. Your first `ask`
 
@@ -243,7 +244,7 @@ The worker itself said that `fmean` doesn't fix the overflow, and the
 reviewer agreed. The edits are left **uncommitted** in the worktree. Go
 there, fix and test what you want to keep (here: the overflow, and drop the
 `__pycache__` file), commit on the `agent/implement-…` branch, then merge
-that branch. Run `agent-mcp worktree clean` afterwards (step 10).
+that branch. Run `agent-mcp worktree clean` afterwards (step 11).
 
 **If it goes wrong:** a refusal names its reason. `invalid_base` means
 `worktree` isn't a commit; `linked_worktree_required` means you left out
@@ -353,7 +354,77 @@ never lands.
 > it needs no restart. See [troubleshooting](project-policy.md).
 > ([#57](https://github.com/olafkfreund/agent-mcp/pull/57))
 
-## 10. Day to day
+## 10. Route to the cheapest model
+
+**Goal:** repeated work starts on the cheapest model that has already done
+it well, and risky work never runs too cheap.
+
+Add a ladder to your config, cheapest rung first. Each rung names one pair
+per backend; these two rungs reuse the explorer and reviewer models:
+
+```json
+"routing": {
+  "ladder": [
+    { "id": "r0", "codex": { "model": "gpt-6-luna", "effort": "low" } },
+    { "id": "r1", "codex": { "model": "gpt-6.2-astra", "effort": "medium" } }
+  ],
+  "start": { "light": "r0", "standard": "r1", "heavy": "r1" },
+  "floors": { "domains": { "security": "r1" } }
+}
+```
+
+Check what a routed run would get. `route` names the kind of work; with no
+labels yet, the tier's start rung is used:
+
+```sh
+agent-mcp run --dry-run --backend codex --kind ask --route docs --tier light
+```
+
+```json
+{"dry_run":true,"admitted":true,…,"model":"gpt-6-luna","effort":"low",…,"rung":"r0","reasons":["cold start at r0"]}
+```
+
+Run it for real without `--dry-run`, add a `--prompt`, and check the answer
+yourself. Then label the attempt, so the next pick can learn from it:
+
+```sh
+agent-mcp runs label <run-id> --outcome pass
+```
+
+```json
+{"run_id":"e238687b-…","label":{"outcome":"pass","at":1797266591499}}
+```
+
+The other outcomes are `model-fail` (the model couldn't do it), `brief-fail`
+(your prompt or plan was wrong) and `env-fail` (a tool, quota or the machine
+failed). See what your labels add up to:
+
+```sh
+agent-mcp runs report --since 2026-12-14T00:00:00Z --by route
+```
+
+```json
+{"backend":"codex","work_class":"docs","start_rung":"r0","pass_rung":"r0","tasks":1,"passes":1,"model_failures":0,"escalations":0,"unlabelled":0,"tokens":{"sum":44138,"observed_attempts":1}}
+```
+
+Once a cheaper rung has at least two labelled passes, and more passes than
+model failures, the same kind of work starts there. A `docs/security` route is raised to the `r1` floor whatever tier you ask
+for; a pair you name below it is refused.
+
+**If it goes wrong:**
+
+- `routing_unconfigured`: your config has no `routing` block.
+- `below_floor`: you asked for a pair below the floor; drop `--model` and
+  `--effort` and let routing pick.
+- `label_missing` from `agent-mcp runs next`: label the last attempt first.
+
+The [feature tour](showcase.md#11-cheapest-first-routing) shows every step,
+and the [team workflow](workflow.md) shows how a manager uses it.
+
+The outputs in this step were captured on 14 December 2026 (agent-mcp
+029226b).
+
+## 11. Day to day
 
 **Goal:** see what runs are doing, and keep the run store and worktrees
 tidy.
