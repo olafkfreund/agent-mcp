@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 126
 intent: intent/2026-12-14-126-acp-probe-gate.md
 ---
