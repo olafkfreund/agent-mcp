@@ -209,6 +209,9 @@ None yet.
 - 1 red: `node --test test/agy-acp.test.ts` (tests changed, source not yet) → pass 35, fail 2
 - 1: `node --test test/agy-acp.test.ts` → pass 37, fail 0
 - 1: `agent-mcp run --backend agy --kind implement` (scratch wrapper with --cli_dir_name, scratch worktree, image prompt) → succeeded; changed_files agy-images/circle_1797268676498.jpg, no copy warning: the image root is unchanged under isolation, so copyImages needs no change
+- 2 red: `node --test test/agy-acp.test.ts` (tests changed, source not yet) → SyntaxError: no export ACP_PROBE_KEY, fail 1
+- 2: `node --test test/agy-acp.test.ts` → pass 38, fail 0
+- 2: `npm run check` → pass 567, fail 0
 
 ## Review triage
 
