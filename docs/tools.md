@@ -390,7 +390,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 
 **Refused before starting** (`reason` on `run_start`):
 `invalid_request`, `invalid_timeout`, `invalid_depth`, `max_depth`,
-`backend_unavailable`, `backend_unverified`, `binary_not_found`, `invalid_cwd`, `protected_path`,
+`backend_unavailable`, `backend_unverified`, `acp_probe_failed`, `binary_not_found`, `invalid_cwd`, `protected_path`,
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
@@ -436,6 +436,13 @@ A refused `run_start` has `refused: true`, a `reason` and a `run_id`. For
 
 The hint names `agent-mcp doctor --probe --backend <id>`. For
 `project_policy_invalid` it names `agent-mcp project check`.
+
+`acp_probe_failed` means agy's ACP permission probe failed for the installed
+agy version: every agy run on the ACP transport is refused, and
+`allow_unverified` does not lift it. `gate.state` is `failed`, and the hint
+names `agent-mcp doctor --probe --backend agy`; a passing probe clears it. A
+version with no probe yet is admitted, and the run's events start with a
+`warning` event `acp_unprobed` (#126).
 
 `binary_not_found` means the configured binary (`backends.<id>.binary`, or
 the name on `PATH`) was not found when the run was admitted.

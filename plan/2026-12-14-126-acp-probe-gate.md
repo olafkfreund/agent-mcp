@@ -222,6 +222,10 @@ None yet.
 - O2: `node --test --test-name-pattern="#126" test/runs.test.ts` → refused with allow_unverified true too
 - O3: `matrix.sh` → admission identical on origin/main and the branch, ACP and print
 - O4: `node --test --test-name-pattern="#126" test/agy-acp.test.ts` → doctor prints fail, warn and ok
+- 4: `grep -c "agent-mcp-child" docs/security.md docs/config.md` → 1, 1
+- 4: `grep -c acp_probe_failed docs/tools.md docs/security.md` → 2, 1
+- 4: `python3 -I linkcheck.py` (README and docs/*.md) → links ok
+- O5: `grep -c acp_probe_failed docs/security.md` → 1 (docs part; the advisory is post-merge)
 
 ## Review triage
 

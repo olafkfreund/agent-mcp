@@ -178,6 +178,16 @@ overrides.
 
 A role may set a stronger or weaker permission for `implement`. A request can
 only lower it. Codex approval requests are declined without asking anyone.
+
+agy's ACP rows hold only when two things are true (#126):
+
+- agent-mcp starts `agy acp` with its own CLI settings directory
+  (`--cli_dir_name agent-mcp-child`), so the owner's interactive agy
+  permission settings never answer a request for agent-mcp's child;
+- `agent-mcp doctor --probe --backend agy` passed for the installed agy
+  version. A failed probe refuses every agy ACP run (`acp_probe_failed`),
+  whatever `allow_unverified` says. A version not yet probed is admitted with
+  an `acp_unprobed` warning.
 On Claude, `review` and `ask` runs also lack write tools (`Edit`, `Write`,
 `NotebookEdit`) by construction: they are absent from `--tools`, not merely
 denied by permission mode. No Claude run gets the subagent tool (`Task`,
@@ -325,7 +335,7 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 | --- | --- | --- | --- |
 | Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
 | Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
-| agy (ACP) | a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied; `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
+| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied; `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
 
 Denials go into `denied_actions` by tool name only; no event names a path.
