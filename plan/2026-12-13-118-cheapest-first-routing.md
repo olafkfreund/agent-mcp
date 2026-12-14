@@ -306,9 +306,16 @@ and parent `review` objects gain no field, so the old strict output schemas stil
 
 ## Deviations
 
-None yet.
+- Step 1: `test/configure.test.ts` (not in `files:`) gains rows for every `routing` path, because
+  `test/configure.test.ts:36` requires the `config_apply` loosening table to cover every config schema path.
+  Every `routing` change is classed as loosening (owner approval through `config_apply`), so `src/configure.ts`
+  is unchanged.
 
 ## Evidence
+
+- 1: `npm run check` → 529 tests, 529 pass, 0 fail
+- 1: `node --test test/config.test.ts` → 20 pass (routing: example ladder, unknown/duplicate ids, empty rung, 1 and 17 rungs)
+- O1: `node --test test/config.test.ts` → routing tests pass
 
 ## Review triage
 

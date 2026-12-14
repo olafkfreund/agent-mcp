@@ -119,6 +119,31 @@ test("the loosening table covers every config schema path", () => {
   for (const kind of ["implement", "review", "ask"]) add(`defaults.kinds.${kind}`, "codex", "claude", true);
   add("defaults.roles", { worker: "codex" }, undefined, true);
   for (const role of ["manager", "reviewer", "worker", "explorer"]) add(`defaults.roles.${role}`, "codex", "claude", true);
+  // Every routing change is loosening: floors guard reviews and risky domains (#118).
+  add("routing", { memory_days: 90 }, undefined);
+  add("routing.memory_days", 90, 30);
+  add("routing.start", { light: "r0" }, undefined);
+  for (const tier of ["light", "standard", "heavy"]) add(`routing.start.${tier}`, "r0", "r1");
+  add("routing.floors", { tiers: {} }, undefined);
+  add("routing.floors.roles", { reviewer: "r1" }, undefined);
+  for (const role of ["manager", "reviewer", "worker", "explorer"]) add(`routing.floors.roles.${role}`, "r1", "r0");
+  for (const group of ["tiers", "domains"]) {
+    add(`routing.floors.${group}`, { a: "r1" }, undefined);
+    add(`routing.floors.${group}.*`, "r1", "r0");
+  }
+  const rung = { id: "r0", claude: { model: "haiku", effort: "low" }, codex: { model: "luna", effort: "low" }, agy: { model: "hydrogen" } };
+  add("routing.ladder", [rung], [rung, rung]);
+  const ladder = (path: string, value: unknown) => {
+    const [backend, field] = path.split(".");
+    const changed = field ? { ...rung, [backend]: { ...(rung as Record<string, unknown>)[backend] as object, [field]: value } } : { ...rung, [backend]: value };
+    rows.set(`routing.ladder.[].${path}`, [atPath("routing.ladder", [rung]), atPath("routing.ladder", [changed]), ["routing.ladder"]]);
+  };
+  ladder("id", "r9");
+  for (const backend of ["claude", "codex", "agy"]) {
+    ladder(backend, { model: "other" });
+    ladder(`${backend}.model`, "other");
+    ladder(`${backend}.effort`, "high");
+  }
   add("notifications", { on_finish: ["notify-send"] }, undefined);
   add("notifications.on_finish", ["notify-send"], ["/bin/other"]);
   add("notifications.timeout_s", 10, 30, true);

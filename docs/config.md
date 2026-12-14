@@ -482,6 +482,34 @@ Defaults to `false`. Changes are **loosening**.
 
 Wrapper command. Defaults to `"herdr-run"`. Changes are **loosening**.
 
+## `routing`
+
+Cheapest-first routing (#118). Optional; without it there are no floors and
+no route memory, and runs behave as before.
+
+### `ladder`
+
+2 to 16 rungs, cheapest first. Each rung has a unique `id` and a pair
+`{ "model", "effort" }` for at least one of `claude`, `codex` and `agy`.
+`effort` is optional (agy puts the effort in the model name); a rung without
+it matches its model at any effort. Rung order is the cost order.
+
+### `start`
+
+The cold-start rung per tier: `light`, `standard` and `heavy`. A run with
+no tier, or a tier without an entry, starts at `standard`.
+
+### `floors`
+
+The lowest rung a run may use, by `roles` (`manager`, `reviewer`, `worker`,
+`explorer`), by `tiers` (tier label to rung id) and by `domains` (domain to
+rung id). Every reference must name a rung `id`. Lowering or removing a floor
+is **loosening**.
+
+### `memory_days`
+
+How far back route memory is read when picking a rung. Defaults to `90`.
+
 ## Per-project policy (`.agent-mcp.json`)
 
 A repository may tighten the owner's policy for runs inside it with
