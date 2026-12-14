@@ -184,6 +184,8 @@ Revert the PR. Docs and images only.
   border, so the hero is 1200×675 like the others; prompts.md says so.
 - Step 2: agy's own hook stopped it copying its images into `docs/images/src/` (it may not touch its own state
   directory). The manager took them from agent-mcp's copy in the run's `agy-images/` instead.
+- Step 4: the diagrams were checked with mermaid-cli 12.0.0 on light and dark backgrounds, not in GitHub's preview of
+  the pushed branch. The GitHub light and dark check is the Post-merge item, and O3 stays open until it is done.
 
 ## Evidence
 
@@ -197,9 +199,14 @@ Revert the PR. Docs and images only.
 - 5: `git diff --name-only origin/main` → only the files in `files:` plus this task's intent and spec
 - O1: `grep -n images/hero.webp README.md` → line 21, above "What you get"; the README diagram has the theme block
 - O2: `alt and diagram check` → each of showcase, onboarding, workflow and security has an illustration and a themed diagram
-- O3: one style block in docs/images/prompts.md; diagrams viewed rendered on light and dark backgrounds
+- O3: one style block in docs/images/prompts.md; diagrams rendered locally on light and dark backgrounds (GitHub preview: post-merge)
 - O4: diagram order checked against src/runs.ts; `alt and diagram check` → no empty alt
 - O6: `link check` → links ok; `privacy check` → privacy ok; `git diff --stat origin/main` → 0 deletions
 - O5: `size check` → each ≤ 200 KB, total 102218 bytes
 
 ## Review triage
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 the loop diagram skips triage and labelling on a failure => fixed (docs/workflow.md diagram: triage and label, model-fail next rung, env-fail same rung, brief-fail back to the manager)
+- codex-diff r1 F2 the cwd check runs before project policy => fixed (docs/security.md: cwd first)
+- codex-diff r1 F3 the chart claims every refusal => fixed (intro says normal path with examples and links Refusals; invalid_timeout and tool_rules_unenforced added)
+- codex-diff r1 F4 GitHub light and dark previews were not checked => deferred: #128

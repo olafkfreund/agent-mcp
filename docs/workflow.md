@@ -28,9 +28,11 @@ flowchart LR
   plan["Manager: plan with checks"] --> handoff["handoff: run_start, kind implement"]
   handoff --> worker["Worker run in its own worktree"]
   worker --> check["Manager reruns the step's check"]
-  check -->|fails| retry["Retry one rung up, or the manager takes it"]
-  retry --> worker
-  check -->|passes| label["Label the attempt"]
+  check -->|fails| triage["Triage, then label: model-fail, brief-fail or env-fail"]
+  triage -->|model-fail: runs next, next rung| worker
+  triage -->|env-fail: same rung| worker
+  triage -->|brief-fail or routing_blocked| back["Back to the manager"]
+  check -->|passes| label["Label the attempt pass"]
   label --> review["Diff review on another provider"]
   review --> commit["Manager commits"]
 ```

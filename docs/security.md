@@ -11,28 +11,31 @@ Report a vulnerability privately: see [SECURITY.md](../SECURITY.md).
 
 ![An agent working at a terminal inside a glass enclosure, with folders, a key and documents outside it behind a coral line](images/boundary.webp)
 
-Every `run_start` passes these checks in this order before a child starts.
-Each refusal is a labelled exit with its reason.
+A `run_start` passes these checks in this order before a child starts. The
+chart shows the normal path with example refusal reasons; the full list is in
+[Refusals](tools.md#refusals). An admitted `dry_run` stops before the child.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
 flowchart TD
-  req["run_start"] --> proj["Project policy and protected paths"]
+  req["run_start"] --> cwd["cwd: absolute, exists, not protected"]
+  cwd -->|invalid_cwd, protected_path| no0["refused"]
+  cwd --> proj["Project policy and protected paths"]
   proj -->|protected_path| no1["refused"]
   proj --> backend["Backend, timeout and delegation depth"]
-  backend -->|backend_unavailable, max_depth| no2["refused"]
+  backend -->|backend_unavailable, invalid_timeout, max_depth| no2["refused"]
   backend --> gate["Version gate and agy's ACP probe"]
   gate -->|backend_unverified, acp_probe_failed| no3["refused"]
   gate --> ws["Workspace: cwd, branch, worktree, staged changes"]
   ws -->|protected_branch, staged_changes| no4["refused"]
   ws --> role["Role: model, permissions, skills, child MCP allowlist"]
-  role -->|model_not_allowed| no5["refused"]
+  role -->|model_not_allowed, tool_rules_unenforced| no5["refused"]
   role --> guards["Guards"]
   guards -->|guard_missing, guard_unprobed| no6["refused"]
   guards --> run["Child starts: API keys stripped, timeout set"]
   run --> verdict["Verdict: what really changed"]
   classDef refused stroke:#f97316,stroke-width:2px
-  class no1,no2,no3,no4,no5,no6 refused
+  class no0,no1,no2,no3,no4,no5,no6 refused
 ```
 
 A `run_batch` member is an ordinary read-only `review` or `ask` run.
