@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { claudeAdapter, leanParts } from "../src/backends/claude.ts";
+import { claudeAdapter, claudeDenial, leanParts } from "../src/backends/claude.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { capFor } from "../src/policy.ts";
@@ -307,6 +307,10 @@ test("Claude maps tools and denials, and logs noise", { timeout: 20_000 }, async
   ], { fakeFlags: ["--noise"] });
   const result = await (await fake.start()).done;
   assert.deepEqual(result.denied_actions, ["Bash"]);
+  // #123: the denial is named by its logged call and carries the program, never the input.
+  assert.deepEqual(fake.events.filter((event) => event.type === "permission_denied")
+    // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+    .map(({ t: _, ...event }) => event), [{ type: "permission_denied", name: "Bash", kind: "command", program: "x" }]);
   assert.deepEqual(fake.events.filter((event) => event.type === "tool_call" || event.type === "tool_result")
     // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
     .map(({ t: _, ...event }) => event), [
@@ -528,4 +532,39 @@ export FAKE_BACKEND_ARGS`));
   ] });
   assert.deepEqual(await readdir(runDir), []);
   assert.deepEqual(fake.events.filter(e => e.type === "tool_denied").map(e => e.name), ["a/write", "a/write"]);
+});
+
+test("Claude denials keep no input text and never copy tool_name (#123)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    init(),
+    { type: "assistant", message: { content: [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "cat /run/secrets/team SENT" } },
+      { type: "tool_use", id: "t2", name: "Read", input: {} },
+      { type: "tool_use", id: "t3", name: "WebFetch", input: {} },
+      { type: "tool_use", id: "t4", name: { SENT: 1 }, input: {} },
+    ] } },
+    answer("done", { permission_denials: [
+      { tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "cat /run/secrets/team SENT" } },
+      { tool_name: "Read", tool_use_id: "t2", tool_input: { file_path: "docs/a.md" } },
+      { tool_name: "WebFetch", tool_use_id: "t3", tool_input: { url: "https://u:SENT@h/x?k=SENT" } },
+      { tool_name: "ghp_SENT0123456789", tool_use_id: "nope", tool_input: { password: "SENT" } },
+      { tool_name: "Bash", tool_use_id: "t4", tool_input: { command: "FOO=SENT git push" } },
+    ] }),
+  ]);
+  const result = await (await fake.start()).done;
+  assert.equal(result.denied_actions.length, 5);
+  const denials = fake.events.filter((event) => event.type === "permission_denied")
+    // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+    .map(({ t: _, type: _type, ...event }) => event);
+  assert.deepEqual(denials, [
+    { name: "Bash", kind: "command", program: "cat" },
+    { name: "Read", kind: "path", where: "workspace", path: "docs/a.md" },
+    { name: "WebFetch", kind: "url" },
+    { name: "unknown", kind: "other" },
+    { name: "unknown", kind: "command" },
+  ]);
+  assert.ok(!JSON.stringify(denials).includes("SENT"));
+  assert.deepEqual(claudeDenial("mcp__srv__tool", {}, { cwd: "/w", credentialPaths: [], home: "/h" }), { name: "mcp__srv__tool", kind: "mcp" });
+  assert.deepEqual(claudeDenial("Read", { file_path: "~/.ssh/id" }, { cwd: "/w", credentialPaths: ["/h/.ssh"], home: "/h" }),
+    { name: "Read", kind: "path", where: "credential" });
 });

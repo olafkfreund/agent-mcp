@@ -1,5 +1,6 @@
 // The contract between the run manager and a backend. Policy and the verdict live outside adapters.
 import type { ClaudeLean } from "../config.ts";
+import type { Denial } from "../denials.ts";
 
 export type RunKind = "implement" | "review" | "ask";
 export type ReviewTarget = "uncommitted" | `base:${string}` | `commit:${string}`;
@@ -117,7 +118,6 @@ export interface Usage {
   output_tokens?: number;
   total_tokens?: number;
 }
-
 /** A backend event in common form; `t` is Unix time in milliseconds. */
 export type RunEvent = { t: number } & (
   | { type: "message_delta" | "message" | "warning" | "error"; text: string }
@@ -130,6 +130,8 @@ export type RunEvent = { t: number } & (
   | { type: "tool_denied"; name: string }
   // The exact tools a backend registered for a ruled server (#114).
   | { type: "tool_rules"; name: string; tools: string[] }
+  // A denied call, as fixed values and checked tokens only (#123).
+  | ({ type: "permission_denied" } & Denial)
 );
 
 /** child_mcp_tools: one allow or block list of whole-name patterns per server (#114). */

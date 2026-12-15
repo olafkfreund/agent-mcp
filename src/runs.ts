@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { MAX_DENIALS, type Denial } from "./denials.ts";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -86,6 +87,8 @@ type Run = {
   adapter: Adapter;
   transientErrors: string[];
   toolCalls: number;
+  /** Denials whose event reached events.ndjson, the first MAX_DENIALS (#123). */
+  denials: Denial[];
   /** How many waiting_on writes advise() has queued (#66). */
   advised?: number;
   spec: RunSpec;
@@ -121,6 +124,7 @@ type Run = {
   result?: RunResult;
   writes: Promise<void>;
   pending: string[];
+  pendingDenials: Denial[];
   flushQueued: boolean;
   done: Promise<void>;
   resolveDone: () => void;
@@ -686,8 +690,8 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, policy, project,
-        writes: Promise.resolve(), pending: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
+        meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, denials: [], policy, project,
+        writes: Promise.resolve(), pending: [], pendingDenials: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
       this.queue.push(run);
@@ -852,14 +856,22 @@ export class RunManager {
         if (run.finishing) return;
         if (event.type === "tool_call") run.toolCalls++;
         run.pending.push(JSON.stringify(event) + "\n");
+        if (event.type === "permission_denied") {
+          const { t: _t, type: _type, ...denial } = event;
+          run.pendingDenials.push(denial);
+        }
         if (run.flushQueued) return;
         run.flushQueued = true;
         run.writes = run.writes.then(async () => {
           run.flushQueued = false;
           const batch = run.pending;
+          const denials = run.pendingDenials;
           run.pending = [];
+          run.pendingDenials = [];
           try {
             await this.appendEvents(join(run.spec.runDir, "events.ndjson"), batch.join(""));
+            // Listed only once the event is on disk, so the result never names a denial the log lacks (#123).
+            run.denials.push(...denials.slice(0, MAX_DENIALS - run.denials.length));
           } catch (error) {
             // Once per run: a full disk must not flood the debug log.
             if (run.eventLost) return;
@@ -1003,6 +1015,7 @@ export class RunManager {
       ),
       changed_files: files,
       tool_calls: run.toolCalls,
+      ...(run.denials.length && { denials: run.denials }),
     };
     const meta: Meta = {
       ...run.meta,
@@ -1307,8 +1320,11 @@ export class RunManager {
     await run.release?.();
     const decision: Verdict = { status: "cancelled", reason: "cancelled", workspace_unverified: true };
     Object.assign(run.meta, { state: "cancelled", reason: decision.reason, verdict: decision, finished_at: this.now() });
-    const meta = { ...run.meta };
-    run.writes = run.writes.catch(() => {}).then(() => atomicMeta(run.spec.runDir, meta));
+    // Denials already in the event log stay in the result of an abandoned run too (#123).
+    run.writes = run.writes.catch(() => {}).then(() => {
+      if (run.denials.length) run.meta.result = { changed_files: [], ...run.meta.result, denials: run.denials };
+      return atomicMeta(run.spec.runDir, { ...run.meta });
+    });
     await run.writes;
     await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
     this.announce(run.meta);
@@ -1421,7 +1437,8 @@ export class RunManager {
           const type = typeof event.type === "string" && eventType.test(event.type) ? event.type : "?";
           return {
             t, type,
-            ...((event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_denied" || event.type === "tool_rules") &&
+            ...((event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_denied" || event.type === "tool_rules"
+              || event.type === "permission_denied") &&
               typeof event.name === "string" && toolName.test(event.name) && { name: event.name }),
           };
         });

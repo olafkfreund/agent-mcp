@@ -2,10 +2,12 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { ClaudeLean, Config } from "../config.ts";
+import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
 import { childEnv, toolAllowed } from "../policy.ts";
 import { launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
@@ -59,8 +61,27 @@ type Result = {
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
   };
-  permission_denials?: { tool_name?: string }[];
+  permission_denials?: { tool_name?: string; tool_use_id?: string; tool_input?: unknown }[];
 };
+/** A Claude denial as fixed values and checked tokens; the tool's input text is never kept (#123). */
+export function claudeDenial(logged: unknown, input: unknown, ctx: DenialCtx): Denial {
+  const name = typeof logged === "string" ? logged : "unknown";
+  const fields = input && typeof input === "object" ? input as Record<string, unknown> : {};
+  if (Object.hasOwn(fields, "command")) {
+    const where = commandWhere(fields.command, ctx);
+    const program = programOf(fields.command);
+    return { name, kind: "command", ...(where && { where }), ...(program && { program }) };
+  }
+  const key = ["file_path", "path", "notebook_path"].find((field) => Object.hasOwn(fields, field));
+  if (key) {
+    const where = whereOf(fields[key], ctx);
+    const path = workspacePath(fields[key], ctx);
+    return { name, kind: "path", ...(where && { where }), ...(path && { path }) };
+  }
+  if (Object.hasOwn(fields, "url")) return { name, kind: "url" };
+  return { name, kind: name.startsWith("mcp__") ? "mcp" : "other" };
+}
+
 type ClaudeEvent = Partial<Result> & {
   type?: string;
   session_id?: string;
@@ -285,7 +306,13 @@ export function claudeAdapter(config: Config): Adapter {
         result = event as Result;
         pending = false;
         sessionId = event.session_id ?? sessionId;
-        for (const denial of result.permission_denials ?? []) denied.push(denial.tool_name ?? "unknown");
+        const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: homedir() };
+        for (const denial of result.permission_denials ?? []) {
+          denied.push(denial.tool_name ?? "unknown");
+          // Named by the call this run already logged, never by tool_name (#123).
+          const logged = typeof denial.tool_use_id === "string" ? tools.get(denial.tool_use_id) : undefined;
+          sink({ t, type: "permission_denied", ...claudeDenial(logged, denial.tool_input, ctx) });
+        }
         if (result.usage) {
           // Claude reports each turn on its own, with cached input counted separately.
           const { input_tokens = 0, output_tokens = 0, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 } =

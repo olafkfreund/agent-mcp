@@ -735,3 +735,36 @@ test("Codex exec mode cannot enforce tool rules; no rules means no discovery (#1
   assert.ok(!(await fake.messages()).some(({ method }) => method === "mcpServerStatus/list"));
   assert.ok(!fake.events.some((event) => event.type === "tool_rules"));
 });
+
+test("Codex records each declined approval by method and kind, and never its params (#123)", { timeout: 20_000 }, async (t) => {
+  const lines = [...approvals];
+  const sent = { threadId: "approval-thread", turnId: "approval-turn", reason: "code SENT", message: "Enter SENT" };
+  lines.splice(14, 0,
+    { t: 14, dir: "in", msg: { id: "exec", method: "execCommandApproval",
+      params: { conversationId: "approval-thread", callId: "c", command: ["cat", "/run/secrets/SENT"], cwd: "/test", ...sent } } },
+    { t: 14, dir: "out", msg: { id: "exec", result: { decision: "abort" } } },
+    { t: 14, dir: "in", msg: { id: "patch", method: "applyPatchApproval",
+      params: { conversationId: "approval-thread", callId: "p", fileChanges: { "/srv/SENT": {} }, ...sent } } },
+    { t: 14, dir: "out", msg: { id: "patch", result: { decision: "abort" } } },
+    { t: 14, dir: "in", msg: { id: "elicit", method: "mcpServer/elicitation/request",
+      params: { serverName: "SENT", ...sent } } },
+    { t: 14, dir: "out", msg: { id: "elicit", result: { action: "decline", content: null, _meta: null } } },
+  );
+  const fake = await harness(t, lines, { fakeFlags: ["--exit", "7"] });
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.denied_actions.length, 6);
+  const denials = fake.events.filter((event) => event.type === "permission_denied")
+    // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+    .map(({ t: _, type: _type, ...event }) => event);
+  assert.deepEqual(denials, [
+    { name: "item/commandExecution/requestApproval", kind: "command" },
+    { name: "item/fileChange/requestApproval", kind: "path" },
+    { name: "item/permissions/requestApproval", kind: "permissions" },
+    { name: "execCommandApproval", kind: "command" },
+    { name: "applyPatchApproval", kind: "patch" },
+    { name: "mcpServer/elicitation/request", kind: "elicitation" },
+  ]);
+  assert.ok(!JSON.stringify(fake.events).includes("SENT"));
+  assert.ok(!JSON.stringify(fake.events).includes("printf example"));
+});

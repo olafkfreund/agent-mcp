@@ -180,6 +180,11 @@ test("agy passes denied actions through", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [answer("no", { denied_actions: ["command(rm)", { tool: "write" }] })]);
   const result = await (await fake.start()).done;
   assert.deepEqual(result.denied_actions, ["command(rm)", '{"tool":"write"}']);
+  // #123: the print transport's entries are opaque, so each is recorded as fixed values only.
+  const denials = fake.events.filter((event) => event.type === "permission_denied")
+    // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+    .map(({ t: _, ...event }) => event);
+  assert.deepEqual(denials, [{ type: "permission_denied", name: "unknown", kind: "other" }, { type: "permission_denied", name: "unknown", kind: "other" }]);
 });
 
 test("agy queues a follow-up until the result, and refuses steer", { timeout: 20_000 }, async (t) => {

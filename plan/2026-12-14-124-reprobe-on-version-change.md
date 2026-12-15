@@ -253,6 +253,17 @@ Steps 3 to 5 are sequential and stay with the manager.
 - Step 2 (Codex): the manager replaced Codex's inline guard rule with `guardFor` from step 1, and leaves a backend
   whose version cannot be read out of the notice, so a host without that CLI gets no permanent notice.
 
+- Step 4 (nixos_config #3722, merged as 17b09329d): the unit runs `doctor --probe-if-changed` per backend
+  (`--backend <x>`), so each backend gets its own exit status, issue and repair line.
+- Step 4: the repair line says `doctor --probe` for a failure found now or recorded earlier, else
+  `--probe-if-changed`; the first live run gave the wrong one for a recorded failure, fixed with a test.
+- Step 4: its diff review was by Codex (run d704b4fa, NOT READY, 6 findings), since the manager implemented it; all
+  fixed in nixos_config ef7c7c166: `agy-guard-probe` runs with `AGY_PROBE_NO_ISSUE=1`; a disabled backend closes
+  nothing; an open issue's body is updated when the repair changes; empty doctor output gives `unknown`; the
+  `agent` account gets no bus line; the bus line is sent once, with the issue (the docs no longer promise a retry).
+- Step 5 (e): besides the missing binary, a recorded failure was also forced. Test issues are titled with the host
+  label `p620-scratch` (nixos_config #3725, #3726, both closed by the run that passed).
+
 ## Evidence
 
 - 1: `node --test test/cli.test.ts test/probes.test.ts` (probe-if-changed, tryProbeLock, guardFor) → 6 new tests pass
@@ -266,6 +277,20 @@ Steps 3 to 5 are sequential and stay with the manager.
 - 3: `grep -c probe-if-changed docs/install.md docs/onboarding.md CHANGELOG.md` → 1 each; `grep -c notice docs/tools.md` → 2
 - 3: `link check` → links ok
 - 1: `npm run check` (after the agy-diff r1 fixes) → 581 tests, 581 pass, 0 fail
+
+- 4: nixos_config 17b09329d (PR #3722)
+- 4: `bash home/development/agent-mcp-reprobe.test.sh` → all passed (24 cases); `shellcheck` on both scripts → clean
+- 4 red: `bash agent-mcp-reprobe.test.sh` against the script before the review fixes → 4 failed
+- 4: `nix build` of the p620 and razer toplevels → both exit 0; PR #3722 CI → all checks pass
+- 5: p620 and razer switched to 17b09329d → 0 failed units each; `journalctl --user -u agent-mcp-reprobe` on each
+  → queued by activation, claude, codex, agy ok; `systemctl --user list-timers agent-mcp-reprobe.timer` → daily
+- 5 red: `AGENT_MCP_CONFIG=<codex binary missing> agent-mcp-reprobe run` → codex unknown failed (1), issue filed
+- O1: `agent-mcp-reprobe run` with the codex 0.177.4 record removed (scratch) → before none, after a 0.177.4 record
+- O2: forced failure through the deployed script → one issue (#3726), one bus line; second run → "already open";
+  restored config → "closed #3726: codex passes"
+- O4: second run → record `at` unchanged; back to a recorded version → `at` unchanged (no turn)
+- 5: (f) fresh `agent-mcp serve` `agents_list` → probes for codex, agy, claude all ok or not_needed, notice null
+- O5: Codex and agy asks via agent-mcp (runs 4157c6c7, d9a33aee) → succeeded; both hosts 0 failed units
 
 ## Review triage
 

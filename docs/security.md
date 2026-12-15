@@ -367,7 +367,8 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 | agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied; `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
 
-Denials go into `denied_actions` by tool name only; no event names a path.
+Denials go into `denied_actions` by tool name only; no event names a path
+outside the workspace.
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
 

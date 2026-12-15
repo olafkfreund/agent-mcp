@@ -1568,3 +1568,19 @@ test("a failed isolated ACP probe carries the doctor hint: a tool error when sta
   assert.equal(dry.reason, "acp_probe_failed");
   assert.match(server.text(), /agent-mcp doctor --probe --backend agy/);
 });
+
+test("every result envelope accepts denials and rejects an extra key or an unknown value (#123)", () => {
+  const denials = [{ name: "Bash", kind: "command", where: "credential", program: "cat" }, { name: "unknown", kind: "other" }];
+  const result = { run_id: "r1", state: "failed", reason: "denied_actions", final_text: "", denials };
+  assert.deepEqual(outputSchemas.run_result.parse(result).denials, denials);
+  assert.deepEqual((outputSchemas.run_start.parse({ run_id: "r1", state: "failed", result: { denials } }) as Output).result.denials, denials);
+  assert.deepEqual((outputSchemas.run_status.parse({ run_id: "r1", state: "failed", result: { denials } }) as Output).result.denials, denials);
+  const batch = outputSchemas.run_batch.parse({ batch_id: "b", state: "done",
+    members: [{ backend: "claude", run_id: "r1", state: "failed", reason: "denied_actions", result }] }) as Output;
+  assert.deepEqual(batch.members[0].result.denials, denials);
+  for (const bad of [{ name: "x", kind: "command", input: "rm -rf /" }, { name: "x", kind: "shell" }, { name: "x", kind: "path", where: "/etc" },
+    { name: "x", kind: "mcp", reason: "because" }]) {
+    assert.throws(() => outputSchemas.run_result.parse({ ...result, denials: [bad] }), JSON.stringify(bad));
+  }
+  assert.throws(() => outputSchemas.run_result.parse({ ...result, denials: Array(21).fill(denials[1]) }));
+});

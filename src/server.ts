@@ -20,6 +20,7 @@ import { ACP_PROBE_KEY, gateState, guardFor, probeFor, readProbes, type BackendP
 import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
+import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
 import { waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
@@ -73,6 +74,11 @@ const runResult = {
   review,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
   tool_calls: z.int().nonnegative().optional(),
+  // Fixed values and checked tokens only, never input text (#123).
+  denials: z.array(z.strictObject({
+    name: text, kind: z.enum(KINDS), where: z.enum(WHERES).optional(), program: maybe, path: maybe,
+    reason: z.enum(REASONS).optional(),
+  })).max(MAX_DENIALS).optional(),
   log: maybe,
   project_policy: projectPolicy,
   skills: z.array(z.strictObject({ name: text, path: text, bytes: z.int().nonnegative(), sha256: text })).optional(),
