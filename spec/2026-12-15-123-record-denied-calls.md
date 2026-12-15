@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 123
 intent: intent/2026-12-15-123-record-denied-calls.md
 ---
