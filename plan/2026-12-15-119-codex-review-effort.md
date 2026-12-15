@@ -43,7 +43,7 @@ Approved decisions (spec r1):
 |---|---|---|
 | O1 a native review sends the run's effort | `node --test test/codex.test.ts`; live review | pre-merge |
 | O2 no effort sends no effort setting | `node --test test/codex.test.ts` | pre-merge |
-| O3 a native review uses the run's model on both transports | `node --test test/codex.test.ts`; live review | pre-merge |
+| O3 a native review uses the run's model, both transports | `node --test test/codex.test.ts`; live review | pre-merge |
 | O4 asks, implements and exec effort are unchanged | `npm run check` | pre-merge |
 
 ## Steps
