@@ -24,7 +24,7 @@ rule, or is a tool name the run already logs today. Nothing is redacted, because
    | `where` | `workspace`, `credential`, `secret`, `home`, `tmp`, `other` | fixed list |
    | `program` | one command name | a command's first word (basename if it has `/`), if `^[a-z][a-z0-9_.+-]{0,23}$` |
    | `path` | a workspace-relative path | only when `where` is `workspace`, and it matches `^[\w./@+-]{1,200}$` |
-   | `reason` | `credential_path`, `server_not_allowed`, `tool_rule`, `read_only`, `no_option` | fixed list; agy ACP only |
+   | `reason` | `credential_path`, `server_not_allowed`, `tool_rule`, `read_only`, `no_option` | fixed; agy ACP only |
 
    - A first word that is an environment assignment (`FOO=x git …`) fails the `program` rule and is left out. The
      word after it is not tried.
