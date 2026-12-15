@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: an agy ACP run whose replies carry no token figures no longer
+  reports 0 tokens; it reports no usage (#120).
 - Added: `agent-mcp doctor --probe-if-changed` runs only the probes the
   installed version has no result for, at most one caller per backend at a
   time, and records nothing when a probe could not run. `agents_list` gains
