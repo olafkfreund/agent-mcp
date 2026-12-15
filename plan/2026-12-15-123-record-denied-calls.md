@@ -254,13 +254,17 @@ Revert the PR. All fields are new and optional, so readers of the old shape keep
 - 2: `npx oxlint --type-aware --deny-warnings src test` and `npx tsc --noEmit -p tsconfig.test.json` → clean
 - 3: `node --test test/claude.test.ts` → 27 pass, 0 fail (denial event, sentinels, non-string logged name)
 - 3: `node --test --test-name-pattern="no input sentinel" test/runs.test.ts` → 1 pass, 0 fail (O4 end to end)
-- O4: `node --test --test-name-pattern="no input sentinel" test/runs.test.ts` → no SENT in events.ndjson, meta.json or run_result
+- O4: `node --test --test-name-pattern="no input sentinel" test/runs.test.ts` → no SENT in events.ndjson, meta.json or
+  run_result
 - 4: `node --test test/codex.test.ts` → 31 pass, 0 fail (six methods by name and kind; no params text in events)
 - 5: `node --test test/agy-acp.test.ts test/agy.test.ts` → 57 pass, 0 fail (reasons, ACP program, early request, print)
-- 6: `grep -n denials docs/tools.md CHANGELOG.md` → field list in `run_result`, one Unreleased line; `grep -n "outside the workspace" docs/security.md` → line 371
+- 6: `grep -n denials docs/tools.md CHANGELOG.md` → field list in `run_result`, one Unreleased line; `grep -n "outside
+  the workspace" docs/security.md` → line 371
 - 6: `npm run check` → lint and both tsc clean; 599 pass, 0 fail
-- O2: `node --test test/runs.test.ts test/server.test.ts` → first 20 in order, kept across retry, cancel and abandon; schema strict
-- O3: `node --test test/claude.test.ts test/codex.test.ts test/agy-acp.test.ts test/agy.test.ts` → each adapter emits `permission_denied`
+- O2: `node --test test/runs.test.ts test/server.test.ts` → first 20 in order, kept across retry, cancel and abandon;
+  schema strict
+- O3: `node --test test/claude.test.ts test/codex.test.ts test/agy-acp.test.ts test/agy.test.ts` → each adapter emits
+  `permission_denied`
 - O5: `npm run check` → 599 pass, 0 fail; "a run without a denial has no denials key" passes
 - 7: live run 78f2dbc5 (built server, Claude 2.1.347, haiku) → `failed`/`denied_actions`,
   `denials: [{ name: "Read", kind: "path", where: "credential" }]`, one `permission_denied` event; the input path is in
