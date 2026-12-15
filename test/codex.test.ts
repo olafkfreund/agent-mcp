@@ -114,7 +114,12 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
     "unenforced");
   const messages = await fake.messages();
   assert.deepEqual(messages[0].params, { clientInfo: { name: "agent-mcp", version: "0.0.0" }, capabilities: null });
-  assert.deepEqual(messages.find(({ method }) => method === "turn/start")?.params?.outputSchema, schema);
+  const thread = messages.find(({ method }) => method === "thread/start")?.params;
+  assert.equal(thread?.model, "gpt-6-luna");
+  assert.deepEqual(thread?.config, {});
+  const turn = messages.find(({ method }) => method === "turn/start")?.params;
+  assert.deepEqual(turn?.outputSchema, schema);
+  assert.equal(turn?.effort, "low");
 
   const inheriting = await fake.start({ child_mcp: "inherit", env: { ...fake.spec.env, AGENT_MCP_DEPTH: "4" } });
   assert.equal((await inheriting.done).status, "succeeded");
@@ -140,10 +145,27 @@ test("Codex runs native review and refuses a review target with a schema before 
   assert.deepEqual(messages.find(({ method }) => method === "review/start")?.params?.target, { type: "uncommittedChanges" });
   assert.deepEqual(messages.find(({ method }) => method === "thread/start")?.params, {
     cwd: fake.cwd, model: "gpt-6-luna", sandbox: "read-only", approvalPolicy: "never", ephemeral: false,
-    developerInstructions: "Review only.", config: { "memories.use_memories": false, "memories.generate_memories": false },
+    developerInstructions: "Review only.",
+    config: {
+      "memories.use_memories": false, "memories.generate_memories": false,
+      review_model: "gpt-6-luna", model_reasoning_effort: "low",
+    },
   });
   assert.ok(fake.events.some((event) => event.type === "tool_call"));
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.ok));
+});
+
+test("Codex runs a native review with a custom target and no effort", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...recorded.slice(review)]);
+  assert.equal((await (await fake.start({ kind: "review", effort: undefined })).done).status, "succeeded");
+  const messages = await fake.messages();
+  assert.deepEqual(messages.find(({ method }) => method === "review/start")?.params?.target, {
+    type: "custom", instructions: fake.spec.prompt,
+  });
+  const config = messages.find(({ method }) => method === "thread/start")?.params?.config;
+  assert.ok(config && typeof config === "object" && "review_model" in config);
+  assert.equal(config.review_model, "gpt-6-luna");
+  assert.equal(Object.hasOwn(config, "model_reasoning_effort"), false);
 });
 
 test("A Codex review with a schema and no target runs as an ordinary read-only turn", { timeout: 20_000 }, async (t) => {
@@ -153,8 +175,13 @@ test("A Codex review with a schema and no target runs as an ordinary read-only t
   assert.deepEqual(result.structured_output, { answer: "ok" });
   const messages = await fake.messages();
   assert.ok(!messages.some(({ method }) => method === "review/start"));
-  assert.deepEqual(messages.find(({ method }) => method === "turn/start")?.params?.outputSchema, schema);
-  assert.equal(messages.find(({ method }) => method === "thread/start")?.params?.sandbox, "read-only");
+  const thread = messages.find(({ method }) => method === "thread/start")?.params;
+  assert.equal(thread?.sandbox, "read-only");
+  assert.equal(thread?.model, "gpt-6-luna");
+  assert.deepEqual(thread?.config, { "memories.use_memories": false, "memories.generate_memories": false });
+  const turn = messages.find(({ method }) => method === "turn/start")?.params;
+  assert.deepEqual(turn?.outputSchema, schema);
+  assert.equal(turn?.effort, "low");
 });
 
 test("Codex review ignores the other turn id in turn/started, whatever arrives first", { timeout: 20_000 }, async (t) => {
@@ -230,11 +257,29 @@ test("Codex resumes with the current sandbox and warns about malformed structure
   assert.equal(result.session_id, session);
   assert.equal(result.structured_output, undefined);
   assert.ok(fake.events.some((event) => event.type === "warning" && /valid JSON/.test(event.text)));
-  const resume = (await fake.messages()).find(({ method }) => method === "thread/resume")!;
+  const messages = await fake.messages();
+  const resume = messages.find(({ method }) => method === "thread/resume")!;
   assert.deepEqual(resume.params, {
     threadId: session, cwd: fake.cwd, sandbox: "workspace-write", approvalPolicy: "never",
     model: "gpt-6-luna", developerInstructions: "Current role.", config: {}, excludeTurns: true,
   });
+  assert.equal(messages.find(({ method }) => method === "turn/start")?.params?.effort, "low");
+});
+
+test("Codex resumes a native review with the current model and effort", { timeout: 20_000 }, async (t) => {
+  const lines = [...setup, ...recorded.slice(review)].map((record) => {
+    if (record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start") {
+      return { ...record, msg: { ...record.msg, method: "thread/resume" } };
+    }
+    return record;
+  });
+  const fake = await harness(t, lines);
+  const session = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const result = await (await fake.start({ kind: "review", resume_session: session })).done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.session_id, session);
+  const resume = (await fake.messages()).find(({ method }) => method === "thread/resume")?.params;
+  assert.deepEqual(resume?.config, { review_model: "gpt-6-luna", model_reasoning_effort: "low" });
 });
 
 const credentials = ["/c/a", '/c/q"b\\', "/c/del\x7f"];
@@ -251,6 +296,7 @@ test("Codex app-server replaces the sandbox with a credential profile, read-only
   assert.deepEqual(params.config, {
     "memories.use_memories": false, "memories.generate_memories": false,
     default_permissions: "agent-mcp", permissions: { "agent-mcp": { extends: ":read-only", filesystem: denyAll } },
+    review_model: "gpt-6-luna", model_reasoning_effort: "low",
   });
 });
 
@@ -373,8 +419,12 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")), ["exec", "-p", "test", "-C", fake.cwd]);
   assert.deepEqual(second.slice(second.indexOf("resume"), second.indexOf("--json")), ["resume", "exec-session"]);
   assert.deepEqual(third.slice(-2), ["--base", "main"]);
+  assert.equal(third[third.indexOf('review_model="gpt-6-luna"') - 1], "-c");
+  assert.ok(!first.some((arg) => arg.startsWith("review_model=")));
+  assert.ok(!second.some((arg) => arg.startsWith("review_model=")));
   for (const argv of [first, second, third]) {
     assert.deepEqual(argv.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);
+    assert.equal(argv[argv.indexOf('model_reasoning_effort="low"') - 1], "-c");
     assert.ok(argv.includes("--skip-git-repo-check"));
     assert.ok(argv.includes('sandbox_mode="read-only"'));
     assert.ok(argv.includes(join(fake.cwd, "last.md")));
@@ -392,6 +442,7 @@ test("A Codex exec review with a schema runs as a plain exec turn", { timeout: 2
   assert.deepEqual(outcome.structured_output, { answer: "ok" });
   const [, args] = await fake.argv();
   assert.ok(!args.includes("review"));
+  assert.ok(!args.some((arg) => arg.startsWith("review_model=")));
   assert.equal(args[args.indexOf("--output-schema") + 1], join(fake.cwd, "schema.json"));
   assert.equal(args.at(-1), "-");
   assert.equal(await fake.read("stdin.ndjson"), "Test prompt\n");

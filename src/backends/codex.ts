@@ -485,11 +485,13 @@ async function startAppServer(
   void (async () => {
     await rpc.initialize();
     if (terminal) return;
+    const native = spec.kind === "review" && !spec.output_schema;
     const params: ThreadStartParams = {
       model: spec.model, cwd: spec.cwd, ...(!profile && { sandbox }), approvalPolicy: "never", developerInstructions: spec.instructions,
       config: {
         ...(spec.role === "reviewer" && { "memories.use_memories": false, "memories.generate_memories": false }),
         ...(profile && { default_permissions: "agent-mcp", permissions: { "agent-mcp": profile } }),
+        ...(native && { review_model: spec.model, ...(spec.effort && { model_reasoning_effort: spec.effort }) }),
       },
     };
     const resume: ThreadResumeParams | undefined = spec.resume_session
@@ -500,7 +502,7 @@ async function startAppServer(
     if (enabled.size) await checkThreadTools(rpc.request, thread.id, enabled);
     if (terminal) return;
     // A review with a schema runs as an ordinary read-only turn: review/start takes no output schema.
-    startTurn(spec.prompt, spec.kind === "review" && !spec.output_schema);
+    startTurn(spec.prompt, native);
   })().catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
 
   const done = rpc.closed.then((exit): BackendOutcome => {
@@ -549,6 +551,7 @@ type ExecEvent =
 async function startExec(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, herdr: Launch["herdr"],
 ): Promise<RunHandle> {
+  const native = spec.kind === "review" && !spec.output_schema;
   const launchOptions = { cwd: spec.cwd, env: spec.env };
   const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], launchOptions)
     .then(({ stdout }) => stdout.trim() === "true", () => false);
@@ -565,16 +568,17 @@ async function startExec(
     "-c", 'approval_policy="never"'];
   if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);
   if (spec.effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(spec.effort)}`);
+  if (native) argv.push("-c", `review_model=${JSON.stringify(spec.model)}`);
   if (spec.role === "reviewer") argv.push("-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");
   argv.push("exec");
   if (spec.profile) argv.push("-p", spec.profile);
   argv.push("-C", spec.cwd);
-  if (spec.kind === "review" && !spec.output_schema) argv.push("review");
+  if (native) argv.push("review");
   else if (spec.resume_session) argv.push("resume", spec.resume_session);
   argv.push("--json", "-m", spec.model, "-o", last);
   if (spec.output_schema) argv.push("--output-schema", schema);
   if (!inGit) argv.push("--skip-git-repo-check");
-  const target = spec.kind === "review" && !spec.output_schema ? reviewTarget(spec) : undefined;
+  const target = native ? reviewTarget(spec) : undefined;
   if (target?.type === "uncommittedChanges") argv.push("--uncommitted");
   else if (target?.type === "baseBranch") argv.push("--base", target.branch);
   else if (target?.type === "commit") argv.push("--commit", target.sha);
