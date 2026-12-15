@@ -136,6 +136,11 @@ None yet.
 - 1 red: `node --test --test-name-pattern="#133" test/runs.test.ts` with old src/runs.ts → fail 3 (O1, O3)
 - O1: `node --test test/runs.test.ts` → "bad tool names are filtered before storage (#133)" passes
 - O3: `node --test test/runs.test.ts` → "O3 shows the logged names in denials and status" passes
+- 2: `node --test --test-name-pattern="#133" test/agy-acp.test.ts` → 1 pass, 0 fail
+- O2: test/agy-acp.test.ts
+- 3: `grep -n "#133" CHANGELOG.md` → 6:  `unknown` in the run log and `run_result.denials` (#133).
+- 3: `npm run check` → 609 pass, 0 fail
+- O4: `npm run check` → 609 pass, 0 fail
 
 ## Review triage
 

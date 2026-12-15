@@ -610,6 +610,14 @@ test("an agy implement run started by the manager gets no API key or GEMINI_/GOO
   for (const launch of launches) assert.deepEqual(launch.keyNames, [], JSON.stringify(launch));
 });
 
+test("agy acp's denied warning names only a filtered tool (#133)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ permissions: [{ name: "bad name\n", kind: "other" }], chunks: ["done"] }] });
+  await (await fake.start({ kind: "review" })).done;
+  const warnings = fake.events.flatMap((event) => event.type === "warning" ? [event.text] : []);
+  assert.ok(warnings.includes("denied tool"), JSON.stringify(warnings));
+  assert.ok(!warnings.some((text) => text.includes("bad name")), JSON.stringify(warnings));
+});
+
 test("answerPermission: child_mcp_tools allow/block, missing ToolName, inherit and safeName (#114)", () => {
   const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
   const allowRules = { "llm-index": { allow: ["status", "get_*"] } };
