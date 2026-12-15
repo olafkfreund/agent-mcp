@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 136
 author: olafkfreund
 ---
@@ -65,3 +65,4 @@ which it may not do.
   - (c) refuse `review_target` on agy ACP with a clear reason.
   Recommended: (a) for this issue, as the smallest change; (b) is a larger
   feature and can be a follow-up issue if wanted.
+- Decided by the owner at approval: (a).
