@@ -132,3 +132,5 @@ None yet.
 - codex-plan r1 F1 [blocker] the credential-profile review test (line 243) would break => fixed (c208489)
 - codex-plan r1 F2 [blocker] no test proves O4 (exec, ask and implement effort) => fixed (c208489)
 - codex-plan r1 F3 the changelog implied exec reviews ignored effort => fixed (c208489)
+- agy-diff r1: not obtained (denied_actions: agy tried run_command, which the read-only review denies)
+- agy-diff r2: 0 findings
