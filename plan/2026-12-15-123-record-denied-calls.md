@@ -304,3 +304,5 @@ Revert the PR. All fields are new and optional, so readers of the old shape keep
 - codex-plan r4 F3 forced shutdown write skips denials => fixed (plan step 2: abandon() carries denials)
 - codex-plan r4 F4 two ACP cancellations have no defined reason => fixed (plan step 5: no reason, as spec allows)
 - codex-plan r4 F5 run_status filter hides names over 64 characters => fixed (plan step 2: 65-character test)
+- agy-diff r1: not obtained (denied_actions: agy's read_file of the prompt under .git was refused; rerun with it in dist/)
+- agy-diff r2: 0 findings
