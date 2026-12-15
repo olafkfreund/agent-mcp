@@ -244,6 +244,8 @@ None yet.
 - 1: `node --test test/denials.test.ts test/agy-acp.test.ts` → 44 pass, 0 fail
 - 1 red: `node --test test/denials.test.ts` → ERR_MODULE_NOT_FOUND src/denials.ts (before the module existed)
 - 1: `npx tsc --noEmit` and `npx tsc --noEmit -p tsconfig.test.json` → no errors
+- 2: `node --test test/runs.test.ts test/server.test.ts` → 242 pass, 0 fail (8 new #123 tests)
+- 2: `npx oxlint --type-aware --deny-warnings src test` and `npx tsc --noEmit -p tsconfig.test.json` → clean
 
 ## Review triage
 

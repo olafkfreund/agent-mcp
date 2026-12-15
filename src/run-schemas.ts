@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import type { RunSpec, Usage } from "./backends/types.ts";
+import type { Denial } from "./denials.ts";
 import { schemaCheck, type capFor, type ProcessOwner, type SkillRecord, type verdict } from "./policy.ts";
 import type { Progress } from "./report.ts";
 import type { resultWire } from "./runs.ts";
@@ -110,6 +111,8 @@ export type ResultFields = {
   changed_files: { status: string; path: string; from?: string }[];
   /** tool_call events the backend reported (#59). */
   tool_calls?: number;
+  /** The first denied calls, as fixed values only (#123). */
+  denials?: Denial[];
   error?: string;
   /** Fixed text for a classified failure (#89); never backend text. */
   hint?: string;
