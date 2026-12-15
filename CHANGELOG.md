@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: an agy ACP run whose replies carry no token figures no longer
+  reports 0 tokens; it reports no usage (#120).
 - Added: `run_result.denials` lists a run's first 20 denied calls (tool name,
   kind, and where checked: program, place, workspace path, agy's reason),
   never the call's input text (#123).

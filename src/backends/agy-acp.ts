@@ -382,11 +382,15 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     turnText = "";
     const result = await request<{ stopReason?: unknown; usage?: Record<string, unknown> }>("session/prompt",
       { sessionId, prompt: [{ type: "text", text }] });
-    const add = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0;
-    const input = (usage?.input_tokens ?? 0) + add(result?.usage?.inputTokens);
-    const output = (usage?.output_tokens ?? 0) + add(result?.usage?.outputTokens);
-    usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
-    sink({ t: Date.now(), type: "usage", usage });
+    const finite = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+    const inputTokens = finite(result?.usage?.inputTokens);
+    const outputTokens = finite(result?.usage?.outputTokens);
+    if (inputTokens !== undefined || outputTokens !== undefined) {
+      const input = (usage?.input_tokens ?? 0) + (inputTokens ?? 0);
+      const output = (usage?.output_tokens ?? 0) + (outputTokens ?? 0);
+      usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
+      sink({ t: Date.now(), type: "usage", usage });
+    }
     finalText = turnText;
     return ACP_STOP_REASONS.find((reason) => reason === result?.stopReason) ?? "other";
   }
@@ -471,7 +475,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     if (error) sink({ t: Date.now(), type: "error", text: error });
     return {
       ...exit, exit_code, status, error, final_text: finalText,
-      structured_output, denied_actions: denied, usage, session_id: sessionId,
+      structured_output, denied_actions: denied, ...(usage && { usage }), session_id: sessionId,
     };
   });
   // A child that exits mid-request must not leave the flow waiting forever.

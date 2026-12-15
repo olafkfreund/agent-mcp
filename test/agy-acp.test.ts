@@ -207,6 +207,34 @@ test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_
   assert.match(gone.error ?? "", /^agy (acp request failed: session\/prompt|exited before the turn completed)$/);
 });
 
+test("agy acp distinguishes missing usage from a reported zero (#120)", { timeout: 20_000 }, async (t) => {
+  const missing = await harness(t, { turns: [{ chunks: ["done"], noUsage: true }] });
+  const out = await (await missing.start()).done;
+  assert.equal(out.status, "succeeded", out.error);
+  assert.equal(out.final_text, "done");
+  assert.equal(Object.hasOwn(out, "usage"), false);
+  assert.equal(missing.events.some((event) => event.type === "usage"), false);
+
+  const zero = await harness(t, { turns: [{ usage: { outputTokens: 0 } }] });
+  const measured = await (await zero.start()).done;
+  assert.equal(measured.status, "succeeded", measured.error);
+  assert.deepEqual(measured.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  assert.equal(zero.events.filter((event) => event.type === "usage").length, 1);
+});
+
+test("agy acp sums token figures across turns with missing usage in either order (#120)",
+  { timeout: 20_000 }, async (t) => {
+    for (const missingTurn of [0, 1]) {
+      const fake = await harness(t, { turns: [0, 1].map((turn) => ({ noUsage: turn === missingTurn })) });
+      const handle = await fake.start();
+      await handle.send("again", "follow_up");
+      const out = await handle.done;
+      assert.equal(out.status, "succeeded", out.error);
+      assert.deepEqual(out.usage, { input_tokens: 100, output_tokens: 10, total_tokens: 110 });
+      assert.equal(fake.events.filter((event) => event.type === "usage").length, 1, `missing turn ${missingTurn}`);
+    }
+  });
+
 test("the gate's handshake sends initialize only, refuses another protocol or name, and kills agy (#87)", { timeout: 30_000 }, async (t) => {
   const gone = async (pid: number) => {
     for (let i = 0; i < 100; i++) {
