@@ -45,7 +45,7 @@ const mcpNameOf = (call: ToolCall | undefined) => {
  * True when a command line names a credential path, written expanded or from home as ~, $HOME or ${HOME} (#88).
  * shortcut: a substring match; a symlink or another variable that reaches the path is not caught.
  */
-function namesCredential(line: string, paths: string[], home: string): boolean {
+export function namesCredential(line: string, paths: string[], home: string): boolean {
   return paths.some((path) => {
     const rest = path === home ? "" : path.startsWith(home + "/") ? path.slice(home.length) : undefined;
     const homes = ["~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'];

@@ -241,6 +241,10 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/denials.test.ts test/agy-acp.test.ts` → 44 pass, 0 fail
+- 1 red: `node --test test/denials.test.ts` → ERR_MODULE_NOT_FOUND src/denials.ts (before the module existed)
+- 1: `npx tsc --noEmit` and `npx tsc --noEmit -p tsconfig.test.json` → no errors
+
 ## Review triage
 
 - codex-plan r1: 8 findings
