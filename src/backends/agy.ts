@@ -180,6 +180,8 @@ export function agyAdapter(config: Config): Adapter {
         pending = false;
         for (const action of result.denied_actions ?? []) {
           denied.push(typeof action === "string" ? action : JSON.stringify(action));
+          // The print transport's entries are opaque: recorded as fixed values only (#123).
+          sink({ t, type: "permission_denied", name: "unknown", kind: "other" });
         }
         if (result.usage) {
           const { input_tokens, output_tokens, total_tokens } = result.usage;

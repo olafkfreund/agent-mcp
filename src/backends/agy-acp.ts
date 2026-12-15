@@ -7,6 +7,7 @@ import { activeStateDir } from "../active.ts";
 import { git, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
+import { commandWhere, programOf, type Denial, type DenialReason } from "../denials.ts";
 import { launch } from "./codex.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type ToolRules, type Usage } from "./types.ts";
 
@@ -53,6 +54,16 @@ export function namesCredential(line: string, paths: string[], home: string): bo
   });
 }
 
+/** An ACP denial as fixed values (#123): the command's program only for this run's own live request. */
+function acpDenial(name: string, reason: DenialReason | undefined, liveCall: ToolCall | undefined, spec: RunSpec): Denial {
+  const kind = name === "run_command" ? "command" : name === "call_mcp_tool" ? "mcp" : "other";
+  const line = kind === "command" ? liveCall?.rawInput?.CommandLine : undefined;
+  const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: homedir() };
+  const where = commandWhere(line, ctx);
+  const program = programOf(line);
+  return { name, kind, ...(where && { where }), ...(program && { program }), ...(reason && { reason }) };
+}
+
 export function answerPermission(
   kind: RunSpec["kind"],
   params: unknown,
@@ -60,12 +71,14 @@ export function answerPermission(
   credentialPaths: string[] = [],
   home = homedir(),
   rules?: ToolRules,
-): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string } {
+): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string; reason?: DenialReason } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
   const name = nameOf(call);
   let allowed = false;
   let ruleDenied: string | undefined;
+  // Why a call is refused, as a fixed value (#123); the default covers every tool a read-only kind refuses.
+  let reason: DenialReason = "read_only";
   if (call?.name === "call_mcp_tool") {
     const server = call.rawInput?.ServerName;
     const serverAllowed = typeof server === "string" && safeName.test(server)
@@ -77,11 +90,15 @@ export function answerPermission(
         const tool = call.rawInput?.ToolName;
         if (typeof tool === "string" && toolAllowed(rules, server, tool)) allowed = true;
         else if (typeof tool === "string" && safeName.test(tool)) ruleDenied = `${server}/${tool}`;
+        reason = "tool_rule";
       }
+    } else {
+      reason = "server_not_allowed";
     }
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     const line = call.rawInput?.CommandLine;
     allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home);
+    if (typeof line === "string" && !allowed) reason = "credential_path";
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];
   const offered = (kind: string) => options.find((item) => item?.kind === kind && typeof item.optionId === "string");
@@ -89,11 +106,13 @@ export function answerPermission(
   const reject = offered("reject_once");
   // A request agy does not let us refuse is not answered: cancelled, which agy treats as a refusal.
   if (!reject || (allowed && !allow)) {
-    return { answer: { outcome: { outcome: "cancelled" } }, allowed: false, name, ...(ruleDenied && { ruleDenied }) };
+    // A permitted call cancelled for want of an allow option has no listed reason.
+    return { answer: { outcome: { outcome: "cancelled" } }, allowed: false, name, ...(ruleDenied && { ruleDenied }),
+      ...(!reject ? { reason: "no_option" as const } : !allowed && { reason }) };
   }
   return {
     answer: { outcome: { outcome: "selected", optionId: (allowed ? allow! : reject).optionId as string } },
-    allowed, name, ...(ruleDenied && { ruleDenied }),
+    allowed, name, ...(ruleDenied && { ruleDenied }), ...(!allowed && { reason }),
   };
 }
 
@@ -304,12 +323,14 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
           const permName = mcpNameOf(permCall);
           if (permId && permName && !mcpCalls.has(permId)) mcpCalls.set(permId, permName);
         }
-        const { answer, allowed, name, ruleDenied } = live ? decided
-          : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name, ruleDenied: undefined };
+        const { answer, allowed, name, ruleDenied, reason } = live ? decided
+          : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name, ruleDenied: undefined,
+            reason: undefined };
         if (!allowed) {
           denied.push(name);
           sink({ t, type: "warning", text: `denied ${name}` });
           if (ruleDenied) sink({ t, type: "tool_denied", name: ruleDenied });
+          sink({ t, type: "permission_denied", ...acpDenial(name, reason, live ? message.params?.toolCall : undefined, spec) });
         }
         write({ id: message.id, result: answer });
       } else {
