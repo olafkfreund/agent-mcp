@@ -40,8 +40,8 @@ Approved decisions (spec r1):
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 a run whose replies carry no token figures has no usage and no usage event | `node --test test/agy-acp.test.ts` (new no-usage test) | pre-merge |
-| O2 a run with figures on some turns reports the sum of those turns | `node --test test/agy-acp.test.ts` (new partial test) | pre-merge |
+| O1 a run with no token figures has no usage and no usage event | `node --test test/agy-acp.test.ts` | pre-merge |
+| O2 figures on some turns only give the sum of those turns | `node --test test/agy-acp.test.ts` | pre-merge |
 | O3 full-usage runs and other backends report as today | `npm run check` (existing usage tests unchanged) | pre-merge |
 
 ## Steps
