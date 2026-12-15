@@ -110,3 +110,4 @@ None yet.
 - codex-plan r1 F1 [blocker] the outcome keeps a `usage` key set to undefined => fixed (plan step 1: conditional spread)
 - codex-plan r1 F2 the mixed-turn test misses a turn that clears earlier usage => fixed (plan step 1: both orders)
 - codex-plan r1 F3 no test for a measured zero or one counter => fixed (plan step 1: per-turn `usage` override)
+- agy-diff r1: 0 findings
