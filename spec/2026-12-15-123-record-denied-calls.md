@@ -1,141 +1,146 @@
 ---
-status: approved
+status: draft
 issue: 123
 intent: intent/2026-12-15-123-record-denied-calls.md
 ---
 
 # Spec: Record which call a run was denied
 
-## Decisions on the intent's open questions
-
-- Summary length: 200 characters, then `…`. The owner approved the intent with no other answer, so the suggestion
-  stands.
-- Redaction, applied before trimming:
-  - any configured credential path (`policy.credential_paths` plus `extra_credential_paths`, the list the run already
-    gets in `src/runs.ts:642`) becomes `[credential]`;
-  - any path under `/run/agenix/` or `/run/secrets/` becomes `[secret]`;
-  - token-shaped strings become `[redacted]`: known prefixes (`sk-`, `ghp_`, `gho_`, `github_pat_`, `xox?-`,
-    `AKIA`), `Bearer <x>`, and any run of 32 or more base64 or hex characters.
-  - The rest of `/run/` is not redacted: it holds sockets and PID files, which help explain a denial.
-- Revision r2, after Codex's plan review (finding F1, approved by the owner on 2026-12-15): only bounded text is
-  recorded.
-  - A credential path is matched in every spelling the ACP guard knows (`~`, `$HOME`, `${HOME}`, quoted, absolute),
-    and the whole reference, file name included, becomes `[credential]`.
-  - The value after a secret-looking key or flag becomes `[redacted]`: keys or flags whose name contains `password`,
-    `passwd`, `secret`, `token`, `apikey`, `api_key`, `api-key`, `auth` or `cookie`, written as `key=value`,
-    `key: value`, `--flag value` or `--flag=value`; the header forms `Authorization: …` and `Cookie: …`; and a `-p`
-    joined to its value (`-pHunter2`).
-  - An input with no known field records only its top-level key names, as `{key1, key2}`, never their values.
-  - A name is kept only when it matches the existing tool-name rule (`toolName`, `src/states.ts:33`: at most 64
-    characters) and the input redaction leaves it unchanged. Anything else is recorded as `unknown`.
-    `denied_actions` keeps its raw names, as today, and stays out of the record. agy's existing `denied <name>`
-    warning is not changed: doctor's ACP probe matches it.
-  - Residual risk, stated rather than promised away: a short secret passed as a bare positional argument (for
-    example `login Hunter2`) is not recognised and can appear in a summary.
-- Revision r3, after Codex's plan review r2 (approved by the owner on 2026-12-15):
-  - A URL loses its `user:password@` part and its query string before anything else; `https://u:p@h/x?k=v` records
-    `https://h/x`.
-  - A credential or secret reference that starts inside quotes is hidden up to the closing quote, so a quoted path
-    with a space is hidden whole. An unquoted one is hidden up to the next space.
-  - Codex records an input only for a request whose thread (and turn, when the request names one) is this run's.
-    Any other declined request is listed by name with no input.
-  - A denial enters the run's list only after its event is written to `events.ndjson`. When the server dies
-    mid-run, the orphaned run's result has no `denials`; the event log stays the record of what was denied.
+Revision r4 (2026-12-15). It replaces the redacted-summary design of r1 to r3. Three Codex plan reviews found a new
+leak in each round, and a design review by Fable, Codex and agy agreed that free-text redaction cannot be made safe.
+Intent r2 follows from that: no input text is recorded.
 
 ## Design
 
-One new record type, filled by each adapter, carried through to the event log and `run_result`.
+Each denial is recorded as a few values. Every value comes from a fixed list, or is one token that passes a whole-value
+rule, or is a tool name the run already logs today. Nothing is redacted, because no text is kept.
 
-1. **Shared helper, `src/denials.ts` (new).**
-   - `type Denial = { name: string; input?: string }`.
-   - `summarizeInput(input: unknown, credentialPaths: string[]): string | undefined`:
-     - takes the first string field it knows, in this order: `command`, `CommandLine`, `cmd`, `file_path`, `path`,
-       `AbsolutePath`, `url`;
-     - a `command` that is an array is joined with spaces;
-     - for an object with none of these, the top-level key names only, as `{key1, key2}`;
-     - then redacts, collapses whitespace, and trims to 200 characters;
-     - `undefined` when there is no input.
-   - At most 20 denials are kept per run. A denial past 20 still counts toward `denied_actions` and the verdict, but
-     is not listed.
-2. **Event.** A new `RunEvent` variant, `{ type: "permission_denied"; name: string; input?: string }`, in
-   `src/backends/types.ts`.
-   - Each adapter emits it once per denial, so it lands in `events.ndjson` through the normal sink
-     (`src/runs.ts:850`).
-   - `run_status` lists it the way it lists `tool_denied`: name only, no input (`src/runs.ts:1424`). This keeps the
-     status stream short and keeps inputs out of it.
-   - The existing `tool_denied` event (#114, child_mcp_tools) and agy's `denied <name>` warning stay exactly as they
-     are. Doctor's ACP probe matches that warning (`src/doctor.ts:101`).
-3. **Outcome.**
-   - `denied_actions: string[]` is unchanged and still drives the verdict (`src/policy.ts:697`).
-4. **Adapters.**
-   - **Claude** (`src/backends/claude.ts:288`): `permission_denials[]` also carries `tool_input`. Each entry becomes a
-     denial from `tool_name` and `summarizeInput(tool_input)`, and emits the event.
-   - **Codex** (`src/backends/codex.ts:365`): `answer()` gets the request `params`. When the method is in `declines`,
-     the denial's name is the method. The input is summarized from:
-     - `params.command` (and `cwd`) for command approvals;
-     - the changed paths for `applyPatchApproval` (`fileChanges` keys). `item/fileChange/requestApproval` carries
-       no paths in the protocol (codex-cli 0.177.4), so it records `reason`, else `grantRoot`;
-     - for a permission request, the requested `permissions` (key names, through the helper) and the `reason`; for
-       an elicitation, its `message`.
-     - Codex starts threads with `approvalPolicy: "never"` (`src/backends/codex.ts:479`), so these requests are rare
-       in practice; the adapter test proves the mapping.
-   - **agy over ACP** (`src/backends/agy-acp.ts:310`): from `permCall.rawInput` through the same helper (the shell line
-     is `CommandLine`; MCP calls give `ServerName/ToolName`). The input is attached only to a live request of this
-     run's session (`src/backends/agy-acp.ts:299`); any other denied request is listed by name with no input.
-   - **agy print transport** (`src/backends/agy.ts:181`): it reports only opaque `denied_actions` entries. Each one
-     becomes a denial with no input, named by the entry when it is a plain tool name, else `unknown`.
-5. **Run record and `run_result`.**
-   - The run collects denials from the `permission_denied` events it writes (`src/runs.ts:850`), once the write
-     succeeds, across the whole run, at most 20. A retry or a stop replaces the backend outcome
-     (`src/runs.ts:898-905`) but not this list, so the
-     result always matches the event log. `BackendOutcome` needs no `denials` field.
-   - `ResultFields` (`src/run-schemas.ts:107`) gains `denials`, written when the list is not empty, so they are in
-     `meta.json` and in `run_result`.
-   - The shared result schema (`src/server.ts:57-79`) gains
-     `denials: z.array(z.strictObject({ name: text, input: maybe })).optional()`. It covers `run_result` and the
-     results embedded in `run_start`, terminal `run_status` and batch replies.
-   - A run with no denial writes no `denials` key, so its record is byte-for-byte as today.
-6. **Docs.** One line in `docs/tools.md`, next to `changed_files` and `tool_calls`, that names `denials` and says
-   inputs are trimmed and redacted.
+1. **The record.** `Denial = { name, kind, where?, program?, path?, reason? }`:
+
+   | Field | Values | Rule |
+   |---|---|---|
+   | `name` | a tool name | the name this run already logged for the call, else `unknown` |
+   | `kind` | `command`, `path`, `url`, `mcp`, `patch`, `permissions`, `elicitation`, `other` | fixed list |
+   | `where` | `workspace`, `credential`, `secret`, `home`, `tmp`, `other` | fixed list |
+   | `program` | one command name | a command's first word (basename if it has `/`), if `^[a-z][a-z0-9_.+-]{0,23}$` |
+   | `path` | a workspace-relative path | only when `where` is `workspace`, and it matches `^[\w./@+-]{1,200}$` |
+   | `reason` | `credential_path`, `server_not_allowed`, `tool_rule`, `read_only`, `no_option` | fixed list; agy ACP only |
+
+   - A first word that is an environment assignment (`FOO=x git …`) fails the `program` rule and is left out. The
+     word after it is not tried.
+   - An omitted field means unknown. Every field but `name` and `kind` is optional.
+   - `reason` is given only where agent-mcp itself made the decision, which is agy over ACP.
+2. **`where`** is computed from a whole path value, never by scanning text:
+   - `~`, `$HOME` and `${HOME}` at the start expand to the home directory. The result is resolved against the run's
+     `cwd` (`path.resolve`).
+   - The order of the checks: `credential` when the path equals, or is under, a configured credential path (the list
+     the run gets at `src/runs.ts:642`); `secret` when it is under `/run/agenix/` or `/run/secrets/`; `workspace`
+     when it is under `cwd`; `home` when it is under the home directory; `tmp` when it is under `/tmp` or
+     `os.tmpdir()`; else `other`.
+   - "Under" means equal to the prefix, or starting with the prefix plus `/`.
+   - For a command, `where` is `credential` when the existing `namesCredential` check matches
+     (`src/backends/agy-acp.ts:48`); otherwise it is left out. The function is exported as is.
+3. **Per backend.**
+   - **Claude** (`src/backends/claude.ts:288`):
+     - `name` is the name logged for the call: `tools.get(tool_use_id)`, from the map filled at line 255. A denial
+       without a matching `tool_use_id` is named `unknown`. `tool_name` is never copied.
+     - `kind` comes from the keys of `tool_input`: `command` → `command`; `file_path`, `path` or `notebook_path` →
+       `path`; `url` → `url`; a logged name starting `mcp__` → `mcp`; else `other`.
+     - For a command: `program`, and `where: "credential"` when it names one. For a path: `where`, and `path` when it
+       is in the workspace. For a URL: nothing more.
+     - The `permission_denials` entry type (line 62) gains `tool_use_id` and `tool_input`.
+   - **Codex** (`src/backends/codex.ts:365`):
+     - `name` is the declined method: one of the six keys of `declines` (line 319).
+     - `kind` is fixed per method: `command` for the two command approvals, `patch` for `applyPatchApproval`, `path`
+       for `item/fileChange/requestApproval`, `permissions` and `elicitation` for the other two.
+     - `params` is not read, so `reason`, `message`, `cwd`, `grantRoot` and `fileChanges` never reach the record, and
+       no thread or turn check is needed.
+   - **agy over ACP** (`src/backends/agy-acp.ts:309`):
+     - `name` is `decided.name`, the name in the existing `denied <name>` warning.
+     - `kind`: `run_command` → `command`, `call_mcp_tool` → `mcp`, else `other`.
+     - `reason`: `answerPermission` returns one with each refusal. A refused MCP server → `server_not_allowed`; a
+       tool refused by `child_mcp_tools` → `tool_rule`; a shell command in an `implement` that names a credential →
+       `credential_path`; any other tool in `review` or `ask` → `read_only`; a request that offered no reject option
+       and was cancelled → `no_option`.
+     - For a live request of this run's session only (line 299): `program` from `CommandLine`, and
+       `where: "credential"` when it names one. Other requests give name, kind and reason.
+   - **agy print** (`src/backends/agy.ts:181`): each opaque entry is `{ name: "unknown", kind: "other" }`.
+4. **Event.** A new `RunEvent` variant, `{ type: "permission_denied" } & Denial`, one per denial, written to
+   `events.ndjson` through the normal sink. `run_status.events` shows its name only, like `tool_denied`
+   (`src/runs.ts:1424`).
+5. **Collection.**
+   - The run collects denials from the `permission_denied` events it writes, once the append to `events.ndjson`
+     succeeds (`src/runs.ts:862`). It keeps the first 20, in order, across the whole run.
+   - A retry or a stop replaces the backend outcome (`src/runs.ts:898-905`) but not this list.
+   - A denial whose append fails is not listed. If the server dies mid-run, the orphaned run's result has no
+     `denials`, and the event log stays the record.
+6. **Result.** `ResultFields.denials` (`src/run-schemas.ts:107`), written only when the list is not empty, so it is in
+   `meta.json` and `run_result`. The shared result schema (`src/server.ts:57-79`) gains a strict array of at most 20
+   strict objects, with `kind`, `where` and `reason` as enums. It covers `run_result` and the results embedded in
+   `run_start`, terminal `run_status` and batch replies.
+7. **Unchanged.**
+   - `denied_actions` and the verdict (`src/policy.ts:697`).
+   - Every existing event: `tool_call`, `tool_result`, `tool_denied` (#114), and agy's `denied <name>` warning, which
+     doctor's ACP probe matches (`src/doctor.ts:101`).
+   - A run with no denial writes no `denials` key.
+8. **Docs.**
+   - `docs/tools.md`: the `denials` field and its values.
+   - `docs/security.md:370`: "no event names a path" becomes "no event names a path outside the workspace".
+   - The CHANGELOG.
 
 ## Alternatives rejected
 
-- **Store the full tool input.** Inputs can be whole files, patches or secrets. Rejected by the intent's constraint.
-- **Reuse `tool_denied`.** That event means a child_mcp_tools rule refused an MCP tool (#114), and `run_status` and
-  readers rely on that. A second meaning would make it ambiguous.
-- **Turn `denied_actions` into objects.** It drives the verdict and doctor, and it is a public outcome field.
-  Changing its shape breaks existing callers. A new field adds nothing to break.
-- **Put the input into `run_status` events too.** The status stream is polled often and is shown in the UI. The
-  event log and `run_result` are enough to diagnose a run.
+- **A redacted summary of the input (r1 to r3).** Each review round found a new leak: JSON fallbacks, URL userinfo,
+  quoted and structured paths, prose fields, and names. The approach cannot prove O4.
+- **Name and kind only.** Closed, but it says nothing about where a call pointed or which program it ran. `where`,
+  `program` and `path` add that, at a stated, small residual.
+- **Filter the tool names already in today's events** (Codex's and agy's proposal). That changes existing records and
+  tests, which the intent rules out. It goes to a separate issue.
+- **A call id that points at the backend's transcript** (Fable's proposal). Nobody has checked that each backend keeps
+  a transcript where the id can be looked up, so it is left out.
+- **The command head plus a subcommand from a fixed list** (agy's proposal). More code for little more help.
+  `program` is enough to tell what kind of command it was.
 
 ## Risks
 
-- Codex's approval `params` are not in the vendored protocol types. Their shape is taken from
-  `codex app-server generate-ts` for 0.177.4 and from the repository fixture `test/fixtures/codex/approvals.ndjson`.
-  A field the helper does not know records key names only.
-- Claude may omit `tool_input` on some versions. The denial then has no `input`, which is still better than today.
-- Redaction is pattern-based. A short secret passed as a bare positional argument can pass through (see the r2
-  decision). The input reaches only the owner's run directory (mode 0600) and the MCP client.
-- On every host: none of this changes what is allowed or denied. Only what is recorded changes.
+- `program`: a short lowercase secret typed as a command's first word would be recorded.
+- `path`: a sensitive file name inside the workspace is recorded, as `changed_files` already records it.
+- `where` is computed from the path as written. A symlink gives a wrong class, not a leak.
+- Claude's live `permission_denials` may lack `tool_use_id` on some versions. The denial is then named `unknown`,
+  with its kind still given. The live check in the plan shows which.
+- Codex denials say only which approval was declined. They are rare: Codex threads start with
+  `approvalPolicy: "never"` (`src/backends/codex.ts:479`).
+- Tool names already logged unfiltered today stay as they are. That is out of scope (intent r2).
 
 ## Verification
 
-- O1: unit tests per adapter (`test/claude.test.ts`, `test/codex.test.ts`, `test/agy-acp.test.ts`): a scripted denial
-  writes one `permission_denied` event with the name and the expected summary.
-- O2: `test/runs.test.ts`: a fake backend emitting 21 denials gives 21 events and the first 20, in order, in
-  `run_result.denials` and `meta.json`, with the verdict unchanged. A denial followed by a retry, and one followed by
-  a stop, still appear. A denial whose event write fails is not listed.
-  The server output schema accepts it (`test/server.test.ts`).
-- O3: the three adapter tests above, plus `test/agy.test.ts` for the print transport (name only).
-- O4: `test/denials.test.ts` (new): a configured credential path in each spelling, a `/run/agenix/` path, a `ghp_`
-  token, a 40-character hex string, `--password x`, `token=x`, `-pHunter2`, `Authorization: x`, an unknown object
-  `{"password":"x"}`, a URL with `user:password@` and a query, a quoted secret path with a space, names that are
-  token- or secret-shaped, and a 1,000-character command. Each sentinel value is absent from the summary and the
-  name; an end-to-end test through a fake backend checks every sentinel is absent from the event, `meta.json` and
-  `run_result`. A Codex request from another thread carries a sentinel that must not appear, and the long command
-  gives 200 characters plus `…`.
-- O5: `test/runs.test.ts`: a run without a denial has no `denials` key in `meta.json` or `run_result`. Doctor's ACP
-  probe tests (`test/agy-acp.test.ts`, `test/probes.test.ts`) still pass unchanged. A live check after the build: a
-  Claude `ask` that asks for a shell command shows the denial in `run_result`, and an ordinary ask shows none. Codex
-  and agy are proven by their adapter tests; a live run of theirs that reaches no approval request is recorded as
-  inconclusive, not as a pass.
+- O1: adapter tests:
+  - Claude (`test/claude.test.ts:301`): the existing script gives `{ name: "Bash", kind: "command", program: "x" }`.
+  - Codex (`test/codex.test.ts:302`): each of the six methods gives its name and kind. The three missing methods are
+    spliced into the test's local transcript before completion, as line 304 already does.
+  - agy ACP (`test/agy-acp.test.ts:94`): the denials give their names, kinds, reasons, and `program` for the
+    commands.
+  - agy print (`test/agy.test.ts:180`): both entries give `{ name: "unknown", kind: "other" }`.
+- O2: `test/runs.test.ts`:
+  - 21 denials give 21 events, and the first 20, in order, in `meta.json` and `run_result`. The verdict is
+    unchanged.
+  - A denial followed by a retry, and one followed by a stop, still appear.
+  - A denial whose append fails is not listed.
+  - The `run_start`, terminal `run_status` and batch schemas accept `denials` (`test/server.test.ts`).
+- O3: the four adapter tests above.
+- O4: `test/denials.test.ts` (new):
+  - every sentinel from review rounds 1 to 3 is fed in as a command string, an argv array, a `file_path`, a `url`, an
+    unknown object and a tool name;
+  - each output value is checked to be in its enum or to pass its rule, and `JSON.stringify(output)` must not contain
+    the sentinel;
+  - the same sentinels go through a fake backend and must be absent from `events.ndjson`, `meta.json` and
+    `run_result`;
+  - the cases include `/run/secrets/team SENT` as a path and as an argv element, `https://u:SENT@h/x?k=SENT`,
+    `{"password":"SENT"}`, `FOO=SENT git`, a Claude denial with an unknown `tool_use_id` and the name `ghp_SENT`, and
+    a credential path inside the workspace.
+- O5:
+  - `test/runs.test.ts`: a run without a denial has no `denials` key.
+  - `test/agy-acp.test.ts:120` and `:160` pass unmodified.
+  - The doctor probe tests (`test/agy-acp.test.ts`, `test/probes.test.ts`) and `npm run check` pass.
+  - The live check after the build: a Claude `ask` that tries a shell command shows the denial in `run_result`; an
+    ordinary ask shows none. A model that refuses in text, with no tool call, is inconclusive, not a pass.
