@@ -28,13 +28,14 @@ Approved decisions (spec r1):
 - A turn with neither leaves the run's `usage` unchanged and emits no `usage` event.
 - A turn with at least one adds what it has (a missing side adds 0) to the running sum, sets `usage` and emits the
   event, as today.
-- So a run where no turn reports figures has `usage` undefined: the outcome (`src/backends/agy-acp.ts:453`) has no
-  `usage` key. A run where some turns report keeps the partial sum.
+- So a run where no turn reports figures has `usage` undefined, and the outcome object
+  (`src/backends/agy-acp.ts:451-454`, which today always sets the `usage` key) omits the key. A run where some turns
+  report keeps the partial sum.
 - Nothing downstream changes: `src/runs.ts:1238` already writes label `tokens` only for a number, and reports treat a
   missing `usage` as unknown.
 - No new fields, no schema change. Other backends are untouched.
 - Test fixture `test/fixtures/agy/fake-acp.mjs:124-125`: a per-turn `noUsage` flag sends the `session/prompt` reply
-  without `usage`; the default reply is unchanged.
+  without `usage`, and a per-turn `usage` object replaces the default figures; the default reply is unchanged.
 
 ## Done when
 
@@ -50,10 +51,19 @@ Approved decisions (spec r1):
    - in `prompt()`, read `result?.usage?.inputTokens` and `outputTokens` as numbers only when finite; when neither
      is, return without touching `usage` or emitting an event (keep `finalText = turnText` and the stop reason
      exactly as today); otherwise add them (missing side 0) to the running sum and emit the `usage` event as today;
-   - fake ACP server: `turn.noUsage` true sends `{ stopReason }` with no `usage`;
-   - tests: one turn with `noUsage` → `out.usage` is `undefined` and no event has `type: "usage"` (O1); two turns,
-     the first with `noUsage` → `out.usage` is `{ input_tokens: 100, output_tokens: 10, total_tokens: 110 }` and one
-     `usage` event (O2); the existing tests at `test/agy-acp.test.ts:103` and `:185` stay unchanged (O3).
+   - `src/backends/agy-acp.ts:451-454`: spread `usage` into the outcome only when it is set
+     (`...(usage && { usage })`), so a run without figures has no `usage` key;
+   - fake ACP server: `turn.noUsage` true sends `{ stopReason }` with no `usage`; `turn.usage` (an object) is sent
+     in place of the default `{ inputTokens: 100, outputTokens: 10, totalTokens: 110 }`;
+   - tests (O1): one turn with `noUsage` → status `succeeded`, the expected `final_text`,
+     `Object.hasOwn(out, "usage")` is false and no event has `type: "usage"`;
+   - tests (O2): two turns, the first with `noUsage` → `out.usage` is
+     `{ input_tokens: 100, output_tokens: 10, total_tokens: 110 }` with one `usage` event; and the reverse order
+     (figures first, then `noUsage`) → the same sum and one `usage` event, so a missing turn never clears an earlier
+     figure;
+   - tests (measured zero and one counter): a turn with `usage: { outputTokens: 0 }` → `out.usage` is
+     `{ input_tokens: 0, output_tokens: 0, total_tokens: 0 }` with one `usage` event (a reported 0 is a figure);
+   - O3: the existing tests at `test/agy-acp.test.ts:103` and `:185` stay unchanged.
    → verify by `node --test test/agy-acp.test.ts`, then `npm run check`.
    Deps: none
    Traps: `finalText` and the stop-reason return must still run on the no-usage path. `usage` is the run-scope
@@ -87,3 +97,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 3 findings
+- codex-plan r1 F1 [blocker] the outcome keeps a `usage` key set to undefined => fixed (plan step 1: conditional spread)
+- codex-plan r1 F2 the mixed-turn test misses a turn that clears earlier usage => fixed (plan step 1: both orders)
+- codex-plan r1 F3 no test for a measured zero or one counter => fixed (plan step 1: per-turn `usage` override)
