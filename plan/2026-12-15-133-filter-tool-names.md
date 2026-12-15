@@ -131,6 +131,12 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/runs.test.ts` → 183 pass, 0 fail
+- 1: `npm run check` → 608 pass, 0 fail (oxlint and both tsc clean)
+- 1 red: `node --test --test-name-pattern="#133" test/runs.test.ts` with old src/runs.ts → fail 3 (O1, O3)
+- O1: `node --test test/runs.test.ts` → "bad tool names are filtered before storage (#133)" passes
+- O3: `node --test test/runs.test.ts` → "O3 shows the logged names in denials and status" passes
+
 ## Review triage
 
 - codex-plan r1: 3 findings

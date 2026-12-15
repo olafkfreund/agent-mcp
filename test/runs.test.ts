@@ -595,8 +595,8 @@ test("terminal status waits for completion and returns only the allowed event fi
     { t: 2, type: "tool_call", name: "Read" },
     { t: 3, type: "tool_result", name: "Read" },
     { t: 4, type: "tool_call", name: longName },
-    { t: 5, type: "tool_call" },
-    { t: 6, type: "tool_result" },
+    { t: 5, type: "tool_call", name: "unknown" },
+    { t: 6, type: "tool_result", name: "unknown" },
     { t: 7, type: "status" },
   ]);
 });
@@ -3071,7 +3071,7 @@ test("progress summarises a running run from its log (#66)", async (t) => {
     tool_calls: parsed.filter((event) => event.type === "tool_call").length,
     last_event: parsed.at(-1)!.type, last_event_at: parsed.at(-1)!.t, last_tool: named.at(-1)?.name,
   };
-  assert.deepEqual(full, { tool_calls: 2, last_event: "status", last_event_at: t0 + 5, last_tool: "Bash" });
+  assert.deepEqual(full, { tool_calls: 2, last_event: "status", last_event_at: t0 + 5, last_tool: "unknown" });
   const status = wire(await manager.status(id, { ...deadline(), after_event: 6 }));
   assert.equal(status.state, "running");
   assert.deepEqual(status.progress, full);
@@ -3082,7 +3082,7 @@ test("progress summarises a running run from its log (#66)", async (t) => {
   const other = idOf(await manager.start(request, deadline()));
   await until(() => logOf(other), (log) => log.endsWith("\n"));
   assert.deepEqual(wire(await manager.status(other, { ...deadline(), after_event: 1 })).progress,
-    { tool_calls: 1, last_event: "tool_call", last_event_at: t0 });
+    { tool_calls: 1, last_event: "tool_call", last_event_at: t0, last_tool: "unknown" });
 });
 
 test("a stored unknown waiting_on is never shown (#66)", async (t) => {
@@ -3818,7 +3818,7 @@ test("tool rules: an adapter's tool_rules_unenforced start failure is the public
   assert.deepEqual(named, [
     { t: named[0]!.t, type: "tool_rules", name: "llm-index" },
     { t: named[1]!.t, type: "tool_denied", name: "llm-index/search" },
-    { t: named[2]!.t, type: "tool_denied" },
+    { t: named[2]!.t, type: "tool_denied", name: "unknown" },
   ]);
 });
 
@@ -4128,8 +4128,9 @@ test("run_status shows a denial's name only, through the name filter (#123)", as
   const long = await setup(t, denyingAdapter([{ count: 1, name: "a".repeat(65) }]));
   const longId = idOf(await long.manager.start({ ...long.request, wait_s: 3 }, deadline()));
   const longStatus = await long.manager.status(longId, { ...deadline(), after_event: 0, until: "terminal", wait_s: 1 });
-  assert.deepEqual(longStatus?.events?.filter((event) => event.type === "permission_denied"), [{ t: 0, type: "permission_denied" }]);
-  assert.equal((await long.manager.result(longId, deadline()))?.denials?.[0]?.name, "a".repeat(65));
+  assert.deepEqual(longStatus?.events?.filter((event) => event.type === "permission_denied"),
+    [{ t: 0, type: "permission_denied", name: "unknown" }]);
+  assert.equal((await long.manager.result(longId, deadline()))?.denials?.[0]?.name, "unknown");
 });
 
 test("no input sentinel reaches events.ndjson, meta.json or run_result (#123)", async (t) => {
@@ -4151,4 +4152,81 @@ test("no input sentinel reaches events.ndjson, meta.json or run_result (#123)", 
   for (const text of [await readFile(join(dir, "events.ndjson"), "utf8"), await readFile(join(dir, "meta.json"), "utf8"), JSON.stringify(result)]) {
     assert.ok(!text.includes("SENT"), text);
   }
+});
+
+async function recordToolEvents(t: TestContext, events: RunEvent[]) {
+  const adapter = fakeAdapter();
+  adapter.start = async (_spec, sink) => {
+    events.forEach((event) => sink(event));
+    return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: [] })
+    };
+  };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+  const dir = join(stateDir, "runs", id);
+  const raw = await readFile(join(dir, "events.ndjson"), "utf8");
+  return {
+    log: raw.trimEnd().split("\n").map((line) => JSON.parse(line) as Wire),
+    meta: await readJson<Meta>(join(dir, "meta.json")),
+    result: await manager.result(id, deadline()),
+    status: await manager.status(id, { ...deadline(), after_event: 0 }),
+  };
+}
+
+test("bad tool names are filtered before storage (#133)", async (t) => {
+  const events: RunEvent[] = [];
+  for (const name of ["x".repeat(100), "a\nb", "a b"]) {
+    const t = events.length;
+    events.push(
+      { t, type: "tool_call", name },
+      { t, type: "tool_result", name, ok: true },
+      { t, type: "tool_denied", name },
+      { t, type: "permission_denied", name, kind: "other" },
+      { t, type: "tool_rules", name, tools: ["ok_tool", name] },
+    );
+  }
+  const original = structuredClone(events);
+  const { log, meta, result, status } = await recordToolEvents(t, events);
+  assert.deepEqual(events, original);
+  await t.test("O1 stores only filtered names", () => {
+    assert.deepEqual(log.map((e) => e.type), events.map((e) => e.type));
+    assert.deepEqual(log.map((e) => e.name), events.map(() => "unknown"));
+    for (const event of log.filter((e) => e.type === "tool_rules")) {
+      assert.deepEqual(event.tools, ["ok_tool", "unknown"]);
+    }
+  });
+  await t.test("O3 shows the logged names in denials and status", () => {
+    const denials = log.filter((e) => e.type === "permission_denied").map((e) => e.name);
+    assert.deepEqual(meta?.result?.denials?.map((d) => d.name), denials);
+    assert.deepEqual(result?.denials?.map((d) => d.name), denials);
+    assert.deepEqual(status?.events, events.map(({ t, type }) => ({ t, type, name: "unknown" })));
+  });
+});
+
+test("ordinary tool names and the call count survive storage (#133)", async (t) => {
+  const names = ["Read", "mcp__server__tool", "srv/tool", "run_command", "commandExecution"];
+  const events: RunEvent[] = [];
+  for (const name of names) {
+    events.push({ t: events.length, type: "tool_call", name }, { t: events.length + 1, type: "tool_result", name,
+      ok: true });
+  }
+  events.push({ t: events.length, type: "permission_denied", name: "Read", kind: "other" });
+  const { log, meta, result, status } = await recordToolEvents(t, events);
+  const expectedNames = [...names.flatMap((name) => [name, name]), "Read"];
+  assert.deepEqual(log.map((e) => e.name), expectedNames);
+  assert.deepEqual(status?.events.map((e) => e.name), expectedNames);
+  assert.deepEqual(result?.denials?.map((d) => d.name), ["Read"]);
+  assert.equal(meta?.result?.tool_calls, names.length);
+});
+
+test("run_status still filters tool names in older logs (#133)", async (t) => {
+  const { plant, manage, at, runs } = await pruneStore(t);
+  await plant("older", { state: "running", created_at: at(0), model: "fake-model",
+    request: { backend: "agy", kind: "ask", cwd: "/" } });
+  await writeFile(join(runs, "older", "events.ndjson"),
+    '{"t":1,"type":"tool_call","name":"Bash"}\n{"t":2,"type":"tool_call","name":"bad name!"}\n');
+  const status = await manage().status("older", { ...deadline(), after_event: 0 });
+  assert.deepEqual(status?.events, [{ t: 1, type: "tool_call", name: "Bash" }, { t: 2, type: "tool_call" }]);
+  assert.equal(status?.progress?.last_tool, "Bash");
 });

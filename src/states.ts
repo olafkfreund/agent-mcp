@@ -31,6 +31,9 @@ export const KINDS = ["implement", "review", "ask"] as const;
 
 export const validId = /^[A-Za-z0-9_-]{1,128}$/;
 export const toolName = /^[\w.:@/-]{1,64}$/;
+// Discard the whole untrusted name before persisting it (#133).
+export const safeToolName = (name: unknown): string =>
+  typeof name === "string" && toolName.test(name) ? name : "unknown";
 export const eventType = /^[a-z_]{1,32}$/;
 
 /** What may leave the store about a run: no owner, process or lock details, and never the prompt. */
