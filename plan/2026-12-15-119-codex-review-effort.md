@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 119
 spec: spec/2026-12-15-119-codex-review-effort.md
 coders:
