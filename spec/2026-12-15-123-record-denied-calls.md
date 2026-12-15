@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 123
 intent: intent/2026-12-15-123-record-denied-calls.md
 ---
@@ -26,11 +26,21 @@ intent: intent/2026-12-15-123-record-denied-calls.md
     `key: value`, `--flag value` or `--flag=value`; the header forms `Authorization: …` and `Cookie: …`; and a `-p`
     joined to its value (`-pHunter2`).
   - An input with no known field records only its top-level key names, as `{key1, key2}`, never their values.
-  - A name is kept only when it is a plain tool name (letters, digits, `_`, `-`, `.`, `/`, `:`, at most 128
-    characters). Anything else is recorded as `unknown`. `denied_actions` keeps its raw names, as today, and stays
-    out of the record.
+  - A name is kept only when it matches the existing tool-name rule (`toolName`, `src/states.ts:33`: at most 64
+    characters) and the input redaction leaves it unchanged. Anything else is recorded as `unknown`.
+    `denied_actions` keeps its raw names, as today, and stays out of the record. agy's existing `denied <name>`
+    warning is not changed: doctor's ACP probe matches it.
   - Residual risk, stated rather than promised away: a short secret passed as a bare positional argument (for
     example `login Hunter2`) is not recognised and can appear in a summary.
+- Revision r3, after Codex's plan review r2 (approved by the owner on 2026-12-15):
+  - A URL loses its `user:password@` part and its query string before anything else; `https://u:p@h/x?k=v` records
+    `https://h/x`.
+  - A credential or secret reference that starts inside quotes is hidden up to the closing quote, so a quoted path
+    with a space is hidden whole. An unquoted one is hidden up to the next space.
+  - Codex records an input only for a request whose thread (and turn, when the request names one) is this run's.
+    Any other declined request is listed by name with no input.
+  - A denial enters the run's list only after its event is written to `events.ndjson`. When the server dies
+    mid-run, the orphaned run's result has no `denials`; the event log stays the record of what was denied.
 
 ## Design
 
@@ -75,8 +85,8 @@ One new record type, filled by each adapter, carried through to the event log an
    - **agy print transport** (`src/backends/agy.ts:181`): it reports only opaque `denied_actions` entries. Each one
      becomes a denial with no input, named by the entry when it is a plain tool name, else `unknown`.
 5. **Run record and `run_result`.**
-   - The run collects denials from the `permission_denied` events it records (`src/runs.ts:850`), across the whole
-     run, at most 20. A retry or a stop replaces the backend outcome (`src/runs.ts:898-905`) but not this list, so the
+   - The run collects denials from the `permission_denied` events it writes (`src/runs.ts:850`), once the write
+     succeeds, across the whole run, at most 20. A retry or a stop replaces the backend outcome (`src/runs.ts:898-905`) but not this list, so the
      result always matches the event log. `BackendOutcome` needs no `denials` field.
    - `ResultFields` (`src/run-schemas.ts:107`) gains `denials`, written when the list is not empty, so they are in
      `meta.json` and in `run_result`.
@@ -111,14 +121,17 @@ One new record type, filled by each adapter, carried through to the event log an
 
 - O1: unit tests per adapter (`test/claude.test.ts`, `test/codex.test.ts`, `test/agy-acp.test.ts`): a scripted denial
   writes one `permission_denied` event with the name and the expected summary.
-- O2: `test/runs.test.ts`: a fake backend emitting two denials gives `run_result.denials` with both, and `meta.json`
-  holds the same. A denial followed by a retry, and one followed by a stop, still appear.
+- O2: `test/runs.test.ts`: a fake backend emitting 21 denials gives 21 events and the first 20, in order, in
+  `run_result.denials` and `meta.json`, with the verdict unchanged. A denial followed by a retry, and one followed by
+  a stop, still appear. A denial whose event write fails is not listed.
   The server output schema accepts it (`test/server.test.ts`).
 - O3: the three adapter tests above, plus `test/agy.test.ts` for the print transport (name only).
 - O4: `test/denials.test.ts` (new): a configured credential path in each spelling, a `/run/agenix/` path, a `ghp_`
   token, a 40-character hex string, `--password x`, `token=x`, `-pHunter2`, `Authorization: x`, an unknown object
-  `{"password":"x"}`, a non-tool name, and a 1,000-character command. Each sentinel value is absent from the
-  summary, the name, the event, `meta.json` and `run_result`, and the long command gives 200 characters plus `…`.
+  `{"password":"x"}`, a URL with `user:password@` and a query, a quoted secret path with a space, names that are
+  token- or secret-shaped, and a 1,000-character command. Each sentinel value is absent from the summary and the
+  name; an end-to-end test through a fake backend checks every sentinel is absent from the event, `meta.json` and
+  `run_result`. A Codex request from another thread carries a sentinel that must not appear, and the long command gives 200 characters plus `…`.
 - O5: `test/runs.test.ts`: a run without a denial has no `denials` key in `meta.json` or `run_result`. Doctor's ACP
   probe tests (`test/agy-acp.test.ts`, `test/probes.test.ts`) still pass unchanged. A live check after the build: a
   Claude `ask` that asks for a shell command shows the denial in `run_result`, and an ordinary ask shows none. Codex
