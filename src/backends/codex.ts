@@ -37,6 +37,7 @@ import type { TurnInterruptParams } from "./codex-protocol/0.172/v2/TurnInterrup
 import type { TurnStartParams } from "./codex-protocol/0.172/v2/TurnStartParams.ts";
 import type { TurnStartResponse } from "./codex-protocol/0.172/v2/TurnStartResponse.ts";
 import type { TurnSteerParams } from "./codex-protocol/0.172/v2/TurnSteerParams.ts";
+import type { DenialKind } from "../denials.ts";
 
 export const codexTestedVersion = "0.172.0";
 
@@ -324,6 +325,12 @@ const declines = new Map<string, object>([
   ["applyPatchApproval", legacyDecline],
   ["mcpServer/elicitation/request", noElicitation],
 ]);
+// The kind of call each declined request is about (#123); the request's params are never read.
+const declineKinds = new Map<string, DenialKind>([
+  ["item/commandExecution/requestApproval", "command"], ["execCommandApproval", "command"],
+  ["applyPatchApproval", "patch"], ["item/fileChange/requestApproval", "path"],
+  ["item/permissions/requestApproval", "permissions"], ["mcpServer/elicitation/request", "elicitation"],
+]);
 
 async function startAppServer(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
@@ -367,7 +374,10 @@ async function startAppServer(
     const reply = result ? { id, result } : { id, error: { code: -32601, message: "Method not supported" } };
     const timer = setTimeout(() => finish("failed", "approval_unanswered"), approvalTimeoutMs).unref();
     approvalTimers.add(timer);
-    if (result) outcome.denied_actions.push(method);
+    if (result) {
+      outcome.denied_actions.push(method);
+      sink({ t: Date.now(), type: "permission_denied", name: method, kind: declineKinds.get(method)! });
+    }
     rpc.write(reply, (error) => {
       if (error) return; // Failed writes leave the request unanswered.
       clearTimeout(timer);

@@ -717,3 +717,39 @@ test("doctor --probe replaces a failed isolated ACP result, after which ordinary
   assert.equal(checks.find((check) => check.backend === "agy" && check.check === "acp-probe")?.status, "ok");
   assert.equal((await manager().start(request, deadline) as { admitted?: boolean }).admitted, true);
 });
+
+test("answerPermission gives each refusal a fixed reason (#123)", () => {
+  const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+  const ask = (toolCall: object, kind: RunSpec["kind"] = "ask", extra: { opts?: object[]; rules?: object } = {}) =>
+    answerPermission(kind, { toolCall, options: extra.opts ?? options }, ["allowed"], [join(homedir(), ".ssh")], homedir(),
+      extra.rules as never);
+  assert.equal(ask(command("git log")).reason, "read_only");
+  assert.equal(ask(command("git log"), "review").reason, "read_only");
+  assert.equal(ask({ name: "write_file", kind: "edit" }, "implement").reason, "read_only");
+  assert.equal(ask(mcp("other")).reason, "server_not_allowed");
+  assert.equal(ask(mcp("allowed", "search"), "ask", { rules: { allowed: { allow: ["status"] } } }).reason, "tool_rule");
+  assert.equal(ask(command("cat ~/.ssh/id"), "implement").reason, "credential_path");
+  assert.equal(ask(command("git log"), "ask", { opts: [{ optionId: "allow", kind: "allow_once" }] }).reason, "no_option");
+  // Allowed calls carry no reason; a permitted call cancelled for want of an allow option has none either.
+  assert.equal(ask(command("touch x"), "implement").reason, undefined);
+  assert.equal(ask(mcp("allowed")).reason, undefined);
+  const noAllow = ask(command("touch x"), "implement", { opts: [{ optionId: "deny", kind: "reject_once" }] });
+  assert.deepEqual([noAllow.allowed, noAllow.reason], [false, undefined]);
+});
+
+test("agy acp records a denial with its program and reason, and an early request with neither (#123)", { timeout: 30_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ permissions: [command("git log SENT"), mcp("other")], chunks: ["done"] }] });
+  const out = await (await fake.start({ kind: "review" })).done;
+  assert.equal(out.status, "succeeded", out.error);
+  const denials = (events: RunEvent[]) => events.filter((event) => event.type === "permission_denied")
+    // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+    .map(({ t: _, type: _type, ...event }) => event);
+  assert.deepEqual(denials(fake.events), [
+    { name: "run_command", kind: "command", program: "git", reason: "read_only" },
+    { name: "call_mcp_tool", kind: "mcp", reason: "server_not_allowed" },
+  ]);
+  assert.ok(!JSON.stringify(fake.events).includes("SENT"));
+  const early = await harness(t, { earlyPermission: true });
+  await (await early.start({ kind: "implement" })).done;
+  assert.deepEqual(denials(early.events), [{ name: "run_command", kind: "command" }]);
+});

@@ -16,6 +16,7 @@ import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type Meta, type 
 import { readJson } from "../src/run-store.ts";
 import { roleContract } from "../src/roles.ts";
 import { launch } from "../src/backends/codex.ts";
+import { claudeDenial } from "../src/backends/claude.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
@@ -4035,3 +4036,119 @@ test("a failed isolated ACP record leaves backends without a handshake alone, an
     await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "9.9.9", { ok: true });
     assert.equal((await manager.start({ ...request, dry_run: true }, deadline()) as { admitted?: boolean }).admitted, true);
   });
+
+// #123: a denial reaches the result as fixed values, once its event is in events.ndjson.
+const denial = (i: number, name = `tool${i}`): RunEvent =>
+  ({ t: i, type: "permission_denied", name, kind: "command", program: "git" });
+
+function denyingAdapter(attempts: { count: number; error?: string; hang?: boolean; name?: string }[]): Adapter {
+  const adapter = fakeAdapter();
+  let call = 0;
+  adapter.start = async (_spec, sink) => {
+    const attempt = attempts[Math.min(call++, attempts.length - 1)];
+    for (let i = 0; i < attempt.count; i++) sink(denial(i, attempt.name));
+    const outcome: BackendOutcome = attempt.error
+      ? { status: "failed", exit_code: 1, signal: null, final_text: "", denied_actions: [], error: attempt.error }
+      : { status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: Array(attempt.count).fill("x") };
+    const done = deferred<BackendOutcome>();
+    if (!attempt.hang) done.resolve(outcome);
+    return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {}, done: done.promise };
+  };
+  return adapter;
+}
+
+test("21 denials give 21 events and the first 20 in the result, in order (#123)", async (t) => {
+  const { manager, request, stateDir } = await setup(t, denyingAdapter([{ count: 21 }]));
+  const response = await manager.start({ ...request, wait_s: 3 }, deadline());
+  const id = idOf(response);
+  assert.equal(response.state, "failed");
+  const log = (await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(log.filter((event) => event.type === "permission_denied").length, 21);
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.equal(meta.reason, "denied_actions");
+  const expected = Array.from({ length: 20 }, (_, i) => ({ name: `tool${i}`, kind: "command", program: "git" }));
+  assert.deepEqual(meta.result.denials, expected);
+  assert.deepEqual((await manager.result(id, deadline()))?.denials, expected);
+});
+
+test("a run without a denial has no denials key (#123)", async (t) => {
+  const { manager, request, stateDir } = await setup(t, denyingAdapter([{ count: 0 }]));
+  const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.equal(meta.state, "succeeded");
+  assert.ok(!Object.hasOwn(meta.result, "denials"));
+  assert.ok(!Object.hasOwn((await manager.result(id, deadline())) ?? {}, "denials"));
+});
+
+test("a denial before a retry stays in the result (#123)", async (t) => {
+  const { manager, request, stateDir } = await setup(t, denyingAdapter([{ count: 1, error: "connecting to sandbox server" }, { count: 0 }]));
+  const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.equal(meta.retried, true);
+  assert.deepEqual(meta.result.denials, [{ name: "tool0", kind: "command", program: "git" }]);
+});
+
+test("a denial before a cancel stays in the result (#123)", async (t) => {
+  const { manager, request, stateDir } = await setup(t, denyingAdapter([{ count: 1, hang: true }]));
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => ""), (log) => log.includes("permission_denied"));
+  await manager.cancel(id, deadline());
+  const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+  assert.deepEqual(meta.result.denials, [{ name: "tool0", kind: "command", program: "git" }]);
+});
+
+test("an abandoned run keeps its logged denials (#123)", { skip: !linux }, async (t) => {
+  const { manager, request, stateDir } = await setup(t, denyingAdapter([{ count: 1, hang: true }]));
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => ""), (log) => log.includes("permission_denied"));
+  await manager.shutdown({ deadlineAt: Date.now() + 100 });
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.equal(meta.state, "cancelled");
+  assert.deepEqual(meta.result.denials, [{ name: "tool0", kind: "command", program: "git" }]);
+});
+
+test("a denial whose event append fails is not listed (#123)", async (t) => {
+  const { manager, request, stateDir } = await setup(t, denyingAdapter([{ count: 1 }]), {
+    async appendEvents(path, text) {
+      if (text.includes("permission_denied")) throw new Error("disk full");
+      await appendFile(path, text);
+    },
+  });
+  const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.equal(meta.reason, "denied_actions");
+  assert.ok(!Object.hasOwn(meta.result, "denials"));
+});
+
+test("run_status shows a denial's name only, through the name filter (#123)", async (t) => {
+  const { manager, request } = await setup(t, denyingAdapter([{ count: 1, name: "Bash" }]));
+  const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+  const status = await manager.status(id, { ...deadline(), after_event: 0, until: "terminal", wait_s: 1 });
+  assert.deepEqual(status?.events?.filter((event) => event.type === "permission_denied"), [{ t: 0, type: "permission_denied", name: "Bash" }]);
+  const long = await setup(t, denyingAdapter([{ count: 1, name: "a".repeat(65) }]));
+  const longId = idOf(await long.manager.start({ ...long.request, wait_s: 3 }, deadline()));
+  const longStatus = await long.manager.status(longId, { ...deadline(), after_event: 0, until: "terminal", wait_s: 1 });
+  assert.deepEqual(longStatus?.events?.filter((event) => event.type === "permission_denied"), [{ t: 0, type: "permission_denied" }]);
+  assert.equal((await long.manager.result(longId, deadline()))?.denials?.[0]?.name, "a".repeat(65));
+});
+
+test("no input sentinel reaches events.ndjson, meta.json or run_result (#123)", async (t) => {
+  const inputs = [{ command: 'cat "/run/secrets/team SENT"' }, { url: "https://u:SENT@h/x?k=SENT" }, { password: "SENT" },
+    { file_path: "/srv/SENT/key" }, { command: "FOO=SENT git" }, { notebook_path: "~/.ssh/SENT" }];
+  const adapter = fakeAdapter();
+  adapter.start = async (spec, sink) => {
+    const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: "/home/u" };
+    // A logged name is passed through by design (it is already in the run's tool_call event), so it is "Bash" here.
+    inputs.forEach((input, i) => sink({ t: i, type: "permission_denied", ...claudeDenial("Bash", input, ctx) }));
+    return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: inputs.map(() => "x") }) };
+  };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+  const dir = join(stateDir, "runs", id);
+  const result = await manager.result(id, deadline());
+  assert.equal(result?.denials?.length, inputs.length);
+  for (const text of [await readFile(join(dir, "events.ndjson"), "utf8"), await readFile(join(dir, "meta.json"), "utf8"), JSON.stringify(result)]) {
+    assert.ok(!text.includes("SENT"), text);
+  }
+});

@@ -325,12 +325,29 @@ of the worktree agent-mcp created), `review?` (the chained review), `prompt_igno
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`), `skills?` (`[{ name, path, bytes, sha256 }]`, never the skill text), `tool_calls?` (how many tool calls the backend reported; `0` means
 the child used none: a run that had to read files and reports `0` didn't
-look, so rerun it or use a higher effort) and `log` (the
+look, so rerun it or use a higher effort), `denials?` and `log` (the
 events resource). The prompt is redacted from `structured_output` when it is
 at least 32 characters; paths and `session_id` are never redacted. A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
 a verdict, `reason` is the stored reason, so a run that failed before it
 started still says why.
+
+`denials` lists the run's first 20 denied calls, in order, once each one's
+`permission_denied` event is in the log; a run with none has no key. Each holds
+fixed values and checked tokens only, never the call's input text:
+
+- `name`: the tool name the run already logged for that call (Claude), the
+  approval method (Codex) or agy's tool name; `unknown` when there is none.
+- `kind`: `command`, `path`, `url`, `mcp`, `patch`, `permissions`,
+  `elicitation` or `other`.
+- `where?`: `workspace`, `credential`, `secret`, `home`, `tmp` or `other`.
+- `program?`: a command's first word, kept only if it matches
+  `^[a-z][a-z0-9_.+-]{0,23}$`.
+- `path?`: a workspace-relative path, only when `where` is `workspace`.
+- `reason?` (agy over ACP only): `credential_path`, `server_not_allowed`,
+  `tool_rule`, `read_only` or `no_option`.
+
+`run_status` events show a denial's `name` only.
 
 ### run_send
 
