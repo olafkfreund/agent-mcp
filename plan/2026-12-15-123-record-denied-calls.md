@@ -252,6 +252,7 @@ Revert the PR. All fields are new and optional, so readers of the old shape keep
 - 3: `node --test test/claude.test.ts` → 27 pass, 0 fail (denial event, sentinels, non-string logged name)
 - 3: `node --test --test-name-pattern="no input sentinel" test/runs.test.ts` → 1 pass, 0 fail (O4 end to end)
 - O4: `node --test --test-name-pattern="no input sentinel" test/runs.test.ts` → no SENT in events.ndjson, meta.json or run_result
+- 4: `node --test test/codex.test.ts` → 31 pass, 0 fail (six methods by name and kind; no params text in events)
 
 ## Review triage
 
