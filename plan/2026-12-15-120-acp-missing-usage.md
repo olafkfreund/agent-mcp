@@ -101,7 +101,7 @@ None yet.
 - O1: `node --test test/agy-acp.test.ts` → "distinguishes missing usage from a reported zero" passes
 - O2: `node --test test/agy-acp.test.ts` → "sums token figures across turns ... in either order" passes
 - O3: `npm run check` → 583 pass; the usage asserts at `test/agy-acp.test.ts:103` and `:185` are unchanged
-- 2: `grep -n "#120" CHANGELOG.md` → line 5
+- 2: `grep -n "#120" CHANGELOG.md` → line 6
 - 2: `npm run check` → 583 pass, 0 fail
 
 ## Review triage
