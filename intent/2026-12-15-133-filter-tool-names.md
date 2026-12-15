@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 133
 author: olafkfreund
 ---
@@ -59,3 +59,4 @@ a long string, control characters, or content the run should not keep.
   version (bad characters dropped, cut to 64)? Recommended: `unknown`, since
   a cleaned-up string can still carry chosen text and `unknown` is what
   `permission_denied` already uses.
+- Decided by the owner at approval: `unknown`.
