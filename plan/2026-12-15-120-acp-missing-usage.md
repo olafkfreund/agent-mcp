@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 120
 spec: spec/2026-12-15-120-acp-missing-usage.md
 coders:
