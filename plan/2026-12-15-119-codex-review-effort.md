@@ -121,7 +121,7 @@ None yet.
 
 - codex-plan r1: 3 findings
 - codex-plan r1 F1 [blocker] the credential-profile review test (line 243) deep-compares config and would break
-  => fixed (step 1 updates it)
+  => fixed (c208489)
 - codex-plan r1 F2 [blocker] the tests do not prove O4: no exec effort assertion, no ask/implement effort
-  assertion => fixed (step 1 adds them)
-- codex-plan r1 F3 the changelog implied exec reviews ignored effort => fixed (step 2 wording)
+  assertion => fixed (c208489)
+- codex-plan r1 F3 the changelog implied exec reviews ignored effort => fixed (c208489)
