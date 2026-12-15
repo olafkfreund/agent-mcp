@@ -86,7 +86,8 @@ One new record type, filled by each adapter, carried through to the event log an
      becomes a denial with no input, named by the entry when it is a plain tool name, else `unknown`.
 5. **Run record and `run_result`.**
    - The run collects denials from the `permission_denied` events it writes (`src/runs.ts:850`), once the write
-     succeeds, across the whole run, at most 20. A retry or a stop replaces the backend outcome (`src/runs.ts:898-905`) but not this list, so the
+     succeeds, across the whole run, at most 20. A retry or a stop replaces the backend outcome
+     (`src/runs.ts:898-905`) but not this list, so the
      result always matches the event log. `BackendOutcome` needs no `denials` field.
    - `ResultFields` (`src/run-schemas.ts:107`) gains `denials`, written when the list is not empty, so they are in
      `meta.json` and in `run_result`.
@@ -131,7 +132,8 @@ One new record type, filled by each adapter, carried through to the event log an
   `{"password":"x"}`, a URL with `user:password@` and a query, a quoted secret path with a space, names that are
   token- or secret-shaped, and a 1,000-character command. Each sentinel value is absent from the summary and the
   name; an end-to-end test through a fake backend checks every sentinel is absent from the event, `meta.json` and
-  `run_result`. A Codex request from another thread carries a sentinel that must not appear, and the long command gives 200 characters plus `…`.
+  `run_result`. A Codex request from another thread carries a sentinel that must not appear, and the long command
+  gives 200 characters plus `…`.
 - O5: `test/runs.test.ts`: a run without a denial has no `denials` key in `meta.json` or `run_result`. Doctor's ACP
   probe tests (`test/agy-acp.test.ts`, `test/probes.test.ts`) still pass unchanged. A live check after the build: a
   Claude `ask` that asks for a shell command shows the denial in `run_result`, and an ordinary ask shows none. Codex
