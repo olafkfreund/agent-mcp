@@ -1,10 +1,10 @@
 ---
-status: approved
+status: draft
 issue: 119
 author: olafkfreund
 ---
 
-# Intent: Codex native review ignores the run's effort
+# Intent: Codex native review ignores the run's effort and model
 
 ## Problem
 
@@ -21,14 +21,24 @@ used. A native review can run below its floor while it looks compliant.
 (`-c model_reasoning_effort=...`, `src/backends/codex.ts:557`) already
 apply the effort; only the native review path drops it.
 
+A live check on Codex 0.177.4 found the same gap for the model. A native
+review runs as a review sub-agent on the user's `review_model` setting
+(here `gpt-6.2-astra`), not the run's model, on both the app-server and
+exec transports. So the run records one model while another reviewed, and
+the #118 floors check the wrong model too. The check also showed that
+`model_reasoning_effort` and `review_model` in the thread `config` reach the
+review sub-agent, also on a resumed thread.
+
 ## Proposed outcome
 
 - **O1.** A Codex native review run with an effort reaches Codex with that
   effort, shown by the request agent-mcp sends to the app-server.
 - **O2.** A Codex native review run with no effort sends no effort setting,
   so Codex keeps its own default as today.
-- **O3.** Codex asks, implements and exec-transport runs send the same
-  effort as before.
+- **O3.** A Codex native review run, on either transport, reviews with the
+  run's model, not the user's `review_model` setting.
+- **O4.** Codex asks and implements send the same effort and model as
+  before, and an exec-transport review keeps applying its effort.
 
 ## Affected users and systems
 
@@ -46,5 +56,6 @@ apply the effort; only the native review path drops it.
 
 ## Open questions
 
-- Does Codex 0.172 apply a thread-level `model_reasoning_effort` to a native
-  review turn? The spec must prove it with a live check, not assume it.
+None. The live check (2026-12-15, Codex 0.177.4) answered whether a thread
+config effort reaches a native review: it does. The exec transport's
+`-c review_model=...` is not yet proven live; the spec must check it.
