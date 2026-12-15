@@ -96,6 +96,12 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/agy-acp.test.ts` with the fix, inside `npm run check` → 583 pass, 0 fail; lint and tsc clean
+- 1 red: `node --test --test-name-pattern="#120" test/agy-acp.test.ts` against the old `agy-acp.ts` → 0 pass, 2 fail
+- O1: `node --test test/agy-acp.test.ts` → "distinguishes missing usage from a reported zero" passes
+- O2: `node --test test/agy-acp.test.ts` → "sums token figures across turns ... in either order" passes
+- O3: `npm run check` → 583 pass; the usage asserts at `test/agy-acp.test.ts:103` and `:185` are unchanged
+
 ## Review triage
 
 - codex-plan r1: 3 findings

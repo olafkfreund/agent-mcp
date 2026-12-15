@@ -122,7 +122,7 @@ async function runPrompt(id, params) {
     send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
   }
   send({ id, result: { stopReason: spec.stopReason ?? "end_turn",
-    usage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 } } });
+    ...(!spec.noUsage && { usage: spec.usage ?? { inputTokens: 100, outputTokens: 10, totalTokens: 110 } }) } });
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
