@@ -36,6 +36,9 @@ Approved decisions (spec r1):
 - One `native` boolean replaces the repeated `spec.kind === "review" && !spec.output_schema` within each function
   it is added to; no other refactor.
 - No schema, type or docs change beyond one `CHANGELOG.md` Fixed line. Other backends are untouched.
+- Correction to the spec's Verification (found by codex-plan r1, no design change): the exec test does not yet
+  assert the effort flag, so step 1 adds that assertion; and two existing tests, not one, deep-compare a native
+  review's `config` (lines 131 and 243), so both gain the new keys.
 
 ## Done when
 
@@ -57,15 +60,24 @@ Approved decisions (spec r1):
    - exec: compute the same `native` in `startExec`; when `native`, push
      `"-c", \`review_model=${JSON.stringify(spec.model)}\`` next to the effort flag (before `exec`); use `native` at
      lines 572 and 577;
-   - tests (O1, O3): extend the native review test (line 131) with `effort: "high"` in the spec and the two keys in
-     its `thread/start` `deepEqual` (`review_model` is the harness's default model);
-   - tests (O2): a native review with no `effort` → `config.review_model` set and
-     `Object.hasOwn(config, "model_reasoning_effort")` false;
-   - tests (O1, O3, resume): a native review with `resume_session` and an `effort` → `thread/resume` params carry
-     both keys (follow the resume test at line 217 for the fixture lines);
-   - tests (O4): the schema review (line 149) and an ask (line 83) → `config` has neither key;
-   - tests (exec, O3, O4): the exec native review (line 354) argv contains `review_model="<model>"` after a `-c`;
-     the exec schema review (line 386) argv does not contain `review_model`.
+   - the harness spec (`test/codex.test.ts:60-64`) defaults to `model: "gpt-6-luna"`, `effort: "low"`, so every
+     native review test inherits both unless it overrides them; to test "no effort" pass `effort: undefined`;
+   - tests (O1, O3): the native review test (line 131) deep-compares `thread/start` params: add
+     `review_model: "gpt-6-luna"` and `model_reasoning_effort: "low"` to its expected `config`;
+   - tests (existing, breaks otherwise): the credential-profile review test (line 243) deep-compares
+     `thread/start` `config` (line 251): add the same two keys, keeping the memory and permission keys exactly;
+   - tests (O2): a native review with no `review_target` (the contract-review path, `custom` target) and
+     `effort: undefined` → `config.review_model` is `"gpt-6-luna"` and
+     `Object.hasOwn(config, "model_reasoning_effort")` is false;
+   - tests (O1, O3, resume): a native review with `resume_session` → `thread/resume` params carry both keys
+     (follow the resume test at line 217 for the fixture lines);
+   - tests (O4, app-server): the schema review (line 149) and the ask (line 83) → `config` has neither key, the
+     thread `model` is `"gpt-6-luna"` and `turn/start` params have `effort: "low"`; the implement resume test
+     (line 217, whose `thread/resume` already pins `model` and `config: {}`) also asserts `turn/start` `effort`;
+   - tests (exec, O3, O4): in the exec test (line 354), `third` (the native review) contains `-c` directly
+     before `review_model="gpt-6-luna"`; `first`, `second` and `third` each contain `-c` directly before
+     `model_reasoning_effort="low"`; `first` and `second` do not contain `review_model`; the exec schema review
+     (line 386) argv does not contain `review_model`.
    - verify by `node --test test/codex.test.ts` then `npm run check` (all pass). Red: the new assertions fail
      against `git show HEAD:src/backends/codex.ts`.
    Deps: none
@@ -74,8 +86,8 @@ Approved decisions (spec r1):
    needs new lines, and then only append; `git stash` is blocked, so for the red run swap the file from
    `git show HEAD:<file>` and restore it.
    Skills: none
-2. `CHANGELOG.md` under `## Unreleased`: a Fixed line, "a Codex native review now runs with the run's model and
-   effort instead of Codex's `review_model` and its default effort (#119)." → verify by
+2. `CHANGELOG.md` under `## Unreleased`: a Fixed line, "a Codex native review now runs on the run's model, not
+   Codex's `review_model`, and on app-server also at the run's effort (#119)." → verify by
    `grep -n "#119" CHANGELOG.md` and `npm run check`.
    Deps: 1
    Traps: keep the existing Unreleased entries; line ≤ 120.
@@ -106,3 +118,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 3 findings
+- codex-plan r1 F1 [blocker] the credential-profile review test (line 243) deep-compares config and would break
+  => fixed (step 1 updates it)
+- codex-plan r1 F2 [blocker] the tests do not prove O4: no exec effort assertion, no ask/implement effort
+  assertion => fixed (step 1 adds them)
+- codex-plan r1 F3 the changelog implied exec reviews ignored effort => fixed (step 2 wording)
