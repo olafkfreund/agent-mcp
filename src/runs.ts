@@ -33,7 +33,7 @@ import {
 } from "./run-schemas.ts";
 import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./run-store.ts";
 import {
-  ACTIVE, eventType, FINAL_STATES, RUN_STATES, summary, terminal, toolName, validId, validWaiting,
+  ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, validId, validWaiting,
 } from "./states.ts";
 
 export { captureDiff } from "./diff.ts";
@@ -854,6 +854,12 @@ export class RunManager {
       let outcome = emptyOutcome("failed");
       const record = (event: RunEvent) => {
         if (run.finishing) return;
+        if (event.type === "tool_rules") {
+          event = { ...event, name: safeToolName(event.name), tools: event.tools.map(safeToolName) };
+        } else if (event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_denied"
+          || event.type === "permission_denied") {
+          event = { ...event, name: safeToolName(event.name) };
+        }
         if (event.type === "tool_call") run.toolCalls++;
         run.pending.push(JSON.stringify(event) + "\n");
         if (event.type === "permission_denied") {

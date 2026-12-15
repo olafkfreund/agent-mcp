@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: tool names that fail the `run_status` name rule are now stored as
+  `unknown` in the run log and `run_result.denials` (#133).
 - Fixed: a Codex native review now runs on the run's model, not Codex's
   `review_model`, and on app-server also at the run's effort (#119).
 - Fixed: an agy ACP run whose replies carry no token figures no longer
