@@ -134,6 +134,6 @@ None yet.
 ## Review triage
 
 - codex-plan r1: 3 findings
-- codex-plan r1 F1 [blocker] four existing tests assert a bad name is omitted; O4 said no test changes => fixed (pending)
-- codex-plan r1 F2 [blocker] the O1 tool_rules name "srv" passes the rule, so its assertion fails => fixed (pending)
-- codex-plan r1 F3 O4 cites line 2572, which reads started.result, not meta.json => fixed (pending)
+- codex-plan r1 F1 [blocker] four existing tests assert a bad name is omitted; O4 said none changes => fixed (066c959)
+- codex-plan r1 F2 [blocker] the O1 tool_rules name "srv" passes the rule, so its assertion fails => fixed (066c959)
+- codex-plan r1 F3 O4 cites line 2572, which reads started.result, not meta.json => fixed (066c959)
