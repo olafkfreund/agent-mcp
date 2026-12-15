@@ -77,7 +77,8 @@ fixed list, is one token that passes a whole-value rule, or is a tool name the r
     in `implement` → `read_only`; no reject option offered, so cancelled → `no_option`. Two cancellations fit none
     of these and get no `reason` (the spec's "omitted means unknown"): a permitted call cancelled because no allow
     option was offered, and a request cancelled because it is not a live request of this session.
-    Only for a live request of this run's session (`src/backends/agy-acp.ts:299`): `program` from `CommandLine`, and the command `where`.
+    Only for a live request of this run's session (`src/backends/agy-acp.ts:299`): `program` from `CommandLine`,
+    and the command `where`.
   - agy print: each entry → `{ name: "unknown", kind: "other" }`.
 - **Event:** `{ type: "permission_denied" } & Denial`, one per denial, in `events.ndjson`. `run_status.events` shows
   its name only, through the existing display filter (`toolName`, `src/states.ts:33`): a logged name over 64
