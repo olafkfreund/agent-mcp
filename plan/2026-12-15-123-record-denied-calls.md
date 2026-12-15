@@ -241,6 +241,9 @@ Revert the PR. All fields are new and optional, so readers of the old shape keep
   (`test/runs.test.ts`, "no input sentinel"), not the Claude CLI fake through `RunManager`. The Claude adapter test
   separately proves the adapter emits exactly `claudeDenial`'s output and never copies `tool_name`. A logged tool name
   is passed through by design, so the sentinel test uses a plain logged name.
+- Step 7: the `touch /tmp/claude-1000/x123` prompt gave no denial. First try: no tool call (inconclusive). Second
+  try: Claude 2.1.347 in `--permission-mode plan` ran it (a pre-existing gap outside #123, noted in the PR). With the
+  owner's OK, a Read of a missing file under `~/.ssh` (denied by the run's settings) gave the live denial instead.
 
 ## Evidence
 
@@ -259,6 +262,11 @@ Revert the PR. All fields are new and optional, so readers of the old shape keep
 - O2: `node --test test/runs.test.ts test/server.test.ts` → first 20 in order, kept across retry, cancel and abandon; schema strict
 - O3: `node --test test/claude.test.ts test/codex.test.ts test/agy-acp.test.ts test/agy.test.ts` → each adapter emits `permission_denied`
 - O5: `npm run check` → 599 pass, 0 fail; "a run without a denial has no denials key" passes
+- 7: live run 78f2dbc5 (built server, Claude 2.1.347, haiku) → `failed`/`denied_actions`,
+  `denials: [{ name: "Read", kind: "path", where: "credential" }]`, one `permission_denied` event; the input path is in
+  neither events.ndjson nor meta.json
+- 7: live runs de5f4f52 and df5c0f56 (ordinary asks) → no `denials` key
+- O1: live run 78f2dbc5 → the event carries the logged tool name, kind and where
 
 ## Review triage
 
