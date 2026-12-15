@@ -112,7 +112,8 @@ One new record type, filled by each adapter, carried through to the event log an
 - O1: unit tests per adapter (`test/claude.test.ts`, `test/codex.test.ts`, `test/agy-acp.test.ts`): a scripted denial
   writes one `permission_denied` event with the name and the expected summary.
 - O2: `test/runs.test.ts`: a fake backend emitting two denials gives `run_result.denials` with both, and `meta.json`
-  holds the same. A denial followed by a retry, and one followed by a stop, still appear. The server output schema accepts it (`test/server.test.ts`).
+  holds the same. A denial followed by a retry, and one followed by a stop, still appear.
+  The server output schema accepts it (`test/server.test.ts`).
 - O3: the three adapter tests above, plus `test/agy.test.ts` for the print transport (name only).
 - O4: `test/denials.test.ts` (new): a configured credential path in each spelling, a `/run/agenix/` path, a `ghp_`
   token, a 40-character hex string, `--password x`, `token=x`, `-pHunter2`, `Authorization: x`, an unknown object
