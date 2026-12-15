@@ -61,7 +61,8 @@ fixed list, is one token that passes a whole-value rule, or is a tool name the r
 - **`where` for a command:** `credential` when `namesCredential` (`src/backends/agy-acp.ts:48`, exported unchanged)
   matches; otherwise omitted.
 - **Per backend:**
-  - Claude: `name` from `tools.get(tool_use_id)` (map filled at `src/backends/claude.ts:255`), else `unknown`;
+  - Claude: `name` from `tools.get(tool_use_id)` (map filled at `src/backends/claude.ts:255`) when that value is a
+    string, else `unknown`;
     `tool_name` is never copied. `kind` from `tool_input`'s keys: `command` → `command`; `file_path`, `path` or
     `notebook_path` → `path`; `url` → `url`; a logged name starting `mcp__` → `mcp`; else `other`. A command adds
     `program` and the command `where`; a path adds `where` and `path`.
@@ -73,13 +74,17 @@ fixed list, is one token that passes a whole-value rule, or is a tool name the r
     → `command`, `call_mcp_tool` → `mcp`, else `other`. `answerPermission` returns a `reason` with each refusal:
     server not listed → `server_not_allowed`; refused by `child_mcp_tools` → `tool_rule`; an `implement` shell
     command naming a credential → `credential_path`; any other refusal in `review` or `ask`, or of a tool not allowed
-    in `implement` → `read_only`; no reject option offered, so cancelled → `no_option`. Only for a live request of
-    this run's session (`src/backends/agy-acp.ts:299`): `program` from `CommandLine`, and the command `where`.
+    in `implement` → `read_only`; no reject option offered, so cancelled → `no_option`. Two cancellations fit none
+    of these and get no `reason` (the spec's "omitted means unknown"): a permitted call cancelled because no allow
+    option was offered, and a request cancelled because it is not a live request of this session.
+    Only for a live request of this run's session (`src/backends/agy-acp.ts:299`): `program` from `CommandLine`, and the command `where`.
   - agy print: each entry → `{ name: "unknown", kind: "other" }`.
 - **Event:** `{ type: "permission_denied" } & Denial`, one per denial, in `events.ndjson`. `run_status.events` shows
-  its name only.
+  its name only, through the existing display filter (`toolName`, `src/states.ts:33`): a logged name over 64
+  characters is in the event and the result but not in `run_status.events`, like other event types today.
 - **Collection:** from the `permission_denied` events, once their append succeeds (`src/runs.ts:862`); the first 20,
-  in order, across retries and stops. A failed append lists nothing; an orphaned run has no `denials`.
+  in order, across retries and stops, including a forced shutdown that abandons the run (`src/runs.ts:1308`). A
+  failed append lists nothing; an orphaned run (the server died) has no `denials`.
 - **Result:** `ResultFields.denials` (`src/run-schemas.ts:107`), only when not empty. Schema
   (`src/server.ts:57-79`): a strict array of at most 20 strict objects, `kind`, `where` and `reason` as enums.
 - **Unchanged:** `denied_actions`, the verdict (`src/policy.ts:697`), every existing event (`tool_call`,
@@ -110,10 +115,12 @@ fixed list, is one token that passes a whole-value rule, or is a tool name the r
    - tests: each rule's accept and reject cases (`git commit -m x` → `git`; `/usr/bin/git x` → `git`;
      `FOO=SENT git`, `"quoted prog"` and a 25-character word → none; `<cwd>/docs/a.md` → `workspace`, `docs/a.md`;
      `<cwd>/a b.md` → `workspace`, no path; `~/.ssh/id` and a credential path inside the workspace → `credential`,
-     no path; `/run/agenix/x` → `secret`; `../x` is not `workspace`; `/tmp/x` → `tmp`). A property test feeds every
-     review sentinel (`/run/secrets/team SENT`, `https://u:SENT@h/x?k=SENT`, `{"password":"SENT"}`, `ghp_SENT…`,
-     `-pSENT`, `Authorization: SENT`) as a command, an argv element joined into a command, and a path, and checks
-     each output is in its enum or passes its rule, and that `JSON.stringify(output)` has no `SENT`.
+     no path; `/run/agenix/x` → `secret`; `../x` is not `workspace`; `/tmp/x` → `tmp`; the workspace file `-pSENT`
+     → `workspace`, `-pSENT`, which the path rule allows). A property test feeds the review sentinels that the rules
+     must reject (`/run/secrets/team SENT`, `https://u:SENT@h/x?k=SENT`, `{"password":"SENT"}`, `ghp_SENT…`,
+     `Authorization: SENT`, `FOO=SENT git`) as a command, an argv element joined into a command, and an absolute
+     path outside the workspace, and checks each output is in its enum or passes its rule, and that
+     `JSON.stringify(output)` has no `SENT`.
    → verify by `node --test test/denials.test.ts test/agy-acp.test.ts`. Red: `node --test test/denials.test.ts`
      before `src/denials.ts` exists fails.
    Deps: none
@@ -126,14 +133,19 @@ fixed list, is one token that passes a whole-value rule, or is a tool name the r
      `MAX_DENIALS`. A failed append adds none;
    - `src/runs.ts:1005`: `...(run.denials.length && { denials: run.denials })` in `result`; `ResultFields` gains
      `denials?: Denial[]` (`src/run-schemas.ts:107`); `toResult` already spreads `result` (`src/runs.ts:1451`);
-   - `src/runs.ts:1424`: add `permission_denied` to the event types whose `name` `run_status.events` shows;
+   - `src/runs.ts:1308`, in `abandon()`: its terminal metadata write also carries the collected `denials` in
+     `result`;
+   - `src/runs.ts:1424`: add `permission_denied` to the event types whose `name` `run_status.events` shows, through
+     the existing `toolName` filter;
    - `src/server.ts:57-79`: `denials`, a strict array (at most 20) of strict objects: `name: text`, `kind` enum,
      `where` optional enum, `program: maybe`, `path: maybe`, `reason` optional enum;
    - tests (fake backend emitting `permission_denied` events): 21 denials give 21 events and the first 20, in order,
      in `meta.json` and `run_result`, with verdict `denied_actions`; a denial then a retry, and a denial then a stop,
      still give it; a failed append (the injected `appendEvents` seam) lists none; a run without one has no
-     `denials` key; `run_status.events` shows the name only; the `run_start`, terminal `run_status` and batch
-     schemas accept `denials` and reject an extra key or an unknown enum value.
+     `denials` key; `run_status.events` shows the name only, and a 65-character name not at all; the abandonment
+     test (`test/runs.test.ts:1881`) waits for a denial event, forces shutdown, and reads the denial back from
+     `meta.json` and `run_result`; the `run_start`, terminal `run_status` and batch schemas accept `denials` and
+     reject an extra key or an unknown enum value.
    → verify by `node --test test/runs.test.ts test/server.test.ts`.
    Deps: 1
    Traps: the server schemas are strict: a field missing from one fails that reply.
@@ -144,7 +156,12 @@ fixed list, is one token that passes a whole-value rule, or is a tool name the r
      today;
    - tests: the existing script (line 301) gives `{ name: "Bash", kind: "command", program: "x" }`; a `file_path`
      input in the workspace gives `path`; a denial with an unknown `tool_use_id` and `tool_name: "ghp_SENT"` gives
-     `name: "unknown"` and no `SENT` anywhere in the events; `denied_actions` is still `["Bash"]`.
+     `name: "unknown"` and no `SENT` anywhere in the events; a `tool_use` whose `name` is an object, then a denial
+     for its id, gives `name: "unknown"`; `denied_actions` is still `["Bash"]`;
+   - end to end (O4): the same scripted Claude transcript, with sentinel inputs (a command
+     `cat "/run/secrets/team SENT"`, `url: "https://u:SENT@h/x?k=SENT"`, `{ password: "SENT" }`, an unmatched
+     `tool_use_id` with `tool_name: "ghp_SENT"`), runs through `RunManager` with the fake launcher, and `SENT` is
+     absent from `events.ndjson`, `meta.json` and `run_result`.
    → verify by `node --test test/claude.test.ts`.
    Deps: 1, 2
    Traps: none
@@ -170,7 +187,8 @@ fixed list, is one token that passes a whole-value rule, or is a tool name the r
    - `src/backends/agy.ts:181`: each entry emits `{ name: "unknown", kind: "other" }`;
    - tests: the denial test (`test/agy-acp.test.ts:94`) gives events with names, kinds and reasons, and `program`
      for its commands (`git`, `touch`); `answerPermission` unit cases give each of the five reasons; lines 120 and
-     160 pass unmodified; the early-request test (line 288) gives name, kind and reason only. The print test
+     160 pass unmodified; the early-request test (line 288) gives name and kind with no `reason` (not live), and
+     the missing-allow case (line 86) gives no `reason`. The print test
      (`test/agy.test.ts:180`) gives two `{ name: "unknown", kind: "other" }` events and keeps its raw
      `denied_actions` assertion.
    → verify by `node --test test/agy-acp.test.ts test/agy.test.ts test/probes.test.ts`.
@@ -248,3 +266,9 @@ None yet.
 - codex-plan r3 F4 Codex turn check before active.id is known => fixed (47040af: spec r4, Codex params never read)
 - codex-plan r3 F5 name check lacks credential paths => fixed (47040af: spec r4, logged names only)
 - codex-plan r3 F6 appended fixture requests never reach answer() => fixed (47040af: spec r4, splice in step 4)
+- codex-plan r4: 5 findings
+- codex-plan r4 F1 O4 lacks an end-to-end check; one path assertion contradicts the rule => fixed (plan steps 1, 3)
+- codex-plan r4 F2 Claude map value may not be a string => fixed (plan step 3: non-string gives unknown)
+- codex-plan r4 F3 forced shutdown write skips denials => fixed (plan step 2: abandon() carries denials)
+- codex-plan r4 F4 two ACP cancellations have no defined reason => fixed (plan step 5: no reason, as spec allows)
+- codex-plan r4 F5 run_status filter hides names over 64 characters => fixed (plan step 2: 65-character test)
