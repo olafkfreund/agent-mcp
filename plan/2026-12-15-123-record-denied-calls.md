@@ -237,7 +237,10 @@ Revert the PR. All fields are new and optional, so readers of the old shape keep
 
 ## Deviations
 
-None yet.
+- Step 3: the end-to-end O4 test drives the real `claudeDenial` classifier through `RunManager` from a fake adapter
+  (`test/runs.test.ts`, "no input sentinel"), not the Claude CLI fake through `RunManager`. The Claude adapter test
+  separately proves the adapter emits exactly `claudeDenial`'s output and never copies `tool_name`. A logged tool name
+  is passed through by design, so the sentinel test uses a plain logged name.
 
 ## Evidence
 
@@ -246,6 +249,9 @@ None yet.
 - 1: `npx tsc --noEmit` and `npx tsc --noEmit -p tsconfig.test.json` → no errors
 - 2: `node --test test/runs.test.ts test/server.test.ts` → 242 pass, 0 fail (8 new #123 tests)
 - 2: `npx oxlint --type-aware --deny-warnings src test` and `npx tsc --noEmit -p tsconfig.test.json` → clean
+- 3: `node --test test/claude.test.ts` → 27 pass, 0 fail (denial event, sentinels, non-string logged name)
+- 3: `node --test --test-name-pattern="no input sentinel" test/runs.test.ts` → 1 pass, 0 fail (O4 end to end)
+- O4: `node --test --test-name-pattern="no input sentinel" test/runs.test.ts` → no SENT in events.ndjson, meta.json or run_result
 
 ## Review triage
 

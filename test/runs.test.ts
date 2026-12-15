@@ -16,6 +16,7 @@ import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type Meta, type 
 import { readJson } from "../src/run-store.ts";
 import { roleContract } from "../src/roles.ts";
 import { launch } from "../src/backends/codex.ts";
+import { claudeDenial } from "../src/backends/claude.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
@@ -4129,4 +4130,25 @@ test("run_status shows a denial's name only, through the name filter (#123)", as
   const longStatus = await long.manager.status(longId, { ...deadline(), after_event: 0, until: "terminal", wait_s: 1 });
   assert.deepEqual(longStatus?.events?.filter((event) => event.type === "permission_denied"), [{ t: 0, type: "permission_denied" }]);
   assert.equal((await long.manager.result(longId, deadline()))?.denials?.[0]?.name, "a".repeat(65));
+});
+
+test("no input sentinel reaches events.ndjson, meta.json or run_result (#123)", async (t) => {
+  const inputs = [{ command: 'cat "/run/secrets/team SENT"' }, { url: "https://u:SENT@h/x?k=SENT" }, { password: "SENT" },
+    { file_path: "/srv/SENT/key" }, { command: "FOO=SENT git" }, { notebook_path: "~/.ssh/SENT" }];
+  const adapter = fakeAdapter();
+  adapter.start = async (spec, sink) => {
+    const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: "/home/u" };
+    // A logged name is passed through by design (it is already in the run's tool_call event), so it is "Bash" here.
+    inputs.forEach((input, i) => sink({ t: i, type: "permission_denied", ...claudeDenial("Bash", input, ctx) }));
+    return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: inputs.map(() => "x") }) };
+  };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+  const dir = join(stateDir, "runs", id);
+  const result = await manager.result(id, deadline());
+  assert.equal(result?.denials?.length, inputs.length);
+  for (const text of [await readFile(join(dir, "events.ndjson"), "utf8"), await readFile(join(dir, "meta.json"), "utf8"), JSON.stringify(result)]) {
+    assert.ok(!text.includes("SENT"), text);
+  }
 });
