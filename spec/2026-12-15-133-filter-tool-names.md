@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 133
 intent: intent/2026-12-15-133-filter-tool-names.md
 ---
