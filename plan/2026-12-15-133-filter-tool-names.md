@@ -88,8 +88,8 @@ Approved decisions (spec r1):
    Deps: none
    Traps: the run may fail on `denied_actions`; assert on events, not on success; lines ≤ 120.
    Skills: none
-3. `CHANGELOG.md` under `## Unreleased`: a `- Fixed:` line (the style used there), "tool names that fail the `run_status` name rule are
-   now stored as `unknown` in the run log and `run_result.denials` (#133)." → verify by
+3. `CHANGELOG.md` under `## Unreleased`: a `- Fixed:` line (the style used there), "tool names that fail the
+   `run_status` name rule are now stored as `unknown` in the run log and `run_result.denials` (#133)." → verify by
    `grep -n "#133" CHANGELOG.md` and `npm run check`.
    Deps: 1
    Traps: keep the existing Unreleased entries and the heading style already used there; line ≤ 120.
