@@ -119,6 +119,7 @@ None yet.
 
 - 1: `npm run check` → lint, both tsc configs and 603 tests pass, 0 fail
 - 1: `node --test test/codex.test.ts` with the old `src/backends/codex.ts` → 28 pass, 5 fail (the native review tests)
+- 2: `grep -n "#119" CHANGELOG.md` → line 6, under `## Unreleased`
 - O2: `node --test test/codex.test.ts` → "Codex runs a native review with a custom target and no effort" passes
 - O4: `npm run check` → ask, implement, schema-review and exec effort assertions pass
 
