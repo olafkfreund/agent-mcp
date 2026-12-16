@@ -100,7 +100,8 @@ Steps 1 and 2 are done (`837e03c`, `45e30b5`); step 3 replaces step 1's `total �
      `usage_baseline` = the `first` turn's total (`ask-schema-review.ndjson:26`, 27,103 total, its
      input/output split from that line) → 65,308 / 85 / 65,393; resumed without `usage_baseline` → no usage
      event and `usage` undefined; resumed with `usage_baseline` = the total at `steer-interrupt.ndjson:35`
-     (51,865) and the repeated update at line 53 replayed as the run's first update → 0 / 0 / 0, not 25,954; a new thread → unchanged;
+     (51,865) and the repeated update at line 53 replayed as the run's first update → 0 / 0 / 0, not 25,954;
+     a new thread → unchanged;
      `thread_usage` equals the last update's total in each case.
    - `test/runs.test.ts`: with a fake codex adapter that captures its spec and returns `thread_usage`, a second
      run resuming the first's `session_id` gets `usage_baseline` equal to the first's `thread_usage`; with run
