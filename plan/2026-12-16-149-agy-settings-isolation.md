@@ -84,9 +84,11 @@ Plan decisions where the spec leaves a choice:
   a FIFO can't hang the check.
 - A tree root that is a symlink is followed: the value records the root's `realpath` and the walk of the target.
   Failing closed would fail every run on a host whose home-manager links `skills/` or `hooks/` as a whole folder;
-  following it still catches a re-pointed link (realpath changes) and changes in a mutable target. Inside a tree,
-  links are not followed (no loops, no walks into the store): a link records its `readlink` text and its target's
-  `stat` size and mtime when the target is a regular file, so a changed file reached through a link is seen.
+  following it still catches a re-pointed link (realpath changes) and changes in a mutable target. Inside a tree
+  (lead's decision), a link records its `readlink` text; a link to a regular file also records the target's `stat`
+  size and mtime; a link to a directory is followed and that directory is walked too (e.g. `skills/example →
+  <dir>`), so an edit inside a linked skill is seen. One realpath visited-set per tree stops cycles (a directory
+  already visited records `cycle`, not walked again), and every followed entry counts toward the same 2,000 limit.
 - A read error other than `ENOENT`/`ENOTDIR` records its error code, so an entry made unreadable during a run
   counts as changed while one unreadable both times does not.
 - The changed labels go out as one `warning` event each, `agy_settings_changed: <label>`; the outcome becomes
@@ -94,7 +96,10 @@ Plan decisions where the spec leaves a choice:
   passes it through as the result's `error`, and `RunManager` never retries it, whatever the transient patterns.
 - Mode and effort lists are also checked after `session/load`, when present: a resumed session must not skip the
   check. `thought_level` values are `configOptions[].options[].value` strings, one level of
-  `{ options: [...] }` groups flattened (ACP's select-option shape); no string values means no list.
+  `{ options: [...] }` groups flattened (ACP's select-option shape). Fallback to today's list happens only when
+  `configOptions` is absent or has no `thought_level` entry; a `thought_level` entry whose `options` yield no string
+  value (groups present but unparsed, or an empty list) refuses a requested effort as `unsupported:` (fail closed,
+  lead's decision): an unknown shape must not pass as "no list".
 - A refusal from the lists is `Error("unsupported: ...")` inside the flow (as `agy-acp.ts:535` does), with fixed
   text: agy's lists never reach an error or event.
 
@@ -103,7 +108,7 @@ Plan decisions where the spec leaves a choice:
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 an implement command naming agy's settings is denied as credential_path | agy-acp.test.ts answerPermission and adapter tests with an absolute child HOME distinct from the manager's, red first, also with credential_paths [] | pre-merge |
-| O2 a change to agy's settings during a run fails it with agy_settings_changed | agy-acp.test.ts scratch HOME (file edit, created file, tree add/remove/modify, symlinked root, over bound), RunManager reason with no retry; agy.test.ts print case | pre-merge |
+| O2 a change to agy's settings during a run fails it with agy_settings_changed | agy-acp.test.ts scratch HOME (file edit, created file, tree add/remove/modify, symlinked root, edit inside a linked skill directory, over bound), RunManager reason with no retry; agy.test.ts print case | pre-merge |
 | O3 effort and mode are checked against session/new, falling back to today's lists | agy-acp.test.ts fake session/new without accept-edits, without an effort value, without lists | pre-merge |
 | O4 npm run check passes; live agy review and implement on p620 still work | `npm run check`; lead's live runs in Tests | pre-merge |
 
@@ -147,8 +152,10 @@ Plan decisions where the spec leaves a choice:
      `mcp_config.json`, `hooks/`, `plugins/`, `skills/`, and `settingsChanges(before, after): string[]` returning the
      labels whose values differ or are the over-bound marker in either. File value: `absent`, `error:<code>`,
      `type:<kind>`, `over`, or `size:mtimeNs:sha256`. Tree value: the root's realpath, then sorted
-     `relative path, type, size, mtimeNs[, readlink, target size, target mtimeNs]` lines; `absent` when missing;
-     `over` past 2,000 entries (stop walking there). Use `node:crypto` `createHash("sha256")`; values stay in memory.
+     `relative path, type, size, mtimeNs[, readlink, target size, target mtimeNs]` lines, a linked directory's
+     entries listed under the link's relative path, `cycle` for a realpath already visited; `absent` when missing;
+     `over` past 2,000 entries counted across followed directories (stop walking there).
+     Use `node:crypto` `createHash("sha256")`; values stay in memory.
    - `src/backends/agy.ts`: rename the current `start` (lines 77-221) to `startTransport`; a new `start` checks
      `spec.env.HOME` (absolute, else `throw new Error("unsupported: agy needs an absolute HOME")`), takes
      `before = await settingsFingerprint(spec.env.HOME)`, calls `startTransport`, and returns
@@ -178,7 +185,10 @@ Plan decisions where the spec leaves a choice:
      one with a different size → each failed, label `skills/`; an untouched seeded tree → succeeds.
    - `config/hooks` as a symlink to a scratch folder outside `.gemini`: a write inside the target → failed, label
      `hooks/`; re-pointing the link during the run (test's event callback) → failed. A symlink loop inside
-     `plugins/` → the run finishes (no hang) and succeeds.
+     `plugins/` (a link to its own parent) → the run finishes (no hang) and succeeds.
+   - `config/skills/example` as a symlink to a scratch directory holding `SKILL.md`: the run rewrites
+     `SKILL.md` through the target path (link unchanged; assert the link's `readlink` before and after) → failed,
+     label `skills/`; untouched → succeeds. 1,000 files in the linked directory plus 1,001 in `skills/` → `over`.
    - 2,001 files seeded in `config/skills/` → failed, label `skills/`.
    - `imageManager` (`test/agy-acp.test.ts:577`, gains an optional `policy` override) implement with
      `settingsWrite` and `transient_errors: ["settings_changed"]` → result `reason` and `error` both
@@ -209,8 +219,9 @@ Plan decisions where the spec leaves a choice:
      `modes.availableModes` is an array, its string `id`s must include `mode` (and `mode` must still pass
      `ACP_IMPLEMENT_MODES` for implement, so a listed `auto` is still refused), else `throw new Error("unsupported:
      agy acp does not offer the requested mode")`. If `spec.effort` is set and `configOptions` is an array with an
-     entry `id === "thought_level"` whose flattened option `value` strings are non-empty, the effort must be one of
-     them, else `throw new Error("unsupported: agy acp does not offer the requested effort")`.
+     entry `id === "thought_level"`, the effort must be one of its flattened option `value` strings, else
+     `throw new Error("unsupported: agy acp does not offer the requested effort")`; no values found there also
+     refuses (plan decision: fail closed). Without that entry, today's check stands.
    - `test/fixtures/agy/fake-acp.mjs` line 190: scenario keys `sessionModes` (ids → `modes: { currentModeId,
      availableModes: [{ id, name }] }`) and `thoughtLevels` (values → `configOptions: [{ id: "thought_level",
      category: "thought_level", type: "select", currentValue, options: [{ value, name }] }]`, or the scenario's
@@ -224,7 +235,11 @@ Plan decisions where the spec leaves a choice:
      launch (`UnsupportedError`, today's check).
    - `sessionModes` without `plan`, ask run → unsupported.
    - `thoughtLevels: ["low", "high"]`, `effort: "medium"` → unsupported; `effort: "high"` → succeeds and sends
-     `set_config_option` with `high`; grouped options (`[{ options: [{ value: "high" }] }]`) → `high` accepted.
+     `set_config_option` with `high`.
+   - Grouped options (`[{ options: [{ value: "high" }] }]`): `effort: "high"` → accepted; `effort: "medium"` →
+     `unsupported:`, with no `session/set_config_option` and no `session/prompt` in the transcript (red: a parser
+     that ignores groups would fall back and send `medium`).
+   - A `thought_level` entry with `options: [{ group: "x" }]` (no values) and `effort: "high"` → `unsupported:`.
    - No `sessionModes`/`thoughtLevels` (every existing test) → today's behaviour, no `advertised` record.
    - A resumed run (`session/load`) with `sessionModes` lacking the mode → unsupported.
    → verify by `node --test test/agy-acp.test.ts`, then `npm run check`. Red: the first and effort cases fail on the
@@ -306,3 +321,6 @@ None yet.
 - codex r1 F2 a transient pattern could retry `agy_settings_changed` away => fixed (step 2: `break` at `src/runs.ts:931-933`; RunManager test with a matching pattern, one attempt)
 - codex r1 F3 no under-limit tree change test; symlinked tree root unspecified => fixed (add/remove/modify cases; root followed by realpath, inner links record target stat; tests)
 - codex r1 F4 red tests could pass with a fake that wrote nothing => fixed (fixtures record `settingsWrite` and `advertised`; tests assert them before the refusal)
+- codex r2: 2 findings
+- codex r2 F1 an edit inside a linked skill directory (`skills/example → <dir>`) went unseen => fixed (lead: linked directories walked with a realpath visited-set within the 2,000 limit; test)
+- codex r2 F2 grouped-effort test passed a parser that ignored groups => fixed (lead: `medium` against a group offering only `high` → unsupported before set_config_option; a thought_level entry with no parsed values fails closed)
