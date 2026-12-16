@@ -217,6 +217,13 @@ export async function resolveReadDirs(dirs: string[], cwd: string, config: Confi
     if (dirname(resolved) === resolved || [home, homeResolved].some(path => atOrUnder(dir, path) || atOrUnder(resolved, path))) {
       throw new PolicyError("invalid_request", "read_dirs must not grant the filesystem root or home directory");
     }
+    for (const entry of config.policy.protected_paths) {
+      const target = await realpath(entry).catch(() => entry);
+      // A folder holding a protected path would grant it (e.g. /srv with /srv/secrets protected).
+      if ([dir, resolved].some(folder => atOrUnder(folder, target) || atOrUnder(folder, entry))) {
+        throw new PolicyError("protected_path", "read_dirs must not contain a protected path");
+      }
+    }
     if (!atOrUnder(cwd, resolved)) folders.add(resolved);
   }
   return [...folders];

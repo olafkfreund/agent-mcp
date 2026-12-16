@@ -507,7 +507,7 @@ test("read_dirs admission uses resolved folders and effective policy before star
   adapter.start = (spec, sink) => { seen.push(spec.read_dirs); return start(spec, sink); };
   const { manager, request, root, cwd, adapters } = await setup(t, adapter);
   const at = (name: string) => join(root, name);
-  for (const dir of ["good", "workspace/sub", "credential/..private", "private", "guard/sub", "actual", "absent"]) {
+  for (const dir of ["good", "workspace/sub", "credential/..private", "private", "guard/sub", "actual", "absent", "box/inner", "pbox/inner"]) {
     await mkdir(at(dir), { recursive: true });
   }
   await writeFile(at("plain-file"), "");
@@ -519,7 +519,7 @@ test("read_dirs admission uses resolved folders and effective policy before star
   await git(cwd, "init", "-q");
   const policy = {
     credential_paths: [at("credential"), at("private/key"), at("key-link")],
-    extra_credential_paths: [at("alias-parent/missing/key")], protected_paths: [at("guard")],
+    extra_credential_paths: [at("alias-parent/missing/key")], protected_paths: [at("guard"), at("box/inner")],
   };
   manager.useConfig(configSchema.parse({ ...config, policy }), adapters);
   await t.test("resolved spec drops duplicates and cwd descendants", async () => {
@@ -541,14 +541,15 @@ test("read_dirs admission uses resolved folders and effective policy before star
     ["home", homedir()], ["root", "/"], ["credential", at("credential")],
     ["descendant", at("credential/..private")], ["contains credential file", at("private")],
     ["symlinked file", at("actual")], ["missing under symlink", at("absent")],
-    ["protected", at("guard/sub"), "protected_path"],
+    ["protected", at("guard/sub"), "protected_path"], ["contains protected", at("box"), "protected_path"],
   ] as const) await t.test(label, () => check(path, reason ?? "invalid_request"));
   manager.useConfig(configSchema.parse({ ...config, policy: { credential_paths: [] } }), adapters);
   for (const path of [homedir(), dirname(homedir()), "/"]) await t.test("empty credentials " + path, () => check(path, "invalid_request"));
   await t.test("implement", () => check(at("good"), "invalid_request", false, "implement"));
-  await writeFile(join(cwd, ".agent-mcp.json"), JSON.stringify({ protected_paths: [at("guard")], credential_paths: [at("private/key")] }));
+  await writeFile(join(cwd, ".agent-mcp.json"), JSON.stringify({ protected_paths: [at("guard"), at("pbox/inner")], credential_paths: [at("private/key")] }));
   for (const dry of [false, true]) {
     await t.test("project protected dry=" + dry, () => check(at("guard/sub"), "protected_path", dry));
+    await t.test("project contains protected dry=" + dry, () => check(at("pbox"), "protected_path", dry));
     await t.test("project credential dry=" + dry, () => check(at("private"), "invalid_request", dry));
   }
 });

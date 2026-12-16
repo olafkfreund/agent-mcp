@@ -182,7 +182,7 @@ repositories: that widens what the run may write and what agent-mcp checks for c
 agent-mcp refuses, before any process starts:
 
 - a relative, missing or non-directory entry (`invalid_request`);
-- an entry at or under a protected path (`protected_path`);
+- an entry at, under or containing a protected path (`protected_path`);
 - an entry that is, contains, or lies under a credential path, the filesystem root or the home folder
   (`invalid_request`), after the project policy is applied;
 - `read_dirs` on an `implement` run (`invalid_request`): agy writes to a granted folder without asking.
