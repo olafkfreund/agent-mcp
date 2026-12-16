@@ -96,6 +96,7 @@ None yet.
 
 - 1: `npm run check` → 626 pass, 0 fail
 - 1 red: `node --test test/runs.test.ts test/server.test.ts test/codex.test.ts` (old src) → 4 fail
+- 2: `grep -c '#140' docs/tools.md` → 0; Security line under Unreleased → 1
 
 ## Review triage
 - codex-plan r1: 4 findings
