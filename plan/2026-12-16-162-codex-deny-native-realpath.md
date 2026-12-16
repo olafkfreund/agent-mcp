@@ -107,9 +107,11 @@ Approved decisions (spec):
    - Set `backends.codex.binary` to an argv-recording wrapper (as in #148 step 7) and `profile_mode: "exec"`.
    - Run one `node src/cli.ts run --backend codex --kind ask --role reviewer --effort low --prompt "Reply with
      exactly: ok"` in a linked scratch worktree.
-   - Record the run id and whether the argv's `permissions.agent-mcp` profile denies `<scratch>/real/secret`
-     and not `<scratch>/secret`. Do not print other paths from the argv.
-   → verify by the recorded argv check.
+   - Record the run id and its terminal state, which must be `succeeded`: the wrapper logs argv before Codex
+     runs, so the argv alone does not show Codex accepted the profile.
+   - From that run's exec argv, record whether the `permissions.agent-mcp` profile denies
+     `<scratch>/real/secret` and not `<scratch>/secret`. Do not print other paths from the argv.
+   → verify by the run's `succeeded` state and the recorded argv check, for the same run id.
    Deps: 1
    Traps:
    - Never put a real credential path in the scratch config.
@@ -128,8 +130,8 @@ Approved decisions (spec):
 
 ## Tests
 
-- `node --test --test-name-pattern="#162|#96" test/codex.test.ts` → all pass; the #162 cases fail on the old
-  src.
+- `node --test --test-name-pattern="#162|#96" test/codex.test.ts` → all pass. On the old src, cases a, b and d
+  fail and case c passes.
 - `npm run check` → all pass, none skipped.
 
 ## Rollback
@@ -152,3 +154,6 @@ None yet.
 - codex-plan r2 F2 [blocker] the strip regex `(?<=.)\/+$` misses a name ending in a newline => fixed (`replace(/\/+$/, "") || "/"`)
 - codex-plan r2 F3 [blocker] cases c and d reused case a's input and expected key => fixed (a per-case table of inputs and exact expected keys)
 - codex-plan r2 F4 both code snippets still passed `hops + 1` on the `dirname` walk => fixed (`hops` unchanged in spec and plan)
+- codex-plan r3: 2 findings
+- codex-plan r3 F1 [blocker] the live check could pass with Codex rejecting the profile: the wrapper logs argv before Codex runs => fixed (step 2 requires the same run id to end `succeeded`)
+- codex-plan r3 F2 `## Tests` still said every #162 case fails on the old src => fixed (a, b, d red; c green)
