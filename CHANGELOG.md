@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Security: agy on ACP fails a run that reads MCP resources from a server not on
+  the role's list; agy doesn't ask before such reads, so they are detected, not
+  prevented (#144).
+- Fixed: agy's eager MCP tools (`mcp_<server>_<tool>`) on an allowed server are no
+  longer denied; the server is identified from `agy mcp list` (#144).
+- Fixed: an agy follow-up message that starts with `/` is sent as text, not run as
+  a slash command (#144).
 - Security: `resume_session` must look like a session id, and Codex exec passes it
   after `--`, so an id can never be read as an option (#140).
 - Fixed: agy on ACP records only its own turn: history agy replays on resume,

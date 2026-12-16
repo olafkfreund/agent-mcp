@@ -146,7 +146,8 @@ print-only. Changing it in an existing binding, including removing it, is **safe
 agy's `--mode` for `implement`, defaulting to `accept-edits`. On ACP it is
 `accept-edits` or `default`; `auto` is refused because agy may not ask before
 commands in it. On the print transport it is `accept-edits` or `auto`. Changes
-are **loosening**.
+are **loosening**. On ACP `default` and `accept-edits` behave the same: agy
+edits workspace files without asking either way (probed on agy 1.5.31, #144).
 
 #### `sandbox`
 

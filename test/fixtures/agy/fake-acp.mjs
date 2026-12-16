@@ -11,10 +11,14 @@ const scenario = JSON.parse(readFileSync(scenarioPath, "utf8"));
 // `agy agents`, which the adapter runs to check an agent name before either transport starts.
 // The plain CLI subcommands the adapter and doctor run before or beside a transport.
 const plain = { agents: "nix-check\nsecurity-patrol\n", "--version": "1.5.26\n",
-  models: "Fetching available models...\ngemini-4-hydrogen-low\tHydrogen\n", mcp: "NAME TYPE STATUS COMMAND/URL\n" };
+  models: "Fetching available models...\ngemini-4-hydrogen-low\tHydrogen\n" };
 // #104 O4: every launch, plain subcommands included, records the names (never values) of variables that could carry a key.
 appendFileSync(`${transcript}.env`, `${JSON.stringify({ argv: process.argv.slice(4),
   keyNames: Object.keys(process.env).filter((name) => /_API_KEY$|^GEMINI_|^GOOGLE_/.test(name)) })}\n`);
+if (process.argv[4] === "mcp" && process.argv[5] === "list") {
+  process.stdout.write(["NAME TYPE STATUS COMMAND/URL", ...(scenario.mcpList ?? []).map(name => `${name} stdio enabled fake`)].join("\n") + "\n");
+  process.exit(scenario.mcpListFails ? 1 : 0);
+}
 if (Object.hasOwn(plain, process.argv[4] ?? "")) {
   process.stdout.write(plain[process.argv[4]]);
   process.exit(0);
@@ -89,6 +93,12 @@ function writeImageFiles(spec, sessionId) {
   }
 }
 
+function sendResource(resource, sessionId) {
+  send({ method: "session/update", params: { sessionId: resource.otherSession ? OTHER_SESSION : sessionId,
+    update: { sessionUpdate: "tool_call", toolCallId: "resource", name: resource.name, kind: "other",
+      rawInput: { ServerName: resource.server } } } });
+}
+
 function sendActivity(sessionId, marker) {
   for (const update of [
     { sessionUpdate: "agent_message_chunk", content: { type: "text", text: marker } },
@@ -120,6 +130,7 @@ async function runPrompt(id, params) {
     send({ method: "session/update", params: { sessionId, update } });
     if (spec.duplicateResult) send({ method: "session/update", params: { sessionId, update } });
   }
+  if (spec.resource) sendResource(spec.resource, sessionId);
   if (spec.stall) {
     await new Promise((resolve) => { wakePrompt = resolve; });
     if (spec.permissionAfterCancel) {
@@ -173,6 +184,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       agentInfo: { name: scenario.agentName ?? "Antigravity ACP Server", version: "1.5.26" },
       ...(!scenario.omitCapabilities && { agentCapabilities: scenario.capabilities ?? { loadSession: true } }) } });
   } else if (method === "session/new" || method === "session/load") {
+    if (method === "session/load" && scenario.loadResource) sendResource(scenario.loadResource, params.sessionId);
     if (method === "session/load" && scenario.replayOnLoad) sendActivity(params.sessionId, "replay");
     if (scenario.rpcErrorOn === method) send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
     else send({ id, result: { sessionId: params?.sessionId ?? (scenario.uuidSession ? randomUUID() : "s-acp") } });

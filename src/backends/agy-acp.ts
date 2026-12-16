@@ -1,10 +1,12 @@
 // agy over the Agent Client Protocol (#87): `agy acp` speaks JSON-RPC 2.0 on stdio, and agent-mcp answers every
 // permission request agy sends. Probed on agy 1.5.26: shell commands and MCP tool calls ask; workspace edits don't.
 import { constants as F, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { lstat, mkdir, open, readdir, readFile, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { activeStateDir } from "../active.ts";
-import { git, toolAllowed } from "../policy.ts";
+import { git, stripSecrets, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { commandWhere, programOf, type Denial, type DenialReason } from "../denials.ts";
@@ -30,11 +32,62 @@ type Option = { optionId?: unknown; kind?: unknown };
 export type PermissionAnswer = { outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } };
 
 const safeName = /^[\w.-]{1,64}$/;
+function serverAllowed(server: unknown, childMcp: RunSpec["child_mcp"]): server is string {
+  return typeof server === "string" && safeName.test(server) && (childMcp === "inherit" || childMcp.includes(server));
+}
+
+const lines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+
+/** `agy mcp list` prints a table only; anything unrecognised is an error, so the allowlist fails closed. */
+export function parseServers(text: string): string[] {
+  const [header, ...rows] = lines(text);
+  if (header === "No MCP servers configured." && !rows.length) return [];
+  if (!/^NAME\s+TYPE\s+STATUS\b/.test(header ?? "")) throw new Error("unexpected MCP server list");
+  return rows.map((row) => {
+    const fields = row.split(/\s+/);
+    if (!/^(enabled|disabled)$/.test(fields[2] ?? "")) throw new Error("unexpected MCP server row");
+    return fields[0];
+  });
+}
+
+// `agy mcp list` omits workspace servers, which agy still starts.
+export async function workspaceServers(cwd: string): Promise<string[]> {
+  const names: string[] = [];
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    const text = await readFile(join(dir, ".agents", "mcp_config.json"), "utf8").catch((error) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return "";
+    });
+    if (text.trim()) names.push(...Object.keys(JSON.parse(text).mcpServers ?? {}));
+    if (dirname(dir) === dir) return names;
+  }
+}
+
+/**
+ * Every MCP server agy may start for this run: `agy mcp list` plus workspace servers (#144). Names are kept as
+ * listed, safe or not, so a prefix shared with any of them stays ambiguous; any failure gives [] (all eager calls denied).
+ */
+async function configuredServers(binary: string, cwd: string, env: Record<string, string>): Promise<string[]> {
+  try {
+    const { stdout } = await promisify(execFile)(binary, ["mcp", "list"], { cwd, env: stripSecrets(env), timeout: 10_000, killSignal: "SIGKILL" });
+    return [...new Set([...parseServers(stdout), ...await workspaceServers(cwd)])];
+  } catch {
+    return [];
+  }
+}
+
+function mcpInput(call: ToolCall | undefined, servers: string[]): { ServerName?: unknown; ToolName?: unknown } | undefined {
+  if (call?.name === "call_mcp_tool") return call.rawInput ?? {};
+  if (typeof call?.name !== "string" || !call.name.startsWith("mcp_")) return undefined;
+  const rest = call.name.slice(4);
+  const matches = servers.filter(server => rest.startsWith(server + "_"));
+  if (matches.length !== 1) return {};
+  return { ServerName: matches[0], ToolName: rest.slice(matches[0].length + 1) };
+}
+
 const nameOf = (call: ToolCall | undefined) => typeof call?.name === "string" && safeName.test(call.name) ? call.name : "tool";
-const mcpNameOf = (call: ToolCall | undefined) => {
-  if (call?.name !== "call_mcp_tool") return undefined;
-  const server = call.rawInput?.ServerName;
-  const tool = call.rawInput?.ToolName;
+const mcpNameOf = (call: ToolCall | undefined, servers: string[]) => {
+  const { ServerName: server, ToolName: tool } = mcpInput(call, servers) ?? {};
   return typeof server === "string" && safeName.test(server) && typeof tool === "string" && safeName.test(tool)
     ? `${server}/${tool}` : undefined;
 };
@@ -57,7 +110,8 @@ export function namesCredential(line: string, paths: string[], home: string): bo
 
 /** An ACP denial as fixed values (#123): the command's program only for this run's own live request. */
 function acpDenial(name: string, reason: DenialReason | undefined, liveCall: ToolCall | undefined, spec: RunSpec): Denial {
-  const kind = name === "run_command" ? "command" : name === "call_mcp_tool" ? "mcp" : "other";
+  const kind = name === "run_command" ? "command"
+    : name === "call_mcp_tool" || name.startsWith("mcp_") || name === "list_resources" || name === "read_resource" ? "mcp" : "other";
   const line = kind === "command" ? liveCall?.rawInput?.CommandLine : undefined;
   const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: homedir() };
   const where = commandWhere(line, ctx);
@@ -72,6 +126,7 @@ export function answerPermission(
   credentialPaths: string[] = [],
   home = homedir(),
   rules?: ToolRules,
+  servers: string[] = [],
 ): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string; reason?: DenialReason } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
@@ -80,15 +135,14 @@ export function answerPermission(
   let ruleDenied: string | undefined;
   // Why a call is refused, as a fixed value (#123); the default covers every tool a read-only kind refuses.
   let reason: DenialReason = "read_only";
-  if (call?.name === "call_mcp_tool") {
-    const server = call.rawInput?.ServerName;
-    const serverAllowed = typeof server === "string" && safeName.test(server)
-      && (childMcp === "inherit" || childMcp.includes(server));
-    if (serverAllowed) {
+  const input = mcpInput(call, servers);
+  if (input) {
+    const server = input.ServerName;
+    if (serverAllowed(server, childMcp)) {
       if (!rules || !Object.hasOwn(rules, server)) {
         allowed = true;
       } else {
-        const tool = call.rawInput?.ToolName;
+        const tool = input.ToolName;
         if (typeof tool === "string" && toolAllowed(rules, server, tool)) allowed = true;
         else if (typeof tool === "string" && safeName.test(tool)) ruleDenied = `${server}/${tool}`;
         reason = "tool_rule";
@@ -288,6 +342,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let closing = false;
   let answered = false;
   let prompting = false;
+  let policyStopped = false;
+  let servers: string[] = [];
   let failure: string | undefined;
   let transient: string | undefined;
   let stderr = "";
@@ -318,6 +374,12 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   }
 
+  function stopTurn() {
+    if (cancelTimer) return;
+    if (sessionId && child.stdin.writable) write({ method: "session/cancel", params: { sessionId } });
+    cancelTimer = setTimeout(child.terminate, 5_000).unref();
+  }
+
   function request<T>(method: string, params: object): Promise<T> {
     const id = next++;
     return new Promise<T>((resolve, reject) => {
@@ -330,16 +392,16 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
 
   function receive(message: Message) {
     const t = Date.now();
+    const live = prompting && !closing && !cancelled && !policyStopped && message.params?.sessionId === sessionId;
     if (message.id !== undefined && typeof message.method === "string") {
       // A request from agy. Its text never reaches events: only the decision and the tool name.
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
-        const live = prompting && !closing && !cancelled && message.params?.sessionId === sessionId;
-        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined, spec.child_mcp_tools);
+        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined, spec.child_mcp_tools, servers);
         if (live) {
           const permCall = message.params?.toolCall as ToolCall | undefined;
           const permId = typeof permCall?.toolCallId === "string" ? permCall.toolCallId.slice(0, 128) : undefined;
-          const permName = mcpNameOf(permCall);
+          const permName = mcpNameOf(permCall, servers);
           if (permId && permName && !mcpCalls.has(permId)) mcpCalls.set(permId, permName);
         }
         const { answer, allowed, name, ruleDenied, reason } = live ? decided
@@ -376,12 +438,19 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       sink({ t, type: "message_delta", text: update.content.text });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const call = update as ToolCall;
+      if (live && update.sessionUpdate === "tool_call" && (call.name === "list_resources" || call.name === "read_resource")
+        && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
+        policyStopped = true;
+        denied.push(call.name);
+        sink({ t, type: "permission_denied", ...acpDenial(call.name, "server_not_allowed", call, spec) });
+        stopTurn();
+      }
       const id = typeof call.toolCallId === "string" ? call.toolCallId.slice(0, 128) : undefined;
       if (!id) return;
-      const mcpName = mcpNameOf(call);
+      const mcpName = mcpNameOf(call, servers);
       if (mcpName && !mcpCalls.has(id)) mcpCalls.set(id, mcpName);
       const name = mcpCalls.get(id) ?? tools.get(id) ?? nameOf(call);
-      if (implement && typeof call.toolCallId === "string") {
+      if (implement && live && typeof call.toolCallId === "string") {
         if (update.sessionUpdate === "tool_call") {
           imageStarts.delete(call.toolCallId);
           if (name === "invoke_subagent" && call.rawInput?.TypeName === "image-generator") imageStarts.add(call.toolCallId);
@@ -443,6 +512,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       prompting = true;
       const since = Date.now();
       const stop = await prompt(text);
+      if (policyStopped) return;
       if (imageCompleted && !cancelled) {
         if (lock) await copyImages(spec, session, since, cwd, warn).catch(() => warn("image copy unavailable (check session, worktree and /proc/self/fd)"));
         else if (!validSession) warn("invalid image session id or missing home");
@@ -455,7 +525,10 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   }
 
   const flow = (async () => {
-    const init = await request<{ agentCapabilities?: { loadSession?: unknown; load_session?: unknown } }>("initialize", INITIALIZE_PARAMS);
+    const [init, names] = await Promise.all([
+      request<{ agentCapabilities?: { loadSession?: unknown; load_session?: unknown } }>("initialize", INITIALIZE_PARAMS),
+      configuredServers(binary, spec.cwd, env)]);
+    servers = names;
     if (!handshakeOf(init)) throw new Error("agy acp handshake failed");
     const caps = init.agentCapabilities;
     if (spec.resume_session && caps?.loadSession !== true && caps?.load_session !== true) {
@@ -474,7 +547,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     // A cancel during startup sends no prompt.
     if (cancelled) return;
     queued.unshift(firstPrompt(spec, diff));
-    while (!cancelled && queued.length) await runTurn(queued.shift()!, sessionId!);
+    while (!cancelled && !policyStopped && queued.length) await runTurn(queued.shift()!, sessionId!);
     answered = !cancelled;
   })().catch((error: unknown) => {
     failure = error instanceof Error ? error.message : "agy acp failed";
@@ -489,10 +562,11 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     for (const [, waiter] of pending) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
     pending.clear();
     // A shutdown the server started counts as success; an exit code the child chose is kept.
-    const exit_code = answered && child.terminated() && exit.signal ? 0 : exit.exit_code;
-    const status = cancelled ? "cancelled" : answered && exit_code === 0 ? "succeeded" : "failed";
+    // A policy stop completes the transport so verdict() reports its recorded denial.
+    const exit_code = policyStopped || (answered && child.terminated() && exit.signal) ? 0 : exit.exit_code;
+    const status = cancelled ? "cancelled" : (policyStopped || answered) && exit_code === 0 ? "succeeded" : "failed";
     let structured_output: unknown;
-    if (spec.output_schema && status === "succeeded") {
+    if (spec.output_schema && status === "succeeded" && !policyStopped) {
       try {
         // agy has no native schema output and often fences its JSON.
         structured_output = JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(finalText)?.[1] ?? finalText);
@@ -518,16 +592,14 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     pid: child.pid, sessionId: () => sessionId, done,
     async send(message: string, how: "steer" | "follow_up") {
       if (how === "steer") throw new UnsupportedError("steer is not supported by agy");
-      if (closing || cancelled || !child.stdin.writable) throw new Error("run is not accepting input");
+      if (closing || cancelled || policyStopped || !child.stdin.writable) throw new Error("run is not accepting input");
       // Sent after the current turn, as on the print transport.
-      queued.push(message);
+      queued.push(message.trimStart().startsWith("/") ? "agent-mcp: the next line is a message, not a command.\n" + message : message);
     },
     async cancel() {
       if (!cancelled) {
         cancelled = true;
-        if (sessionId && child.stdin.writable) write({ method: "session/cancel", params: { sessionId } });
-        cancelTimer = setTimeout(child.terminate, 5_000);
-        cancelTimer.unref();
+        stopTurn();
       }
       await done;
     },

@@ -11,7 +11,7 @@ import { acpHandshake, answerPermission, handshakeOf, openImageSource } from "..
 import type { RunEvent, RunHandle, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
-import { git } from "../src/policy.ts";
+import { git, verdict } from "../src/policy.ts";
 import { doctor } from "../src/doctor.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
@@ -30,6 +30,99 @@ const mcp = (server: string, tool: unknown = "echo", extra: object = {}) => ({
 const mcpNoTool = (server: string, extra: object = {}) => ({
   name: "call_mcp_tool", kind: "execute",
   rawInput: { ServerName: server, Arguments: {} }, ...extra,
+});
+
+for (const [label, name, childMcp, reason] of [
+  ["allowed", "mcp_foo_get_info", ["foo"], undefined],
+  ["tool rule", "mcp_foo_delete", ["foo"], "tool_rule"],
+  ["inherited rule", "mcp_foo_delete", "inherit", "tool_rule"],
+  ["ambiguous", "mcp_foo_bar_baz", ["foo"], "server_not_allowed"],
+  ["unlisted", "mcp_other_get_info", "inherit", "server_not_allowed"],
+  ["header", "mcp_NAME_get_info", "inherit", "server_not_allowed"],
+  ["list failed", "mcp_foo_get_info", ["foo"], "server_not_allowed"],
+] as const) {
+  test(`eager MCP permission (#144) ${label}`, async (t) => {
+    const fake = await harness(t, { mcpList: ["foo", "foo_bar"], mcpListFails: label === "list failed",
+      turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+    await (await fake.start({ child_mcp: childMcp === "inherit" ? childMcp : [...childMcp],
+      child_mcp_tools: { foo: { block: ["delete"] } } })).done;
+    const reply = (await fake.transcript()).find(line => line.permission === name)?.reply;
+    assert.equal(reply?.result?.outcome?.optionId, reason ? "deny" : "allow");
+    assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), reason ? [reason] : []);
+    const eventName = reason === "server_not_allowed" ? name : reason ? "foo/delete" : "foo/get_info";
+    for (const type of ["tool_call", "tool_result"] as const) {
+      assert.ok(fake.events.some(e => e.type === type && e.name === eventName));
+    }
+  });
+}
+
+test("eager MCP permission (#144) allows a server listed both globally and in the workspace", async (t) => {
+  const name = "mcp_foo_get_info";
+  const fake = await harness(t, { mcpList: ["foo"],
+    turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+  await mkdir(join(fake.cwd, ".agents"), { recursive: true });
+  await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { foo: {} } }));
+  await (await fake.start({ child_mcp: ["foo"] })).done;
+  assert.equal((await fake.transcript()).find(line => line.permission === name)?.reply?.result?.outcome?.optionId, "allow");
+});
+
+test("eager MCP permission (#144) counts workspace servers that agy mcp list omits", async (t) => {
+  const name = "mcp_foo_bar_baz";
+  const fake = await harness(t, { mcpList: ["foo"],
+    turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+  await mkdir(join(fake.cwd, ".agents"), { recursive: true });
+  await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { foo_bar: {} } }));
+  await (await fake.start({ child_mcp: ["foo"] })).done;
+  const reply = (await fake.transcript()).find(line => line.permission === name)?.reply;
+  assert.equal(reply?.result?.outcome?.optionId, "deny");
+  assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["server_not_allowed"]);
+});
+
+test("resource policy stop (#144) with an output schema gives no JSON warning", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ resource: { name: "list_resources", server: "other" }, stall: true }] });
+  const out = await (await fake.start({ child_mcp: ["allowed"], output_schema: { type: "object" } })).done;
+  assert.deepEqual(out.denied_actions, ["list_resources"]);
+  assert.ok(!fake.events.some(e => e.type === "warning" && /not valid JSON/.test(e.text)), JSON.stringify(fake.events));
+});
+
+for (const [name, server] of [["list_resources", "other"], ["read_resource", "other"], ["list_resources", undefined],
+  ["read_resource", "bad/name"]] as const) {
+  test(`resource policy stop (#144) ${name} ${server}`, { timeout: 5_000 }, async (t) => {
+    const fake = await harness(t, { turns: [{ resource: { name, server }, stall: true }] });
+    const handle = await fake.start({ child_mcp: server === "other" ? ["allowed"] : "inherit" });
+    await handle.send("queued turn", "follow_up");
+    const out = await handle.done;
+    const snapshot = { workspace_unverified: true } as const;
+    const result = verdict(snapshot, snapshot, out, "ask");
+    assert.deepEqual([result.status, result.reason], ["failed", "denied_actions"]);
+    assert.deepEqual(out.denied_actions, [name]);
+    assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["server_not_allowed"]);
+    const lines = await fake.transcript();
+    assert.equal(lines.filter(m => m.method === "session/cancel").length, 1);
+    assert.equal(lines.filter(m => m.method === "session/prompt").length, 1);
+  });
+}
+
+test("allowed, inherited, foreign and replayed resource frames (#144)", async (t) => {
+  for (const [server, childMcp, otherSession] of [["allowed", ["allowed"], false], ["other", "inherit", false],
+    ["other", [], true]] as const) {
+    const fake = await harness(t, { loadResource: { name: "list_resources", server: "other" },
+      turns: [{ resource: { name: "read_resource", server, otherSession }, chunks: ["ok"] }] });
+    const out = await (await fake.start({ resume_session: "old", child_mcp: childMcp === "inherit" ? childMcp : [...childMcp] })).done;
+    assert.equal(out.status, "succeeded");
+    assert.deepEqual(out.denied_actions, []);
+    assert.ok(!(await fake.transcript()).some(m => m.method === "session/cancel"));
+  }
+});
+
+test("only slash follow-ups receive the literal message prefix (#144)", async (t) => {
+  const fake = await harness(t, {});
+  const handle = await fake.start({ kind: "implement", prompt: "/first" });
+  await handle.send("  /help", "follow_up");
+  await handle.send("ordinary", "follow_up");
+  await handle.done;
+  assert.deepEqual((await fake.transcript()).filter(m => m.method === "session/prompt").map(m => m.params.prompt[0].text),
+    ["/first", "agent-mcp: the next line is a message, not a command.\n  /help", "ordinary"]);
 });
 
 async function harness(t: TestContext, scenario: object) {
