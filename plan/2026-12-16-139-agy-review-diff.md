@@ -196,6 +196,12 @@ None yet.
 - 2 red: `node --test --test-name-pattern="#139" test/agy-acp.test.ts` (old agy-acp.ts) → 2 fail
 - 3: `grep -n "#139" docs/security.md docs/tools.md CHANGELOG.md` → security.md:241, tools.md:154, CHANGELOG.md:7
 - 3: `npm run check` → 626 pass, 0 fail (server.test.ts second-opinion assertion updated)
+- O1: `node --test test/diff.test.ts test/agy-acp.test.ts` → all three targets and the Diff for block pass
+- O2: `node --test test/diff.test.ts` → cap test passes (cut note with the true count)
+- O3: `node --test test/agy-acp.test.ts test/runs.test.ts` → unresolvable target rejects before spawn; result error review_diff_failed
+- O4: `npm run check` → 626 pass, 0 fail; #136 prompt and doctor probe tests unchanged
+- O5: `XDG_STATE_HOME=<scratch>/state node src/cli.ts doctor --probe --backend agy` → `ok agy acp-probe` (agy 1.5.31)
+- O5: branch `RunManager` agy review, review_target base:main, plain prompt (run 464233af) → succeeded, no denials, found last() off-by-one
 
 ## Review triage
 - codex-plan r1: 7 findings
@@ -206,3 +212,4 @@ None yet.
 - codex-plan r1 F5 dropped debug diagnostics; keep fixed step and status => fixed (84857bc)
 - codex-plan r1 F6 base test could not tell merge-base from tip diff => fixed (104d249)
 - codex-plan r1 F7 caller guidance contradicted itself; scope per backend => fixed (104d249)
+- agy-diff r1: 0 findings
