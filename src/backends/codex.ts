@@ -172,12 +172,17 @@ const expectedSandbox: Record<NonNullable<ThreadStartParams["sandbox"]>, Sandbox
 const dotted = (path: string) => path.split("/").some((part) => part === "." || part === "..");
 
 /** Where the OS resolves a path (realpath(3), so a link target's `..` follows the link); a missing tail is
- * appended to its nearest existing ancestor. Undefined when it cannot be resolved, a dangling link included. */
+ * appended to its nearest existing ancestor. Undefined when it cannot be resolved, a dangling link included, or
+ * when it is neither a file nor a directory. */
 function nativeTarget(path: string): string | undefined {
   const tail: string[] = [];
-  for (let current = path; ;) {
+  // Without trailing slashes, lstat sees a final link itself rather than following it.
+  for (let current = path.replace(/(?<=.)\/+$/, ""); ;) {
     try {
-      return join(realpathSync.native(current), ...tail);
+      const real = realpathSync.native(current);
+      const stat = statSync(real);
+      if (!(stat.isFile() || stat.isDirectory())) return undefined;
+      return join(real, ...tail);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
     }
@@ -201,8 +206,12 @@ function settingsMismatch(
   const cwd: unknown = reply.cwd;
   if (cwd !== undefined) {
     if (typeof cwd !== "string" || !isAbsolute(cwd) || dotted(cwd)) return "cwd";
-    const real = nativeTarget(cwd);
-    if (real === undefined || real !== nativeTarget(spec.cwd)) return "cwd";
+    // The cwd must exist: no missing-tail resolution here.
+    try {
+      if (realpathSync.native(cwd) !== realpathSync.native(spec.cwd)) return "cwd";
+    } catch {
+      return "cwd";
+    }
   }
   const approval: unknown = reply.approvalPolicy;
   if (approval !== undefined && approval !== "never") return "approvalPolicy";

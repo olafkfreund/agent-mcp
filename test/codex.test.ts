@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1113,6 +1114,14 @@ test("Codex fails before the first turn on mismatched or malformed effective set
       // Node's realpath folds `jump/..` to cwd; the OS follows `jump` first and lands in outside/deep.
       await symlink("jump/..", join(cwd, "esc"));
       return workspaceSandbox([join(cwd, "esc")]);
+    }],
+    ["writableRoots dangling link with a trailing slash", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink(join(tmpdir(), "agent-mcp-codex-absent", "target"), join(cwd, "dangling"));
+      return workspaceSandbox([`${join(cwd, "dangling")}/`]);
+    }],
+    ["writableRoots a FIFO in cwd", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      execFileSync("mkfifo", [join(cwd, "fifo")]);
+      return workspaceSandbox([join(cwd, "fifo")]);
     }],
     ["writableRoots unresolvable symlink loop", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
       await symlink("loop", join(cwd, "loop"));

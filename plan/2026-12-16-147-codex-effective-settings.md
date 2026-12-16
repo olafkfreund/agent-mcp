@@ -261,6 +261,8 @@ Revert the squash commit.
 - O1: `npm run check` → 709 pass, 0 fail
 - O1: after r2: `node --test test/codex.test.ts` → 67 pass (adds a root through a link whose target's `..` leaves cwd, and the init event on a thread mismatch); pre-fix src → 4 fail; `npm run check` → 710 pass, 0 fail
 - O3: after r2, the same four live p620 runs (ask, resume, native review, implement) → all succeeded, one `init` event each
+- O1: after r3: `node --test test/codex.test.ts` → 69 pass (adds a dangling link with a trailing slash and a FIFO as roots); pre-fix src → 3 fail; `npm run check` → 712 pass, 0 fail
+- O3: after r3, the four live p620 runs → all succeeded, one `init` event each
 
 ## Review triage
 - codex r1: 4 findings
@@ -279,3 +281,7 @@ Revert the squash commit.
 - codex-diff r2: 2 findings
 - codex-diff r2 F1 [blocker] a link target containing `..` is still folded by Node's realpath, so a root could resolve outside cwd => fixed (cwd and roots resolve with `realpathSync.native`, missing tails on the nearest existing ancestor, dangling links fail; test)
 - codex-diff r2 F2 a thread mismatch dropped the init event => fixed (event before the id check; test)
+- codex-diff r3: 3 findings
+- codex-diff r3 F1 a dangling root link with a trailing slash was followed by lstat and passed => fixed (trailing slashes dropped first; test)
+- codex-diff r3 F2 a vanished cwd compared equal to itself through the missing-tail resolution => fixed (cwd uses strict `realpathSync.native`)
+- codex-diff r3 F3 a device or FIFO inside cwd passed as a root => fixed (only files and directories resolve; test)
