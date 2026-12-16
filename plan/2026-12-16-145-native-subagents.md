@@ -235,6 +235,8 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 ## Deviations
 
 - Step 2: the cited lines moved after #152 merged (`src/runs.ts:655`, the #106 test at `test/runs.test.ts:3705`); the change is as planned.
+- Step 4: `test/denials.test.ts:80` asserts the exact `REASONS` list, so it gains `delegation` (a file the plan did
+  not list).
 
 ## Evidence
 
@@ -250,6 +252,9 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - 3 red: `node --test test/codex.test.ts` on the old src → 1 fail (no `--disable` for an unset allow_delegate)
 - 3: `npm run check` → 681 pass, 0 fail
 - 3: live p620, branch, scratch state: Codex ask with role `manager` (no allow_delegate) → app-server `succeeded`, exec (`profile_mode: exec`) `succeeded`; exec argv carries `--disable multi_agent --disable multi_agent_v2`
+- 4: `node --test test/agy-acp.test.ts test/denials.test.ts` → 87 pass, 0 fail
+- 4 red: `node --test test/agy-acp.test.ts` on the old src → 6 fail, 3 cancelled (the `ask` stop tests stall)
+- 4: `npm run check` → 688 pass, 0 fail
 
 ## Review triage
 - codex r1: 5 findings
