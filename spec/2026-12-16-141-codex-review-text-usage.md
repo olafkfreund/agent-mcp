@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 141
 intent: intent/2026-12-16-141-codex-review-text-usage.md
 ---
@@ -16,10 +16,18 @@ intent: intent/2026-12-16-141-codex-review-text-usage.md
 2. **Per-run usage.** `thread/tokenUsage/updated` carries `tokenUsage.total` (the thread's running total) and
    `tokenUsage.last` (the latest model call). The adapter keeps a baseline:
    - a new thread (no `resume_session`): baseline 0, so usage is unchanged from today;
-   - a resumed thread: on the run's first usage update, baseline = `total − last` (owner's decision 1); each
-     update then reports `total − baseline` per field (input, output, total).
-   If a field would go negative or the first update is missing, usage is left unset (unknown) rather than the
-   thread total.
+   - a resumed thread (reopened after the diff review): the baseline is the thread total recorded at the end
+     of the previous agent-mcp run on that session. Each Codex app-server run stores the last `total` it saw
+     (input, output, total) as `thread_usage` in its run record; a resume looks up the newest earlier run with
+     the same `session_id` and passes that total to the adapter as the baseline. Each update reports
+     `total − baseline` per field.
+   - no earlier record (a session agent-mcp didn't start, or one from before this change): usage is left unset
+     (unknown), never the thread total.
+   If a field would go negative, usage is left unset for that update.
+   Why not `total − last` at the first update (the first draft, owner's decision 1): Codex also sends a usage
+   update when a turn is interrupted, repeating the previous totals with no new call
+   (`test/fixtures/codex/steer-interrupt.ndjson:35,53`); a resumed run stopped before its first call would
+   then count the previous run's last call as its own.
 3. The exec transport is unchanged (O3).
 4. `CHANGELOG.md`: two Fixed lines.
 
