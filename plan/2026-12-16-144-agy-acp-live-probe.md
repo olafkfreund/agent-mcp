@@ -91,7 +91,8 @@ a follow-up starting with `/` runs a slash command. Decisions:
    Deps: none
    Traps: the policy stop must not set the caller-cancel flag, or policy reports `cancelled` before
    `denied_actions` (`src/policy.ts:690,697`); #142 changes `receive` and the permission branch in a parallel
-   branch; if it merges first, rebase and keep both (its scope check covers this step's live-frame rule); existing allow-list, #123 denial and #136
+   branch; if it merges first, rebase and keep both (its scope check covers this step's live-frame rule);
+   existing allow-list, #123 denial and #136
    tests must pass unchanged; oxlint `--deny-warnings`.
    Skills: none
 3. `docs/config.md` (agy `mode`): on ACP, `default` and `accept-edits` both edit without asking.
