@@ -59,7 +59,7 @@ against the diff before acting.
 
 ## 3. Start the run
 
-Call `run_start` with `backend`, `kind`, `prompt` and `cwd` (absolute). `backend` may be left out when the owner's config sets `defaults`; a refusal `backend_required` means it doesn't.
+Call `run_start` with `backend`, `kind`, `prompt` and `cwd` (absolute). `backend` may be left out when the owner's config sets `defaults`; a refusal `backend_required` means it doesn't. To read another repository, keep `cwd` at the one under work and pass the other folder in `read_dirs` (agy ask and review only); never widen `cwd` to a parent of many repositories (#152).
 
 Write a prompt that stands on its own, because the child doesn't see your
 conversation: the goal, the files involved, the constraints, how to check the

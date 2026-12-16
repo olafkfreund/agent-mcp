@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
@@ -167,6 +167,66 @@ export async function checkProtected(cwd: string, config: Config): Promise<void>
       throw new PolicyError("protected_path", "cwd is inside a protected path");
     }
   }
+}
+
+function atOrUnder(folder: string, path: string): boolean {
+  const rest = relative(folder, path);
+  return rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest);
+}
+
+// Preserve the missing suffix when a credential's nearest existing parent is a symlink.
+async function credentialLocation(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    const parent = dirname(path);
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) {
+      throw new PolicyError("invalid_request", "could not resolve a credential location");
+    }
+    return join(await credentialLocation(parent), basename(path));
+  }
+}
+
+export async function resolveReadDirs(dirs: string[], cwd: string, config: Config): Promise<string[]> {
+  const folders = new Set<string>();
+  let locations: string[] | undefined;
+  const home = homedir();
+  for (const dir of dirs) {
+    if (!isAbsolute(dir)) throw new PolicyError("invalid_request", "read_dirs entries must be absolute");
+    const resolved = await realpath(dir).catch(() => {
+      throw new PolicyError("invalid_request", "read_dirs entries must resolve");
+    });
+    if (!await stat(resolved).then(info => info.isDirectory(), () => false)) {
+      throw new PolicyError("invalid_request", "read_dirs entries must be directories");
+    }
+    await checkProtected(resolved, config);
+    if (!locations) {
+      // config.ts loads run-schemas.ts, which imports this module.
+      const { credentialPath } = await import("./config.ts");
+      locations = [];
+      for (const entry of [...config.policy.credential_paths, ...config.policy.extra_credential_paths]) {
+        const path = credentialPath(entry);
+        locations.push(path, await credentialLocation(path));
+      }
+    }
+    if (locations.some(path => [dir, resolved].some(folder => atOrUnder(folder, path) || atOrUnder(path, folder)))) {
+      throw new PolicyError("invalid_request", "read_dirs must not overlap credential paths");
+    }
+    const homeResolved = await credentialLocation(home);
+    // The home folder or any parent of it (e.g. /home) would grant every user's home.
+    if (dirname(resolved) === resolved || [home, homeResolved].some(path => atOrUnder(dir, path) || atOrUnder(resolved, path))) {
+      throw new PolicyError("invalid_request", "read_dirs must not grant the filesystem root or home directory");
+    }
+    for (const entry of config.policy.protected_paths) {
+      const target = await realpath(entry).catch(() => entry);
+      // A folder holding a protected path would grant it (e.g. /srv with /srv/secrets protected).
+      if ([dir, resolved].some(folder => atOrUnder(folder, target) || atOrUnder(folder, entry))) {
+        throw new PolicyError("protected_path", "read_dirs must not contain a protected path");
+      }
+    }
+    if (!atOrUnder(cwd, resolved)) folders.add(resolved);
+  }
+  return [...folders];
 }
 
 const exec = promisify(execFile);

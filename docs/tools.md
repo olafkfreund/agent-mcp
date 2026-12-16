@@ -116,6 +116,7 @@ Listing entries that aren't plain names are dropped.
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
 | `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140) |
+| `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
 | `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default `defaults.wait_s` (20) |
@@ -170,6 +171,24 @@ subagent call copies each new JPEG or PNG from the session's folder into `agy-im
   control; the owner's agy subscription quota. A busy image service that agy reports as text in a normal turn ends
   `empty_diff` with that text.
 - If agy renames its image tools, the guard denies the call or no image arrives.
+
+### Reading other repositories
+
+An agy run can read only its `cwd` (and `/tmp`): a read anywhere else is denied, and the denial fails the run
+(#152). To let a review or question read another repository, keep `cwd` at the repository under work and name
+the other folder in `read_dirs`. Name the narrowest folder, and never widen `cwd` to a parent of many
+repositories: that widens what the run may write and what agent-mcp checks for changes.
+
+agent-mcp refuses, before any process starts:
+
+- a relative, missing or non-directory entry (`invalid_request`);
+- an entry at, under or containing a protected path (`protected_path`);
+- an entry that is, contains, or lies under a credential path, the filesystem root or the home folder
+  (`invalid_request`), after the project policy is applied;
+- `read_dirs` on an `implement` run (`invalid_request`): agy writes to a granted folder without asking.
+
+agy is told which folders it may read. A symlink inside a granted folder that points elsewhere is not checked,
+as for `cwd`.
 
 `worktree` makes agent-mcp create a linked worktree for the run (#34), so
 `cwd` may be the main checkout. It branches `agent/implement-<id>` from the
