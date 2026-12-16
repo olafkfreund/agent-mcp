@@ -9,7 +9,7 @@ Permission answers by today's `answerPermission`.
 - plan mode (`F-subagent-plan`): no delegation tool call was made.
 - accept-edits (`F-subagent-edit`): `invoke_subagent` (TypeName `research`) ran without asking; `run_workflow`
   asked (`allow_once`/`reject_once`) and was refused; `swarm` appeared as a `tool_call` already `failed`.
-- Every delegation name appeared first in a `tool_call`, with `TypeName` in `rawInput`.
+- Every delegation name appeared first in a `tool_call`; only `invoke_subagent` carried `TypeName` in `rawInput`.
 
 - `{"label": "F-subagent-plan", "ev": "set_mode", "r": "ok", "reportedMode": "plan", "confirmed": true}`
 - `{"label": "F-subagent-plan", "ev": "prompt_done", "prompt": 0, "timeout": false, "stop": "end_turn", "usageKeys": ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"], "replyLength": 236}`

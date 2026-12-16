@@ -282,3 +282,5 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - codex-diff r2 F1 [blocker] the probe counted permission requests and tool frames without checking their session or that a probe prompt was running, and passed a missing session id through => fixed (both are required, a missing id fails the probe; rerun → exit 0)
 - codex-diff r3: 1 finding
 - codex-diff r3 F1 [blocker] a frame in the same stdout chunk after the prompt's response still counted, because the flag cleared only after the await => fixed (the flag clears when the response, or the prompt's timeout, is read; replay red then green in Evidence)
+- codex-diff r4: 1 finding
+- codex-diff r4 F1 the probe note read as if all three tools carried `rawInput.TypeName` => fixed (only `invoke_subagent` did)
