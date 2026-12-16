@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Changed: Codex's tested version is now 0.178.0; any other version needs `agent-mcp doctor --probe` (#148).
+- Changed: Codex exec passes the sandbox as `--sandbox`, and Codex Apps is disabled with `--disable apps`,
+  instead of `-c` overrides (#148).
+- Added: `agents_list` reports each model's supported and default efforts as `model_efforts` (#148).
 - Security: a restricted Codex app-server run reads the thread's whole MCP inventory before the prompt and fails
   with `mcp_inventory_unexpected` on any server outside the role's list; exec mode checks the configured list
   only (#146).

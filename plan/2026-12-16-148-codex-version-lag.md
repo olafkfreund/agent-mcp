@@ -396,6 +396,7 @@ None yet.
 - 2: `codex app-server generate-ts` from codex-cli 0.178.0 → 842 files; the closure of `codex.ts`'s 27 imports → 140 files in `src/backends/codex-protocol/0.178/` (0.172 had 139); no shape change needed in `codex.ts`
 - 2: `grep -rn "0\.172" src` → empty; `ls src/backends/codex-protocol` → `0.178`
 - O1: `npm run check` → 776 pass, 0 fail, 0 skipped (the step 5 real-binary test now runs against Codex 0.178.0 and passes)
+- 6: `sed -n '/^## Unreleased/,/^## [0-9]/p' CHANGELOG.md | grep -c "#148"` → 3; `grep -c model_efforts docs/tools.md` → 1
 
 ## Review triage
 
