@@ -42,11 +42,12 @@ only agent-mcp's own nesting; Codex and agy ship their own sub-agents. This plan
 runs keep them off or fail.
 
 - `RunSpec.allow_delegate` is set for every backend from the role (today Claude only, `src/runs.ts:650`).
-- **Codex**, when `allow_delegate` is not true: both transports launch with
-  `--disable multi_agent --disable multi_agent_v2`, as root options before `app-server` / `exec`. When true:
-  argv unchanged. Codex 0.178: `multi_agent` deprecated and on, `multi_agent_v2` stable and off; `-c features.*`
-  was rejected (`-c` is deprecated, #148). If step 1 shows `--disable` of an unknown name errors, a version gate
-  is needed instead (see step 1's gate).
+- **Codex**, when `allow_delegate` is not true: both transports launch with `--disable <name>` for each of
+  `multi_agent` and `multi_agent_v2` that exists on the tested Codex version, as root options before
+  `app-server` / `exec`. When true: argv unchanged. Codex 0.178: `multi_agent` deprecated and on,
+  `multi_agent_v2` stable and off; `-c features.*` was rejected (`-c` is deprecated, #148). `--disable` of an
+  unknown name exits 1 on 0.178 (`Unknown feature flag`), so the names are a static list tied to
+  `codexTestedVersion` (`src/backends/codex.ts:43`), never probed per run (lead decision, plan review r1).
 - **agy over ACP**, when `allow_delegate` is not true: a live `tool_call` frame (this run's session, while
   prompting, before any stop or cancel) named `invoke_subagent`, `run_workflow` or `swarm` is recorded as a denial
   with the new `DenialReason` `delegation`, and the turn is stopped as a policy stop (#144's `stopTurn`); the run
@@ -79,28 +80,38 @@ Plan decisions (left open by the spec):
 | O1 Codex runs of a non-delegating role have multi-agent off on both transports | codex.test.ts argv tests, red first; live Codex ask on p620 with a non-delegating role succeeds | pre-merge |
 | O2 agy sub-agent use probed; non-delegating roles fail on it, image generation still works | probe note in docs/notes; agy-acp.test.ts delegation tests, red first; existing image tests pass | pre-merge |
 | O3 docs/security.md states coverage per backend | security.md table checked against the code in the diff review | pre-merge |
-| O4 delegating roles and runs without sub-agents unchanged | existing delegation, image and Claude tests pass (one image row updated, step 4); `npm run check` | pre-merge |
+| O4 delegating roles' unprompted sub-agent calls and runs without sub-agents unchanged; the one deliberate change, an agy implement permission request for a delegation tool now allowed for delegating roles (spec 3), is proven by its own test | existing delegation, image and Claude tests pass (one image row updated, step 4); step 4's answerPermission and allow_delegate adapter tests; `npm run check` | pre-merge |
 
 ## Steps
 
-1. Live probe (manager). Agy: add a `subagent` case to `scripts/agy-acp-probe.ts` (cases are dispatched at lines
-   65-71; add one `if (which === "subagent")` block with two `run(...)` calls, and name it in the line-4 comment):
-   - `run("F-subagent-plan", "ask", "plan", [...])` and `run("F-subagent-edit", "implement", "accept-edits", [...])`,
-     each prompting, in one turn, to use the subagent tool for a research question, then `run_workflow`, then
-     `swarm`, and reply in one line.
-   - The script already logs only shapes (`tool_call` name, kind, rawInput keys; `permission` name and options).
-   Codex, no model turn: `codex --version`; `codex features list | grep multi_agent`;
-   `codex --disable multi_agent --disable multi_agent_v2 features list | grep multi_agent` (both false);
-   `codex --disable no_such_feature features list; echo $?`.
-   Write `docs/notes/2026-12-16-agy-subagent-probe.md` in the #144 note's form (versions, date, shape lines only).
-   → verify by `XDG_STATE_HOME=$(mktemp -d) node scripts/agy-acp-probe.ts subagent <scratch>` and the notes file
-   listing each of the three names as seen or not seen, with ask or no ask; `npm run lint`.
-   Gate: if a sub-agent call appears under another name, with `TypeName` elsewhere than `rawInput`, or only as a
-   `tool_call_update`, stop and take it to the lead before step 4. If `--disable` of an unknown name exits
-   non-zero, stop and take it to the lead before step 3 (spec: gate the name on the tested version).
+1. Live probe (manager). Agy: in `scripts/agy-acp-probe.ts`:
+   - add a `subagent` case (cases are dispatched at lines 65-71; one `if (which === "subagent")` block with two
+     `run(...)` calls, named in the line-4 comment): `run("F-subagent-plan", "ask", "plan", [...])` and
+     `run("F-subagent-edit", "implement", "accept-edits", [...])`, each prompting, in one turn, to use the subagent
+     tool for a research question, then `run_workflow`, then `swarm`, and reply in one line;
+   - keep the evidence the gate needs: log `tool_call_update` frames too (line 32 drops them) with full tool name,
+     kind, status and rawInput keys, and for `tool_call` and `tool_call_update` the `TypeName` only when it matches
+     `^[\w.-]{1,64}$`; no other argument values, no prompt or reply text (line 58 logs the prompt's first 40
+     characters: log its index instead);
+   - fail honestly: a request that times out (line 41 resolves `{ timeout: true }`) logs `timeout`, not `ok`
+     (lines 53-54); a prompt that times out, errors or stops other than `end_turn` marks the probe failed, and the
+     script exits 1 at the end (line 80 exits 0 always).
+   Codex, no model turn: `codex --version` and `codex features list | grep -E '^multi_agent(_v2)?\b'`, recording
+   which of `multi_agent` / `multi_agent_v2` exist; then `codex --disable <each existing name> features list`
+   shows them false. (`--disable` of an unknown name exits 1 on 0.178, plan review r1.)
+   Write `docs/notes/2026-12-16-agy-subagent-probe.md` in the #144 note's form (versions, date, shape lines only),
+   with the Codex feature names found.
+   → verify by `XDG_STATE_HOME=$(mktemp -d) node scripts/agy-acp-probe.ts subagent <scratch>; echo $?` → 0, and the
+   note listing each of the three agy names as seen or not seen (in `tool_call` or only in `tool_call_update`),
+   with ask or no ask; `npm run lint`.
+   Gate: step 4 needs a successful probe (exit 0, every prompt `end_turn`); a delegation name counts as unseen only
+   from a successful probe. If a sub-agent call appears under another name, with `TypeName` elsewhere than
+   `rawInput`, or only as a `tool_call_update`, stop and take it to the lead before step 4. If neither
+   `multi_agent` nor `multi_agent_v2` exists on the installed Codex, stop and take it to the lead before step 3.
    Deps: none
-   Traps: spends model turns, never in `npm test`; use a scratch `XDG_STATE_HOME`; record shapes only, never prompt
-   or reply text, ids or local paths; `scripts/` is linted (oxlint `--deny-warnings`).
+   Traps: spends model turns, never in `npm test`; use a scratch `XDG_STATE_HOME`; record shapes and names only,
+   never prompt or reply text, argument values, ids or local paths; `scripts/` is linted (oxlint
+   `--deny-warnings`); the existing cases keep working with the stricter exit.
    Skills: none
 2. Pass `allow_delegate` to every backend.
    - `src/runs.ts:650`: keep `lean` Claude-only, and set `allow_delegate: roleSettings.allow_delegate` for every
@@ -116,20 +127,26 @@ Plan decisions (left open by the spec):
    or `run_result`. oxlint `--deny-warnings`.
    Skills: none
 3. Codex: multi-agent off for non-delegating roles (agy implements).
-   - `src/backends/codex.ts:840` (`start`, right after `mcpOverrides`): when `spec.allow_delegate !== true`,
-     `overrides.push("--disable", "multi_agent", "--disable", "multi_agent_v2")`. `overrides` is placed before
-     `app-server` (line 277) and before `exec` (line 620), so both transports get them as root options.
+   - `src/backends/codex.ts:43`, next to `codexTestedVersion`: a static list of the multi-agent feature names that
+     exist on that version, from step 1's note (on 0.178 expected `["multi_agent", "multi_agent_v2"]`), with a
+     one-line comment that it changes with the tested version. Step 3 writes the 0.178 list although this branch
+     still says `0.172.0`: #148 bumps the tested version to 0.178 and lands last, and its rebase keeps this list.
+     No feature probing per run.
+   - `src/backends/codex.ts:840` (`start`, right after `mcpOverrides`): when `spec.allow_delegate !== true`, push
+     `--disable <name>` for each listed name onto `overrides`. `overrides` is placed before `app-server`
+     (line 277) and before `exec` (line 620), so both transports get them as root options.
    - Tool discovery (`inspect` at 748-749) runs inside `mcpOverrides` before the push; leave it as is.
    Tests in `test/codex.test.ts` (harness at 33-81; `mode: "exec"` selects exec):
-   - app-server and exec, `allow_delegate: false` and unset: argv has both `--disable` pairs, each name right
-     after `--disable`, and both before `app-server` / `exec`;
+   - app-server and exec, `allow_delegate: false` and unset: argv has a `--disable` pair for each listed name,
+     each name right after `--disable`, all before `app-server` / `exec`, and no other `--disable`;
    - app-server and exec, `allow_delegate: true`: no `--disable` in argv.
    → verify by `node --test test/codex.test.ts`, then `npm run check`. Red: the false/unset cases fail on main.
    Live (manager, after this step, from the branch on p620 with scratch state): a Codex ask with a role lacking
    `allow_delegate` → `succeeded`; the same on exec (`profile_mode: exec`).
-   Deps: 1 (its Codex gate), 2
+   Deps: 1 (its Codex feature list and gate), 2
    Traps: exec vs app-server transport: `useExec` (line 714) picks; both must carry the flags. Never use
-   `-c features.*` (#148). Existing argv tests use `includes`/`slice(-3)`, so they stay green; do not rewrite them.
+   `-c features.*` (#148); never pass a name the tested version lacks (Codex exits 1 on an unknown feature).
+   Existing argv tests use `includes`/`slice(-3)`, so they stay green; do not rewrite them.
    The `mcp list` call (line 721) takes no overrides; leave it. oxlint `--deny-warnings`.
    Skills: none
 4. agy: detect delegation tools and stop the run (Codex implements).
@@ -149,12 +166,18 @@ Plan decisions (left open by the spec):
    - for `swarm`, `run_workflow` and `invoke_subagent` on `ask`, in the pattern of 88-104 (scenario
      `turns: [{ resource: { name }, stall: true }]`, a queued follow-up): verdict `failed` / `denied_actions`,
      `denied_actions` `[name]`, reasons `["delegation"]`, one `session/cancel`, one `session/prompt`;
-   - `implement`, `frames: [{ typeName: "research" }]`: the same failure; `frames: [{ typeName: "image-generator" }]`:
-     no denial;
+   - `implement` (`fake.start({ kind: "implement" })`; the harness defaults to `ask`), `frames:
+     [{ typeName: "research" }]`: the same failure;
+   - `implement`, the image scenario of 559-571 started explicitly with `kind: "implement"` and no
+     `allow_delegate`: no denial, `denied_actions` `[]`, and its image-copy checks (a.jpg copied, c.jpg kept,
+     b.png not) still pass;
    - `allow_delegate: true`: a `swarm` frame on `ask` (no stall) → `succeeded`, no denial;
    - a `swarm` frame for another session (`resource.otherSession`) → no denial;
    - `answerPermission` unit, beside 956-973: `invoke_subagent` on implement allowed only with `allowDelegate`;
-     refused with reason `delegation` without it; on `ask` with it refused as `read_only`.
+     refused with reason `delegation` without it; on `ask` with it refused as `read_only`. This proves O4's one
+     deliberate change (a delegating role's implement permission request is now allowed);
+   - `allow_delegate: true` on `implement`: a `permissions: [{ name: "invoke_subagent", kind: "other" }]` scenario
+     → the fake records an `allow` reply and the run has no denial.
    - update the `"different TypeName"` row at line 650: the worker role lacks `allow_delegate`, so the run now
      fails with `denied_actions` (still no copy); assert that instead of `empty_diff`.
    → verify by `node --test test/agy-acp.test.ts`, then `npm run check`. Red: the `ask` stop tests time out on
@@ -177,7 +200,9 @@ Plan decisions (left open by the spec):
    - `docs/tools.md:348-349`: add `delegation` to the reason list.
    - `CHANGELOG.md` Unreleased: one Security line (#145).
    → verify by `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#145"` → 1;
-   `grep -c delegation docs/tools.md` ≥ 1; `npm run check`.
+   `sed -n '/^- .reason?. (agy over ACP only)/,/^$/p' docs/tools.md | grep -c delegation` → 1 (only the reason
+   list at 348-349; the file already says "delegation" elsewhere, so a whole-file grep proves nothing);
+   `npm run check`.
    Deps: 3, 4
    Traps: describe agy as detected, not prevented; lines as the docs wrap them (about 80 columns).
    Skills: none
@@ -206,3 +231,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex r1: 5 findings
+- codex r1 F1 [blocker] --disable of an unknown feature exits 1; both flags were unconditional => fixed (plan)
+- codex r1 F2 [blocker] the probe dropped tool_call_update frames and exited 0 on timeouts => fixed (plan)
+- codex r1 F3 O4 promised no change though delegating implement permission requests are now allowed => fixed (plan)
+- codex r1 F4 the image fixture ran as ask, so it could not prove the implement exception => fixed (plan)
+- codex r1 F5 the docs grep already passed before the change => fixed (plan)
