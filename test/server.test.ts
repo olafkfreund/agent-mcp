@@ -886,6 +886,7 @@ test("agents_list reports the doctor state from the version gate and the probes 
 test("agents_list reports a missing guard until it has a result for this version", async (t) => {
   const server = await setup(t, { config: { policy: { guard_probe: { claude: ["unused"] } } } });
   const dir = join(server.root, "state", "agent-mcp");
+  await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "probes.json"), JSON.stringify({
     claude: { version: "0.0.0", at: 0, guard: { version: "9.9.8", passed: true } },
   }));
