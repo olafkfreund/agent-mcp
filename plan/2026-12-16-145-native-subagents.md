@@ -95,7 +95,11 @@ Plan decisions (left open by the spec):
      characters: log its index instead);
    - fail honestly: a request that times out (line 41 resolves `{ timeout: true }`) logs `timeout`, not `ok`
      (lines 53-54); a prompt that times out, errors or stops other than `end_turn` marks the probe failed, and the
-     script exits 1 at the end (line 80 exits 0 always).
+     script exits 1 at the end (line 80 exits 0 always);
+   - mode first: a session's observations count only after its `session/set_mode` (line 53) returned a result
+     with no error and agy reported back the requested mode (a `current_mode_update` with that `currentModeId`;
+     log it, line 32 already logs other update types). A mode error, timeout, or a missing or different reported
+     mode fails the probe (exit 1), and that session's tool frames are not counted.
    Codex, no model turn: `codex --version` and `codex features list | grep -E '^multi_agent(_v2)?\b'`, recording
    which of `multi_agent` / `multi_agent_v2` exist; then `codex --disable <each existing name> features list`
    shows them false. (`--disable` of an unknown name exits 1 on 0.178, plan review r1.)
@@ -104,8 +108,8 @@ Plan decisions (left open by the spec):
    → verify by `XDG_STATE_HOME=$(mktemp -d) node scripts/agy-acp-probe.ts subagent <scratch>; echo $?` → 0, and the
    note listing each of the three agy names as seen or not seen (in `tool_call` or only in `tool_call_update`),
    with ask or no ask; `npm run lint`.
-   Gate: step 4 needs a successful probe (exit 0, every prompt `end_turn`); a delegation name counts as unseen only
-   from a successful probe. If a sub-agent call appears under another name, with `TypeName` elsewhere than
+   Gate: step 4 needs a successful probe (exit 0: each session's mode confirmed, every prompt `end_turn`);
+   a delegation name counts as unseen only from a successful probe. If a sub-agent call appears under another name, with `TypeName` elsewhere than
    `rawInput`, or only as a `tool_call_update`, stop and take it to the lead before step 4. If neither
    `multi_agent` nor `multi_agent_v2` exists on the installed Codex, stop and take it to the lead before step 3.
    Deps: none
@@ -178,6 +182,10 @@ Plan decisions (left open by the spec):
      deliberate change (a delegating role's implement permission request is now allowed);
    - `allow_delegate: true` on `implement`: a `permissions: [{ name: "invoke_subagent", kind: "other" }]` scenario
      → the fake records an `allow` reply and the run has no denial.
+   - deliberate change (approved: the image exception is implement-only): the two tests at 688-694
+     (`ask never copies an image`, `review never copies an image`) emit an `image-generator` call under the worker
+     role, which lacks `allow_delegate` (line 594). Change them to expect verdict `failed` / `denied_actions` with
+     reason `delegation`, keeping their no-copy checks (`changed_files` `[]`, no `agy-images`);
    - update the `"different TypeName"` row at line 650: the worker role lacks `allow_delegate`, so the run now
      fails with `denied_actions` (still no copy); assert that instead of `empty_diff`.
    → verify by `node --test test/agy-acp.test.ts`, then `npm run check`. Red: the `ask` stop tests time out on
@@ -188,7 +196,7 @@ Plan decisions (left open by the spec):
    derived, not live: trust step 1's note over `image-ok.ndjson`, and touch `fake-acp.mjs` only if the note shows
    another shape. Never put rawInput values (Prompt, Role) in events or denials. The probe script calls
    `answerPermission` positionally; the new parameter is last and optional. Image tests at 559-571 and 629-643 must
-   pass unchanged. oxlint `--deny-warnings`.
+   pass unchanged; only the rows named above (650, 688-694) change. oxlint `--deny-warnings`.
    Skills: none
 5. Docs and changelog (manager).
    - `docs/security.md` section 6, "Delegation depth" (297-300): a table of what `allow_delegate` and `max_depth`
@@ -237,3 +245,6 @@ None yet.
 - codex r1 F3 O4 promised no change though delegating implement permission requests are now allowed => fixed (plan)
 - codex r1 F4 the image fixture ran as ask, so it could not prove the implement exception => fixed (plan)
 - codex r1 F5 the docs grep already passed before the change => fixed (plan)
+- codex r2: 2 findings
+- codex r2 F1 [blocker] the probe could pass after a failed or unconfirmed mode selection => fixed (plan)
+- codex r2 F2 [blocker] the ask and review image tests expect success where step 4 requires failure => fixed (plan)
