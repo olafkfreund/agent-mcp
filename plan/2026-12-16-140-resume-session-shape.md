@@ -94,6 +94,9 @@ None yet.
 
 ## Evidence
 
+- 1: `npm run check` → 626 pass, 0 fail
+- 1 red: `node --test test/runs.test.ts test/server.test.ts test/codex.test.ts` (old src) → 4 fail
+
 ## Review triage
 - codex-plan r1: 4 findings
 - codex-plan r1 F1 [blocker] MCP tool boundary tested with one value; must test all four as schema errors => fixed (plan r2)
