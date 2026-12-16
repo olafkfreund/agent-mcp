@@ -306,3 +306,5 @@ Revert the squash commit.
 - codex-diff r2 F3 redaction built `//auth.json` for a root marker home => fixed (same construction as `loadConfig`; test)
 - codex-diff r3: 1 finding
 - codex-diff r3 F1 the loosening control assertion inherited the caller's CODEX_HOME => fixed (the test sets CODEX_HOME itself and asserts the server-only case)
+- codex-diff r4: 1 finding
+- codex-diff r4 F1 the config guide called any added-to list safe, but an explicit list ends the generated login => fixed (docs/config.md names the exception and points to `extra_credential_paths`)
