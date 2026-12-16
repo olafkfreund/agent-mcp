@@ -192,6 +192,8 @@ None yet.
 - 1: `node --test test/diff.test.ts` → 8 pass, 0 fail
 - 1: `npm run check` → 622 pass, 0 fail
 - 1 red: `node --test test/diff.test.ts` (old src/diff.ts) → SyntaxError: no export named 'REVIEW_DIFF_CAP'
+- 2: `npm run check` → 626 pass, 0 fail
+- 2 red: `node --test --test-name-pattern="#139" test/agy-acp.test.ts` (old agy-acp.ts) → 2 fail
 
 ## Review triage
 - codex-plan r1: 7 findings

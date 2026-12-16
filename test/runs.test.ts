@@ -3235,6 +3235,17 @@ test("an adapter that throws is logged as adapter and keeps its error event (#67
   assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
 });
 
+test("a review diff failure returns a fixed code and keeps the git step and status in the debug log (#139)", async (t) => {
+  const adapter = fakeAdapter();
+  adapter.start = async () => { throw new Error("review_diff_failed: rev-parse 128"); };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, kind: "review", role: "worker" }, deadline()));
+  await statusIs(manager, id, "failed");
+  assert.equal((await manager.result(id, deadline()))?.error, "review_diff_failed");
+  const [entry] = await debugEntries(stateDir, "adapter");
+  assert.equal(entry?.error, "Error: review_diff_failed: rev-parse 128");
+});
+
 test("lost event lines are logged once per run as event_append (#67)", { skip: !linux }, async (t) => {
   const adapter = fakeAdapter({ args: ["--replay", replay] });
   const start = adapter.start;
