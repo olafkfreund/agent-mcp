@@ -349,14 +349,10 @@ async function startAppServer(
   const approvalTimers = new Set<NodeJS.Timeout>();
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
   let reviewDone = false;
-  const baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
-    // An incomplete recorded total would overcount, so usage stays unknown.
-    ? spec.usage_baseline?.input_tokens !== undefined && spec.usage_baseline.output_tokens !== undefined
-      && spec.usage_baseline.total_tokens !== undefined
-      ? { inputTokens: spec.usage_baseline.input_tokens, outputTokens: spec.usage_baseline.output_tokens,
-          totalTokens: spec.usage_baseline.total_tokens }
-      : undefined
+  let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
+    ? undefined
     : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  let priorTurn: string | undefined;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
   const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => {
@@ -415,9 +411,19 @@ async function startAppServer(
       if (!terminal) answer(msg.id, method);
       return;
     }
-    if (terminal || !active || !sessionId || !msg.params || typeof msg.params !== "object") return;
+    const threadId = sessionId ?? spec.resume_session;
+    if (terminal || !threadId || !msg.params || typeof msg.params !== "object") return;
     const params = msg.params as { threadId?: string; turnId?: string };
-    if (params.threadId !== sessionId || (active.id && params.turnId && params.turnId !== active.id)) return;
+    if (params.threadId !== threadId) return;
+    if (method === "thread/tokenUsage/updated" && spec.resume_session && (!active?.id || params.turnId === priorTurn)) {
+      const { turnId, tokenUsage: { total } } = msg.params as ThreadTokenUsageUpdatedNotification;
+      priorTurn ??= turnId;
+      if (turnId === priorTurn) {
+        baseline = { inputTokens: total.inputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
+        return;
+      }
+    }
+    if (!active || (active.id && params.turnId && params.turnId !== active.id)) return;
     const t = Date.now();
     switch (method) {
       case "turn/started": {
@@ -452,11 +458,6 @@ async function startAppServer(
       }
       case "thread/tokenUsage/updated": {
         const { total } = (msg.params as ThreadTokenUsageUpdatedNotification).tokenUsage;
-        outcome.thread_usage = {
-          input_tokens: total.inputTokens,
-          output_tokens: total.outputTokens,
-          total_tokens: total.totalTokens,
-        };
         if (!baseline) break;
         const input_tokens = total.inputTokens - baseline.inputTokens;
         const output_tokens = total.outputTokens - baseline.outputTokens;

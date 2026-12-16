@@ -192,7 +192,7 @@ export type Meta = RunLabels & Refusal & {
   /** diff.patch holds this run's change (#33). */
   has_diff?: true;
   run_id: string;
-  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string; resume_session?: string };
+  request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
   model: string;
   effort?: string;
   caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
@@ -200,7 +200,6 @@ export type Meta = RunLabels & Refusal & {
   reason?: string;
   verdict?: Verdict;
   session_id?: string;
-  thread_usage?: Usage;
   created_at: number;
   started_at?: number;
   finished_at?: number;

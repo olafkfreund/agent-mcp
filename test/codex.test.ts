@@ -869,41 +869,47 @@ test("Codex native review takes final_text from exitedReviewMode and preserves f
   assert.match(followUpResult.final_text, /read-only/);
 });
 
-test("Codex reports per-run usage on resumed threads using recorded usage_baseline (#141)", { timeout: 20_000 }, async (t) => {
+test("Codex reports per-run usage on resumed threads using the resume report baseline (#141)", { timeout: 20_000 }, async (t) => {
   const session = "01a22c96-5d43-7732-b8f8-e96864819707";
   const resumeRecords = (records: RecordLine[]) => records.map((record) => (
     record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start"
       ? { ...record, msg: { ...record.msg, method: "thread/resume" } }
       : record
   ));
-  const firstTurnTotal = { input_tokens: 27_088, output_tokens: 15, total_tokens: 27_103 };
+  const resumeReport = recorded[25]; // ask-schema-review.ndjson:26 (first turn's id and total 27,103)
   const secondTurnTotal = { input_tokens: 92_396, output_tokens: 100, total_tokens: 92_496 };
 
-  // Resumed setup + second with recorded baseline (ask-schema-review.ndjson:26): 92,496 - 27,103 = 65,393.
-  const resumed = await harness(t, resumeRecords([...setup, ...second]));
-  const resumedResult = await (await resumed.start({ resume_session: session, usage_baseline: firstTurnTotal })).done;
+  // Resumed setup + second with a resume report after turn/start (while active.id is unset): 92,496 - 27,103 = 65,393.
+  const resumed = await harness(t, resumeRecords([...setup, second[0], resumeReport, ...second.slice(1)]));
+  const resumedResult = await (await resumed.start({ resume_session: session })).done;
   assert.equal(resumedResult.status, "succeeded");
   assert.deepEqual(resumedResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
-  assert.deepEqual(resumedResult.thread_usage, secondTurnTotal);
+  assert.equal(resumed.events.filter((event) => event.type === "usage").length, 2);
 
-  // Resumed without usage_baseline leaves usage unknown, while still recording thread_usage.
-  const noBaseline = await harness(t, resumeRecords([...setup, ...second]));
-  const noBaselineResult = await (await noBaseline.start({ resume_session: session })).done;
-  assert.equal(noBaselineResult.status, "succeeded");
-  assert.equal(noBaselineResult.usage, undefined);
-  assert.ok(!noBaseline.events.some((event) => event.type === "usage"));
-  assert.deepEqual(noBaselineResult.thread_usage, secondTurnTotal);
+  // Resume report arriving right after the thread/resume reply, before startTurn (while active is unset): same result.
+  const beforeStart = await harness(t, resumeRecords([...setup, resumeReport, ...second]));
+  const beforeStartResult = await (await beforeStart.start({ resume_session: session })).done;
+  assert.equal(beforeStartResult.status, "succeeded");
+  assert.deepEqual(beforeStartResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+  assert.equal(beforeStart.events.filter((event) => event.type === "usage").length, 2);
 
-  // Resumed after an interrupted turn whose first update repeats the prior total (steer-interrupt.ndjson:35, 53) -> 0/0/0, not 25,954.
+  // Resumed without a resume report leaves usage undefined and emits no usage event.
+  const noReport = await harness(t, resumeRecords([...setup, ...second]));
+  const noReportResult = await (await noReport.start({ resume_session: session })).done;
+  assert.equal(noReportResult.status, "succeeded");
+  assert.equal(noReportResult.usage, undefined);
+  assert.ok(!noReport.events.some((event) => event.type === "usage"));
+
+  // Resumed with a report of total 51,865 (steer-interrupt.ndjson:35), then line 53's repeated update as this run's own turn -> 0/0/0.
   const steerLines = fixture("steer-interrupt");
   const steerFirstStart = written(steerLines, "turn/start");
   const steerSecondStart = steerFirstStart + 1 + written(steerLines.slice(steerFirstStart + 1), "turn/start");
-  const priorTotal = { input_tokens: 51_805, output_tokens: 60, total_tokens: 51_865 };
-  const interrupted = await harness(t, resumeRecords([...steerLines.slice(0, steerFirstStart), ...steerLines.slice(steerSecondStart)]));
+  const steerReport = steerLines[34];
+  const interrupted = await harness(t, resumeRecords([...steerLines.slice(0, steerFirstStart), steerReport, ...steerLines.slice(steerSecondStart)]));
   let ready!: () => void;
   const active = new Promise<void>((resolve) => { ready = resolve; });
   const interruptHandle = await interrupted.start(
-    { resume_session: "01a22c97-570d-7f83-97bc-aef8588b96b1", usage_baseline: priorTotal },
+    { resume_session: "01a22c97-570d-7f83-97bc-aef8588b96b1" },
     (event) => { if (event.type === "message_delta") ready(); },
   );
   await active;
@@ -912,16 +918,14 @@ test("Codex reports per-run usage on resumed threads using recorded usage_baseli
   const interruptResult = await interruptHandle.done;
   assert.equal(interruptResult.status, "cancelled");
   assert.deepEqual(interruptResult.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
-  assert.deepEqual(interruptResult.thread_usage, priorTotal);
 
   // Same second-turn slice on a new thread reports total as-is (all-zero baseline).
   const fresh = await harness(t, [...setup, ...second]);
   const freshResult = await (await fresh.start()).done;
   assert.equal(freshResult.status, "succeeded");
   assert.deepEqual(freshResult.usage, secondTurnTotal);
-  assert.deepEqual(freshResult.thread_usage, secondTurnTotal);
 
-  // An update giving a negative field sets outcome.usage = undefined and emits no usage event, while still storing thread_usage.
+  // An update giving a negative field sets outcome.usage = undefined and emits no usage event for it.
   const isUsage = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
     && record.msg.method === "thread/tokenUsage/updated";
   const secondUsageIdx = second.findLastIndex(isUsage);
@@ -940,10 +944,9 @@ test("Codex reports per-run usage on resumed threads using recorded usage_baseli
       },
     };
   });
-  const negative = await harness(t, resumeRecords([...setup, ...negativeSecond]));
-  const negativeResult = await (await negative.start({ resume_session: session, usage_baseline: firstTurnTotal })).done;
+  const negative = await harness(t, resumeRecords([...setup, resumeReport, ...negativeSecond]));
+  const negativeResult = await (await negative.start({ resume_session: session })).done;
   assert.equal(negativeResult.status, "succeeded");
   assert.equal(negativeResult.usage, undefined);
   assert.equal(negative.events.filter((event) => event.type === "usage").length, 1);
-  assert.deepEqual(negativeResult.thread_usage, { input_tokens: 92_396, output_tokens: 10, total_tokens: 92_496 });
 });

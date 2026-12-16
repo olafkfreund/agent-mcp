@@ -4,7 +4,7 @@ import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, u
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { z } from "zod";
-import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
+import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
 import { UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
@@ -637,16 +637,10 @@ export class RunManager {
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
       const caps = capFor(kind, backend, settings, request);
-      // Only the app-server transport uses a baseline (#141); exec resumes skip the history scan.
-      const app = config.backends.codex.profile_mode !== "exec" && !settings.profile;
-      const usage_baseline = !dry && backend === "codex" && app && request.resume_session
-        ? await this.usageBaseline(request.resume_session)
-        : undefined;
       const spec: RunSpec = {
         // A dry run has no prompt; its spec only feeds the checks below and never reaches an adapter's start.
         kind, prompt: prompt ?? "", cwd, role, instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
-        ...(usage_baseline && { usage_baseline }),
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         ...(this.acpProbe && { acp_probe: true as const }),
         ...(rules && { child_mcp_tools: rules }),
@@ -673,8 +667,7 @@ export class RunManager {
       const before = await snapshot(cwd, exclude);
       if (expired()) return;
       const meta: Meta = {
-        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }),
-          ...(request.resume_session && { resume_session: request.resume_session }) }, ...model,
+        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
         tier: request.tier, escalated_from: request.escalated_from, ...(labels), ...(routed.root && { root: routed.root }),
         ...(routed.rung && { rung: routed.rung }), ...(routed.picked && { picked: routed.picked }),
         ...(skills && { skills: skills.record }),
@@ -735,8 +728,7 @@ export class RunManager {
     const now = this.now();
     try {
       await this.refuse(runDir, {
-        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }),
-          ...(request.resume_session && { resume_session: request.resume_session }) }, model: model.model,
+        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, model: model.model,
         state: "failed", reason, refused: true, gate, ...(review_of && { review_of }), ...(project_policy && { project_policy }),
         ...(floor && { floor }), created_at: now, finished_at: now,
         owner: this.owner, server_id: this.serverId,
@@ -1037,7 +1029,7 @@ export class RunManager {
       ...run.meta,
       state: chained ? "reviewing" : decision.status, reason: decision.reason, verdict: decision,
       ...(!chained && { finished_at: this.now() }),
-      session_id: session, ...(outcome.thread_usage && { thread_usage: outcome.thread_usage }), result, ...(has_diff && { has_diff: true as const }),
+      session_id: session, result, ...(has_diff && { has_diff: true as const }),
       ...(review_by !== undefined && !chained && {
         review: { state: "skipped" as const, reason: decision.status === "succeeded" ? "no_diff" : "implement_not_succeeded" },
       }),
@@ -1567,24 +1559,6 @@ export class RunManager {
       return aggregate(await this.records({ deadlineAt }), since, until);
     };
     return this.bounded(read(), { deadlineAt });
-  }
-
-  private async usageBaseline(sessionId: string): Promise<Usage | undefined> {
-    try {
-      const records = await this.records();
-      let newest: Meta | undefined;
-      for (const meta of records) {
-        // The requested session counts too: a resume that died before finishing never recorded session_id.
-        if (!meta || meta.request.backend !== "codex"
-          || (meta.session_id !== sessionId && meta.request.resume_session !== sessionId)) continue;
-        // Another run on the session still open would add tokens this baseline can't see.
-        if (!FINAL_STATES.has(meta.state)) return undefined;
-        if (!newest || meta.created_at > newest.created_at) newest = meta;
-      }
-      return newest?.thread_usage;
-    } catch {
-      return undefined;
-    }
   }
 
   private async records(report?: Deadline): Promise<Meta[]> {

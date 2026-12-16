@@ -179,6 +179,8 @@ Revert the squash commit.
 - Diff review r3 showed record order is not thread order (concurrent admission, queue order, refusals) and
   that `request.resume_session` leaks into `runs_list`. The spec was reopened (`196d4e0`); step 4 removes
   the record lookup. This plan change needs re-approval.
+- Step 4 (agy): `receive` matches the thread by `sessionId ?? spec.resume_session`, so a resume report in the
+  same stdout chunk as the `thread/resume` reply (before `sessionId` is set) is not dropped.
 
 ## Evidence
 
@@ -191,6 +193,12 @@ Revert the squash commit.
 - 3 red: same test on the r2 code → 1 fail
 - 3: `npm run check` → 650 pass, 0 fail
 - O2: live p620, branch RunManager, scratch state: Codex ask (run dde0a0a7) recorded 45,576 total; resume (run 01a9278f) reported 23,516 = 69,092 − 45,576
+
+
+- 4: `git diff origin/main -- src/runs.ts src/run-schemas.ts src/backends/types.ts test/runs.test.ts` → empty
+- 4: `npm run check` → 648 pass, 0 fail
+- 4 red: `node --test test/codex.test.ts` (step-3 src) → 1 fail
+- O2: live p620, branch RunManager, scratch state: ask (run f1c41f9a) 68,579; resume (run b875baea) 23,627; Codex's own thread total afterwards 92,206 = 68,579 + 23,627
 
 ## Review triage
 - codex-plan r1: 5 findings
