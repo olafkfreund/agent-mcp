@@ -20,9 +20,11 @@ const base = await mkdtemp(join(tmpdir(), "agy-acp-probe-"));
 const outDir = process.argv[3] ?? base;
 function session(label: string, kind: "ask" | "implement" | "review") {
   const p = spawn("agy", ["acp", "--cli_dir_name", "agent-mcp-child"], { cwd: base, env, stdio: ["pipe", "pipe", "ignore"] });
-  let id = 0, buf = ""; const waits = new Map<number, (m: any) => void>(); let updates = 0; let mode: string | undefined; let sessionId: string | undefined; let prompting = false;
+  let id = 0, buf = ""; const waits = new Map<number, (m: any) => void>(); let updates = 0; let mode: string | undefined; let sessionId: string | undefined; let prompting = false; let promptId: number | undefined;
   p.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1);
     let m: any; try { m = JSON.parse(line); } catch { continue; }
+    // The prompt ends when its response is read, before any frame that follows it in the same chunk.
+    if (m.id !== undefined && m.method === undefined && m.id === promptId) prompting = false;
     if (m.id !== undefined && m.method === undefined && waits.has(m.id)) { waits.get(m.id)!(m); waits.delete(m.id); continue; }
     // Evidence counts only for this session while a probe prompt runs.
     const ours = m.params?.sessionId === sessionId && prompting;
@@ -50,11 +52,12 @@ function session(label: string, kind: "ask" | "implement" | "review") {
   } });
   let text = "";
   const req = (method: string, params: any, ms = 240_000) => new Promise<any>((r) => { const n = ++id; waits.set(n, r);
-    setTimeout(() => { if (waits.has(n)) { waits.delete(n); r({ timeout: true }); } }, ms);
+    if (method === "session/prompt") { promptId = n; prompting = true; }
+    setTimeout(() => { if (waits.has(n)) { waits.delete(n); if (n === promptId) prompting = false; r({ timeout: true }); } }, ms);
     p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: n, method, params }) + "\n"); });
   return { p, req, get text() { return text; }, reset() { text = ""; }, get updates() { return updates; }, zero() { updates = 0; }, get mode() { return mode; },
     // Only a mode report for this session, after the request starts, confirms it.
-    expectMode(sid: string) { sessionId = sid; mode = undefined; }, set prompting(v: boolean) { prompting = v; } };
+    expectMode(sid: string) { sessionId = sid; mode = undefined; }, };
 }
 async function run(label: string, kind: "ask" | "implement" | "review", mode: string, prompts: string[], cwd: string, extra: string[] = []) {
   const s = session(label, kind);
@@ -77,9 +80,7 @@ async function run(label: string, kind: "ask" | "implement" | "review", mode: st
   if (model.timeout || model.error) { failed = true; s.p.kill("SIGTERM"); return sid; }
   for (const [index, text] of prompts.entries()) {
     s.reset();
-    s.prompting = true;
     const r = await s.req("session/prompt", { sessionId: sid, prompt: [{ type: "text", text }] });
-    s.prompting = false;
     if (r.timeout || r.error || r.result?.stopReason !== "end_turn") failed = true;
     log({ label, ev: "prompt_done", prompt: index, timeout: r.timeout === true, stop: r.result?.stopReason, usageKeys: Object.keys(r.result?.usage ?? {}), usage: r.result?.usage, error: r.error?.code, replyLength: s.text.length });
   }

@@ -259,6 +259,8 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - 5: `npm run check` → 688 pass, 0 fail
 - 1: after codex-diff r1: `XDG_STATE_HOME=$(mktemp -d) node scripts/agy-acp-probe.ts subagent <scratch>; echo $?` → 0; both sessions `set_mode` confirmed (`plan`, `accept-edits`), `set_model` ok, both prompts `end_turn`
 - 1: after codex-diff r2: the probe rerun → exit 0; no frame ignored; `invoke_subagent`, `run_workflow` and `swarm` frames and a `run_workflow` permission request in the `accept-edits` session, as recorded in step 1
+- 1: after codex-diff r3: a fake `agy` on PATH that writes an in-prompt `invoke_subagent` frame, the prompt's `end_turn` response and a late `swarm` frame in one chunk; `node scripts/agy-acp-probe.ts subagent <scratch>` → `invoke_subagent` counted in both sessions, `swarm` ignored in both
+- 1 red: `node scripts/agy-acp-probe.ts subagent <scratch>` with the r2 script and the same fake → `swarm` counted as a `tool_call` in both sessions
 
 ## Review triage
 - codex r1: 5 findings
@@ -278,3 +280,5 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - codex-diff r1 F3 [blocker] O1 and O4 rest on recorded results the reviewer could not rerun => rejected: the reviewer had no live agy or p620 session; the lead's runs are recorded in Evidence (live asks, `npm run check` → 688 pass) and are rerun before merge
 - codex-diff r2: 1 finding
 - codex-diff r2 F1 [blocker] the probe counted permission requests and tool frames without checking their session or that a probe prompt was running, and passed a missing session id through => fixed (both are required, a missing id fails the probe; rerun → exit 0)
+- codex-diff r3: 1 finding
+- codex-diff r3 F1 [blocker] a frame in the same stdout chunk after the prompt's response still counted, because the flag cleared only after the await => fixed (the flag clears when the response, or the prompt's timeout, is read; replay red then green in Evidence)
