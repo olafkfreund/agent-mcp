@@ -607,7 +607,7 @@ async function startExec(
   if (spec.profile) argv.push("-p", spec.profile);
   argv.push("-C", spec.cwd);
   if (native) argv.push("review");
-  else if (spec.resume_session) argv.push("resume", spec.resume_session);
+  else if (spec.resume_session) argv.push("resume");
   argv.push("--json", "-m", spec.model, "-o", last);
   if (spec.output_schema) argv.push("--output-schema", schema);
   if (!inGit) argv.push("--skip-git-repo-check");
@@ -615,6 +615,7 @@ async function startExec(
   if (target?.type === "uncommittedChanges") argv.push("--uncommitted");
   else if (target?.type === "baseBranch") argv.push("--base", target.branch);
   else if (target?.type === "commit") argv.push("--commit", target.sha);
+  else if (!native && spec.resume_session) argv.push("--", spec.resume_session, "-");
   else argv.push("-");
 
   let sessionId = spec.resume_session;

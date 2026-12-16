@@ -13,6 +13,7 @@ export const waitSeconds = z.number().min(0).max(50);
 
 const name = z.string().min(1);
 export const validTier = /^[A-Za-z0-9._-]{1,64}$/;
+export const validSessionId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** "<work_class>" or "<work_class>/<domain>" (#118); each part follows the tier rule. */
 export const parseRoute = (route: string): { work_class: string; domain?: string } => {
   const [work_class, domain] = route.split("/");
@@ -40,7 +41,7 @@ export const runRequestSchema = z.strictObject({
   mode: name.optional(),
   agent: name.optional(),
   output_schema: z.record(z.string(), z.unknown()).refine((schema) => schemaCheck(schema) !== undefined).optional(),
-  resume_session: name.optional(),
+  resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
   // min, not positive: agy rejects exclusiveMinimum (#15). The max keeps timeout_s * 1000 a valid setTimeout delay.

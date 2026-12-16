@@ -417,8 +417,11 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   const [discovery, first, second, third] = [calls[0], ...calls.filter((args) => !args.includes("list"))];
   assert.deepEqual(discovery.slice(-5), ["-p", "test", "mcp", "list", "--json"]);
   assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")), ["exec", "-p", "test", "-C", fake.cwd]);
-  assert.deepEqual(second.slice(second.indexOf("resume"), second.indexOf("--json")), ["resume", "exec-session"]);
+  assert.ok(!first.includes("--"));
+  assert.deepEqual(second.slice(second.indexOf("resume"), second.indexOf("--json")), ["resume"]);
+  assert.deepEqual(second.slice(second.indexOf("--")), ["--", "exec-session", "-"]);
   assert.deepEqual(third.slice(-2), ["--base", "main"]);
+  assert.ok(!third.includes("--"));
   assert.equal(third[third.indexOf('review_model="gpt-6-luna"') - 1], "-c");
   assert.ok(!first.some((arg) => arg.startsWith("review_model=")));
   assert.ok(!second.some((arg) => arg.startsWith("review_model=")));
@@ -516,8 +519,8 @@ test("A Codex exec review with a schema can resume a session; without one it sti
   const outcome = await (await fake.start({ kind: "review", role: "reviewer", output_schema: schema, resume_session: session })).done;
   assert.equal(outcome.status, "succeeded");
   const [, args] = await fake.argv();
-  const at = args.indexOf("resume");
-  assert.ok(at > 0 && args[at + 1] === session, JSON.stringify(args));
+  assert.deepEqual(args.slice(args.indexOf("resume"), args.indexOf("--json")), ["resume"]);
+  assert.deepEqual(args.slice(args.indexOf("--")), ["--", session, "-"]);
   assert.ok(!args.includes("review"));
   assert.ok(args.includes("--output-schema"));
   await assert.rejects(fake.start({ kind: "review", role: "reviewer", resume_session: session }), UnsupportedError);

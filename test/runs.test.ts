@@ -865,10 +865,17 @@ test("an inline result persists privately without leaking the prompt to metadata
   assert.equal(listed.retried, undefined);
   assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request" });
   for (const invalid of [{ tier: "" }, { tier: "pro/fast" }, { tier: "x".repeat(65) },
-    { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) }]) {
+    { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) },
+    { resume_session: "--dangerously-bypass-approvals-and-sandbox" }, { resume_session: "a b" },
+    { resume_session: "x\ny" }, { resume_session: "a".repeat(129) }]) {
     assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request" });
   }
+  assert.equal(start.mock.calls.length, 1);
   assert.equal((await manager.list(deadline())).length, 1);
+  const uuid = "01a22c98-6aca-7a01-a024-0957476084f6";
+  const resumed = await manager.start({ ...request, resume_session: uuid, wait_s: 2 }, deadline());
+  assert.equal(resumed.state, "succeeded");
+  assert.equal(start.mock.calls[1].arguments[0].resume_session, uuid);
 
   const legacyDir = join(runsDir, "legacy");
   await mkdir(legacyDir, { mode: 0o700 });
@@ -932,6 +939,7 @@ test("known adapter errors keep their code and everything else becomes backend_e
     ["approval_unanswered", "approval_unanswered"], ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
+    ["unsupported: agy acp cannot resume", "unsupported"],
     ["x: connecting to sandbox server: user@host", "connecting to sandbox server"], ["user@host refused", "backend_error"],
   ]) {
     await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
