@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 139
 author: olafkfreund
 ---
@@ -53,11 +53,10 @@ owner chose option A: agent-mcp runs git itself and hands agy the result.
 
 ## Open questions
 
-1. **The cap.** Proposed: 200,000 characters of diff, cut at a line boundary
-   with a note such as "diff cut at 200,000 of N characters". Or a smaller cap,
-   or refuse the run instead of cutting?
-2. **The print transport.** agy on print skips permission prompts for review,
-   so it may run git itself there. Proposed: ACP only, the default transport;
-   print keeps the `Review target:` line as today.
-3. **`uncommitted`.** Proposed: tracked changes against `HEAD` (staged and
-   unstaged), plus the names of untracked files, not their content.
+None. Owner's decisions (2026-12-16, all three proposals accepted):
+
+1. **The cap:** 200,000 characters of diff, cut at a line boundary, with a note
+   such as "diff cut at 200,000 of N characters".
+2. **The print transport:** ACP only; print keeps the `Review target:` line.
+3. **`uncommitted`:** tracked changes against `HEAD` (staged and unstaged),
+   plus the names of untracked files, not their content.
