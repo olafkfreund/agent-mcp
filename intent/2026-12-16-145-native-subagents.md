@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 145
 author: olafkfreund
 ---
@@ -39,5 +39,5 @@ agy's image generation uses `invoke_subagent` (TypeName `image-generator`) on im
 
 ## Open questions
 
-1. **Image generation on implement.** Proposed: keep allowing the `image-generator` sub-agent on implement even
+1. **Image generation on implement.** Decided (owner, 2026-12-16, as proposed): keep allowing the `image-generator` sub-agent on implement even
    with `allow_delegate: false`, since it is a tool, not delegation.
