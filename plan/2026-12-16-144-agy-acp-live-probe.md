@@ -127,6 +127,9 @@ None yet.
 
 ## Evidence
 
+- 2: `npm run check` → 639 pass, 0 fail
+- 2 red: `node --test test/agy-acp.test.ts test/runs.test.ts` (old src) → 8 fail
+
 ## Review triage
 - codex-plan r1: 6 findings
 - codex-plan r1 F1 [blocker] an eager name can split two ways; the allow-list alone can't tell => fixed (spec reopened)
