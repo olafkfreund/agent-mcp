@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `read_dirs` lets an agy ask or review read named folders outside `cwd`; credential, protected, root and
+  home folders are refused, and implement runs refuse it (#152).
 - Security: agy on ACP fails a run that reads MCP resources from a server not on
   the role's list; agy doesn't ask before such reads, so they are detected, not
   prevented (#144).
