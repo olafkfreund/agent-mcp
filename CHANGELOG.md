@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: a Codex native review's `final_text` is the review itself, even when
+  Codex sends a closing message after it (#141).
+- Fixed: a resumed Codex run reports only its own tokens, not the thread's
+  running total (#141).
 - Added: an agy review on ACP with `review_target` gets the target's diff in its
   prompt, produced by agent-mcp with its git safety flags and cut at 200,000
   characters; a target git can't resolve fails with `review_diff_failed` (#139).

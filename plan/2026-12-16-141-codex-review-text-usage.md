@@ -95,6 +95,7 @@ None yet.
 
 - 1: `npm run check` → 628 pass, 0 fail
 - 1 red: `node --test test/codex.test.ts` (old src) → 2 fail
+- 2: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c '#141'` → 2
 
 ## Review triage
 - codex-plan r1: 5 findings
