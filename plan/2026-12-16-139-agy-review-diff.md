@@ -189,6 +189,10 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/diff.test.ts` → 8 pass, 0 fail
+- 1: `npm run check` → 622 pass, 0 fail
+- 1 red: `node --test test/diff.test.ts` (old src/diff.ts) → SyntaxError: no export named 'REVIEW_DIFF_CAP'
+
 ## Review triage
 - codex-plan r1: 7 findings
 - codex-plan r1 F1 [blocker] diffs could leave a subfolder workspace; add pathspec -- . => fixed (84857bc)
