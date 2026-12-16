@@ -682,6 +682,47 @@ test("Codex denies a symlinked credential path at its real target; bwrap can't m
     assert.equal(await denied([join(fake.cwd, "devnull"), join(fake.cwd, "loop")]), undefined);
   });
 
+// #162: deny targets resolve the way the OS does. Layout: real/inner/, hop -> real/inner, cred -> hop/../secret, so the
+// OS reads cred as real/secret, where a lexical `..` gives <root>/secret.
+async function denyCase(t: TestContext, layout: (cwd: string) => Promise<string>) {
+  const fake = await harness(t, [], { mode: "exec", execEvents });
+  const credential = await layout(fake.cwd);
+  const done = await (await fake.start({ kind: "implement", sandbox: "workspace-write", credential_paths: [credential] })).done;
+  assert.equal(done.status, "succeeded");
+  const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
+  const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="));
+  const keys = profile ? [...profile.matchAll(/("(?:[^"\\]|\\.)*")="deny"/g)].map((m) => JSON.parse(m[1]) as string) : [];
+  return { keys, root: await realpath(fake.cwd) };
+}
+const hopLayout = (secret: boolean) => async (cwd: string) => {
+  await mkdir(join(cwd, "real", "inner"), { recursive: true });
+  await symlink("real/inner", join(cwd, "hop"));
+  await symlink("hop/../secret", join(cwd, "cred"));
+  if (secret) await writeFile(join(cwd, "real", "secret"), "");
+  return join(cwd, "cred");
+};
+for (const [label, secret] of [["a: target present", true], ["b: target dangling", false]] as const) {
+  test(`#162 case ${label}: a link whose target has .. after another link is denied where the OS resolves it`,
+    { timeout: 20_000 }, async (t) => {
+      const { keys, root } = await denyCase(t, hopLayout(secret));
+      assert.deepEqual(keys, [join(root, "real", "secret")]);
+      assert.ok(!keys.includes(join(root, "secret")));
+    });
+}
+test("#162 case c: a link whose text ends in / is read as the link itself", { timeout: 20_000 }, async (t) => {
+  const { keys, root } = await denyCase(t, async (cwd) => {
+    await symlink("future", join(cwd, "alias"));
+    await symlink("alias/", join(cwd, "cred2"));
+    return join(cwd, "cred2");
+  });
+  assert.deepEqual(keys, [join(root, "future")]);
+});
+test("#162 case d: a path 41 missing components deep is still denied", { timeout: 20_000 }, async (t) => {
+  const parts = Array.from({ length: 41 }, (_, i) => `a${i + 1}`);
+  const { keys, root } = await denyCase(t, async (cwd) => join(cwd, ...parts));
+  assert.deepEqual(keys, [join(root, ...parts)]);
+});
+
 // #114: tool rules. The fake answers mcpServerStatus/list from its own file, outside the replay.
 type Row = Record<string, unknown>;
 const row = (tools: string[], extra: Row = {}): Row => ({

@@ -2,7 +2,7 @@ import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -161,12 +161,15 @@ function sandboxFor(spec: RunSpec): NonNullable<ThreadStartParams["sandbox"]> {
  * Where to deny a credential path in Codex's sandbox (#96). bwrap can't mount on a symlink, so the path is denied at
  * its real location: an existing file or directory at its realpath, an absent path under its resolved ancestors, and a
  * dangling symlink at its target, which may appear mid-run. A path this user can't reach (a loop, EACCES, ENOTDIR) or
- * that resolves to a device such as /dev/null holds nothing Codex could read, so it is left out.
+ * that resolves to a device such as /dev/null holds nothing Codex could read, so it is left out. Resolution is the
+ * OS's (realpath(3)), so a link target's `..` applies after the link is followed (#162); `hops` counts links only.
  */
 function denyTarget(path: string, hops = 0): string | undefined {
   if (hops > 40) return undefined;
+  // Linux follows a final link before a trailing `/`, so the link itself would never be read.
+  path = path.replace(/\/+$/, "") || "/";
   try {
-    const real = realpathSync(path);
+    const real = realpathSync.native(path);
     const stat = statSync(real);
     return stat.isFile() || stat.isDirectory() ? real : undefined;
   } catch (error) {
@@ -176,10 +179,15 @@ function denyTarget(path: string, hops = 0): string | undefined {
   try {
     link = readlinkSync(path);
   } catch {}
-  if (link !== undefined) return denyTarget(resolve(dirname(path), link), hops + 1);
+  if (link !== undefined) {
+    if (isAbsolute(link)) return denyTarget(link, hops + 1);
+    // Not join/resolve: they fold the link's `..` before the OS follows the links in front of it (#162).
+    const dir = denyTarget(dirname(path), hops);
+    return dir === undefined ? undefined : denyTarget(`${dir === "/" ? "" : dir}/${link}`, hops + 1);
+  }
   const parent = dirname(path);
   if (parent === path) return path;
-  const real = denyTarget(parent, hops + 1);
+  const real = denyTarget(parent, hops);
   return real === undefined ? undefined : join(real, basename(path));
 }
 
