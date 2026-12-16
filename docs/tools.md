@@ -458,7 +458,8 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 
 **`error` on a result** is always a code, never free text:
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
-`owner_action`, `interrupted`, `agent_selection`, `agy_settings_changed`, `auth_required`,
+`owner_action`, `interrupted`, `agent_selection`, `effective_settings_mismatch`,
+`agy_settings_changed`, `auth_required`,
 `quota_exhausted`, a configured transient pattern, or `backend_error`. The
 backend's own words are only in the event log.
 

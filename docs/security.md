@@ -452,7 +452,10 @@ and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugin
   policy, not the one it started with. For agy on ACP, a read-only kind means
   plan mode with every shell command denied by permission answer (#87); on
   the print transport, plan mode with permission prompts skipped, backed by
-  the workspace checks (#23).
+  the workspace checks (#23). For Codex on the app server, the reply to
+  `thread/start` and `thread/resume` is checked before the first turn (cwd,
+  approval policy, sandbox type, network, writable roots); a mismatch fails
+  the run with `effective_settings_mismatch` (#147).
 - **A6.** Runs belong to the server that started them. Only runs whose owner
   process is gone are reaped.
 
