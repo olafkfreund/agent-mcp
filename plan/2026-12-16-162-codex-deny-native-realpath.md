@@ -143,6 +143,12 @@ Revert the PR's squash commit; `denyTarget` returns to the JS realpath.
 None yet.
 
 ## Evidence
+- 1 red: `node --test --test-name-pattern="#162" test/codex.test.ts` (old src) → 3 fail, 1 pass: a and b denied `<cwd>/secret` instead of `<cwd>/real/secret`; d denied nothing; c passed
+- 1: `node --test --test-name-pattern="#162|#96" test/codex.test.ts` → 5 pass, 0 fail
+- 1: case c with the trailing-slash strip removed → `node --test --test-name-pattern="#162 case c" test/codex.test.ts` → 1 fail (the guard works)
+- O1: `node --test --test-name-pattern="#162 case" test/codex.test.ts` → cases a and b deny `<root>/real/secret`, not `<root>/secret`
+- O2: `node --test --test-name-pattern="#162|#96" test/codex.test.ts` → the #96 test and cases c and d pass
+- 1: `npm run check` → 788 pass, 0 fail, 0 skipped
 
 ## Review triage
 - codex-plan r1: 3 findings
