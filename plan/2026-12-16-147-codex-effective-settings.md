@@ -239,3 +239,4 @@ None yet.
 - codex r2: 2 findings
 - codex r2 F1 a relative reported cwd could pass via process-cwd resolution => fixed (plan: isAbsolute first; test)
 - codex r2 F2 workspace-profile test put the policy at the top level, so sandbox went unchecked => fixed (plan)
+- codex r3: 0 findings
