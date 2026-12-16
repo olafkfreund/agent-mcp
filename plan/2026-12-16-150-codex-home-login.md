@@ -255,6 +255,8 @@ Revert the squash commit.
 - Step 1: a literal `CODEX_HOME` of `~/.codex` keeps the load-time `credential_paths` at 17 entries. The step text
   pushes only absolute entries, and the Tests line expecting 18 contradicted it. `generated_credentials` holds
   `~/.codex/auth.json` and each run resolves it to `<realpath(cwd)>/~/.codex/auth.json`.
+- Diff review r1: `src/configure.ts` (loosening and redaction) and `test/configure.test.ts` change, files the plan
+  did not list; doctor treats a relative CODEX_HOME as unchecked and a failed status command as not ok.
 
 ## Evidence
 - 1: `node --test test/config.test.ts test/runs.test.ts` → 239 pass, 0 fail
@@ -266,6 +268,10 @@ Revert the squash commit.
 - 2: live p620 `agent-mcp doctor --backend codex` from the branch, scratch state → binary, handshake, models, login ok, rows in today's order
 - 3: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#150"` → 2; `grep -c "#150" docs/config.md` → 1
 - 3: `npm run check` → 690 pass, 0 fail
+- O1: `node --test test/cli.test.ts test/configure.test.ts` → 77 pass (adds explicit-default loosening, marker redaction from a loaded config, failed status command, relative CODEX_HOME); pre-fix src → 3 fail
+- O1: `npm run check` → 692 pass, 0 fail
+- O2: live p620 `agent-mcp doctor --backend codex` (step 2 Evidence) → ChatGPT login ok before any launch
+- O3: `npm run check` → 692 pass, 0 fail; doctor rows on p620 unchanged (step 2 Evidence)
 
 ## Review triage
 
@@ -287,3 +293,8 @@ Revert the squash commit.
 - codex r6: 1 finding
 - codex r6 F1 no test proved a relative CODEX_HOME follows a worktree's final cwd => fixed (plan: worktree run test, red without the second resolution)
 - codex r7: 0 findings
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 making the default credential_paths explicit dropped the generated Codex login with no loosening warning => fixed (`safeChange` adds the generated logins to the omitted default; test)
+- codex-diff r1 F2 doctor checked a relative CODEX_HOME from its own cwd and probed from another => fixed (a relative CODEX_HOME is not checked and blocks the forced launch; test)
+- codex-diff r1 F3 a failed login status command printing the ChatGPT line counted as ok => fixed (only a successful command is ok; test)
+- codex-diff r1 F4 `config show` could expose a coder-marker CODEX_HOME through the generated paths => fixed (`redact` drops `generated_credentials` and marker logins; test)

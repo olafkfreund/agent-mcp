@@ -4,7 +4,7 @@ import { access, chmod, lstat, mkdir, readFile, stat, unlink, writeFile } from "
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { ConfigError, configDir, configSchema, expandHome, loadRawBase, stateDir, type Config } from "./config.ts";
+import { codexHomes, ConfigError, configDir, configSchema, expandHome, loadRawBase, stateDir, type Config } from "./config.ts";
 import { apply, unifiedDiff, writable } from "./install.ts";
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -42,7 +42,10 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
   if (section === "policy" && path.length === 2) {
     if (key === "protected_paths" || key === "protected_branches" || key === "credential_paths"
       || key === "extra_credential_paths") {
-      return includesAll(after, before === undefined ? defaults[key] : before, isString);
+      // An omitted credential_paths also protects the Codex login under CODEX_HOME (#150).
+      const generated = key === "credential_paths" && before === undefined && isObject(resulting) && isObject(resulting.policy)
+        ? codexHomes({ policy: { coder_markers: isObject(resulting.policy.coder_markers) ? resulting.policy.coder_markers : {} } } as Pick<Config, "policy">).map((home) => (home === "/" ? "/auth.json" : `${home}/auth.json`)) : [];
+      return includesAll(after, before === undefined ? [...defaults[key], ...generated] : before, isString);
     }
     if (key === "max_depth" || key === "max_timeout_s") {
       return typeof before === "number" && typeof after === "number" && after < before;
@@ -118,6 +121,13 @@ export function loosening(before: unknown, after: unknown, resulting: unknown = 
 export function redact(config: unknown): unknown {
   if (!isObject(config) || !isObject(config.policy)) return config;
   const policy = { ...config.policy };
+  // A loaded config's generated Codex logins can carry a coder-marker value (#150).
+  const { generated_credentials: generated, ...rest } = config;
+  if (Array.isArray(generated) && isObject(policy.coder_markers) && Array.isArray(policy.credential_paths)) {
+    const markerLogins = new Set(Object.values(policy.coder_markers).flatMap((markers) =>
+      isObject(markers) && typeof markers.CODEX_HOME === "string" ? [`${markers.CODEX_HOME.replace(/(?<=.)\/+$/, "")}/auth.json`] : []));
+    policy.credential_paths = policy.credential_paths.filter((path) => !markerLogins.has(path as string));
+  }
   if (isObject(policy.coder_markers)) {
     policy.coder_markers = Object.fromEntries(Object.entries(policy.coder_markers)
       .map(([backend, markers]) => [backend, isObject(markers) ? Object.keys(markers) : []]));
@@ -125,7 +135,7 @@ export function redact(config: unknown): unknown {
   if (isObject(policy.guard_probe)) {
     policy.guard_probe = Object.fromEntries(Object.keys(policy.guard_probe).map((backend) => [backend, "[redacted]"]));
   }
-  return { ...config, policy };
+  return { ...rest, policy };
 }
 
 export async function isManaged(target: string, config: Config, env = process.env): Promise<boolean> {

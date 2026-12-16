@@ -309,6 +309,27 @@ test("redaction keeps environment names and removes environment values and guard
   assert.equal(config.policy.coder_markers.codex.MARKER_NAME, "SENTINEL");
 });
 
+test("a loaded config's generated Codex logins keep coder-marker values out of redaction (#150)", async (t) => {
+  const { env, target } = await setup(t);
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, JSON.stringify({ policy: { coder_markers: { codex: { CODEX_HOME: "/SENTINEL-home" }, claude: { CODEX_HOME: "rel-SENTINEL" } } } }));
+  const loaded = loadConfig({ ...env, CODEX_HOME: "/server/codex" });
+  assert.ok(loaded.policy.credential_paths.includes("/SENTINEL-home/auth.json"));
+  const redacted = JSON.stringify(redact(loaded));
+  assert.ok(!redacted.includes("SENTINEL"), redacted);
+  assert.ok(redacted.includes("/server/codex/auth.json"));
+});
+
+test("making the default credential_paths explicit drops the generated Codex login, which is loosening (#150)", () => {
+  const defaults = configSchema.parse({}).policy.credential_paths;
+  const resulting = configSchema.parse({
+    policy: { credential_paths: defaults, coder_markers: { codex: { CODEX_HOME: "rel/codex" } } },
+  });
+  assert.ok(loosening({}, { policy: { credential_paths: defaults } }, resulting).includes("policy.credential_paths"));
+  assert.deepEqual(loosening({}, { policy: { credential_paths: [...defaults, "rel/codex/auth.json"] } }, resulting), []);
+  assert.deepEqual(loosening({}, { policy: { credential_paths: defaults } }), []);
+});
+
 test("managed detection checks the resolved symlink target, permissions and protected paths", async (t) => {
   const { root, env, target } = await setup(t);
   const fakeStore = join(root, "store");

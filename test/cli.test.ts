@@ -497,6 +497,24 @@ test("doctor checks Codex login unforced before any forced app-server launch (#1
   assert.deepEqual(badVer.lines, []);
   assert.equal(badVer.byCheck.binary.status, "fail");
 
+  // A ChatGPT line from a status command that failed is not a login: no app-server launch.
+  const failedStatus = await runCase("codex-failed", `case "$*" in --version) echo "codex-cli 0.172.0" ;;
+"login status") printf '%s\\n' "$*" >> ${quote(trace)}; echo "Logged in using ChatGPT"; exit 1 ;;
+*) printf '%s\\n' "$*" >> ${quote(trace)} ;; esac`);
+  assert.deepEqual(failedStatus.lines, ["login status"]);
+  assert.deepEqual([failedStatus.byCheck.login.status, failedStatus.byCheck.login.message], ["warn", "login status failed"]);
+
+  // A relative CODEX_HOME is not checked and nothing is launched.
+  {
+    await rm(trace, { force: true });
+    const binary = await script("codex-relative", fakeCodexCli("0.172.0", "Logged in using ChatGPT", trace));
+    const config = configSchema.parse({ backends: { codex: { binary } } });
+    const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env: { ...env, CODEX_HOME: "rel/codex" } });
+    assert.equal(existsSync(trace), false);
+    const loginCheck = checks.find((c) => c.check === "login");
+    assert.deepEqual([loginCheck?.status, loginCheck?.message], ["warn", "login not checked: CODEX_HOME is relative"]);
+  }
+
   // ChatGPT login: login status runs first, followed by app-server launches.
   const chatgpt = await runCase("codex-ok", fakeCodexCli("0.172.0", "Logged in using ChatGPT", trace));
   assert.equal(chatgpt.lines[0], "login status");

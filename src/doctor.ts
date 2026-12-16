@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
 import { leanParts } from "./backends/claude.ts";
@@ -57,15 +57,16 @@ async function login(binary: () => string, backend: string, env: Record<string, 
   if (!args) return ["warn", "login method cannot be checked: the CLI has no status command"];
   // A logged-out CLI exits nonzero but still says so.
   const output = await Promise.resolve().then(() => exec(binary(), args, { env, timeout: 30_000 })).then(
-    ({ stdout, stderr }) => ({ stdout, stderr }),
-    (error: { stdout?: string; stderr?: string }) => ({ stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
+    ({ stdout, stderr }) => ({ stdout, stderr, failed: false }),
+    (error: { stdout?: string; stderr?: string }) => ({ stdout: error.stdout ?? "", stderr: error.stderr ?? "", failed: true }),
   );
   if (backend === "codex") {
     const text = `${output.stdout}\n${output.stderr}`;
     // Checked first, so output that mentions both is a failure.
     if (/API key/i.test(text)) return ["fail", "logged in with an API key, not a subscription"];
     if (/Not logged in/i.test(text)) return ["fail", "not logged in"];
-    if (/^Logged in using ChatGPT/m.test(text)) return ["ok", "subscription login (ChatGPT)"];
+    // Only a status command that succeeded can clear a forced ChatGPT launch (#150).
+    if (/^Logged in using ChatGPT/m.test(text)) return output.failed ? ["warn", "login status failed"] : ["ok", "subscription login (ChatGPT)"];
     return ["warn", "login method unknown"];
   }
   try {
@@ -233,7 +234,10 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (backend === "codex") {
       const found = await adapter.version().catch(() => undefined);
       if (found && versionShape.test(found)) {
-        codexLogin = await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars);
+        // A relative CODEX_HOME names a different login from the model probe's cwd, so it is not checked (#150).
+        codexLogin = childVars.CODEX_HOME && !isAbsolute(childVars.CODEX_HOME)
+          ? ["warn", "login not checked: CODEX_HOME is relative"]
+          : await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars);
         unforced = codexLogin[0] !== "ok";
         if (unforced) {
           version = found;
