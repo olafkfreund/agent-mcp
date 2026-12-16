@@ -47,18 +47,19 @@ Approved decisions (spec, approved in `5ee1a6f`):
   probe see the note (not deterministic, could block every agy run); (b) inlining `git diff` and (c) refusing
   `review_target` (not chosen; (b) may be a follow-up).
 - Accepted risk: agy may still try a command; the run then fails as today. The live check measures it.
-- Live check detail (planning decision): the note is added inside the adapter, so O2 drives the branch's agy
-  ACP adapter directly, as `live119/branch-live.ts` drove Codex; the manager only adds the probe flag, which
-  the O3 test covers. The doctor probe runs with `XDG_STATE_HOME` set to a scratch folder, so its record never
-  replaces the deployed server's probe record (a failed record would refuse every deployed agy run).
+- Live check detail (planning decision): both live checks use one absolute scratch `XDG_STATE_HOME`, so no
+  record replaces the deployed server's probe record (a failed record would refuse every deployed agy run).
+  The doctor probe runs first and records its result there; the O2 review then runs through the branch's
+  `RunManager` on that same state folder, so it passes the #126 gate and gets the manager's role instructions
+  and verdict, as the spec requires.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 agy ACP review/ask prompts start with the note | `node --test test/agy-acp.test.ts` | pre-merge |
-| O2 a plain live agy review succeeds | live branch run; scratch-state `doctor --probe` passes | pre-merge |
-| O3 implement, print, Codex and Claude prompts unchanged | `node --test` on the three test files | pre-merge |
+| O2 a plain live agy review succeeds | branch `RunManager` run; scratch `doctor --probe` row `ok` | pre-merge |
+| O3 implement, print, Codex and Claude prompts unchanged | `npm run check` (all prompt tests) | pre-merge |
 | O4 the denial rule is unchanged and `npm run check` passes | `npm run check` | pre-merge |
 
 ## Steps
@@ -68,19 +69,24 @@ Approved decisions (spec, approved in `5ee1a6f`):
    - `types.ts`: add `acp_probe?: true;` to `RunSpec` with a one-line comment: set only for doctor's ACP probe
      run (#136);
    - `runs.ts:641`: add `...(this.acpProbe && { acp_probe: true as const })` to the spec object;
-   - `agy-acp.ts`: add the exported `NO_SHELL_NOTE` constant above `firstPrompt` with the text above; in
+   - `agy-acp.ts`: add a module-private `NO_SHELL_NOTE` constant above `firstPrompt` with the text above; in
      `firstPrompt`, put `(spec.kind === "review" || spec.kind === "ask") && !spec.acp_probe && NO_SHELL_NOTE`
      as the first array entry; update its doc comment (the print transport no longer matches it exactly);
    - tests in `test/agy-acp.test.ts`:
-     - the review test (line 94): also assert `text.startsWith(NO_SHELL_NOTE)`;
+     - the tests hold the approved note text as their own string literal (do not import the constant), so a
+       wording change fails them;
+     - the review test (line 94): also assert the prompt text starts with that literal followed by `\n\n`
+       (the `Review target:` assertion at line 115 stays);
      - a new test "agy acp tells review and ask runs they have no shell, but not implement or the probe (#136)":
-       using `harness`, an `ask` run's `session/prompt` text starts with `NO_SHELL_NOTE`; an `implement` run's
-       and an `ask` run with `acp_probe: true` contain no `NO_SHELL_NOTE`;
-     - a unit check that `firstPrompt` on a `review` with `review_target` keeps the `Review target:` line;
+       using `harness` (instructions `"Be brief."`), an `ask` run's `session/prompt` text equals the literal
+       + `"\n\nBe brief.\n\nTest prompt"`; an `implement` run's and an `ask` run with `acp_probe: true`
+       equal `"Be brief.\n\nTest prompt"` exactly (today's prompt);
    - test in `test/runs.test.ts`, next to the #126 probe test (around line 4030): a manager built without
      `acpProbe` starts its adapter with a spec that has no `acp_probe`; one built with `acpProbe: true` with
      `acp_probe: true` (capture the spec in a wrapped `start`, as line 160 does);
-   - red first: the new tests fail against the current `src/` (run them before the source edits).
+   - red first: before the source edits, the review and ask assertions fail; the implement, probe and
+     manager-flag-absent assertions already pass (the `acp_probe: true` manager case fails to type-check
+     until `types.ts` changes, so write it after that edit).
    → verify by `node --test test/agy-acp.test.ts test/runs.test.ts test/agy.test.ts`, then `npm run check`
    Deps: none
    Traps: the managed lint is `oxlint --type-aware --deny-warnings`; do not change `answerPermission`,
@@ -91,8 +97,8 @@ Approved decisions (spec, approved in `5ee1a6f`):
    - after "...pass the diff in the prompt." add: "A `review` or `ask` run's first prompt also tells agy it
      has no shell and to work from file reads, except doctor's probe run, which must still try a command
      (#136)."
-   - `CHANGELOG.md` Unreleased, first line: "- Fixed: agy review and ask runs on ACP are now told up front
-     that they have no shell, so a plain review no longer fails by trying `git` (#136)."
+   - `CHANGELOG.md` Unreleased, first line: "- Fixed: agy review and ask prompts on ACP now tell agy up
+     front that shell commands are denied and to work from file reads (#136)."
    → verify by `grep -n "#136" docs/security.md CHANGELOG.md` and `npm run check`
    Deps: 1
    Traps: none
@@ -109,11 +115,13 @@ Approved decisions (spec, approved in `5ee1a6f`):
 
 - `node --test test/agy-acp.test.ts test/runs.test.ts test/agy.test.ts` → all pass.
 - `npm run check` → 0 fail.
-- Live (manager, pre-merge): a driver script in the scratchpad imports `agyAdapter` from this worktree's
-  `src/backends/agy.ts` (ACP is the default transport) and starts `{ kind: "review", role: "reviewer",
-  prompt: "Review src/states.ts for bugs; answer in three lines.", model: "gemini-4-hydrogen-low", effort:
-  "low", child_mcp: [] }` on a scratch copy of the repo → `status: succeeded`, `denied_actions: []`.
-- `XDG_STATE_HOME=<scratch>/state node src/cli.ts doctor --probe --backend agy` → the ACP probe passes.
+- Live (manager, pre-merge), both with the same absolute scratch `XDG_STATE_HOME`:
+  1. `XDG_STATE_HOME=<scratch>/state node src/cli.ts doctor --probe --backend agy` from this worktree → the
+     `agy` / `acp-probe` row reports `ok` (not `warn` or `fail`; the exit code alone is not enough).
+  2. A scratchpad driver builds this worktree's `RunManager` (default config, `agy` enabled, `stateDir` the
+     scratch state) and starts `{ backend: "agy", kind: "review", role: "reviewer", prompt: "Review
+     src/states.ts for bugs; answer in three lines." }` on a scratch copy of the repo, waits for the terminal
+     state → `succeeded`, and its `run_result` has no denials and no `denied_actions` reason.
 
 ## Rollback
 
