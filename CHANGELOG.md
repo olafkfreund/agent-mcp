@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: a Codex native review's `final_text` is the review itself, even when
+  Codex sends a closing message after it (#141).
+- Fixed: a resumed Codex run reports only its own tokens, not the thread's
+  running total (#141).
 - Security: agy on ACP fails a run that reads MCP resources from a server not on
   the role's list; agy doesn't ask before such reads, so they are detected, not
   prevented (#144).

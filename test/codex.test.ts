@@ -822,3 +822,183 @@ test("Codex records each declined approval by method and kind, and never its par
   assert.ok(!JSON.stringify(fake.events).includes("SENT"));
   assert.ok(!JSON.stringify(fake.events).includes("printf example"));
 });
+
+test("Codex native review takes final_text from exitedReviewMode and preserves follow-up answers (#141)", { timeout: 20_000 }, async (t) => {
+  const reviewText = "The only change appends `b` to `f.txt`. No repository code or tests consume the file, and no documented constraint is violated.";
+  const reviewSlice = recorded.slice(review);
+  const isCompletedAgentMsg = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "item/completed"
+    && (record.msg.params?.item as { type?: string } | undefined)?.type === "agentMessage";
+
+  // Review item only (trailing agentMessage completed item removed).
+  const reviewOnly = await harness(t, [...setup, ...reviewSlice.filter((record) => !isCompletedAgentMsg(record))]);
+  const onlyResult = await (await reviewOnly.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
+  assert.equal(onlyResult.status, "succeeded");
+  assert.equal(onlyResult.final_text, reviewText);
+
+  // Both present with distinct trailing agentMessage text: final_text stays reviewText, both message events emit in order.
+  const distinct = reviewSlice.map((record) => {
+    if (!isCompletedAgentMsg(record)) return record;
+    const item = record.msg as Message;
+    return {
+      ...record,
+      msg: {
+        ...item,
+        params: { ...item.params, item: { ...(item.params?.item as object), text: "Trailing agent message." } },
+      },
+    };
+  });
+  const both = await harness(t, [...setup, ...distinct]);
+  const bothResult = await (await both.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
+  assert.equal(bothResult.status, "succeeded");
+  assert.equal(bothResult.final_text, reviewText);
+  assert.deepEqual(
+    both.events.flatMap((event) => (event.type === "message" ? [event.text] : [])),
+    [reviewText, "Trailing agent message."],
+  );
+
+  // Native review followed by a queued ordinary follow-up: final_text is the follow-up's answer.
+  const withFollowUp = await harness(t, [...setup, ...reviewSlice.slice(0, -2), ...second]);
+  let sentFollowUp: Promise<void> | undefined;
+  const handle = await withFollowUp.start({ kind: "review", review_target: "uncommitted", role: "reviewer" }, (event) => {
+    if (event.type === "tool_call" && !sentFollowUp) sentFollowUp = handle.send("Follow-up", "follow_up");
+  });
+  const followUpResult = await handle.done;
+  await sentFollowUp;
+  assert.equal(followUpResult.status, "succeeded");
+  assert.match(followUpResult.final_text, /read-only/);
+});
+
+test("Codex native review keeps usage reported before its start reply is handled (#141 review r5)", async (t) => {
+  const slice = recorded.slice(recorded.findIndex((record, index) => index >= 60 && record.dir === "out"
+    && typeof record.msg === "object" && record.msg.method === "review/start"));
+  const reply = slice[1];
+  const completed = slice.findIndex((record) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "turn/completed");
+  const turnId = ((slice[completed].msg as Message).params as { turn: { id: string } }).turn.id;
+  const total = { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50, reasoningOutputTokens: 0, totalTokens: 1_050 };
+  const usage: RecordLine = { ...slice[completed], msg: { jsonrpc: "2.0", method: "thread/tokenUsage/updated", params: {
+    threadId: ((slice[completed].msg as Message).params as { threadId: string }).threadId, turnId,
+    tokenUsage: { total, last: total, modelContextWindow: null } } } as Message };
+  const replay = await harness(t, [...setup, slice[0], ...slice.slice(2, completed), usage, slice[completed], reply,
+    ...slice.slice(completed + 1)]);
+  const result = await (await replay.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
+  assert.equal(result.status, "succeeded");
+  assert.deepEqual(result.usage, { input_tokens: 1_000, output_tokens: 50, total_tokens: 1_050 });
+});
+
+test("Codex reports per-run usage on resumed threads using the resume report baseline (#141)", { timeout: 20_000 }, async (t) => {
+  const session = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const resumeRecords = (records: RecordLine[]) => records.map((record) => (
+    record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start"
+      ? { ...record, msg: { ...record.msg, method: "thread/resume" } }
+      : record
+  ));
+  const resumeReport = recorded[25]; // ask-schema-review.ndjson:26 (first turn's id and total 27,103)
+  const secondTurnTotal = { input_tokens: 92_396, output_tokens: 100, total_tokens: 92_496 };
+
+  // Resumed setup + second with a resume report after turn/start (while active.id is unset): 92,496 - 27,103 = 65,393.
+  const resumed = await harness(t, resumeRecords([...setup, second[0], resumeReport, ...second.slice(1)]));
+  const resumedResult = await (await resumed.start({ resume_session: session })).done;
+  assert.equal(resumedResult.status, "succeeded");
+  assert.deepEqual(resumedResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+  assert.equal(resumed.events.filter((event) => event.type === "usage").length, 2);
+
+  // Resume report arriving right after the thread/resume reply, before startTurn (while active is unset): same result.
+  const beforeStart = await harness(t, resumeRecords([...setup, resumeReport, ...second]));
+  const beforeStartResult = await (await beforeStart.start({ resume_session: session })).done;
+  assert.equal(beforeStartResult.status, "succeeded");
+  assert.deepEqual(beforeStartResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+  assert.equal(beforeStart.events.filter((event) => event.type === "usage").length, 2);
+
+  // Resumed without a resume report leaves usage undefined and emits no usage event.
+  const noReport = await harness(t, resumeRecords([...setup, ...second]));
+  const noReportResult = await (await noReport.start({ resume_session: session })).done;
+  assert.equal(noReportResult.status, "succeeded");
+  assert.equal(noReportResult.usage, undefined);
+  assert.ok(!noReport.events.some((event) => event.type === "usage"));
+
+  // Resumed with a report of total 51,865 (steer-interrupt.ndjson:35), then line 53's repeated update as this run's own turn -> 0/0/0.
+  const steerLines = fixture("steer-interrupt");
+  const steerFirstStart = written(steerLines, "turn/start");
+  const steerSecondStart = steerFirstStart + 1 + written(steerLines.slice(steerFirstStart + 1), "turn/start");
+  const steerReport = steerLines[34];
+  const interrupted = await harness(t, resumeRecords([...steerLines.slice(0, steerFirstStart), steerReport, ...steerLines.slice(steerSecondStart)]));
+  let ready!: () => void;
+  const active = new Promise<void>((resolve) => { ready = resolve; });
+  const interruptHandle = await interrupted.start(
+    { resume_session: "01a22c97-570d-7f83-97bc-aef8588b96b1" },
+    (event) => { if (event.type === "message_delta") ready(); },
+  );
+  await active;
+  await interruptHandle.send("stop at five", "steer");
+  await interruptHandle.cancel();
+  const interruptResult = await interruptHandle.done;
+  assert.equal(interruptResult.status, "cancelled");
+  assert.deepEqual(interruptResult.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+
+  // Codex diff review r4: usage belongs to a turn by id, not by arrival order.
+  const priorUpdate = (turnId: string, extra: number): RecordLine => {
+    const msg = resumeReport.msg as Message;
+    const tokenUsage = msg.params?.tokenUsage as { total: Record<string, number> };
+    return { ...resumeReport, msg: { ...msg, params: { ...msg.params, turnId, tokenUsage: { ...tokenUsage,
+      total: { ...tokenUsage.total, inputTokens: tokenUsage.total.inputTokens + extra,
+        totalTokens: tokenUsage.total.totalTokens + extra } } } } };
+  };
+  // Two earlier turns report while this run's start reply is pending: the later total is the baseline.
+  const twoPrior = await harness(t, resumeRecords([...setup, second[0], resumeReport, priorUpdate("prior-b", 1_000),
+    ...second.slice(1)]));
+  const twoPriorResult = await (await twoPrior.start({ resume_session: session })).done;
+  assert.deepEqual(twoPriorResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393 });
+  // Codex diff review r5: the older of two earlier reports arriving last does not lower the baseline.
+  const reversed = await harness(t, resumeRecords([...setup, second[0], priorUpdate("prior-b", 1_000), resumeReport,
+    ...second.slice(1)]));
+  const reversedResult = await (await reversed.start({ resume_session: session })).done;
+  assert.deepEqual(reversedResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393 });
+  // A late update for the resumed earlier turn, after this run's first own update, does not move the baseline.
+  const isOwnUsage = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "thread/tokenUsage/updated";
+  const firstOwn = second.findIndex(isOwnUsage);
+  const late = await harness(t, resumeRecords([...setup, resumeReport, ...second.slice(0, firstOwn + 1),
+    priorUpdate(((resumeReport.msg as Message).params as { turnId: string }).turnId, -1_000), ...second.slice(firstOwn + 1)]));
+  const lateResult = await (await late.start({ resume_session: session })).done;
+  assert.deepEqual(lateResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+
+  // Codex diff review r5: a stale own snapshot arriving after a newer one does not rewind usage.
+  const lastOwn = second.findLastIndex(isOwnUsage);
+  const stale = await harness(t, [...setup, ...second.slice(0, lastOwn + 1), second[firstOwn],
+    ...second.slice(lastOwn + 1)]);
+  const staleResult = await (await stale.start()).done;
+  assert.deepEqual(staleResult.usage, secondTurnTotal);
+
+  // Same second-turn slice on a new thread reports total as-is (all-zero baseline).
+  const fresh = await harness(t, [...setup, ...second]);
+  const freshResult = await (await fresh.start()).done;
+  assert.equal(freshResult.status, "succeeded");
+  assert.deepEqual(freshResult.usage, secondTurnTotal);
+
+  // An update giving a negative field sets outcome.usage = undefined and emits no usage event for it.
+  const isUsage = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "thread/tokenUsage/updated";
+  const secondUsageIdx = second.findLastIndex(isUsage);
+  const negativeSecond = second.map((record, index) => {
+    if (index !== secondUsageIdx) return record;
+    const msg = record.msg as Message;
+    const tokenUsage = msg.params?.tokenUsage as { total: Record<string, number> };
+    return {
+      ...record,
+      msg: {
+        ...msg,
+        params: {
+          ...msg.params,
+          tokenUsage: { ...tokenUsage, total: { ...tokenUsage.total, outputTokens: 10 } },
+        },
+      },
+    };
+  });
+  const negative = await harness(t, resumeRecords([...setup, resumeReport, ...negativeSecond]));
+  const negativeResult = await (await negative.start({ resume_session: session })).done;
+  assert.equal(negativeResult.status, "succeeded");
+  assert.equal(negativeResult.usage, undefined);
+  assert.equal(negative.events.filter((event) => event.type === "usage").length, 1);
+});
