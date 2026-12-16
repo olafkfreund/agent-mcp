@@ -134,3 +134,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 4 findings
+- codex-plan r1 F1 [blocker] O2 drove the adapter, not the spec's RunManager => fixed (2ea6d41)
+- codex-plan r1 F2 red tests imported the new constant; use a literal => fixed (2ea6d41)
+- codex-plan r1 F3 O3 named the wrong command; exact prompt equality => fixed (2ea6d41)
+- codex-plan r1 F4 changelog overpromised => fixed (2ea6d41)
