@@ -11,7 +11,7 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, ownerGone, PolicyError, versionAtLeast,
-  processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
+  processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -490,6 +490,9 @@ export class RunManager {
     let accepted = false;
     try {
       if (this.closed) return { reason: "server_exiting" };
+      if (kind === "implement" && request.read_dirs) {
+        throw new PolicyError("invalid_request", "implement runs cannot grant read_dirs");
+      }
       // The cwd resolves once, under the owner's policy; the project policy is read from it and checked against the
       // same resolved path, so a second resolution can never land in another checkout (#38).
       const resolved = await resolveCwd(request.cwd, config);
@@ -511,6 +514,7 @@ export class RunManager {
         }
       }
       if (project_policy === "applied") await checkProtected(resolved, config);
+      const readDirs = request.read_dirs && await resolveReadDirs(request.read_dirs, resolved, config);
       timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
       backend = request.backend ?? config.defaults.roles[role] ?? config.defaults.kinds[kind] ?? "";
       if (!backend) throw new PolicyError("backend_required", "no backend given and no default configured");
@@ -646,6 +650,7 @@ export class RunManager {
         ...(rules && { child_mcp_tools: rules }),
         depth: depth + 1, runDir, binary: path,
         credential_paths: [...new Set([...config.policy.credential_paths, ...config.policy.extra_credential_paths])],
+        ...(readDirs?.length && { read_dirs: readDirs }),
         ...(skills && { skill_dirs: skills.dirs }),
         ...(backend === "claude" && { lean: roleSettings.claude?.lean, allow_delegate: roleSettings.allow_delegate }),
       };
