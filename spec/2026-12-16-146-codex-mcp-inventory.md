@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 146
 intent: intent/2026-12-16-146-codex-mcp-inventory.md
 ---
@@ -43,6 +43,14 @@ intent: intent/2026-12-16-146-codex-mcp-inventory.md
 - A server Codex reports that agent-mcp can't disable (a plugin-provided one) now fails restricted runs. The
   failure is the point; the reason names the class, and the docs say to allow it or remove it.
 - One extra request per restricted run (no model turn).
+- Owner decision after the live capture (2026-12-16): Codex 0.178 reports a stdio server agent-mcp disabled
+  as `runtimeStatus: "disabled"` (stable, `"connected"` when enabled), a value its own generated type
+  `McpServerConnectionStatus` does not list. That live value is the disabled marker: a row is exempt only
+  when agent-mcp disabled that server and the status is exactly `"disabled"`. `codex_apps` is absent when
+  disabled, so it is never exempt. If a later Codex drops or renames the value, restricted runs with a
+  disabled stdio server fail closed (`mcp_inventory_unexpected`) until the rule is updated.
+- The walk takes about 2 s on p620, most of it stdio server start-up; the owner accepted it over the
+  intent's ~1 s budget. The discovery timeout still bounds it.
 
 ## Verification
 

@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 146
 spec: spec/2026-12-16-146-codex-mcp-inventory.md
 coders:
@@ -124,6 +124,11 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
    - any C or D → stop; do not start step 2; the spec goes back to the owner.
    - any inconclusive class → stop; repeat step 1 on a suitable host before step 2.
    - walk time over about 1 s in C2 → raise with the owner before step 2 (intent constraint).
+   Owner decision after step 1 (2026-12-16; spec Risks): S's live `"disabled"` counts as B although the 0.178
+   generated type lacks it, so V = `"disabled"` (exact) for a stdio server; `codex_apps` is A. Step 2 runs with
+   one A (`codex_apps`) and one B (S): `disabled` holds only the stdio servers `mcpOverrides` writes
+   `.enabled=false` for. The walk time (about 2.1 s) is accepted. The line numbers in step 2 predate #145,
+   #147, #148 and #150 on main: find each place by its content.
    → verify by: the Evidence entry names the class for S and for `codex_apps`, the B evidence if any, and the
    walk time.
    Deps: none
