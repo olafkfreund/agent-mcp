@@ -865,10 +865,17 @@ test("an inline result persists privately without leaking the prompt to metadata
   assert.equal(listed.retried, undefined);
   assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request" });
   for (const invalid of [{ tier: "" }, { tier: "pro/fast" }, { tier: "x".repeat(65) },
-    { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) }]) {
+    { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) },
+    { resume_session: "--dangerously-bypass-approvals-and-sandbox" }, { resume_session: "a b" },
+    { resume_session: "x\ny" }, { resume_session: "a".repeat(129) }]) {
     assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request" });
   }
+  assert.equal(start.mock.calls.length, 1);
   assert.equal((await manager.list(deadline())).length, 1);
+  const uuid = "01a22c98-6aca-7a01-a024-0957476084f6";
+  const resumed = await manager.start({ ...request, resume_session: uuid, wait_s: 2 }, deadline());
+  assert.equal(resumed.state, "succeeded");
+  assert.equal(start.mock.calls[1].arguments[0].resume_session, uuid);
 
   const legacyDir = join(runsDir, "legacy");
   await mkdir(legacyDir, { mode: 0o700 });
@@ -932,6 +939,7 @@ test("known adapter errors keep their code and everything else becomes backend_e
     ["approval_unanswered", "approval_unanswered"], ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
+    ["unsupported: agy acp cannot resume", "unsupported"],
     ["x: connecting to sandbox server: user@host", "connecting to sandbox server"], ["user@host refused", "backend_error"],
   ]) {
     await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
@@ -3233,6 +3241,17 @@ test("an adapter that throws is logged as adapter and keeps its error event (#67
     [["adapter", id, "Error: SENTINEL-ADAPTER"]]);
   assert.match(JSON.stringify((await manager.events(id, 0, 10))?.events), /SENTINEL-ADAPTER/);
   assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
+});
+
+test("a review diff failure returns a fixed code and keeps the git step and status in the debug log (#139)", async (t) => {
+  const adapter = fakeAdapter();
+  adapter.start = async () => { throw new Error("review_diff_failed: rev-parse 128"); };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  const id = idOf(await manager.start({ ...request, kind: "review", role: "worker" }, deadline()));
+  await statusIs(manager, id, "failed");
+  assert.equal((await manager.result(id, deadline()))?.error, "review_diff_failed");
+  const [entry] = await debugEntries(stateDir, "adapter");
+  assert.equal(entry?.error, "Error: review_diff_failed: rev-parse 128");
 });
 
 test("lost event lines are logged once per run as event_append (#67)", { skip: !linux }, async (t) => {
