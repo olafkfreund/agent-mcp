@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
-import { acpHandshake, answerPermission, handshakeOf, openImageSource } from "../src/backends/agy-acp.ts";
+import { acpHandshake, answerPermission, firstPrompt, handshakeOf, openImageSource } from "../src/backends/agy-acp.ts";
 import type { RunEvent, RunHandle, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
@@ -154,6 +154,40 @@ async function harness(t: TestContext, scenario: object) {
     },
   };
 }
+
+for (const resume_session of [undefined, "old-session"]) {
+  test(`read_dirs ACP session params (resume=${Boolean(resume_session)})`, async t => {
+    for (const read_dirs of [undefined, ["/extra", "/more"]]) {
+      const fake = await harness(t, {});
+      assert.equal((await (await fake.start({ resume_session, read_dirs })).done).status, "succeeded");
+      const method = resume_session ? "session/load" : "session/new";
+      assert.deepEqual((await fake.transcript()).find(line => line.method === method)?.params,
+        { cwd: fake.cwd, mcpServers: [], ...(resume_session && { sessionId: resume_session }),
+          ...(read_dirs && { additionalDirectories: read_dirs }) });
+    }
+  });
+}
+
+test("read_dirs first prompt names the readable folders and the consequence for each kind", async t => {
+  const { spec } = await harness(t, {});
+  for (const kind of ["ask", "review", "implement"] as const) {
+    const read_dirs = ["/extra", "/more"];
+    const plain = firstPrompt({ ...spec, kind });
+    const prompt = firstPrompt({ ...spec, kind, read_dirs });
+    const line = prompt.split("\n").find(text => text.includes(spec.cwd));
+    assert.ok(line && read_dirs.every(path => line.includes(path)));
+    assert.match(line, /reads elsewhere.*denied.*fail/i);
+    assert.ok(!plain.includes(spec.cwd));
+  }
+});
+
+test("read_dirs omitted still denies a read permission request and fails the run", async t => {
+  const fake = await harness(t, { turns: [{ permissions: [{ name: "read_file", kind: "read" }] }] });
+  const out = await (await fake.start()).done;
+  assert.equal((await fake.transcript()).find(line => line.permission === "read_file")?.reply.result.outcome.optionId, "deny");
+  const snapshot = { workspace_unverified: true } as const;
+  assert.equal(verdict(snapshot, snapshot, out, "ask").reason, "denied_actions");
+});
 
 async function reviewRepo(cwd: string) {
   await git(cwd, ["init", "-b", "main"]);
