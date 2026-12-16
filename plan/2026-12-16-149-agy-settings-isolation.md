@@ -170,8 +170,9 @@ Plan decisions where the spec leaves a choice:
      `outcome.failure`, so a transient pattern that matches it never starts a second attempt (a retry would take the
      changed settings as its baseline and pass).
    - `test/fixtures/agy/fake-acp.mjs` `runPrompt` (lines 110-155): a turn key `settingsWrite: { path, op }` (`op`
-     `write` (default), `remove`) writes `SETTINGS_SENTINEL` to, or removes, `join(process.env.HOME, ".gemini",
-     path)` (mkdir recursive) before the chunks (next to `writeImageFiles`, line 148), then records
+     `write` (default), `remove`, `same`) writes `SETTINGS_SENTINEL` to, removes, or rewrites with same-length
+     different bytes and restored atime/mtime, `join(process.env.HOME, ".gemini", path)` (mkdir recursive) before
+     the chunks (next to `writeImageFiles`, line 148), then records
      `{ settingsWrite: path, op }` in the transcript.
    Tests (all with the harness's scratch HOME, `test/agy-acp.test.ts:128-156`). Each changing case first asserts
    the transcript has the `settingsWrite` record and the scratch file's new state (contents read by the test
@@ -179,6 +180,13 @@ Plan decisions where the spec leaves a choice:
    - ACP implement, `hooks.json` seeded, turn writes `config/hooks.json` → `status: "failed"`, `error:
      "agy_settings_changed"`, a `warning` `agy_settings_changed: hooks.json`, `SETTINGS_SENTINEL` in no event or
      outcome (red on the step-1 src: succeeds).
+   - Hash-only change: `hooks.json` seeded; the turn uses `settingsWrite` op `same` (the fake rewrites the file
+     with different bytes of the same length, then `utimesSync` back to the original atime and mtime). The test
+     asserts size and mtimeNs unchanged and content changed, then → failed, label `hooks.json` (only SHA-256 can
+     catch it; a fingerprint without the hash passes this case).
+   - `settingsFingerprint` unit case: `config/config.json` as a symlink to a scratch file → its value contains the
+     SHA-256 of the target's bytes (computed in the test); two targets with equal size and mtime but different bytes
+     give different values.
    - Same run without `settingsWrite` → succeeds; no `.gemini` at all → succeeds (missing both times).
    - ACP ask run writing `antigravity-cli/settings.json` (absent before) → failed, label `settings.json`.
    - Under the bound, `config/skills/` seeded with two files: one run adds a third, one removes one, one rewrites
@@ -324,3 +332,5 @@ None yet.
 - codex r2: 2 findings
 - codex r2 F1 an edit inside a linked skill directory (`skills/example → <dir>`) went unseen => fixed (lead: linked directories walked with a realpath visited-set within the 2,000 limit; test)
 - codex r2 F2 grouped-effort test passed a parser that ignored groups => fixed (lead: `medium` against a group offering only `high` → unsupported before set_config_option; a thought_level entry with no parsed values fails closed)
+- codex r3: 1 finding
+- codex r3 F1 no check needed SHA-256: every file case was caught by mtime or presence => fixed (same-length rewrite with mtime restored must fail; symlinked file fingerprint holds the target hash; unit case)
