@@ -4264,3 +4264,81 @@ test("run_status still filters tool names in older logs (#133)", async (t) => {
   assert.deepEqual(status?.events, [{ t: 1, type: "tool_call", name: "Bash" }, { t: 2, type: "tool_call" }]);
   assert.equal(status?.progress?.last_tool, "Bash");
 });
+
+test("resumed codex runs pass the newest prior run's thread_usage as usage_baseline (#141)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-baseline-"));
+  const stateDir = join(root, "state");
+  const cwd = join(root, "workspace");
+  await mkdir(cwd);
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const capturedSpecs: RunSpec[] = [];
+  const nextOutcome: BackendOutcome[] = [];
+  const makeStub = (id: string): Adapter => ({
+    ...fakeAdapter({ id }),
+    async start(spec: RunSpec) {
+      capturedSpecs.push(spec);
+      const outcome = nextOutcome.shift() ?? {
+        status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [],
+      };
+      return {
+        pid: undefined,
+        sessionId: () => outcome.session_id,
+        send: async () => {},
+        cancel: async () => {},
+        done: Promise.resolve(outcome),
+      };
+    },
+  });
+
+  let clock = 1_000;
+  const cfg = configSchema.parse({
+    backends: { codex: { enabled: true }, agy: { enabled: true } },
+    roles: { worker: { codex: { model: "fake-model" }, agy: { model: "fake-model" } } },
+  });
+  const manager = new RunManager({
+    config: cfg,
+    adapters: new Map([["codex", makeStub("codex")], ["agy", makeStub("agy")]]),
+    stateDir,
+    now: () => ++clock,
+  });
+
+  const baseReq = { backend: "codex", kind: "ask", role: "worker", prompt: "test", cwd, wait_s: 2 } as const;
+  const total1 = { input_tokens: 100, output_tokens: 20, total_tokens: 120 };
+
+  // Run 1 on session-a records thread_usage in meta, but never exposes it in result or summary.
+  nextOutcome.push({
+    status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [],
+    session_id: "session-a", thread_usage: total1,
+  });
+  const r1 = idOf(await manager.start(baseReq, deadline()));
+  const r1Meta = await readJson<Meta>(join(stateDir, "runs", r1, "meta.json"));
+  assert.deepEqual(r1Meta?.thread_usage, total1);
+  assert.equal("thread_usage" in ((await manager.result(r1, deadline())) ?? {}), false);
+  assert.equal("thread_usage" in ((await manager.get(r1, deadline())) ?? {}), false);
+
+  // Resuming session-a gets total1 as usage_baseline.
+  nextOutcome.push({
+    status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [],
+    session_id: "session-a",
+  });
+  await manager.start({ ...baseReq, resume_session: "session-a" }, deadline());
+  assert.deepEqual(capturedSpecs.at(-1)?.usage_baseline, total1);
+
+  // Run B above had no thread_usage; a subsequent run C on session-a gets no baseline (never falls back to stale A).
+  await manager.start({ ...baseReq, resume_session: "session-a" }, deadline());
+  assert.equal(capturedSpecs.at(-1)?.usage_baseline, undefined);
+
+  // Resuming an unknown session gets no baseline.
+  await manager.start({ ...baseReq, resume_session: "session-unknown" }, deadline());
+  assert.equal(capturedSpecs.at(-1)?.usage_baseline, undefined);
+
+  // Another backend with the same session_id is ignored when resolving codex's usage_baseline.
+  nextOutcome.push({
+    status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [],
+    session_id: "session-other", thread_usage: { input_tokens: 500, output_tokens: 50, total_tokens: 550 },
+  });
+  await manager.start({ ...baseReq, backend: "agy" }, deadline());
+  await manager.start({ ...baseReq, resume_session: "session-other" }, deadline());
+  assert.equal(capturedSpecs.at(-1)?.usage_baseline, undefined);
+});

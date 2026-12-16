@@ -349,10 +349,14 @@ async function startAppServer(
   const approvalTimers = new Set<NodeJS.Timeout>();
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
   let reviewDone = false;
-  let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
-    ? undefined
+  const baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
+    // An incomplete recorded total would overcount, so usage stays unknown.
+    ? spec.usage_baseline?.input_tokens !== undefined && spec.usage_baseline.output_tokens !== undefined
+      && spec.usage_baseline.total_tokens !== undefined
+      ? { inputTokens: spec.usage_baseline.input_tokens, outputTokens: spec.usage_baseline.output_tokens,
+          totalTokens: spec.usage_baseline.total_tokens }
+      : undefined
     : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  let usageUnknown = false;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
   const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => {
@@ -447,21 +451,13 @@ async function startAppServer(
         break;
       }
       case "thread/tokenUsage/updated": {
-        if (usageUnknown) break;
-        const { total, last }: { total: TokenUsageBreakdown; last?: TokenUsageBreakdown } = (
-          msg.params as ThreadTokenUsageUpdatedNotification
-        ).tokenUsage;
-        if (!baseline) {
-          if (!last) {
-            usageUnknown = true;
-            break;
-          }
-          baseline = {
-            inputTokens: total.inputTokens - last.inputTokens,
-            outputTokens: total.outputTokens - last.outputTokens,
-            totalTokens: total.totalTokens - last.totalTokens,
-          };
-        }
+        const { total } = (msg.params as ThreadTokenUsageUpdatedNotification).tokenUsage;
+        outcome.thread_usage = {
+          input_tokens: total.inputTokens,
+          output_tokens: total.outputTokens,
+          total_tokens: total.totalTokens,
+        };
+        if (!baseline) break;
         const input_tokens = total.inputTokens - baseline.inputTokens;
         const output_tokens = total.outputTokens - baseline.outputTokens;
         const total_tokens = total.totalTokens - baseline.totalTokens;

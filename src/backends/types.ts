@@ -61,6 +61,8 @@ export interface RunSpec {
   profile?: string;
   output_schema?: Record<string, unknown>;
   resume_session?: string;
+  /** Codex only: newest prior run's thread total for this session, used to compute per-run usage (#141). */
+  usage_baseline?: Usage;
   review_target?: ReviewTarget;
   /** Set only for doctor's ACP probe run (#136). */
   acp_probe?: true;
@@ -150,6 +152,8 @@ export interface BackendOutcome {
   structured_output?: unknown;
   denied_actions: string[];
   usage?: Usage;
+  /** Codex app-server only: the thread's running total at the run's last usage update (#141). */
+  thread_usage?: Usage;
   session_id?: string;
   /** Matched against `transient_errors` for the one retry. */
   error?: string;

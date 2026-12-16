@@ -200,6 +200,7 @@ export type Meta = RunLabels & Refusal & {
   reason?: string;
   verdict?: Verdict;
   session_id?: string;
+  thread_usage?: Usage;
   created_at: number;
   started_at?: number;
   finished_at?: number;
