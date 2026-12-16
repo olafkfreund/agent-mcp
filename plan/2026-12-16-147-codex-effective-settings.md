@@ -40,10 +40,14 @@ is absent is not a mismatch; a field that is present but malformed is.
   base mode (`:read-only` → `readOnly`, `:workspace` → `workspaceWrite`), so the mode from `permissionsFor`
   is the one compared. `externalSandbox` is always a mismatch. `networkAccess` must be `false`: agent-mcp has
   no setting that enables network (no `network` anywhere in `src/` outside the protocol types), so a run never
-  asks for it. `workspaceWrite.writableRoots` may only hold paths inside `realpath(spec.cwd)` (each root
-  compared at its realpath, or as given when it cannot be resolved). `permissionsFor` adds no writable root
-  (its `filesystem` entries are all `deny`), so the only allowed outside roots are Codex defaults that step 1
-  records (the recorded 0.172 reply at `test/fixtures/codex/steer-interrupt.ndjson:6` has `writableRoots: []`).
+  asks for it. `workspaceWrite.writableRoots` may only hold absolute paths inside `realpath(spec.cwd)`. Each
+  root is resolved by the adapter's existing credential-path resolver `denyTarget` (`src/backends/codex.ts:130-148`):
+  its realpath when it exists, else its nearest existing ancestor's realpath plus the missing tail, following a
+  dangling symlink to its target. A relative root, or one `denyTarget` cannot resolve (returns `undefined`: a
+  loop, EACCES, ENOTDIR or a device), is a mismatch. Only roots agent-mcp itself adds are allowed outside the
+  cwd, and `permissionsFor` adds none (its `filesystem` entries are all `deny`), so any root outside the cwd
+  fails the run. No Codex default is allowed; the recorded 0.172 reply at
+  `test/fixtures/codex/steer-interrupt.ndjson:6` has `writableRoots: []`.
 - A mismatch fails the run before any turn is sent. The backend error is `effective_settings_mismatch: <field>`
   with `<field>` one of the fixed names `cwd`, `approvalPolicy`, `sandbox`, `sandbox.networkAccess`,
   `sandbox.writableRoots`; no reply value is written anywhere. That text lands in the event log as the run's
@@ -65,6 +69,12 @@ Choices the spec left to the plan:
 - `toolName` reused for model and provider: it is the existing rule for untrusted names in persisted events.
 - Recorded fixtures stay untouched; `harness` in `test/codex.test.ts` normalizes the start/resume reply
   instead (they hold another host's `/work/work-codex` cwd and old `on-request`/`untrusted` policies).
+- The harness takes the reply override as a callback `reply?: (cwd: string) => Promise<Record<string,
+  unknown>>`, called after it allocates `cwd` and before it writes the trace, so a test can create directories
+  and symlinks under that cwd and name them in the reply (rather than a caller-prepared cwd, which would
+  duplicate the harness's cleanup).
+- Writable roots reuse `denyTarget`, not a new resolver: it already resolves missing paths through their
+  existing ancestors and symlinks for the credential profile (#96).
 
 ## Done when
 
@@ -76,24 +86,38 @@ Choices the spec left to the plan:
 
 ## Steps
 
-1. Lead, live on p620 (codex 0.178, the owner's normal Codex config, scratch git directory), no repository
-   change: a throwaway script in the session scratchpad speaks JSON-RPC to `codex app-server --listen stdio://`
-   as `startAppServer` does (`initialize`, `initialized`, then `thread/start` with the params built at
-   `src/backends/codex.ts:542-549`), never starting a turn. Capture `cwd`, `approvalPolicy`, `sandbox`, `model`,
-   `modelProvider` for: `read-only`; `workspace-write`; `danger-full-access`; `read-only` and `workspace-write`
-   each with a credential profile (one existing and one absent deny path); and one `thread/resume`
-   (`excludeTurns: true`) of a persisted workspace-write thread.
-   → verify by the five fields per case written under Evidence.
-   Gate: if any case shows `networkAccess: true`, a `writableRoots` entry outside the cwd, or a policy other than
-   `"never"`, list it under Deviations and stop for the lead before step 2 (the spec would fail every such run).
+1. Lead, evidence only, live on p620 (codex 0.178, the owner's normal Codex config, a scratch git directory
+   `S`), no repository change: a throwaway script in the session scratchpad speaks JSON-RPC to `codex app-server
+   --listen stdio://` as `startAppServer` does (`initialize`, `initialized`, then `thread/start` with the params
+   built at `src/backends/codex.ts:542-549`), never starting a turn. Six cases, each with its expected policy:
+
+   | Case | Asked | Expected `sandbox` |
+   |---|---|---|
+   | a | `read-only` | `readOnly`, `networkAccess: false` |
+   | b | `workspace-write` | `workspaceWrite`, `networkAccess: false`, every root inside `S` |
+   | c | `danger-full-access` | `dangerFullAccess` |
+   | d | `read-only` + credential profile (one existing, one absent deny path) | as a |
+   | e | `workspace-write` + the same profile | as b |
+   | f | `thread/resume` (`excludeTurns: true`, new app-server process) of the thread case b created | as b |
+
+   Every case also expects `cwd` with realpath equal to `realpath(S)` and `approvalPolicy: "never"`. The thread
+   for f is a disposable one made by case b with `ephemeral: false` and no turn; it stays in the owner's history,
+   named in Evidence by id only.
+   → verify by one Evidence line per case: per field `absent`, `match`, or `MISMATCH`/`MALFORMED` with the field
+   name; paths written symbolically (`= S`, `inside S`, `outside S`), never as captured, so nothing host-specific
+   is committed; `model` and `modelProvider` noted as `safe` or `unsafe` against `toolName`.
+   Gate: an absent field is `absent` and is fine (the check treats it as no mismatch). Stop and return to the lead
+   before step 2, listing the case under Deviations, on any `MISMATCH` or `MALFORMED` (a present field of the
+   wrong shape) in any case, on a case not captured, or on a failed or refused resume. A writable root outside `S`
+   under the owner's config is a spec question for the lead, never an allowance to encode.
    Deps: none
    Traps: the owner's `~/.codex` config is what real runs see, so do not use a scratch `CODEX_HOME` here; do not
-   commit the script or the capture's paths.
+   commit the script or any captured path.
    Skills: none
 
 2. Check, init event and tests (`src/backends/codex.ts`, `src/backends/types.ts`, `test/codex.test.ts`):
    - `src/backends/types.ts:130`: `{ type: "status"; status: string }` gains `model?: string; provider?: string`.
-   - `src/backends/codex.ts:5`: add `sep` to the `node:path` import; add `import { toolName } from
+   - `src/backends/codex.ts:5`: add `isAbsolute` and `sep` to the `node:path` import; add `import { toolName } from
      "../states.ts";` after line 14 (`states.ts` has no imports, so no cycle).
    - After `permissionsFor` (`src/backends/codex.ts:155-161`) add `settingsMismatch(reply, spec, sandbox)`, where
      `reply` is `Partial<Pick<ThreadStartResponse, "cwd" | "approvalPolicy" | "sandbox">>` and `sandbox` is the
@@ -102,33 +126,41 @@ Choices the spec left to the plan:
      `cwd` (string, realpath equal, unresolvable → `cwd`); `approvalPolicy` (`=== "never"`); `sandbox` (an object
      whose `type` is the asked type, else `sandbox`; `externalSandbox` → `sandbox`); for `readOnly` and
      `workspaceWrite`, `networkAccess === false` else `sandbox.networkAccess`; for `workspaceWrite`,
-     `writableRoots` an array of strings each inside the cwd (`root === cwd ||
-     root.startsWith(cwd.endsWith(sep) ? cwd : cwd + sep)` on realpaths) or in step 1's allowed list, else
-     `sandbox.writableRoots`. One-line doc comment citing #147.
+     `writableRoots` an array of strings, each `isAbsolute`, resolved by `denyTarget(root)` to a defined
+     path `real`, and inside the cwd (`real === cwd || real.startsWith(cwd.endsWith(sep) ? cwd : cwd + sep)`,
+     `cwd` being `realpathSync(spec.cwd)`), else `sandbox.writableRoots`. There is no allow list: agent-mcp adds
+     no writable root. One-line doc comment citing #147.
    - Call site `src/backends/codex.ts:552-555`: keep the reply (`const reply = resume ? ... : ...; const {
      thread } = reply;`), then after `sessionId = thread.id` (line 554) and before `checkThreadTools` (line 555):
-     emit `{ t, type: "status", status: "init", ...(safe model && { model }), ...(safe provider && { provider }) }`
-     with safe meaning `typeof === "string" && toolName.test(value)`; then `const field = settingsMismatch(reply,
+     emit `{ t: Date.now(), type: "status", status: "init", ...(safe model && { model }),
+     ...(safe provider && { provider }) }` with safe meaning `typeof === "string" && toolName.test(value)`; then `const field = settingsMismatch(reply,
      spec, sandbox); if (field) throw new Error(\`effective_settings_mismatch: ${field}\`);`. The existing
      `.catch` at line 559 turns that into `finish("failed", ...)`, so no turn is started.
    - `test/codex.test.ts` `harness` (lines 33-81): before the trace is written (line 54), rewrite every `in`
      record whose `msg.result` has both `thread` and `cwd` keys: `cwd` set to the harness `cwd`,
-     `approvalPolicy: "never"`, `sandbox` removed; then merge a new optional harness option `reply?: Record<string,
-     unknown>` over it (a key set to `undefined` is deleted). Replies without `cwd` (`approvals.ndjson:5`) stay
-     as they are. The fixture files are not edited.
+     `approvalPolicy: "never"`, `sandbox` removed; then merge the result of a new optional harness option
+     `reply?: (cwd: string) => Promise<Record<string, unknown>>` over it (a key set to `undefined` is deleted).
+     The harness calls `reply` after `mkdtemp` (line 45) and before `writeFile` (line 54), so the callback can
+     create directories and symlinks under `cwd`; anything it makes outside `cwd` it removes with its own
+     `t.after`. Replies without `cwd` (`approvals.ndjson:5`) stay as they are. The fixture files are not edited.
    - New tests in `test/codex.test.ts`, titled with `(#147)`, replaying `[...setup, ...first]` (reply at
      `ask-schema-review.ndjson:8`: `readOnly`, `networkAccess: false`, model `gpt-6-luna`, provider `openai`):
      - proceeds (`succeeded`, a `turn/start` sent): an ask with `reply.sandbox = { type: "readOnly",
        networkAccess: false }`; an ask with `credential_paths` (profile `:read-only`) and the same reply; an
-       implement with `sandbox: "workspace-write"` and `credential_paths` (profile `:workspace`) and
-       `{ type: "workspaceWrite", writableRoots: [<a subdirectory of cwd>], networkAccess: false,
-       excludeTmpdirEnvVar: false, excludeSlashTmp: false }`; reply `cwd` a symlink to the harness cwd;
-       `cwd`, `approvalPolicy` and `sandbox` all absent.
+       implement with `sandbox: "workspace-write"` and `credential_paths` (profile `:workspace`), whose `reply`
+       callback does `mkdir(join(cwd, "sub"))` and returns `{ type: "workspaceWrite", writableRoots:
+       [join(cwd, "sub"), join(cwd, "sub", "missing")], networkAccess: false, excludeTmpdirEnvVar: false,
+       excludeSlashTmp: false }`; a `reply` callback that does `symlink(cwd, join(cwd, "self"))` and returns
+       `{ cwd: join(cwd, "self") }`; `cwd`, `approvalPolicy` and `sandbox` all absent.
      - fails with `result.error` matching `^effective_settings_mismatch: <field>$` and no `turn/start` or
        `review/start` in `fake.messages()`: `networkAccess: true` on `readOnly` (`sandbox.networkAccess`);
        `approvalPolicy: "on-request"` and `approvalPolicy: 7` (`approvalPolicy`); `cwd` another `mkdtemp`
        directory (`cwd`); `workspaceWrite` asked and `readOnly` replied, `externalSandbox`, and `sandbox` without
-       `type` (`sandbox`); `writableRoots: [tmpdir()]` (`sandbox.writableRoots`).
+       `type` (`sandbox`); `sandbox.writableRoots` for each of: `[tmpdir()]`; a relative root `["sub"]`; a
+       missing descendant under a symlink pointing outside cwd (callback: `outside = await mkdtemp(...)` removed
+       in `t.after`, `symlink(outside, join(cwd, "out"))`, root `join(cwd, "out", "missing")`; red against a
+       prefix check on the unresolved string); an unresolvable root (callback: `symlink("loop", join(cwd,
+       "loop"))`, root `join(cwd, "loop", "x")`).
      - resume: the `networkAccess: true` case and the matching case again with `thread/start` rewritten to
        `thread/resume` as the test at line 244 does, `resume_session` set → the same results.
      - O2: the matching ask emits exactly one `status` event, `{ status: "init", model: "gpt-6-luna", provider:
@@ -137,7 +169,8 @@ Choices the spec left to the plan:
    Red: the mismatch and resume-mismatch cases and the O2 case fail on the current `src/` (the run succeeds and
    no init event is emitted); record the count under Evidence.
    Deps: 1
-   Traps: app-server only, never the exec path (`startExec`, `useExec`, `codex.ts:605-620`); use the pinned 0.172
+   Traps: app-server only, never the exec path (`startExec` at `codex.ts:604`, selected by `useExec` at line
+   714); `denyTarget` returns `undefined` for a device or an unreachable path, which must fail; use the pinned 0.172
    types (`ThreadStartResponse`, `ThreadResumeResponse`, `SandboxPolicy`) without `any`, and do not trust them at
    runtime (fields may be absent); compare realpaths on both sides (`realpathSync` is already imported at line
    1); the test cwd comes from `mkdtemp(tmpdir())`, which can be a symlink; no reply value goes into an event or
@@ -193,3 +226,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex r1: 4 findings
+- codex r1 F1 [blocker] an unresolved writable root could pass the prefix check => fixed (plan)
+- codex r1 F2 [blocker] live probe cannot authorize outside roots; allow list dropped => fixed (plan)
+- codex r1 F3 probe gate missed cwd/type mismatches, incomplete capture and failed resume => fixed (plan)
+- codex r1 F4 static reply override could not use the harness cwd => fixed (plan)
