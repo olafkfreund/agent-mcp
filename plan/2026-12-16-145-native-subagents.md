@@ -234,7 +234,7 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 
 ## Deviations
 
-None yet.
+- Step 2: the cited lines moved after #152 merged (`src/runs.ts:655`, the #106 test at `test/runs.test.ts:3705`); the change is as planned.
 
 ## Evidence
 
@@ -243,6 +243,9 @@ None yet.
 - 1: `codex features list` → `multi_agent` and `multi_agent_v2` both exist on 0.178; `--disable` of both → false, exit 0
 - 1: `npm run lint` → 0
 - 1: gate passed: names as planned, TypeName in rawInput, not update-only; both Codex names exist
+- 2: `node --test --test-name-pattern="#145" test/runs.test.ts` → 1 pass (codex spec gets false and true by role, no lean)
+- 2 red: same on the old src → 1 fail (`undefined` for the role without allow_delegate)
+- 2: `npm run check` → 680 pass, 0 fail; `allow_delegate` is not in `src/run-schemas.ts` or `src/server.ts`
 
 ## Review triage
 - codex r1: 5 findings

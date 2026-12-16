@@ -652,7 +652,8 @@ export class RunManager {
         credential_paths: [...new Set([...config.policy.credential_paths, ...config.policy.extra_credential_paths])],
         ...(readDirs?.length && { read_dirs: readDirs }),
         ...(skills && { skill_dirs: skills.dirs }),
-        ...(backend === "claude" && { lean: roleSettings.claude?.lean, allow_delegate: roleSettings.allow_delegate }),
+        ...(backend === "claude" && { lean: roleSettings.claude?.lean }),
+        allow_delegate: roleSettings.allow_delegate,
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });

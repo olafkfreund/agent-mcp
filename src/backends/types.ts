@@ -84,7 +84,8 @@ export interface RunSpec {
   skill_dirs?: string[];
   /** Claude only: the role's lean start settings (#106), from config, never from the request. */
   lean?: ClaudeLean;
-  /** Claude only: the role's allow_delegate; false keeps the subagent tool out (#106). */
+  /** The role's allow_delegate, from config only. Every backend reads it: Claude keeps its subagent tool out (#106),
+   * Codex disables its multi-agent features and agy ACP stops on its delegation tools (#145). */
   allow_delegate?: boolean;
 }
 
