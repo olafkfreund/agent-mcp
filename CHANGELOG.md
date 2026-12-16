@@ -7,6 +7,9 @@
 - Fixed: doctor checks the Codex login before starting Codex with a forced
   ChatGPT login, and skips the probe and model listing for any other login
   (#150).
+- Security: Codex app-server runs fail before the first turn when Codex reports a
+  cwd, approval policy or sandbox other than the one asked for; the effective
+  model and provider are recorded in the run's `init` event (#147).
 - Added: `read_dirs` lets an agy ask or review read named folders outside `cwd`; credential, protected, root and
   home folders are refused, and implement runs refuse it (#152).
 - Fixed: a Codex native review's `final_text` is the review itself, even when

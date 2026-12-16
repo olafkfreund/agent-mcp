@@ -1215,6 +1215,7 @@ test("known adapter errors keep their code and everything else becomes backend_e
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
     ["unsupported: agy acp cannot resume", "unsupported"],
+    ["effective_settings_mismatch: sandbox.networkAccess", "effective_settings_mismatch"],
     ["x: connecting to sandbox server: user@host", "connecting to sandbox server"], ["user@host refused", "backend_error"],
   ]) {
     await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
