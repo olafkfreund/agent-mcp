@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Security: agy on ACP fails a run that reads MCP resources from a server not on
+  the role's list; agy doesn't ask before such reads, so they are detected, not
+  prevented (#144).
+- Fixed: agy's eager MCP tools (`mcp_<server>_<tool>`) on an allowed server are no
+  longer denied; the server is identified from `agy mcp list` (#144).
+- Fixed: an agy follow-up message that starts with `/` is sent as text, not run as
+  a slash command (#144).
 - Added: an agy review on ACP with `review_target` gets the target's diff in its
   prompt, produced by agent-mcp with its git safety flags and cut at 200,000
   characters; a target git can't resolve fails with `review_diff_failed` (#139).

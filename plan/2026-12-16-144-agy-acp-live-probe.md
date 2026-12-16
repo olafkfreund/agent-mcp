@@ -133,6 +133,7 @@ None yet.
 - 1: `XDG_STATE_HOME=<tmp>/state node scripts/agy-acp-probe.ts all <tmp>` and `... mcp2 <tmp>` → A-mcp call_mcp_tool allowed; A2 list_resources serverInAllowList false, eager permission denied; C write_file, no permission; D /help replied; E-load 5 updates before the answer
 - O1: scripts/agy-acp-probe.ts
 - O2: docs/notes/2026-12-16-agy-acp-probe.md
+- 3: docs/config.md `mode` (default = accept-edits on ACP); docs/security.md §5 agy row (eager tools, resource reads); `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c '#144'` → 3
 
 ## Review triage
 - codex-plan r1: 6 findings

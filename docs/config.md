@@ -143,7 +143,9 @@ an existing binding, including removing it, is **safe**.
 #### `mode`
 
 agy's `--mode` for `implement`, defaulting to `accept-edits`. Changes are
-**loosening**.
+**loosening**. On ACP (the default transport) `default` and `accept-edits` behave
+the same: agy edits workspace files without asking either way (probed on agy
+1.5.31, #144).
 
 #### `sandbox`
 
