@@ -111,6 +111,9 @@ None yet.
 
 ## Evidence
 
+- 1: `npm run check` → 630 pass, 0 fail
+- 1 red: `node --test test/agy-acp.test.ts test/runs.test.ts` (old src) → 5 fail
+
 ## Review triage
 - codex-plan r1: 5 findings
 - codex-plan r1 F1 [blocker] O4 as planned breaks the early-permission test => fixed (spec reopened: after-cancel only)

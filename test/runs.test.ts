@@ -932,6 +932,7 @@ test("known adapter errors keep their code and everything else becomes backend_e
     ["approval_unanswered", "approval_unanswered"], ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
+    ["unsupported: agy acp cannot resume", "unsupported"],
     ["x: connecting to sandbox server: user@host", "connecting to sandbox server"], ["user@host refused", "backend_error"],
   ]) {
     await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
