@@ -129,6 +129,10 @@ None yet.
 
 - 2: `npm run check` → 639 pass, 0 fail
 - 2 red: `node --test test/agy-acp.test.ts test/runs.test.ts` (old src) → 8 fail
+- 1: `npm run lint` → exit 0 (scripts/agy-acp-probe.ts linted)
+- 1: `XDG_STATE_HOME=<tmp>/state node scripts/agy-acp-probe.ts all <tmp>` and `... mcp2 <tmp>` → A-mcp call_mcp_tool allowed; A2 list_resources serverInAllowList false, eager permission denied; C write_file, no permission; D /help replied; E-load 5 updates before the answer
+- O1: scripts/agy-acp-probe.ts
+- O2: docs/notes/2026-12-16-agy-acp-probe.md
 
 ## Review triage
 - codex-plan r1: 6 findings
