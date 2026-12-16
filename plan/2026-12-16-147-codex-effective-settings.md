@@ -243,6 +243,9 @@ Revert the squash commit.
 - 2: `node --test test/codex.test.ts` → 62 pass, 0 fail
 - 2 red: `node --test test/codex.test.ts` on the old src → 21 fail (mismatch, malformed, resume and init-event cases)
 - 2: `npm run check` → 704 pass, 1 fail: `slow spawn answers before the deadline` (test/runs.test.ts, untouched; host loaded by three agent runs); alone 3 of 3 pass
+- 3: `node --test --test-name-pattern="known adapter errors" test/runs.test.ts` → 1 pass, 0 fail
+- 3: red on the old src → 1 fail (`backend_error` instead of `effective_settings_mismatch`)
+- 3: `npm run check` → 705 pass, 0 fail
 
 ## Review triage
 - codex r1: 4 findings

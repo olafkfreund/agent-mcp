@@ -152,6 +152,7 @@ function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("owner_action:")) return "owner_action";
   if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
   if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
+  if (error.startsWith("effective_settings_mismatch")) return "effective_settings_mismatch";
   if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
     || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
   // A transient pattern never yields a classified code: those come only from a structured field (#89).
