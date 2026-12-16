@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 146
 intent: intent/2026-12-16-146-codex-mcp-inventory.md
 ---
@@ -49,6 +49,9 @@ intent: intent/2026-12-16-146-codex-mcp-inventory.md
   when agent-mcp disabled that server and the status is exactly `"disabled"`. `codex_apps` is absent when
   disabled, so it is never exempt. If a later Codex drops or renames the value, restricted runs with a
   disabled stdio server fail closed (`mcp_inventory_unexpected`) until the rule is updated.
+  Second owner decision (2026-12-16, after the diff review): the same capture for the host's 7
+  `streamable_http` servers showed C1 `"connected"` (one `"failed"`) and C2/C3 `"disabled"`, so the
+  exemption covers `stdio` and `streamable_http` servers; any other or missing transport type is never exempt.
 - The walk takes about 2 s on p620, most of it stdio server start-up; the owner accepted it over the
   intent's ~1 s budget. The discovery timeout still bounds it.
 
