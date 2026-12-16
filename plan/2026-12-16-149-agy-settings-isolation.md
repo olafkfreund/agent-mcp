@@ -366,3 +366,4 @@ Revert the squash commit. No state, config or agy file is written by this change
 - agy-diff r1 F3 trees record size and mtime, not content, and `skills/` is not denied, so a same-size edit with a restored mtime is missed => rejected: the approved spec fingerprints trees by listing, not content, and the owner left `skills/` out of the denial; detection is documented as after the fact
 - agy-diff r1 F4 a child HOME ending in `/` skipped the `~` and `$HOME` forms of the denial => fixed (HOME's trailing slashes dropped first; test)
 - agy-diff r1 F5 three changed files are not in `files:` => rejected: each is recorded under Deviations, and this repo has no `files:` check
+- agy-diff r2: 0 findings
