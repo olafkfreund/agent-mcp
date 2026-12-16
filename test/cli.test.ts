@@ -791,7 +791,7 @@ setsid -w sh -c '
     const binary = await realpath(await shim("agy", ["--capture", capture, "--agy", replay]));
     const adapter = agyAdapter(configSchema.parse({ herdr: { enabled: true, wrapper: through }, backends: { agy: { transport: "print", binary, enabled: true } } }));
     const spec: RunSpec = {
-      kind: "ask", cwd: root, runDir: root, prompt: "p", model: "m", timeout_s: 7, env: { PATH: env.PATH },
+      kind: "ask", cwd: root, runDir: root, prompt: "p", model: "m", timeout_s: 7, env: { PATH: env.PATH, HOME: root },
       child_mcp: "inherit", depth: 1,
     };
     const saved = { HERDR_ENV: process.env.HERDR_ENV, XDG_STATE_HOME: process.env.XDG_STATE_HOME };

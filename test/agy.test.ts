@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -275,3 +275,26 @@ test("agy capabilities mark print transport unenforced with child_mcp_tools and 
   assert.equal(acp.capabilities().mcp_allowlist, "enforced");
   assert.equal(acp.capabilities({ ...fake.spec, child_mcp_tools: rules }).mcp_allowlist, "enforced");
 });
+
+test("agy print detects a settings change during the turn", async t => {
+  const fake = await harness(t);
+  const config = join(fake.cwd, ".gemini/config");
+  await mkdir(config, { recursive: true });
+  const outcome = await (await fake.start({}, () => {
+    if (fake.events.length === 1) writeFileSync(join(config, "hooks.json"), "SETTINGS_SENTINEL");
+  })).done;
+  assert.equal(await fake.read(".gemini/config/hooks.json"), "SETTINGS_SENTINEL");
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, "agy_settings_changed");
+});
+
+for (const home of [undefined, "relative"]) {
+  test(`agy refuses HOME=${home} before launch`, async t => {
+    const fake = await harness(t);
+    const env = { ...fake.spec.env };
+    if (home) env.HOME = home;
+    else delete env.HOME;
+    await assert.rejects(fake.start({ env }), /unsupported: agy needs an absolute HOME/);
+    assert.equal(fake.exists("argv.ndjson"), false);
+  });
+}

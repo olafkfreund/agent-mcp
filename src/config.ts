@@ -107,6 +107,8 @@ const credentialDefaults = [
   "~/.docker/config.json", "~/.config/gh/hosts.yml", "~/.config/gcloud", "~/.azure",
   "~/.npmrc", "~/.pypirc", "~/.vault-token",
   "~/.codex/auth.json", "~/.claude.json", "~/.claude/.credentials.json", "~/.gemini/oauth_creds.json",
+  "~/.gemini/antigravity-cli/settings.json", "~/.gemini/config/config.json", "~/.gemini/config/hooks.json",
+  "~/.gemini/config/mcp_config.json", "~/.gemini/config/hooks", "~/.gemini/config/plugins",
 ];
 
 const policy = z.strictObject({

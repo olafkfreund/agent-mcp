@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
+import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
-import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, parseServers, startAcp, workspaceServers } from "./agy-acp.ts";
+import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, parseServers, settingsChanges, settingsFingerprint, startAcp, workspaceServers } from "./agy-acp.ts";
 import { launch, type Launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
 
@@ -74,7 +75,7 @@ export function agyAdapter(config: Config): Adapter {
     }
   }
 
-  async function start(spec: RunSpec, sink: EventSink) {
+  async function startTransport(spec: RunSpec, sink: EventSink) {
     if (spec.agent) {
       const agents = await discover(spec, ["agents"], lines).catch(() => {
         throw new Error("agy agent discovery failed");
@@ -218,6 +219,19 @@ export function agyAdapter(config: Config): Adapter {
         await done;
       },
     };
+  }
+
+  async function start(spec: RunSpec, sink: EventSink) {
+    const home = spec.env.HOME;
+    if (!home || !isAbsolute(home)) throw new Error("unsupported: agy needs an absolute HOME");
+    const before = await settingsFingerprint(home);
+    const handle = await startTransport(spec, sink);
+    const done = handle.done.then(async (outcome): Promise<BackendOutcome> => {
+      const changes = await settingsFingerprint(home).then(after => settingsChanges(before, after)).catch(() => ["fingerprint"]);
+      for (const label of changes) sink({ t: Date.now(), type: "warning", text: `agy_settings_changed: ${label}` });
+      return changes.length ? { ...outcome, status: "failed", error: "agy_settings_changed" } : outcome;
+    });
+    return { ...handle, done };
   }
 
   const probeOptions = () => ({ env: childEnv(process.env, "agy", config, 0) });

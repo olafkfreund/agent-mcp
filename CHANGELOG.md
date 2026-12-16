@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Security: agy implement runs deny commands naming agy's settings files, and
+  those six paths are default credential paths for every backend (#149).
+- Security: a run that changes agy's settings fails with `agy_settings_changed`
+  and a warning naming the file (#149).
+- Security: agy ACP runs check the requested mode and effort against the lists
+  agy offers and refuse one it does not (#149).
 - Security: the default credential paths also protect `auth.json` under the
   `CODEX_HOME` the server and its Codex children use (#150).
 - Fixed: doctor checks the Codex login before starting Codex with a forced
