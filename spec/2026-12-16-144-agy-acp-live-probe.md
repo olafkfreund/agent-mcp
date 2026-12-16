@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 144
 intent: intent/2026-12-16-144-agy-acp-live-probe.md
 ---
