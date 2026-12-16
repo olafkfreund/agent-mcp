@@ -22,13 +22,13 @@ function session(label: string, kind: "ask" | "implement" | "review") {
     if (m.method === "session/request_permission") {
       const c = m.params?.toolCall ?? {};
       const d2 = answerPermission(kind, m.params, ["context7"], [], undefined, undefined);
-      log({ label, ev: "permission", name: c.name, kind: c.kind, title: String(c.title ?? "").slice(0, 60), rawKeys: Object.keys(c.rawInput ?? {}), locations: (c.locations ?? []).length,
-        server: c.rawInput?.ServerName, tool: c.rawInput?.ToolName, options: (m.params?.options ?? []).map((o: any) => o.kind), allowed: d2.allowed, reason: d2.reason });
+      log({ label, ev: "permission", name: c.name, kind: c.kind, rawKeys: Object.keys(c.rawInput ?? {}), locations: (c.locations ?? []).length,
+        serverInAllowList: typeof c.rawInput?.ServerName === "string" ? ["context7"].includes(c.rawInput.ServerName) : undefined, options: (m.params?.options ?? []).map((o: any) => o.kind), allowed: d2.allowed, reason: d2.reason });
       p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: d2.answer }) + "\n");
     } else if (m.method === "session/update") {
       updates++;
       const u = m.params?.update ?? {};
-      if (u.sessionUpdate === "tool_call") log({ label, ev: "tool_call", name: u.name, kind: u.kind, title: String(u.title ?? "").slice(0, 60), rawKeys: Object.keys(u.rawInput ?? {}), ...(typeof u.rawInput?.ServerName === "string" && { serverInAllowList: ["context7"].includes(u.rawInput.ServerName), serverIsAgentMcp: u.rawInput.ServerName === "agent-mcp" }) });
+      if (u.sessionUpdate === "tool_call") log({ label, ev: "tool_call", name: u.name, kind: u.kind, rawKeys: Object.keys(u.rawInput ?? {}), ...(typeof u.rawInput?.ServerName === "string" && { serverInAllowList: ["context7"].includes(u.rawInput.ServerName), serverIsAgentMcp: u.rawInput.ServerName === "agent-mcp" }) });
       else if (u.sessionUpdate !== "agent_message_chunk" && u.sessionUpdate !== "tool_call_update" && u.sessionUpdate !== "agent_thought_chunk") log({ label, ev: "update", type: u.sessionUpdate });
       if (u.sessionUpdate === "agent_message_chunk") text += u.content?.text ?? "";
     } else if (m.id !== undefined && m.method) {

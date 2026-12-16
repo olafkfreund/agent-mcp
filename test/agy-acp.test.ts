@@ -56,6 +56,25 @@ for (const [label, name, childMcp, reason] of [
   });
 }
 
+test("eager MCP permission (#144) counts workspace servers that agy mcp list omits", async (t) => {
+  const name = "mcp_foo_bar_baz";
+  const fake = await harness(t, { mcpList: ["foo"],
+    turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+  await mkdir(join(fake.cwd, ".agents"), { recursive: true });
+  await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { foo_bar: {} } }));
+  await (await fake.start({ child_mcp: ["foo"] })).done;
+  const reply = (await fake.transcript()).find(line => line.permission === name)?.reply;
+  assert.equal(reply?.result?.outcome?.optionId, "deny");
+  assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["server_not_allowed"]);
+});
+
+test("resource policy stop (#144) with an output schema gives no JSON warning", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ resource: { name: "list_resources", server: "other" }, stall: true }] });
+  const out = await (await fake.start({ child_mcp: ["allowed"], output_schema: { type: "object" } })).done;
+  assert.deepEqual(out.denied_actions, ["list_resources"]);
+  assert.ok(!fake.events.some(e => e.type === "warning" && /not valid JSON/.test(e.text)), JSON.stringify(fake.events));
+});
+
 for (const [name, server] of [["list_resources", "other"], ["read_resource", "other"], ["list_resources", undefined],
   ["read_resource", "bad/name"]] as const) {
   test(`resource policy stop (#144) ${name} ${server}`, { timeout: 5_000 }, async (t) => {

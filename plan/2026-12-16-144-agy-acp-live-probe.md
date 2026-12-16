@@ -123,7 +123,10 @@ Revert the squash commit.
 
 ## Deviations
 
-None yet.
+- Step 2 (after agy diff review r1): eager names also count workspace MCP servers from `.agents/mcp_config.json`,
+  which `agy mcp list` omits; `parseServers` and `workspaceServers` moved from `src/backends/agy.ts` into
+  `src/backends/agy-acp.ts` (agy.ts imports them), so `src/backends/agy.ts` changes though it is not in `files:`.
+- `docs/notes/2026-12-16-agy-acp-probe.md` (the O2 record, committed with the spec) is not in `files:`.
 
 ## Evidence
 
@@ -134,6 +137,11 @@ None yet.
 - O1: scripts/agy-acp-probe.ts
 - O2: docs/notes/2026-12-16-agy-acp-probe.md
 - 3: docs/config.md `mode` (default = accept-edits on ACP); docs/security.md §5 agy row (eager tools, resource reads); `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c '#144'` → 3
+- 2: `node --test --test-name-pattern="workspace servers" test/agy-acp.test.ts` → 1 pass (red on the r1 code: 1 fail)
+- 2: `node --test --test-name-pattern="no JSON warning" test/agy-acp.test.ts` → 1 pass (red without the guard: 1 fail)
+- 2: `npm run check` → 641 pass, 0 fail
+- O3: `node --test test/agy-acp.test.ts` → eager, ambiguity, workspace-server, resource-stop and slash tests pass
+- O4: live p620, branch RunManager, scratch state: doctor `--probe --backend agy` → acp-probe ok; agy review base:main (run d4fa0292) → succeeded, found the off-by-one; ask using llm-index status (run d68f61db) → succeeded; ask using context7 (run 5452876d) → failed denied_actions, server_not_allowed
 
 ## Review triage
 - codex-plan r1: 6 findings
@@ -143,3 +151,8 @@ None yet.
 - codex-plan r1 F4 O1 check covered one probe case; no state isolation => fixed (plan r2: all cases, XDG_STATE_HOME)
 - codex-plan r1 F5 O2 claimed more than recorded => fixed (plan r2: deferral; server membership re-recorded)
 - codex-plan r1 F6 O4 live check omitted the review => fixed (plan r2)
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 [blocker] workspace MCP servers missing from eager resolution => fixed (deviation; workspace test)
+- agy-diff r1 F2 docs/notes not in files: => fixed (recorded under Deviations)
+- agy-diff r1 F3 probe script logged server/tool names and titles => fixed (shape-only fields)
+- agy-diff r1 F4 policy stop with output_schema warned about JSON => fixed (guard and test)

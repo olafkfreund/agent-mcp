@@ -3,8 +3,8 @@
 import { constants as F, type BigIntStats } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { lstat, mkdir, open, readdir, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { lstat, mkdir, open, readdir, readFile, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { activeStateDir } from "../active.ts";
 import { git, stripSecrets, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
@@ -36,12 +36,41 @@ function serverAllowed(server: unknown, childMcp: RunSpec["child_mcp"]): server 
   return typeof server === "string" && safeName.test(server) && (childMcp === "inherit" || childMcp.includes(server));
 }
 
+const lines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+
+/** `agy mcp list` prints a table only; anything unrecognised is an error, so the allowlist fails closed. */
+export function parseServers(text: string): string[] {
+  const [header, ...rows] = lines(text);
+  if (header === "No MCP servers configured." && !rows.length) return [];
+  if (!/^NAME\s+TYPE\s+STATUS\b/.test(header ?? "")) throw new Error("unexpected MCP server list");
+  return rows.map((row) => {
+    const fields = row.split(/\s+/);
+    if (!/^(enabled|disabled)$/.test(fields[2] ?? "")) throw new Error("unexpected MCP server row");
+    return fields[0];
+  });
+}
+
+// `agy mcp list` omits workspace servers, which agy still starts.
+export async function workspaceServers(cwd: string): Promise<string[]> {
+  const names: string[] = [];
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    const text = await readFile(join(dir, ".agents", "mcp_config.json"), "utf8").catch((error) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return "";
+    });
+    if (text.trim()) names.push(...Object.keys(JSON.parse(text).mcpServers ?? {}));
+    if (dirname(dir) === dir) return names;
+  }
+}
+
+/**
+ * Every MCP server agy may start for this run: `agy mcp list` plus workspace servers (#144). Names are kept as
+ * listed, safe or not, so a prefix shared with any of them stays ambiguous; any failure gives [] (all eager calls denied).
+ */
 async function configuredServers(binary: string, cwd: string, env: Record<string, string>): Promise<string[]> {
   try {
     const { stdout } = await promisify(execFile)(binary, ["mcp", "list"], { cwd, env: stripSecrets(env), timeout: 10_000, killSignal: "SIGKILL" });
-    const [header, ...rows] = stdout.trim().split("\n");
-    if (!/^NAME\s+TYPE\s+STATUS\b/.test(header)) return [];
-    return rows.map(row => row.trim().split(/\s+/, 1)[0]).filter(name => safeName.test(name));
+    return [...parseServers(stdout), ...await workspaceServers(cwd)];
   } catch {
     return [];
   }
@@ -523,7 +552,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     const exit_code = policyStopped || (answered && child.terminated() && exit.signal) ? 0 : exit.exit_code;
     const status = cancelled ? "cancelled" : (policyStopped || answered) && exit_code === 0 ? "succeeded" : "failed";
     let structured_output: unknown;
-    if (spec.output_schema && status === "succeeded") {
+    if (spec.output_schema && status === "succeeded" && !policyStopped) {
       try {
         // agy has no native schema output and often fences its JSON.
         structured_output = JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(finalText)?.[1] ?? finalText);
