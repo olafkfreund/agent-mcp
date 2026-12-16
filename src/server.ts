@@ -765,8 +765,9 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   }, ({ target }) => prompt([
     "Get a second opinion through agent-mcp from a different agent than the one that did the work.",
     "1. Call run_start with kind `review` for a diff, or `ask` for a plan or a question. Set review_target only for a"
-      + " plain native review. If the reviewer must follow your own instructions, leave it out and name the target in"
-      + " the prompt: with review_target, Codex ignores the prompt and the result says prompt_ignored.",
+      + " plain native review on Codex. If the reviewer must follow your own instructions, leave it out and name the target in"
+      + " the prompt: with review_target, Codex ignores the prompt and the result says prompt_ignored. On agy (ACP),"
+      + " review_target puts the target's diff in agy's prompt, and your prompt is still followed.",
     "2. Poll run_status with until set to terminal. A terminal status carries result; call run_result only when result is missing.",
     "3. Verify each finding yourself. The review is advice only and never an approval.",
     "",

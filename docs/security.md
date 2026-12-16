@@ -236,7 +236,9 @@ On ACP, agy asks before each shell command and MCP tool call, and agent-mcp
 answers: a `review` or `ask` run has every command denied, and an `implement`
 run has them allowed. agy does not ask before workspace edits on ACP, so those
 still rely on plan mode and the workspace checks. Because commands are denied,
-an agy reviewer can't run `git diff`: pass the diff in the prompt.
+an agy reviewer can't run `git diff`; for a `review` with `review_target`,
+agent-mcp runs git itself (hooks, fsmonitor, external diff and textconv off)
+and puts up to 200,000 characters of the diff in the first prompt (#139).
 A `review` or `ask` run's first prompt also tells agy it has no shell and to
 work from file reads, except doctor's probe run, which must still try a
 command (#136).

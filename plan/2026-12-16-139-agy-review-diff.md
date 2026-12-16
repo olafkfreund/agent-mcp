@@ -194,6 +194,8 @@ None yet.
 - 1 red: `node --test test/diff.test.ts` (old src/diff.ts) → SyntaxError: no export named 'REVIEW_DIFF_CAP'
 - 2: `npm run check` → 626 pass, 0 fail
 - 2 red: `node --test --test-name-pattern="#139" test/agy-acp.test.ts` (old agy-acp.ts) → 2 fail
+- 3: `grep -n "#139" docs/security.md docs/tools.md CHANGELOG.md` → security.md:241, tools.md:154, CHANGELOG.md:7
+- 3: `npm run check` → 626 pass, 0 fail (server.test.ts second-opinion assertion updated)
 
 ## Review triage
 - codex-plan r1: 7 findings

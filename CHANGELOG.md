@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added: an agy review on ACP with `review_target` gets the target's diff in its
+  prompt, produced by agent-mcp with its git safety flags and cut at 200,000
+  characters; a target git can't resolve fails with `review_diff_failed` (#139).
 - Fixed: agy review and ask prompts on ACP now tell agy up front that shell
   commands are denied and to work from file reads (#136).
 - Fixed: tool names that fail the `run_status` name rule are now stored as
