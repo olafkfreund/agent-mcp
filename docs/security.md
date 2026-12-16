@@ -237,6 +237,9 @@ answers: a `review` or `ask` run has every command denied, and an `implement`
 run has them allowed. agy does not ask before workspace edits on ACP, so those
 still rely on plan mode and the workspace checks. Because commands are denied,
 an agy reviewer can't run `git diff`: pass the diff in the prompt.
+A `review` or `ask` run's first prompt also tells agy it has no shell and to
+work from file reads, except doctor's probe run, which must still try a
+command (#136).
 On the print transport, agy skips permission prompts on every `review` and
 `ask` run, and on `implement` only when the role sets
 `permission_mode: "bypassPermissions"`. A read-only agy run there relies on

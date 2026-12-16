@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: agy review and ask prompts on ACP now tell agy up front that shell
+  commands are denied and to work from file reads (#136).
 - Fixed: tool names that fail the `run_status` name rule are now stored as
   `unknown` in the run log and `run_result.denials` (#133).
 - Fixed: a Codex native review now runs on the run's model, not Codex's

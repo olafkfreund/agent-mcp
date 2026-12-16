@@ -16,6 +16,10 @@ import { doctor } from "../src/doctor.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
 const fakeAcp = new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname;
+const noShellNote = "agent-mcp: this run is read-only and has no shell. Do not run any command (run_command, git, npm or any " +
+  "other): every command is denied, and one denied command fails the whole run. Work only from file reads and " +
+  "the MCP tools you are allowed. If the prompt names a review target or a git range, review the files and any " +
+  "diff the prompt gives; do not try to run git to see it.";
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const command = (commandLine: string) => ({ name: "run_command", kind: "execute", rawInput: { CommandLine: commandLine } });
@@ -113,11 +117,29 @@ test("agy acp review: startup order and values, the prompt, denials by name, eve
   assert.deepEqual(byMethod("session/set_config_option"), { sessionId: "s-acp", configId: "thought_level", value: "low" });
   const text = byMethod("session/prompt").prompt[0].text;
   assert.ok(text.includes("Be brief.") && text.includes("Review target: uncommitted") && text.includes("Output JSON schema") && text.includes("Test prompt"));
+  assert.ok(text.startsWith(noShellNote + "\n\n"), "review prompt starts with the no-shell note");
   const replies = lines.filter((line) => line.permission).map((line) => line.reply.result.outcome.optionId);
   assert.deepEqual(replies, ["deny", "deny", "allow", "deny"]);
   assert.ok(fake.events.some((event) => event.type === "tool_call" && event.name === "run_command"));
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.name === "allowed/echo" && event.ok));
   assert.ok(!JSON.stringify(fake.events).includes("touch x"), "command text never reaches events");
+});
+
+test("agy acp tells review and ask runs they have no shell, but not implement or the probe (#136)", { timeout: 20_000 }, async (t) => {
+  const originalPrompt = "Be brief.\n\nTest prompt";
+  for (const [name, overrides, expected] of [
+    ["ask", { kind: "ask" }, noShellNote + "\n\n" + originalPrompt],
+    ["implement", { kind: "implement" }, originalPrompt],
+    ["probe", { kind: "ask", acp_probe: true }, originalPrompt],
+  ] as const) {
+    await t.test(name, async (t) => {
+      const fake = await harness(t, {});
+      const out = await (await fake.start({ instructions: "Be brief.", ...overrides })).done;
+      assert.equal(out.status, "succeeded", out.error);
+      const prompt = (await fake.transcript()).find((line) => line.method === "session/prompt");
+      assert.equal(prompt.params.prompt[0].text, expected);
+    });
+  }
 });
 
 test("agy acp implement allows commands, refuses auto mode and unknown effort before spawning (#87)", { timeout: 20_000 }, async (t) => {

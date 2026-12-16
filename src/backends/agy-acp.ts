@@ -122,9 +122,15 @@ export function handshakeOf(result: unknown): string | undefined {
   return value?.protocolVersion === ACP_PROTOCOL && value.agentInfo?.name === ACP_AGENT_NAME ? acpTestedHandshake : undefined;
 }
 
-/** The first prompt, as the print transport writes it (agy has no appended system instructions). */
+const NO_SHELL_NOTE = "agent-mcp: this run is read-only and has no shell. Do not run any command (run_command, git, npm or any " +
+  "other): every command is denied, and one denied command fails the whole run. Work only from file reads and " +
+  "the MCP tools you are allowed. If the prompt names a review target or a git range, review the files and any " +
+  "diff the prompt gives; do not try to run git to see it.";
+
+/** The first ACP prompt, with a no-shell note for review and ask runs outside the doctor probe. */
 export function firstPrompt(spec: RunSpec): string {
-  return [spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`,
+  return [(spec.kind === "review" || spec.kind === "ask") && !spec.acp_probe && NO_SHELL_NOTE,
+    spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`,
     spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
     .filter(Boolean).join("\n\n");
 }

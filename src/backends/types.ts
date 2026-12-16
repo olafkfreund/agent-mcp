@@ -62,6 +62,8 @@ export interface RunSpec {
   output_schema?: Record<string, unknown>;
   resume_session?: string;
   review_target?: ReviewTarget;
+  /** Set only for doctor's ACP probe run (#136). */
+  acp_probe?: true;
   timeout_s: number;
   /** The complete child environment; nothing else is inherited. */
   env: Record<string, string>;
