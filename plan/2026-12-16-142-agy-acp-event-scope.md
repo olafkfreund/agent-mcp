@@ -27,7 +27,8 @@ advertises `loadSession`; prompt results carry `inputTokens`, `outputTokens`, `c
 (1) message chunks and tool calls are handled only while `prompting` and for this run's `sessionId`;
 (2) at most one `tool_result` per tool-call id; (3) a resume against an agy whose `initialize` does not
 advertise `loadSession` (or `load_session`) fails with `unsupported: agy acp cannot resume`; (4) a permission
-request that is not live is answered `cancelled` and records nothing; (5) usage (owner-approved change):
+request that arrives after a cancel is answered `cancelled` and records nothing (early and foreign-session
+requests are still recorded, as today); (5) usage (owner-approved change):
 `input = inputTokens + cachedReadTokens + cachedWriteTokens`, `output = outputTokens + thoughtTokens`,
 `total = input + output`, a missing field counts 0, no finite field at all leaves usage unknown (#120).
 
@@ -49,8 +50,9 @@ request that is not live is answered `cancelled` and records nothing; (5) usage 
      message.params?.sessionId === sessionId`; the image tracking's own check (line ~383) then reduces to
      `implement && typeof call.toolCallId === "string"`.
    - keep a `finished = new Set<string>()`; emit `tool_result` only when the id is not yet in it, then add it.
-   - `receive`, the permission branch (lines ~334-353): when `!live`, answer `cancelled` and record nothing
-     (no `denied.push`, no `warning`, no `tool_denied`, no `permission_denied`).
+   - `receive`, the permission branch (lines ~334-353): when `cancelled`, answer `cancelled` and record
+     nothing (no `denied.push`, no `warning`, no `tool_denied`, no `permission_denied`). Other non-live
+     requests keep today's behaviour (`test/agy-acp.test.ts:390-395` stays unchanged).
    - `flow` (lines ~450-456): keep the `initialize` result; before `session/load`, if
      `agentCapabilities.loadSession !== true && agentCapabilities.load_session !== true`, throw
      `new Error("unsupported: agy acp cannot resume")` (already mapped to `unsupported` by `errorCode`).
@@ -58,7 +60,20 @@ request that is not live is answered `cancelled` and records nothing; (5) usage 
    Fake agy `test/fixtures/agy/fake-acp.mjs`: new scenario keys as needed, e.g. `replayOnLoad` (updates sent
    before the `session/load` answer), `foreignSession` (an update with another `sessionId` during a turn),
    `duplicateResult`, `noLoadSession`, `permissionAfterCancel`, and `usage` with all six fields.
-   Tests in `test/agy-acp.test.ts`, one per outcome O1-O5, each red on `origin/main` first.
+   Tests in `test/agy-acp.test.ts`, red on `origin/main` first:
+   - O1: the fake sends distinct text and a tool call during `session/load` (resumed run) and, during the
+     prompt, a text chunk and a tool call for another `sessionId`; assert the run's exact `final_text`, its
+     `tool_call`/`tool_result` events and `tool_calls` count hold only the own-turn ones (positive control:
+     the own-turn text and tool call are present).
+   - O2: two `completed` updates for one id → one `tool_result`.
+   - O3: adapter harness (`harness().start`): resume with `initialize` lacking `agentCapabilities`, and with
+     `loadSession: false` → `done` error `unsupported: agy acp cannot resume` and the transcript has no
+     `session/load`; resume with only `load_session: true` → succeeds. Manager level (`test/runs.test.ts`):
+     the result's error is `unsupported`.
+   - O4: the fake, on receiving `session/cancel`, sends a permission request, records the `cancelled` reply,
+     then answers the prompt; assert the reply and that no denial, warning or `permission_denied` event was
+     recorded. A same-session update sent in that window is not recorded either.
+   - O5: a prompt result with all six fields → the approved sums.
    → verify by `node --test test/agy-acp.test.ts test/runs.test.ts`, then `npm run check`.
    Deps: none
    Traps: the #120 rule stays (no figures → no `usage` event); the doctor probe (`acp_probe`) and the #136
@@ -81,8 +96,10 @@ request that is not live is answered `cancelled` and records nothing; (5) usage 
 ## Tests
 
 - `npm run check` → 0 fail.
-- Live (O6) on p620 from the branch, scratch `XDG_STATE_HOME`: an agy ask, then a resume of its session with a
-  follow-up review prompt; the resumed run's `events` contain no `message_delta` from the first run.
+- Live (O6) on p620 from the branch, scratch `XDG_STATE_HOME`: an agy ask "Reply with exactly: FIRST-MARK",
+  then a `kind: review` run with `resume_session` set to its session and the prompt "Reply with exactly:
+  SECOND-MARK" → both succeeded, the second on the original session; its `events` contain SECOND-MARK and no
+  FIRST-MARK.
 
 ## Rollback
 
@@ -95,3 +112,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 5 findings
+- codex-plan r1 F1 [blocker] O4 as planned breaks the early-permission test => fixed (spec reopened: after-cancel only)
+- codex-plan r1 F2 O1 check covered only the log, not tools or final text => fixed (plan r2)
+- codex-plan r1 F3 O4 test would not exercise the cancel race => fixed (plan r2: request sent on cancel)
+- codex-plan r1 F4 O3 needs adapter and result assertions, both spellings => fixed (plan r2)
+- codex-plan r1 F5 O6 live check could pass vacuously => fixed (plan r2: two markers, review kind)
