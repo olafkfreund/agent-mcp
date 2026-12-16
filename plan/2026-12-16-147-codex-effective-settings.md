@@ -133,7 +133,8 @@ Choices the spec left to the plan:
    - Call site `src/backends/codex.ts:552-555`: keep the reply (`const reply = resume ? ... : ...; const {
      thread } = reply;`), then after `sessionId = thread.id` (line 554) and before `checkThreadTools` (line 555):
      emit `{ t: Date.now(), type: "status", status: "init", ...(safe model && { model }),
-     ...(safe provider && { provider }) }` with safe meaning `typeof === "string" && toolName.test(value)`; then `const field = settingsMismatch(reply,
+     ...(safe provider && { provider }) }` with safe meaning `typeof === "string" && toolName.test(value)`;
+     then `const field = settingsMismatch(reply,
      spec, sandbox); if (field) throw new Error(\`effective_settings_mismatch: ${field}\`);`. The existing
      `.catch` at line 559 turns that into `finish("failed", ...)`, so no turn is started.
    - `test/codex.test.ts` `harness` (lines 33-81): before the trace is written (line 54), rewrite every `in`
