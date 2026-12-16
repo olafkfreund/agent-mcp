@@ -212,7 +212,9 @@ agy's ACP rows hold only when two things are true (#126):
 
 - agent-mcp starts `agy acp` with its own CLI settings directory
   (`--cli_dir_name agent-mcp-child`), so the owner's interactive agy
-  permission settings never answer a request for agent-mcp's child;
+  permission settings never answer a request for agent-mcp's child. The folder
+  isolates agy's cache and logs only: the owner's `settings.json` and
+  `~/.gemini/config` are shared with the child (see [agy settings](#agy-settings));
 - `agent-mcp doctor --probe --backend agy` passed for the installed agy
   version. A failed probe refuses every agy ACP run (`acp_probe_failed`),
   whatever `allow_unverified` says. A version not yet probed is admitted with
@@ -372,9 +374,11 @@ owner, prints it.
 
 ## Credential paths
 
-Children are kept from the files in `policy.credential_paths` (17 defaults:
-SSH, cloud, Git, registry and the three agents' own logins; agy's settings
-folders under `~/.gemini` are not among them, #149) plus
+Children are kept from the files in `policy.credential_paths` (23 defaults:
+SSH, cloud, Git, registry, the three agents' own logins and agy's six settings
+paths, `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
+`hooks.json`, `mcp_config.json`, `hooks/` and `plugins/`; `~/.gemini/config/skills`
+is left out because it is agy's default skill folder, #149) plus
 `policy.extra_credential_paths` and any project `credential_paths` (#88).
 How far depends on the backend, and `agents_list` and `doctor` report it:
 
@@ -382,13 +386,34 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 | --- | --- | --- | --- |
 | Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
 | Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
-| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied; `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
+| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
 
 Denials go into `denied_actions` by tool name only; no event names a path
 outside the workspace.
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
+
+## agy settings
+
+agy reads its settings from the owner's `~/.gemini`: `antigravity-cli/settings.json`
+and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugins/`,
+`skills/`). The child shares them, and agy writes files without asking (#149):
+
+- A command naming one of them is denied, so a shell edit is prevented.
+- Any other change (agy's own file tools included) is detected after the run:
+  agent-mcp fingerprints those files and the listings of `hooks/`, `plugins/` and
+  `skills/` before the run and compares them after. A change fails the run with
+  `agy_settings_changed` and a warning naming the file; check that file. agent-mcp
+  never restores it, and the run is never retried.
+- A listing is bounded to 2,000 entries, past which the folder is recorded as too
+  large. Symlinked folders are followed, so a re-pointed link or an edit inside a
+  linked skill is seen.
+- Not covered: a change made by a run that was cancelled or timed out, or by a
+  leftover agy process after its run ended, is not reported (#159).
+- Plan mode writes `implementation_plan.md` under
+  `~/.gemini/antigravity-cli/brain/`, outside the workspace; that folder is not
+  watched.
 
 ## agy image work
 
@@ -437,7 +462,10 @@ the feature off.
   policy, not the one it started with. For agy on ACP, a read-only kind means
   plan mode with every shell command denied by permission answer (#87); on
   the print transport, plan mode with permission prompts skipped, backed by
-  the workspace checks (#23).
+  the workspace checks (#23). For Codex on the app server, the reply to
+  `thread/start` and `thread/resume` is checked before the first turn (cwd,
+  approval policy, sandbox type, network, writable roots); a mismatch fails
+  the run with `effective_settings_mismatch` (#147).
 - **A6.** Runs belong to the server that started them. Only runs whose owner
   process is gone are reaped.
 

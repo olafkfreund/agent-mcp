@@ -1343,7 +1343,13 @@
             "~/.codex/auth.json",
             "~/.claude.json",
             "~/.claude/.credentials.json",
-            "~/.gemini/oauth_creds.json"
+            "~/.gemini/oauth_creds.json",
+            "~/.gemini/antigravity-cli/settings.json",
+            "~/.gemini/config/config.json",
+            "~/.gemini/config/hooks.json",
+            "~/.gemini/config/mcp_config.json",
+            "~/.gemini/config/hooks",
+            "~/.gemini/config/plugins"
           ],
           "type": "array",
           "items": {

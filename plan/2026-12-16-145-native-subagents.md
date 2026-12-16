@@ -237,6 +237,9 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - Step 2: the cited lines moved after #152 merged (`src/runs.ts:655`, the #106 test at `test/runs.test.ts:3705`); the change is as planned.
 - Step 4: `test/denials.test.ts:80` asserts the exact `REASONS` list, so it gains `delegation` (a file the plan did
   not list).
+- Merging main after #149: `answerPermission` takes #149's `settingsHome` before this plan's
+  `allowDelegate`, so the step 4 call passes `spec.env.HOME, spec.allow_delegate` and the positional test call
+  in `test/agy-acp.test.ts` gains an `undefined`. `npm run check` after the merge → 769 pass, 0 fail.
 
 ## Evidence
 

@@ -129,7 +129,7 @@ export type RunEvent = { t: number } & (
   | { type: "tool_result"; name: string; id?: string; ok: boolean; output?: string }
   | { type: "subagent"; name: string; status: string }
   | { type: "usage"; usage: Usage }
-  | { type: "status"; status: string }
+  | { type: "status"; status: string; model?: string; provider?: string }
   // A tool call refused by child_mcp_tools, named server/tool (#114).
   | { type: "tool_denied"; name: string }
   // The exact tools a backend registered for a ruled server (#114).
