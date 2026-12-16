@@ -150,7 +150,8 @@ and the output is kept (#82).
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
-instructions. On agy and Claude the target is added to the prompt.
+instructions. On agy and Claude the target is added to the prompt. On agy (ACP), `review_target` makes agent-mcp
+put the target's diff in the prompt, which agy follows (#139).
 
 **agy images (#104).** On agy `implement` runs over `acp` (the default transport), a completed `image-generator`
 subagent call copies each new JPEG or PNG from the session's folder into `agy-images/` in the worktree. `print` runs,

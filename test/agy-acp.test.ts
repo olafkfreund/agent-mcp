@@ -62,6 +62,16 @@ async function harness(t: TestContext, scenario: object) {
   };
 }
 
+async function reviewRepo(cwd: string) {
+  await git(cwd, ["init", "-b", "main"]);
+  const file = join(cwd, "review.txt");
+  await writeFile(file, "base\n");
+  await git(cwd, ["add", "review.txt"]);
+  await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+    "commit", "-m", "base"]);
+  return file;
+}
+
 test("answerPermission: review and ask allow only listed MCP servers; implement also allows commands (#87)", () => {
   const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
   const ask = (toolCall: object, kind: RunSpec["kind"] = "ask", childMcp: RunSpec["child_mcp"] = ["allowed"]) =>
@@ -98,6 +108,7 @@ test("answerPermission: review and ask allow only listed MCP servers; implement 
 test("agy acp review: startup order and values, the prompt, denials by name, events and usage (#87)", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, { turns: [{ permissions: [command("git log -3"), command("touch x"), mcp("allowed"), mcp("other")],
     chunks: ["```json\n", "{\"answer\":\"ok\"}", "\n```"] }] });
+  await reviewRepo(fake.cwd);
   const schema = { type: "object", properties: { answer: { type: "string" } } };
   const out = await (await fake.start({ kind: "review", review_target: "uncommitted", instructions: "Be brief.",
     output_schema: schema, mode: "accept-edits", effort: "low", agent: "nix-check", sandbox: true })).done;
@@ -123,6 +134,36 @@ test("agy acp review: startup order and values, the prompt, denials by name, eve
   assert.ok(fake.events.some((event) => event.type === "tool_call" && event.name === "run_command"));
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.name === "allowed/echo" && event.ok));
   assert.ok(!JSON.stringify(fake.events).includes("touch x"), "command text never reaches events");
+});
+
+test("agy acp review with review_target sends the diff after the target line (#139)", async (t) => {
+  const fake = await harness(t, {});
+  const file = await reviewRepo(fake.cwd);
+  await writeFile(file, "base\n````\nnew content\n");
+  const out = await (await fake.start({ kind: "review", review_target: "uncommitted" })).done;
+  assert.equal(out.status, "succeeded", out.error);
+  const prompt = (await fake.transcript()).find((line) => line.method === "session/prompt");
+  const text: string = prompt.params.prompt[0].text;
+  const block = text.match(/Review target: uncommitted\n\nDiff for uncommitted, produced by agent-mcp:\n(`{5,})\n([\s\S]*?)\n\1\n\nTest prompt$/);
+  assert.ok(block);
+  assert.match(block[2]!, /\n\+````\n\+new content(?:\n|$)/);
+});
+
+test("agy acp refuses a review whose target git can't resolve, before spawning agy (#139)", async (t) => {
+  const fake = await harness(t, {});
+  await reviewRepo(fake.cwd);
+  await assert.rejects(fake.start({ kind: "review", review_target: "base:no-such-ref" }), /^Error: review_diff_failed: /);
+  assert.deepEqual(await fake.transcript(), []);
+});
+
+test("agy acp sends no diff for a review without a target or for an ask (#139)", async (t) => {
+  for (const overrides of [{ kind: "review" }, { kind: "ask", review_target: "uncommitted" }] as const) {
+    const fake = await harness(t, {});
+    const out = await (await fake.start(overrides)).done;
+    assert.equal(out.status, "succeeded", out.error);
+    const prompt = (await fake.transcript()).find((line) => line.method === "session/prompt");
+    assert.doesNotMatch(prompt.params.prompt[0].text, /Diff for/);
+  }
 });
 
 test("agy acp tells review and ask runs they have no shell, but not implement or the probe (#136)", { timeout: 20_000 }, async (t) => {

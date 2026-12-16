@@ -8,6 +8,7 @@ import { git, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { commandWhere, programOf, type Denial, type DenialReason } from "../denials.ts";
+import { reviewDiff } from "../diff.ts";
 import { launch } from "./codex.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type ToolRules, type Usage } from "./types.ts";
 
@@ -128,10 +129,18 @@ const NO_SHELL_NOTE = "agent-mcp: this run is read-only and has no shell. Do not
   "diff the prompt gives; do not try to run git to see it.";
 
 /** The first ACP prompt, with a no-shell note for review and ask runs outside the doctor probe. */
-export function firstPrompt(spec: RunSpec): string {
+export function firstPrompt(spec: RunSpec, diff?: string): string {
+  let diffBlock: string | undefined;
+  if (typeof diff === "string") {
+    let fenceLength = 3;
+    for (const [run] of diff.matchAll(/`+/g)) fenceLength = Math.max(fenceLength, run.length + 1);
+    const fence = "`".repeat(fenceLength);
+    const newline = diff.endsWith("\n") ? "" : "\n";
+    diffBlock = `Diff for ${spec.review_target}, produced by agent-mcp:\n${fence}\n${diff}${newline}${fence}`;
+  }
   return [(spec.kind === "review" || spec.kind === "ask") && !spec.acp_probe && NO_SHELL_NOTE,
     spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`,
-    spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
+    diffBlock, spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
     .filter(Boolean).join("\n\n");
 }
 
@@ -265,6 +274,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   const mode = implement ? spec.mode ?? "accept-edits" : "plan";
   if (implement && !ACP_IMPLEMENT_MODES.includes(mode)) throw new UnsupportedError(`mode ${mode} is not supported by agy acp`);
   if (spec.effort && !ACP_EFFORTS.includes(spec.effort)) throw new UnsupportedError(`effort ${spec.effort} is not supported by agy acp`);
+
+  const diff = spec.kind === "review" && spec.review_target && !spec.acp_probe
+    ? await reviewDiff(spec.cwd, spec.review_target) : undefined;
 
   const argv = ["acp", ...ACP_SETTINGS];
   if (spec.agent) argv.push("--agent", spec.agent);
@@ -449,7 +461,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     if (spec.effort) await request("session/set_config_option", { sessionId, configId: "thought_level", value: spec.effort });
     // A cancel during startup sends no prompt.
     if (cancelled) return;
-    queued.unshift(firstPrompt(spec));
+    queued.unshift(firstPrompt(spec, diff));
     while (!cancelled && queued.length) await runTurn(queued.shift()!, sessionId!);
     answered = !cancelled;
   })().catch((error: unknown) => {
