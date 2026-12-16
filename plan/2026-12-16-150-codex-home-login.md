@@ -274,6 +274,7 @@ Revert the squash commit.
 - O3: `npm run check` → 692 pass, 0 fail; doctor rows on p620 unchanged (step 2 Evidence)
 - O1: after r2: `node --test test/configure.test.ts` → 19 pass (an explicit list is loosening while a generated login exists; a root marker home is redacted); pre-fix src → 2 fail; `npm run check` → 693 pass, 0 fail
 - O1: after r3: `node --test test/configure.test.ts` → 19 pass with `CODEX_HOME` unset and with `CODEX_HOME=/fixture`; `npm run check` → 693 pass, 0 fail
+- O3: after r5: `npm run check` → 693 pass, 0 fail; `node --test test/config.test.ts` → 21 pass
 
 ## Review triage
 
@@ -311,3 +312,5 @@ Revert the squash commit.
 - codex-diff r5: 2 findings
 - codex-diff r5 F1 [blocker] the r4 sentence added a second `#150` to docs/config.md, so step 3's check returned 2 => fixed (reference removed; `grep -c "#150" docs/config.md` → 1)
 - codex-diff r5 F2 "setting it at all" overstated it: only making the default explicit is loosening => fixed (reworded)
+- codex-diff r6: 1 finding
+- codex-diff r6 F1 [blocker] the reviewer's read-only sandbox could not write test fixtures under /tmp (EROFS), so the suite was unverified => rejected: an environment limit of the review, not a defect; the lead's `npm run check` at HEAD → 693 pass, 0 fail (O3 Evidence)
