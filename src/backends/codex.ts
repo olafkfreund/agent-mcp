@@ -75,8 +75,9 @@ const disabledStatus = JSON.stringify("disabled");
 
 /**
  * Checks the thread's own MCP inventory before the first turn (#114, #146): on a restricted run every row must be in
- * `allowed` (or a stdio server agent-mcp disabled whose runtimeStatus is `"disabled"`), and every ruled server must
- * match the enabled_tools written for it with no environment or plugin registration and no failed catalog.
+ * `allowed` (or be a stdio or streamable_http server agent-mcp disabled whose runtimeStatus is `"disabled"`), and
+ * every ruled server must match the enabled_tools written for it with no environment or plugin registration and no
+ * failed catalog.
  */
 async function checkThreadTools(
   request: <T>(method: string, params: object) => Promise<T>, threadId: string,

@@ -316,3 +316,6 @@ None yet.
 - codex-diff r1 F1 [blocker] the disabled-server exemption covered every transport, past the owner's stdio-only decision => fixed (only `stdio` and `streamable_http`, the latter after a live capture and a second owner decision; tests)
 - codex-diff r1 F2 a matching transient pattern could retry an inventory refusal and lose its diagnostic => fixed (`mcp_inventory_unexpected` is never retried; test asserts one start)
 - codex-diff r1 F3 a tool-rule mismatch (#114) names the allowed, ruled server in its error event => deferred: #167
+- codex-diff r2: 2 findings
+- codex-diff r2 F1 the checkThreadTools comment called the exemption stdio-only => fixed (names streamable_http too)
+- codex-diff r2 F2 docs/tools.md is outside files: => rejected: recorded under Deviations (step 3)
