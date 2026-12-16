@@ -327,6 +327,8 @@ Revert the squash commit. No state, config or agy file is written by this change
   `test/claude.test.ts:194` expects 23 deny-rule pairs, not 17; files the plan did not list.
 - Live O1 check: agy blocked `cat ~/.gemini/config/hooks.json` itself without a permission request, so the
   planned live `credential_path` denial was not observed; the adapter tests carry it.
+- Merging main after #150: `test/config.test.ts` (#150's CODEX_HOME test) counts the default
+  `credential_paths`; each count rises by this plan's six entries (17 → 23, 18 → 24, 19 → 25).
 
 ## Evidence
 - 1: `node --test test/agy-acp.test.ts` → 77 pass, 0 fail
