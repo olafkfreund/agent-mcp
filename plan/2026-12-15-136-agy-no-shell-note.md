@@ -139,7 +139,10 @@ None yet.
 - 2: `grep -n "#136" docs/security.md CHANGELOG.md` → CHANGELOG.md:6, docs/security.md:242
 - 2: `npm run check` → 614 pass, 0 fail
 - O1: `node --test test/agy-acp.test.ts` → review and ask prompts start with the note
+- O2: `XDG_STATE_HOME=<scratch>/state node src/cli.ts doctor --probe --backend agy` → `ok agy acp-probe` (agy 1.5.30)
+- O2: branch `RunManager` plain agy review (run f01b128a, scratch state) → succeeded, denials []
 - O3: `npm run check` → 614 pass; implement and probe prompts equal today's text
+- O4: `npm run check` → 614 pass, 0 fail; `src/policy.ts` and `answerPermission` unchanged in the diff
 
 ## Review triage
 - codex-plan r1: 4 findings
@@ -147,3 +150,5 @@ None yet.
 - codex-plan r1 F2 red tests imported the new constant; use a literal => fixed (2ea6d41)
 - codex-plan r1 F3 O3 named the wrong command; exact prompt equality => fixed (2ea6d41)
 - codex-plan r1 F4 changelog overpromised => fixed (2ea6d41)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 O2 and O4 had no Evidence lines while the live checks ran => fixed (this commit)
