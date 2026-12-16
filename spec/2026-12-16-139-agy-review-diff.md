@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 139
 intent: intent/2026-12-16-139-agy-review-diff.md
 ---
