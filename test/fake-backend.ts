@@ -51,7 +51,7 @@ if (capture) {
   writeFileSync(join(capture, "env.json"), JSON.stringify(Object.keys(process.env).sort()));
 }
 if (values.codex && argv.includes("--version")) {
-  console.log("codex-cli 0.172.0");
+  console.log("codex-cli 0.178.0");
   process.exit(0);
 }
 if (values.codex && argv.includes("mcp") && argv.includes("list")) {

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { codexAdapter, launch } from "../src/backends/codex.ts";
+import { codexAdapter, codexTestedVersion, launch } from "../src/backends/codex.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
@@ -121,7 +121,10 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.ok(!argv.includes("-p"));
   assert.ok(argv.includes("mcp_servers.blocked.enabled=false"));
   assert.ok(argv.includes("mcp_servers.wrapper.enabled=false"));
-  assert.ok(argv.includes("features.apps=false"));
+  const disable = argv.indexOf("--disable");
+  assert.ok(disable >= 0 && disable < argv.indexOf("app-server"));
+  assert.equal(argv[disable + 1], "apps");
+  assert.ok(!argv.includes("features.apps=false"));
   assert.ok(!argv.some((arg) => /mcp_servers\.(allowed|nested)\.enabled=false/.test(arg)));
   assert.ok(argv.includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="2"'));
   assert.ok(argv.includes('mcp_servers.wrapper.env.AGENT_MCP_DEPTH="2"'));
@@ -148,7 +151,8 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.equal(calls.filter(isList).length, 2);
   const launched = calls.filter((args) => !isList(args));
   assert.ok(!launched[1].some((arg) => arg.endsWith(".enabled=false")));
-  assert.ok(!launched[1].includes("features.apps=false"));
+  // Codex Apps stays on under inherit (#148); the multi-agent --disable flags are #145's.
+  assert.ok(!launched[1].some((arg, i) => arg === "--disable" && launched[1][i + 1] === "apps"));
   assert.ok(launched[1].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
   // Only the restricted run checked the thread inventory; the inherit run sent none (#146).
   assert.equal((await fake.messages()).filter(({ method }) => method === "mcpServerStatus/list").length, 1);
@@ -338,24 +342,26 @@ test("Codex app-server resume carries the same credential profile, :workspace fo
   });
 });
 
-test("Codex exec passes the credential profile instead of sandbox_mode; full access and an empty list keep it (#88)",
+test("Codex exec passes the credential profile instead of --sandbox; full access and an empty list keep it (#88)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });
   const cases: [Partial<RunSpec>, string][] = [
     [{ kind: "ask", sandbox: "danger-full-access", credential_paths: credentials }, ":read-only"],
     [{ kind: "implement", sandbox: "workspace-write", credential_paths: credentials }, ":workspace"],
-    [{ kind: "implement", sandbox: "danger-full-access", credential_paths: credentials }, 'sandbox_mode="danger-full-access"'],
-    [{ kind: "implement", sandbox: "workspace-write", credential_paths: [] }, 'sandbox_mode="workspace-write"'],
+    [{ kind: "implement", sandbox: "danger-full-access", credential_paths: credentials }, "danger-full-access"],
+    [{ kind: "implement", sandbox: "workspace-write", credential_paths: [] }, "workspace-write"],
   ];
   for (const [spec, expected] of cases) {
     assert.equal((await (await fake.start(spec)).done).status, "succeeded");
     const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
-    if (expected.startsWith("sandbox_mode=")) {
-      assert.ok(argv.includes(expected));
+    assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
+    if (!expected.startsWith(":")) {
+      const execIndex = argv.indexOf("exec");
+      assert.deepEqual(argv.slice(execIndex, execIndex + 3), ["exec", "--sandbox", expected]);
       assert.ok(!argv.some((arg) => arg.startsWith("default_permissions") || arg.startsWith("permissions.")));
       continue;
     }
-    assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
+    assert.ok(!argv.includes("--sandbox"));
     assert.ok(argv.includes('default_permissions="agent-mcp"'));
     const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="));
     assert.equal(profile, `permissions.agent-mcp={extends="${expected}",filesystem={"/c/a"="deny","/c/q\\"b\\\\"="deny","/c/del\\u007f"="deny"}}`);
@@ -437,7 +443,8 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   const calls = await fake.argv();
   const [discovery, first, second, third] = [calls[0], ...calls.filter((args) => !args.includes("list"))];
   assert.deepEqual(discovery.slice(-5), ["-p", "test", "mcp", "list", "--json"]);
-  assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")), ["exec", "-p", "test", "-C", fake.cwd]);
+  assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")),
+    ["exec", "--sandbox", "read-only", "-p", "test", "-C", fake.cwd]);
   assert.ok(!first.includes("--"));
   assert.deepEqual(second.slice(second.indexOf("resume"), second.indexOf("--json")), ["resume"]);
   assert.deepEqual(second.slice(second.indexOf("--")), ["--", "exec-session", "-"]);
@@ -450,7 +457,9 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
     assert.deepEqual(argv.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);
     assert.equal(argv[argv.indexOf('model_reasoning_effort="low"') - 1], "-c");
     assert.ok(argv.includes("--skip-git-repo-check"));
-    assert.ok(argv.includes('sandbox_mode="read-only"'));
+    const execIndex = argv.indexOf("exec");
+    assert.deepEqual(argv.slice(execIndex, execIndex + 3), ["exec", "--sandbox", "read-only"]);
+    assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
     assert.ok(argv.includes(join(fake.cwd, "last.md")));
     assert.ok(!argv.includes("--output-schema"));
     assert.ok(!argv.includes("app-server"));
@@ -513,10 +522,18 @@ test("A Codex profile selects exec and can pass a schema file", { timeout: 20_00
 
 test("Codex probe initializes and describe reads the model catalog without starting a turn", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, recorded.slice(0, threadStart));
-  assert.deepEqual(await fake.adapter.probe(), { available: true, version: "0.172.0", auth: "unknown", problems: [] });
+  assert.deepEqual(await fake.adapter.probe(), { available: true, version: "0.178.0", auth: "unknown", problems: [] });
   const description = await fake.adapter.describe();
   assert.ok(description.models.includes("gpt-6-luna"));
   assert.ok(description.efforts.includes("low"));
+  assert.deepEqual(description.model_efforts?.["gpt-6.2-sol"], {
+    supported: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    default: "low",
+  });
+  assert.deepEqual(description.model_efforts?.["gpt-6-luna"], {
+    supported: ["low", "medium", "high", "xhigh", "max"],
+    default: "medium",
+  });
   assert.deepEqual((await fake.messages()).map(({ method }) => method), ["initialize", "initialized", "initialize", "initialized", "model/list"]);
 });
 
@@ -1157,6 +1174,135 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   assert.equal(negative.events.filter((event) => event.type === "usage").length, 1);
 });
 
+// thread/start needs no login (step 1): a result, or an error about the login; any other error is a regression.
+type ThreadReply = { id?: number; result?: unknown; error?: { message?: string } };
+const threadStartParsed = (reply: ThreadReply | undefined) =>
+  reply !== undefined && (reply.result !== undefined || /not logged in/i.test(reply.error?.message ?? ""));
+
+test("the #148 thread/start check takes a result or a login error, never another error", () => {
+  assert.equal(threadStartParsed({ id: 2, result: { thread: { id: "t" } } }), true);
+  assert.equal(threadStartParsed({ id: 2, error: { message: "Not logged in" } }), true);
+  assert.equal(threadStartParsed({ id: 2, error: { message: "invalid params: unknown field sandbox" } }), false);
+  assert.equal(threadStartParsed({ id: 2, error: {} }), false);
+  assert.equal(threadStartParsed(undefined), false);
+});
+
+const canRunRealCodex = (() => {
+  try {
+    const out = execFileSync("codex", ["--version"], { encoding: "utf8", timeout: 5_000 });
+    if (/^codex-cli\s+(\S+)/.exec(out.trim())?.[1] !== codexTestedVersion) return false;
+    execFileSync("unshare", ["-rn", "true"], { timeout: 5_000 });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test("Codex real binary parses adapter argv in an isolated environment (#148)", { timeout: 60_000, skip: !canRunRealCodex }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-codex-148-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const homeDir = join(root, "home");
+  const codexHome = join(root, "codex");
+  await mkdir(homeDir, { recursive: true });
+  await mkdir(codexHome, { recursive: true });
+  await writeFile(join(codexHome, "config.toml"), [
+    "[mcp_servers.allowed]", 'command = "true"', "",
+    "[mcp_servers.blocked]", 'command = "true"', "",
+    "[mcp_servers.nested]", 'command = "true"', "",
+    "[mcp_servers.wrapper]", 'command = "true"', "",
+  ].join("\n"));
+
+  const fake = await harness(t, [], { mode: "exec", execEvents });
+  execFileSync("git", ["init", "-q"], { cwd: fake.cwd });
+  const credFile = join(fake.cwd, "cred");
+  await writeFile(credFile, "secret\n");
+  assert.equal((await (await fake.start({
+    kind: "implement", sandbox: "workspace-write", credential_paths: [credFile],
+    instructions: "x", effort: "low", child_mcp: [],
+  })).done).status, "succeeded");
+  assert.equal((await (await fake.start({
+    kind: "review", role: "reviewer", review_target: "uncommitted",
+  })).done).status, "succeeded");
+  assert.equal((await (await fake.start({ kind: "ask" })).done).status, "succeeded");
+  const execArgvs = (await fake.argv()).filter((args) => !isList(args));
+  assert.equal(execArgvs.length, 3);
+  const [argvA, argvB, argvC] = execArgvs;
+
+  const appFake = await ruled(t, { server: { allowed: [page([row(["a"])])] }, thread: [page([row(["a"])])] });
+  assert.equal((await (await appFake.start({ child_mcp_tools: { allowed: { allow: ["a"] } } })).done).status, "succeeded");
+  const argvE = (await appFake.argv()).filter((args) => !isList(args)).at(-1)!;
+  assert.ok(argvE.some((arg) => arg.startsWith("mcp_servers.allowed.enabled_tools=")));
+
+  const env = { PATH: process.env.PATH ?? "", HOME: homeDir, CODEX_HOME: codexHome };
+  const runIsolated = (argv: string[], stdin?: string) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = execFile("unshare", ["-rn", "codex", ...argv], { env, timeout: 30_000, encoding: "utf8" }, (err, stdout, stderr) => {
+      const code = err && "code" in err && typeof err.code === "number" ? err.code : err ? null : 0;
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin?.end(stdin);
+  });
+
+  const notLoggedIn = "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.";
+  for (const [label, argv, stdin] of [
+    ["(a) implement", argvA, "Test prompt\n"],
+    ["(b) review", argvB, undefined],
+    ["(c) ask", argvC, "Test prompt\n"],
+  ] as const) {
+    const { code, stdout, stderr } = await runIsolated(argv, stdin);
+    // A timeout or signal gives null: only a real non-zero exit counts.
+    assert.ok(typeof code === "number" && code !== 0, `${label}: expected a non-zero exit, got ${String(code)}`);
+    assert.ok(stderr.includes(notLoggedIn), `${label}: expected not-logged-in error, got stderr: ${stderr}`);
+    assert.ok(!/unexpected argument|unrecognized|unknown option|invalid value/i.test(stderr), `${label}: unexpected flag error: ${stderr}`);
+    for (const line of stdout.split("\n").filter(Boolean)) {
+      const event = JSON.parse(line) as { type?: string };
+      assert.ok(event.type !== "thread.started" && !event.type?.startsWith("turn."), `${label}: unexpected stdout event: ${line}`);
+    }
+  }
+
+  const runAppServer = (argv: string[]) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    let buf = "";
+    let sentThreadStart = false;
+    const child = execFile("unshare", ["-rn", "codex", ...argv], { env, timeout: 30_000, encoding: "utf8" }, (err) => {
+      if (err && (err as { killed?: boolean }).killed) reject(err);
+      else resolve({ stdout, stderr });
+    });
+    child.stderr?.on("data", (chunk: string) => { stderr += chunk; });
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+      buf += chunk;
+      for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as { id?: number };
+        if (msg.id === 1 && !sentThreadStart) {
+          sentThreadStart = true;
+          child.stdin?.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized" }) + "\n");
+          child.stdin?.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "thread/start", params: { ephemeral: false } }) + "\n");
+        } else if (msg.id === 2) {
+          child.stdin?.end();
+        }
+      }
+    });
+    child.stdin?.write(JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { clientInfo: { name: "agent-mcp", version: "0.1.0" }, capabilities: null },
+    }) + "\n");
+  });
+  const resE = await runAppServer(argvE);
+  assert.ok(!/unexpected argument|unrecognized|unknown option|invalid value/i.test(resE.stderr), `(e) app-server: unexpected flag error: ${resE.stderr}`);
+  const replies = resE.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as ThreadReply);
+  const initReply = replies.find((msg) => msg.id === 1);
+  assert.ok(initReply?.result !== undefined, `(e) app-server: expected initialize result, got: ${resE.stdout}`);
+  const threadReply = replies.find((msg) => msg.id === 2);
+  assert.ok(
+    threadStartParsed(threadReply),
+    `(e) app-server: expected thread/start reply or not-logged-in error, got stdout: ${resE.stdout}, stderr: ${resE.stderr}`,
+  );
+});
+
 test("Codex disables multi-agent features on both transports unless allow_delegate is true (#145)", { timeout: 20_000 }, async (t) => {
   const expected = ["multi_agent", "multi_agent_v2"];
   for (const mode of ["app-server", "exec"] as const) {
@@ -1174,7 +1320,8 @@ test("Codex disables multi-agent features on both transports unless allow_delega
       assert.ok(subcommand > 0, `${label}: missing ${mode}`);
       const disabled: string[] = [];
       for (let i = 0; i < argv.length; i++) {
-        if (argv[i] !== "--disable") continue;
+        // `--disable apps` is #148's Codex Apps switch, not a multi-agent feature.
+        if (argv[i] !== "--disable" || argv[i + 1] === "apps") continue;
         assert.ok(i + 1 < subcommand, `${label}: --disable must appear before ${mode}`);
         disabled.push(argv[i + 1]);
       }

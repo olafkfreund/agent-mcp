@@ -843,6 +843,26 @@ test("agents_list reports delegation and drops listings that are not names", { t
   assert.equal((await deep.call("agents_list")).backends[0].delegation_allowed, false);
 });
 
+test("agents_list reports per-model efforts and filters unsafe model or effort names", { timeout: 20_000 }, async (t) => {
+  const fakes = [
+    fake("claude", {
+      modelEfforts: {
+        "m-a": { supported: ["low", "BAD EFFORT", "high"], default: "low" },
+        "m-b": { supported: ["low", "medium"], default: "medium" },
+        "BAD MODEL": { supported: ["low"], default: "low" },
+      },
+    }),
+    fake("codex"),
+  ];
+  const server = await setup(t, { fakes });
+  const listed = await server.call("agents_list");
+  assert.deepEqual(listed.backends[0].model_efforts, {
+    "m-a": { supported: ["low", "high"], default: "low" },
+    "m-b": { supported: ["low", "medium"], default: "medium" },
+  });
+  assert.deepEqual(listed.backends[1].model_efforts, {});
+});
+
 test("agents_list reports the doctor state from the version gate and the probes file", { timeout: 20_000 }, async (t) => {
   // The shim answers 9.9.9, which agy was not tested on.
   const server = await setup(t, {

@@ -115,6 +115,7 @@ export interface BackendInfo {
   efforts: string[];
   modes: string[];
   agents: string[];
+  model_efforts?: Record<string, { supported: string[]; default?: string }>;
 }
 
 export interface Usage {

@@ -67,7 +67,8 @@ rule, not the value.
 Input: `backend` (optional).
 
 Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
-`version?`, `problems`, `models`, `efforts`, `modes`, `agents`,
+`version?`, `problems`, `models`, `efforts`, `model_efforts` (each model's
+`supported` efforts and `default?`), `modes`, `agents`,
 `capabilities` (`steer`, `follow_up`, `resume`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and

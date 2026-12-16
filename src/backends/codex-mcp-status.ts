@@ -1,4 +1,4 @@
-// mcpServerStatus/list, hand-written for #114 and #146: the generated 0.172 closure does not have it (Codex 0.177/0.178 does).
+// mcpServerStatus/list, hand-written for #114 and #146: the generated closure did not have it when this was written.
 // Only the fields the inventory and tool-rule checks read are typed; parseStatusPage validates them at runtime.
 
 export type StatusParams = {

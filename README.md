@@ -138,7 +138,7 @@ The verdict detects problems after the fact; it is not a sandbox. Read
 
 | Backend | Tested version |
 | --- | --- |
-| Codex CLI | 0.172.0 |
+| Codex CLI | 0.178.0 |
 | agy | 1.5.18 |
 | Claude Code | 2.1.332 |
 
