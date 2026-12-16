@@ -226,9 +226,20 @@ Revert the squash commit.
 
 ## Deviations
 
-None yet.
+- Step 1, case f: a thread made by `thread/start` with no turn has no rollout, so `thread/resume` of case b's
+  thread failed with "no rollout found". The lead resumed an earlier agent-mcp Codex thread instead (no turn
+  started), with the same params as case b; the gate is unchanged.
 
 ## Evidence
+
+- 1: live p620, codex 0.178.0, owner's config, scratch git dir S, `thread/start` per case (a–e) and `thread/resume` (f), no turn:
+- 1: a read-only → cwd match; approvalPolicy match; sandbox readOnly match; networkAccess false; model and modelProvider safe
+- 1: b workspace-write → cwd match; approvalPolicy match; workspaceWrite match; networkAccess false; writableRoots []; excludeTmpdirEnvVar=false, excludeSlashTmp=false; model, provider safe
+- 1: c danger-full-access → cwd match; approvalPolicy match; dangerFullAccess match; model, provider safe
+- 1: d read-only + profile → same as a
+- 1: e workspace-write + profile → same as b
+- 1: f resume (earlier thread 01a27e7b-aec5-7cd3-9f3d-1afda4b807db, excludeTurns) as b → same as b
+- 1: gate passed: no MISMATCH or MALFORMED, no writable root outside S. Note: the tmp flags are false, so workspace-write also writes /tmp and $TMPDIR (Codex default, unchanged, not a writable root)
 
 ## Review triage
 - codex r1: 4 findings
