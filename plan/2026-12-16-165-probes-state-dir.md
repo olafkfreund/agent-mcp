@@ -61,4 +61,13 @@ None yet.
 
 ## Evidence
 
+- 1: test/server.test.ts
+- 1 red: `rm -rf <root>/state/agent-mcp after setup(), then the test's write (no mkdir)` → ENOENT: no such file or directory, open '.../state/agent-mcp/probes.json'
+- 1: `the same simulation with the mkdir line, node --test --test-name-pattern "missing guard"` → pass 1, fail 0
+- 1: `npm run check` → pass 788, fail 0, skipped 0
+- O1: `node --test --test-name-pattern "missing guard" test/server.test.ts with the state folder removed first` → pass 1
+
 ## Review triage
+
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 [blocker] the plan's Evidence section is empty: no recorded red run, focused test or npm run check => fixed (Evidence lines for step 1 and O1)
