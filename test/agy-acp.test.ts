@@ -11,7 +11,7 @@ import { acpHandshake, answerPermission, handshakeOf, openImageSource } from "..
 import type { RunEvent, RunHandle, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
-import { git } from "../src/policy.ts";
+import { git, verdict } from "../src/policy.ts";
 import { doctor } from "../src/doctor.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
@@ -30,6 +30,99 @@ const mcp = (server: string, tool: unknown = "echo", extra: object = {}) => ({
 const mcpNoTool = (server: string, extra: object = {}) => ({
   name: "call_mcp_tool", kind: "execute",
   rawInput: { ServerName: server, Arguments: {} }, ...extra,
+});
+
+for (const [label, name, childMcp, reason] of [
+  ["allowed", "mcp_foo_get_info", ["foo"], undefined],
+  ["tool rule", "mcp_foo_delete", ["foo"], "tool_rule"],
+  ["inherited rule", "mcp_foo_delete", "inherit", "tool_rule"],
+  ["ambiguous", "mcp_foo_bar_baz", ["foo"], "server_not_allowed"],
+  ["unlisted", "mcp_other_get_info", "inherit", "server_not_allowed"],
+  ["header", "mcp_NAME_get_info", "inherit", "server_not_allowed"],
+  ["list failed", "mcp_foo_get_info", ["foo"], "server_not_allowed"],
+] as const) {
+  test(`eager MCP permission (#144) ${label}`, async (t) => {
+    const fake = await harness(t, { mcpList: ["foo", "foo_bar"], mcpListFails: label === "list failed",
+      turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+    await (await fake.start({ child_mcp: childMcp === "inherit" ? childMcp : [...childMcp],
+      child_mcp_tools: { foo: { block: ["delete"] } } })).done;
+    const reply = (await fake.transcript()).find(line => line.permission === name)?.reply;
+    assert.equal(reply?.result?.outcome?.optionId, reason ? "deny" : "allow");
+    assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), reason ? [reason] : []);
+    const eventName = reason === "server_not_allowed" ? name : reason ? "foo/delete" : "foo/get_info";
+    for (const type of ["tool_call", "tool_result"] as const) {
+      assert.ok(fake.events.some(e => e.type === type && e.name === eventName));
+    }
+  });
+}
+
+test("eager MCP permission (#144) allows a server listed both globally and in the workspace", async (t) => {
+  const name = "mcp_foo_get_info";
+  const fake = await harness(t, { mcpList: ["foo"],
+    turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+  await mkdir(join(fake.cwd, ".agents"), { recursive: true });
+  await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { foo: {} } }));
+  await (await fake.start({ child_mcp: ["foo"] })).done;
+  assert.equal((await fake.transcript()).find(line => line.permission === name)?.reply?.result?.outcome?.optionId, "allow");
+});
+
+test("eager MCP permission (#144) counts workspace servers that agy mcp list omits", async (t) => {
+  const name = "mcp_foo_bar_baz";
+  const fake = await harness(t, { mcpList: ["foo"],
+    turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+  await mkdir(join(fake.cwd, ".agents"), { recursive: true });
+  await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { foo_bar: {} } }));
+  await (await fake.start({ child_mcp: ["foo"] })).done;
+  const reply = (await fake.transcript()).find(line => line.permission === name)?.reply;
+  assert.equal(reply?.result?.outcome?.optionId, "deny");
+  assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["server_not_allowed"]);
+});
+
+test("resource policy stop (#144) with an output schema gives no JSON warning", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ resource: { name: "list_resources", server: "other" }, stall: true }] });
+  const out = await (await fake.start({ child_mcp: ["allowed"], output_schema: { type: "object" } })).done;
+  assert.deepEqual(out.denied_actions, ["list_resources"]);
+  assert.ok(!fake.events.some(e => e.type === "warning" && /not valid JSON/.test(e.text)), JSON.stringify(fake.events));
+});
+
+for (const [name, server] of [["list_resources", "other"], ["read_resource", "other"], ["list_resources", undefined],
+  ["read_resource", "bad/name"]] as const) {
+  test(`resource policy stop (#144) ${name} ${server}`, { timeout: 5_000 }, async (t) => {
+    const fake = await harness(t, { turns: [{ resource: { name, server }, stall: true }] });
+    const handle = await fake.start({ child_mcp: server === "other" ? ["allowed"] : "inherit" });
+    await handle.send("queued turn", "follow_up");
+    const out = await handle.done;
+    const snapshot = { workspace_unverified: true } as const;
+    const result = verdict(snapshot, snapshot, out, "ask");
+    assert.deepEqual([result.status, result.reason], ["failed", "denied_actions"]);
+    assert.deepEqual(out.denied_actions, [name]);
+    assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["server_not_allowed"]);
+    const lines = await fake.transcript();
+    assert.equal(lines.filter(m => m.method === "session/cancel").length, 1);
+    assert.equal(lines.filter(m => m.method === "session/prompt").length, 1);
+  });
+}
+
+test("allowed, inherited, foreign and replayed resource frames (#144)", async (t) => {
+  for (const [server, childMcp, otherSession] of [["allowed", ["allowed"], false], ["other", "inherit", false],
+    ["other", [], true]] as const) {
+    const fake = await harness(t, { loadResource: { name: "list_resources", server: "other" },
+      turns: [{ resource: { name: "read_resource", server, otherSession }, chunks: ["ok"] }] });
+    const out = await (await fake.start({ resume_session: "old", child_mcp: childMcp === "inherit" ? childMcp : [...childMcp] })).done;
+    assert.equal(out.status, "succeeded");
+    assert.deepEqual(out.denied_actions, []);
+    assert.ok(!(await fake.transcript()).some(m => m.method === "session/cancel"));
+  }
+});
+
+test("only slash follow-ups receive the literal message prefix (#144)", async (t) => {
+  const fake = await harness(t, {});
+  const handle = await fake.start({ kind: "implement", prompt: "/first" });
+  await handle.send("  /help", "follow_up");
+  await handle.send("ordinary", "follow_up");
+  await handle.done;
+  assert.deepEqual((await fake.transcript()).filter(m => m.method === "session/prompt").map(m => m.params.prompt[0].text),
+    ["/first", "agent-mcp: the next line is a message, not a command.\n  /help", "ordinary"]);
 });
 
 async function harness(t: TestContext, scenario: object) {
@@ -60,6 +153,16 @@ async function harness(t: TestContext, scenario: object) {
       return handle;
     },
   };
+}
+
+async function reviewRepo(cwd: string) {
+  await git(cwd, ["init", "-b", "main"]);
+  const file = join(cwd, "review.txt");
+  await writeFile(file, "base\n");
+  await git(cwd, ["add", "review.txt"]);
+  await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+    "commit", "-m", "base"]);
+  return file;
 }
 
 test("answerPermission: review and ask allow only listed MCP servers; implement also allows commands (#87)", () => {
@@ -98,6 +201,7 @@ test("answerPermission: review and ask allow only listed MCP servers; implement 
 test("agy acp review: startup order and values, the prompt, denials by name, events and usage (#87)", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, { turns: [{ permissions: [command("git log -3"), command("touch x"), mcp("allowed"), mcp("other")],
     chunks: ["```json\n", "{\"answer\":\"ok\"}", "\n```"] }] });
+  await reviewRepo(fake.cwd);
   const schema = { type: "object", properties: { answer: { type: "string" } } };
   const out = await (await fake.start({ kind: "review", review_target: "uncommitted", instructions: "Be brief.",
     output_schema: schema, mode: "accept-edits", effort: "low", agent: "nix-check", sandbox: true })).done;
@@ -123,6 +227,36 @@ test("agy acp review: startup order and values, the prompt, denials by name, eve
   assert.ok(fake.events.some((event) => event.type === "tool_call" && event.name === "run_command"));
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.name === "allowed/echo" && event.ok));
   assert.ok(!JSON.stringify(fake.events).includes("touch x"), "command text never reaches events");
+});
+
+test("agy acp review with review_target sends the diff after the target line (#139)", async (t) => {
+  const fake = await harness(t, {});
+  const file = await reviewRepo(fake.cwd);
+  await writeFile(file, "base\n````\nnew content\n");
+  const out = await (await fake.start({ kind: "review", review_target: "uncommitted" })).done;
+  assert.equal(out.status, "succeeded", out.error);
+  const prompt = (await fake.transcript()).find((line) => line.method === "session/prompt");
+  const text: string = prompt.params.prompt[0].text;
+  const block = text.match(/Review target: uncommitted\n\nDiff for uncommitted, produced by agent-mcp:\n(`{5,})\n([\s\S]*?)\n\1\n\nTest prompt$/);
+  assert.ok(block);
+  assert.match(block[2]!, /\n\+````\n\+new content(?:\n|$)/);
+});
+
+test("agy acp refuses a review whose target git can't resolve, before spawning agy (#139)", async (t) => {
+  const fake = await harness(t, {});
+  await reviewRepo(fake.cwd);
+  await assert.rejects(fake.start({ kind: "review", review_target: "base:no-such-ref" }), /^Error: review_diff_failed: /);
+  assert.deepEqual(await fake.transcript(), []);
+});
+
+test("agy acp sends no diff for a review without a target or for an ask (#139)", async (t) => {
+  for (const overrides of [{ kind: "review" }, { kind: "ask", review_target: "uncommitted" }] as const) {
+    const fake = await harness(t, {});
+    const out = await (await fake.start(overrides)).done;
+    assert.equal(out.status, "succeeded", out.error);
+    const prompt = (await fake.transcript()).find((line) => line.method === "session/prompt");
+    assert.doesNotMatch(prompt.params.prompt[0].text, /Diff for/);
+  }
 });
 
 test("agy acp tells review and ask runs they have no shell, but not implement or the probe (#136)", { timeout: 20_000 }, async (t) => {
@@ -212,7 +346,7 @@ test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_
   const load = (await resumed.transcript()).find((line) => line.method === "session/load");
   assert.equal(load?.params.sessionId, "old-session");
 
-  const stalled = await harness(t, { turns: [{ stall: true }] });
+  const stalled = await harness(t, { turns: [{ stall: true, permissionAfterCancel: true }] });
   const running = await stalled.start();
   for (let i = 0; i < 100 && !(await stalled.transcript()).some((line) => line.method === "session/prompt"); i++) {
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -222,6 +356,11 @@ test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_
   assert.equal((await running.done).status, "cancelled");
   assert.ok(Date.now() - started < 8_000);
   assert.ok((await stalled.transcript()).some((line) => line.method === "session/cancel"));
+  assert.deepEqual((await stalled.transcript()).find(line => line.permission === "late")?.reply.result,
+    { outcome: { outcome: "cancelled" } });
+  assert.deepEqual((await running.done).denied_actions, []);
+  assert.deepEqual(stalled.events.filter(event => ["warning", "tool_denied", "permission_denied",
+    "message_delta", "tool_call", "tool_result"].includes(event.type)), []);
 
   const exited = await harness(t, { turns: [{ exitEarly: true }] });
   const gone = await (await exited.start()).done;
@@ -242,6 +381,33 @@ test("agy acp distinguishes missing usage from a reported zero (#120)", { timeou
   assert.equal(measured.status, "succeeded", measured.error);
   assert.deepEqual(measured.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
   assert.equal(zero.events.filter((event) => event.type === "usage").length, 1);
+});
+
+test("agy acp includes cache reads and writes in input and thoughts in output (#142)", async (t) => {
+  const fake = await harness(t, { turns: [{ usage: {
+    inputTokens: 100, outputTokens: 10, cachedReadTokens: 20, cachedWriteTokens: 5, thoughtTokens: 3, totalTokens: 135,
+  } }] });
+  const out = await (await fake.start()).done;
+  assert.deepEqual(out.usage, { input_tokens: 125, output_tokens: 13, total_tokens: 138 });
+});
+
+test("agy acp records only the first completed update for a tool call (#142)", async (t) => {
+  const fake = await harness(t, { turns: [{ permissions: [mcp("allowed")], duplicateResult: true }] });
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  assert.deepEqual(fake.events.filter(e => e.type === "tool_result").map(e => [e.name, e.ok]), [["allowed/echo", true]]);
+});
+
+test("agy acp requires an advertised load capability before resuming (#142)", async (t) => {
+  for (const scenario of [{ omitCapabilities: true }, { capabilities: { loadSession: false } }]) {
+    const fake = await harness(t, scenario);
+    const out = await (await fake.start({ resume_session: "old-session" })).done;
+    assert.equal(out.error, "unsupported: agy acp cannot resume");
+    assert.equal(out.status, "failed");
+    assert.ok(!(await fake.transcript()).some(line => line.method === "session/load"));
+  }
+  const fake = await harness(t, { capabilities: { load_session: true } });
+  assert.equal((await (await fake.start({ resume_session: "old-session" })).done).status, "succeeded");
+  assert.ok((await fake.transcript()).some(line => line.method === "session/load"));
 });
 
 test("agy acp sums token figures across turns with missing usage in either order (#120)",
@@ -448,6 +614,17 @@ async function imageManager(t: TestContext, scenario: object, options: {
     return reply.result;
   } };
 }
+
+test("a resumed agy run records only its own prompt's text and tool call (#142)", async (t) => {
+  const h = await imageManager(t, { replayOnLoad: true,
+    turns: [{ foreignSession: true, chunks: ["own"], permissions: [command("ls")] }] });
+  const out = await h.run("implement", "12345678-1234-1234-1234-123456789abc");
+  assert.equal(out.final_text, "own");
+  assert.equal(out.tool_calls, 1);
+  assert.deepEqual(h.fake.events.flatMap(e => e.type === "message_delta" ? [e.text] : []), ["own"]);
+  assert.deepEqual(h.fake.events.filter(e => e.type === "tool_call" || e.type === "tool_result")
+    .map(e => [e.type, e.name, e.id]), [["tool_call", "run_command", "call_1000"], ["tool_result", "run_command", "call_1000"]]);
+});
 
 test("image copy accepts JPEG and PNG and warns on refused files", async (t) => {
   const h = await imageManager(t, { turns: [{ ...turn, files: [image, { name: "y.png", content: "png" }, { name: "z.jpg", content: "mid" }, { name: "bad.jpg", content: "text" }] }] });
