@@ -1,10 +1,11 @@
 // agy over the Agent Client Protocol (#87): `agy acp` speaks JSON-RPC 2.0 on stdio, and agent-mcp answers every
 // permission request agy sends. Probed on agy 1.5.26: shell commands and MCP tool calls ask; workspace edits don't.
+import { createHash } from "node:crypto";
 import { constants as F, type BigIntStats } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { lstat, mkdir, open, readdir, readFile, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { activeStateDir } from "../active.ts";
 import { git, stripSecrets, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
@@ -112,6 +113,107 @@ export function agySettingsPaths(home: string): string[] {
   const config = join(home, ".gemini/config");
   return [join(home, ".gemini/antigravity-cli/settings.json"), join(config, "config.json"), join(config, "hooks.json"),
     join(config, "mcp_config.json"), join(config, "hooks"), join(config, "plugins")];
+}
+
+const settingsFileLimit = 16 * 1024 * 1024;
+const settingsTreeLimit = 2000;
+const fileType = (info: BigIntStats) => (info.mode & BigInt(F.S_IFMT)).toString(8);
+
+function fingerprintError(err: unknown): string {
+  const code = errorCode(err);
+  if (!code) throw new Error("agy settings fingerprint failed");
+  return code === "ENOENT" || code === "ENOTDIR" ? "absent" : `error:${code}`;
+}
+
+async function fingerprintFile(path: string): Promise<string> {
+  const target = await stat(path, { bigint: true });
+  if (!target.isFile()) return `type:${fileType(target)}`;
+  if (target.size > settingsFileLimit) return "over";
+  // Check the opened target too: a replacement FIFO must never block a run.
+  const file = await open(path, F.O_RDONLY | F.O_NONBLOCK);
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile()) return `type:${fileType(info)}`;
+    if (info.size > settingsFileLimit) return "over";
+    const hash = createHash("sha256");
+    const buffer = Buffer.alloc(64 * 1024);
+    let size = 0;
+    for (;;) {
+      const { bytesRead } = await file.read(buffer);
+      if (!bytesRead) break;
+      size += bytesRead;
+      if (size > settingsFileLimit) return "over";
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return `${info.size}:${info.mtimeNs}:${hash.digest("hex")}`;
+  } finally {
+    await file.close();
+  }
+}
+
+async function fingerprintTree(path: string): Promise<string> {
+  const root = await realpath(path);
+  const visited = new Set<string>();
+  const rows: string[] = [];
+  let count = 0;
+  async function walk(dir: string, relative: string) {
+    if (visited.has(dir)) {
+      rows.push(JSON.stringify([relative, "cycle"]));
+      return;
+    }
+    visited.add(dir);
+    const names: string[] = [];
+    for await (const entry of await opendir(dir)) {
+      if (++count > settingsTreeLimit) return;
+      names.push(entry.name);
+    }
+    // Stable visit order assigns each shared directory's descendants to the same alias.
+    for (const name of names.sort()) {
+      const entry = join(dir, name);
+      const rel = join(relative, name);
+      try {
+        const info = await lstat(entry, { bigint: true });
+        const fields = [rel, fileType(info), String(info.size), String(info.mtimeNs)];
+        let target = info;
+        if (info.isSymbolicLink()) {
+          fields.push(await readlink(entry));
+          try {
+            target = await stat(entry, { bigint: true });
+            if (target.isFile()) fields.push(String(target.size), String(target.mtimeNs));
+          } catch (err) {
+            fields.push(fingerprintError(err));
+          }
+        }
+        rows.push(JSON.stringify(fields));
+        if (target.isDirectory()) await walk(await realpath(entry), rel);
+        if (count > settingsTreeLimit) return;
+      } catch (err) {
+        rows.push(JSON.stringify([rel, fingerprintError(err)]));
+      }
+    }
+  }
+  await walk(root, "");
+  return count > settingsTreeLimit ? "over" : JSON.stringify([root, ...rows.sort()]);
+}
+
+export async function settingsFingerprint(home: string): Promise<Map<string, string>> {
+  const paths = [...agySettingsPaths(home), join(home, ".gemini/config/skills")];
+  const values = new Map<string, string>();
+  for (const path of paths) {
+    const name = basename(path);
+    const tree = !name.endsWith(".json");
+    const label = tree ? name + "/" : name;
+    try {
+      values.set(label, tree ? await fingerprintTree(path) : await fingerprintFile(path));
+    } catch (err) {
+      values.set(label, fingerprintError(err));
+    }
+  }
+  return values;
+}
+
+export function settingsChanges(before: Map<string, string>, after: Map<string, string>): string[] {
+  return [...before].filter(([label, value]) => value === "over" || value !== after.get(label)).map(([label]) => label);
 }
 
 function namesAgySetting(line: unknown, settingsHome?: string): boolean {

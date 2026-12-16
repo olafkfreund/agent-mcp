@@ -150,7 +150,7 @@ function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
   if (error.startsWith("review_diff_failed")) return "review_diff_failed";
   if (error.startsWith("owner_action:")) return "owner_action";
-  if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
+  if (["agy_settings_changed", "approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
   if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
   if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
     || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
@@ -934,7 +934,7 @@ export class RunManager {
         const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
         const error = outcome.error;
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
-        if (run.stop || run.meta.retried || !failure || !error || outcome.failure ||
+        if (run.stop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;

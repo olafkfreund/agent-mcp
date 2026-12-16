@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
-import { acpHandshake, answerPermission, firstPrompt, handshakeOf, openImageSource } from "../src/backends/agy-acp.ts";
+import { acpHandshake, answerPermission, firstPrompt, handshakeOf, openImageSource, settingsFingerprint } from "../src/backends/agy-acp.ts";
 import type { RunEvent, RunHandle, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
@@ -147,8 +148,8 @@ async function harness(t: TestContext, scenario: object) {
   return {
     adapter, spec, cwd, events,
     async transcript() { return existsSync(transcript) ? ndjson<any>(await readFile(transcript, "utf8")) : []; },
-    async start(overrides: Partial<RunSpec> = {}) {
-      const handle = await adapter.start({ ...spec, ...overrides }, (event) => { events.push(event); });
+    async start(overrides: Partial<RunSpec> = {}, onEvent?: (event: RunEvent) => void) {
+      const handle = await adapter.start({ ...spec, ...overrides }, (event) => { events.push(event); onEvent?.(event); });
       handles.push(handle);
       return handle;
     },
@@ -642,6 +643,7 @@ const image = { name: "x.jpg" };
 const turn = { chunks: ["image response"], frames: [{}], files: [image] };
 
 async function imageManager(t: TestContext, scenario: object, options: {
+  policy?: { transient_errors: string[] };
   seed?: (repo: string) => Promise<void>;
   launched?: (handle: RunHandle, cwd: string) => Promise<void>;
   finished?: (cwd: string) => Promise<void>;
@@ -658,7 +660,7 @@ async function imageManager(t: TestContext, scenario: object, options: {
   const cwd = join(fake.cwd, "checkout");
   await git(repo, ["worktree", "add", "-b", "work", cwd]);
   const config = configSchema.parse({ backends: { agy: { enabled: true, binary: fake.adapter.binary() } },
-    roles: { worker: { agy: { model: fake.spec.model } } }, worktrees: { root: join(fake.cwd, "trees") } });
+    policy: options.policy, roles: { worker: { agy: { model: fake.spec.model } } }, worktrees: { root: join(fake.cwd, "trees") } });
   const adapter = fake.adapter;
   const start = adapter.start;
   let denied: string[] | undefined;
@@ -1054,4 +1056,143 @@ test("agy acp records a denial with its program and reason, and an early request
   const early = await harness(t, { earlyPermission: true });
   await (await early.start({ kind: "implement" })).done;
   assert.deepEqual(denials(early.events), [{ name: "run_command", kind: "command" }]);
+});
+
+const settingsSentinel = "SETTINGS_SENTINEL";
+function assertSettingsChanged(events: RunEvent[], outcome: Awaited<RunHandle["done"]>, label: string) {
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, "agy_settings_changed");
+  assert.deepEqual(events.flatMap(e => e.type === "warning" && e.text.startsWith("agy_settings_changed") ? [e.text] : []),
+    [`agy_settings_changed: ${label}`]);
+  assert.ok(!JSON.stringify([events, outcome]).includes(settingsSentinel));
+}
+
+for (const [name, path, op, label] of [
+  ["edit", "config/hooks.json", "write", "hooks.json"],
+  ["hash only", "config/hooks.json", "same", "hooks.json"],
+  ["create", "antigravity-cli/settings.json", "write", "settings.json"],
+  ["add skill", "config/skills/new", "write", "skills/"],
+  ["remove skill", "config/skills/one", "remove", "skills/"],
+  ["edit skill", "config/skills/one", "write", "skills/"],
+  ["linked hooks", "config/hooks/script", "write", "hooks/"],
+  ["linked skill directory", "../target/SKILL.md", "write", "skills/"],
+] as const) {
+  test(`agy detects settings changes: ${name}`, async t => {
+    const fake = await harness(t, { turns: [{ settingsWrite: { path, op } }] });
+    const config = join(fake.cwd, ".gemini/config");
+    const file = join(fake.cwd, ".gemini", path);
+    const target = join(fake.cwd, "target");
+    const link = join(config, "skills/example");
+    await mkdir(config, { recursive: true });
+    if (label === "skills/") {
+      await mkdir(join(config, "skills"));
+      for (const item of ["one", "two"]) await writeFile(join(config, "skills", item), "old");
+    }
+    if (name === "linked hooks" || name === "linked skill directory") {
+      await mkdir(target);
+      await symlink(target, name === "linked hooks" ? join(config, "hooks") : link);
+      if (name === "linked skill directory") assert.equal(await readlink(link), target);
+    }
+    if (label === "hooks.json" || name === "linked skill directory") {
+      await writeFile(file, "old");
+      await utimes(file, 1700000000, 1700000000);
+    }
+    const before = op === "same" ? await stat(file, { bigint: true }) : undefined;
+    const outcome = await (await fake.start({ kind: name === "create" ? "ask" : "implement" })).done;
+    assert.deepEqual((await fake.transcript()).filter(line => line.settingsWrite), [{ settingsWrite: path, op }]);
+    if (op === "remove") assert.equal(existsSync(file), false);
+    else if (before) {
+      const after = await stat(file, { bigint: true });
+      assert.equal(after.size, before.size);
+      assert.equal(after.mtimeNs, before.mtimeNs);
+      assert.notDeepEqual(await readFile(file), Buffer.from("old"));
+    } else assert.equal(await readFile(file, "utf8"), settingsSentinel);
+    if (name === "linked skill directory") assert.equal(await readlink(link), target);
+    assertSettingsChanged(fake.events, outcome, label);
+  });
+}
+
+test("agy accepts absent settings and unchanged files, linked skills and cycles", async t => {
+  const fake = await harness(t, {});
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  const config = join(fake.cwd, ".gemini/config");
+  for (const dir of ["plugins", "skills"]) await mkdir(join(config, dir), { recursive: true });
+  await symlink(".", join(config, "plugins/loop"));
+  await writeFile(join(config, "hooks.json"), "old");
+  await mkdir(join(fake.cwd, "target"));
+  await writeFile(join(fake.cwd, "target/SKILL.md"), "old");
+  await symlink(join(fake.cwd, "target"), join(config, "skills/example"));
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+});
+
+test("agy detects a repointed hooks root", async t => {
+  const fake = await harness(t, {});
+  const config = join(fake.cwd, ".gemini/config");
+  await mkdir(config, { recursive: true });
+  for (const name of ["a", "b"]) await mkdir(join(fake.cwd, name));
+  const link = join(config, "hooks");
+  await symlink(join(fake.cwd, "a"), link);
+  const outcome = await (await fake.start({}, () => {
+    if (fake.events.length === 1) {
+      unlinkSync(link);
+      symlinkSync(join(fake.cwd, "b"), link);
+    }
+  })).done;
+  assert.equal(await readlink(link), join(fake.cwd, "b"));
+  assertSettingsChanged(fake.events, outcome, "hooks/");
+});
+
+for (const linked of [false, true]) {
+  test(`agy fails a skills tree over 2000 entries (linked=${linked})`, async t => {
+    const fake = await harness(t, {});
+    const skills = join(fake.cwd, ".gemini/config/skills");
+    await mkdir(skills, { recursive: true });
+    const target = join(fake.cwd, "target");
+    if (linked) {
+      await mkdir(target);
+      await symlink(target, join(skills, "example"));
+    }
+    for (let i = 0; i < 2001; i++) await writeFile(join(linked && i < 1000 ? target : skills, String(i)), "");
+    assertSettingsChanged(fake.events, await (await fake.start()).done, "skills/");
+  });
+}
+
+test("settingsFingerprint hashes a symlinked config file's target", async t => {
+  const fake = await harness(t, {});
+  const link = join(fake.cwd, ".gemini/config/config.json");
+  await mkdir(dirname(link), { recursive: true });
+  const values = [];
+  for (const content of ["one", "two"]) {
+    const path = join(fake.cwd, content);
+    await writeFile(path, content);
+    await utimes(path, 1700000000, 1700000000);
+    await symlink(path, link);
+    const value = (await settingsFingerprint(fake.cwd)).get("config.json");
+    assert.ok(value?.includes(createHash("sha256").update(content).digest("hex")));
+    values.push(value);
+    await rm(link);
+  }
+  assert.notEqual(values[0], values[1]);
+});
+
+test("agy settings failure takes precedence over clean exit", () => {
+  const snapshot = { workspace_unverified: true } as const;
+  assert.equal(verdict(snapshot, snapshot, { status: "failed", exit_code: 0, signal: null, denied_actions: [],
+    final_text: "", error: "agy_settings_changed" }, "implement").reason, "agy_settings_changed");
+});
+
+test("RunManager preserves agy_settings_changed and never retries it", async t => {
+  const path = "config/hooks.json";
+  const h = await imageManager(t, { turns: [{ settingsWrite: { path }, chunks: ["done"] }] },
+    { policy: { transient_errors: ["settings_changed"] } });
+  const result = await h.run();
+  const transcript = await h.fake.transcript();
+  assert.deepEqual(transcript.filter(e => e.settingsWrite), [{ settingsWrite: path, op: "write" }]);
+  assert.equal(await readFile(join(h.fake.cwd, ".gemini", path), "utf8"), settingsSentinel);
+  assert.equal(result.verdict?.reason, "agy_settings_changed");
+  assert.equal(result.error, "agy_settings_changed");
+  const [run] = await h.manager.list();
+  assert.equal(run.retried, undefined);
+  // Gate probes only initialize. Each actual run continues with session/new.
+  assert.equal(transcript.filter((e, i) => e.method === "initialize" && transcript[i + 1]?.method === "session/new").length, 1);
 });
