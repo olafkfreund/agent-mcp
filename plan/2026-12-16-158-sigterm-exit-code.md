@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 158
 tiers:
   1: "standard — one shared rule in three adapters, with a regression test per adapter"
