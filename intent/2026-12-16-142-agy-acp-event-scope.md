@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 142
 author: olafkfreund
 ---
@@ -39,6 +39,8 @@ The agy ACP adapter, `run_status` progress, `run_result` usage and denials. p620
 The doctor probe and the #126 gate keep working; image tracking unchanged.
 
 ## Open questions
+
+None open. Owner's decisions:
 
 1. **Thinking tokens.** If agy sends `thoughtTokens` separately, proposed: add them to `output_tokens` only when
    `totalTokens` is absent; otherwise trust `totalTokens`. No new usage field.
