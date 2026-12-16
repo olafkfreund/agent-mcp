@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Security: `resume_session` must look like a session id, and Codex exec passes it
+  after `--`, so an id can never be read as an option (#140).
 - Docs: agy's ACP effort and mode lists, `permission_mode` per transport, when the
   handshake runs, the Codex inventory check's scope and agy's unlisted settings
   folders now match the code (#143).
