@@ -238,6 +238,12 @@ None yet.
 
 ## Evidence
 
+- 1: `XDG_STATE_HOME=$(mktemp -d) node scripts/agy-acp-probe.ts subagent <scratch>; echo $?` → 0 (both modes confirmed, both prompts end_turn)
+- 1: docs/notes/2026-12-16-agy-subagent-probe.md → plan mode: no delegation call; accept-edits: `invoke_subagent` (TypeName research) unprompted, `run_workflow` asked, `swarm` a failed `tool_call`; all names in `tool_call`, TypeName in rawInput
+- 1: `codex features list` → `multi_agent` and `multi_agent_v2` both exist on 0.178; `--disable` of both → false, exit 0
+- 1: `npm run lint` → 0
+- 1: gate passed: names as planned, TypeName in rawInput, not update-only; both Codex names exist
+
 ## Review triage
 - codex r1: 5 findings
 - codex r1 F1 [blocker] --disable of an unknown feature exits 1; both flags were unconditional => fixed (plan)
