@@ -263,6 +263,8 @@ Revert the squash commit.
 - O3: after r2, the same four live p620 runs (ask, resume, native review, implement) → all succeeded, one `init` event each
 - O1: after r3: `node --test test/codex.test.ts` → 69 pass (adds a dangling link with a trailing slash and a FIFO as roots); pre-fix src → 3 fail; `npm run check` → 712 pass, 0 fail
 - O3: after r3, the four live p620 runs → all succeeded, one `init` event each
+- O1: after r4: `node --test test/codex.test.ts` → 72 pass (adds `//` before a dangling link, a file named with a trailing `/`, a cwd with a trailing `/`); pre-fix src → 4 fail; `npm run check` → 715 pass, 0 fail
+- O3: after r4, the four live p620 runs → all succeeded, one `init` event each
 
 ## Review triage
 - codex r1: 4 findings
@@ -285,3 +287,6 @@ Revert the squash commit.
 - codex-diff r3 F1 a dangling root link with a trailing slash was followed by lstat and passed => fixed (trailing slashes dropped first; test)
 - codex-diff r3 F2 a vanished cwd compared equal to itself through the missing-tail resolution => fixed (cwd uses strict `realpathSync.native`)
 - codex-diff r3 F3 a device or FIFO inside cwd passed as a root => fixed (only files and directories resolve; test)
+- codex-diff r4: 2 findings
+- codex-diff r4 F1 an ancestor from `dirname` could still end in `/` (from `//`), so lstat followed a dangling link => fixed (empty parts and a trailing `/` are malformed; test)
+- codex-diff r4 F2 stripping a trailing `/` let `file/` resolve as the file => fixed (no stripping: a trailing `/` is malformed; test)

@@ -168,16 +168,17 @@ const expectedSandbox: Record<NonNullable<ThreadStartParams["sandbox"]>, Sandbox
   "danger-full-access": "dangerFullAccess",
 };
 
-// Codex reports canonical paths; a `.` or `..` part is malformed, since Node's realpath folds `..` before links.
-const dotted = (path: string) => path.split("/").some((part) => part === "." || part === "..");
+// Codex reports canonical paths. A `.` or `..` part is malformed, since Node's realpath folds `..` before links,
+// and so is an empty part (`//`, a trailing `/`), which would make lstat follow a final link.
+const dotted = (path: string) => path !== "/" && path.split("/").slice(1).some((part) => part === "" || part === "." || part === "..");
 
 /** Where the OS resolves a path (realpath(3), so a link target's `..` follows the link); a missing tail is
  * appended to its nearest existing ancestor. Undefined when it cannot be resolved, a dangling link included, or
  * when it is neither a file nor a directory. */
 function nativeTarget(path: string): string | undefined {
   const tail: string[] = [];
-  // Without trailing slashes, lstat sees a final link itself rather than following it.
-  for (let current = path.replace(/(?<=.)\/+$/, ""); ;) {
+  // `path` is canonical (see `dotted`), so every ancestor is too and lstat sees a final link itself.
+  for (let current = path; ;) {
     try {
       const real = realpathSync.native(current);
       const stat = statSync(real);

@@ -1119,6 +1119,16 @@ test("Codex fails before the first turn on mismatched or malformed effective set
       await symlink(join(tmpdir(), "agent-mcp-codex-absent", "target"), join(cwd, "dangling"));
       return workspaceSandbox([`${join(cwd, "dangling")}/`]);
     }],
+    ["writableRoots a dangling link reached through //", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink(join(tmpdir(), "agent-mcp-codex-absent", "target"), join(cwd, "dangling"));
+      return workspaceSandbox([`${join(cwd, "dangling")}//missing`]);
+    }],
+    ["writableRoots a file named with a trailing slash", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await writeFile(join(cwd, "plain"), "");
+      return workspaceSandbox([`${join(cwd, "plain")}/`]);
+    }],
+    ["cwd with a trailing slash", "cwd", {},
+      async (cwd) => ({ cwd: `${cwd}/`, sandbox: { type: "readOnly", networkAccess: false } })],
     ["writableRoots a FIFO in cwd", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
       execFileSync("mkfifo", [join(cwd, "fifo")]);
       return workspaceSandbox([join(cwd, "fifo")]);
