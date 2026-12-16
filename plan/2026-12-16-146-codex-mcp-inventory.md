@@ -74,7 +74,15 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
 - The allow-list check runs before the tool-rule checks on the same rows: an unlisted server is the wider fault.
 - The fake backend answers `mcpServerStatus/list` with an empty page when a test gives no `--mcp-status` file, so
   the other restricted replay tests need no fixture edits (an empty inventory passes the allow-list).
-- The capture result is kept in `## Evidence` and copied into the test as an in-line row; no new fixture file.
+- The capture result is kept in `## Evidence`
+- 1: live p620, codex 0.178.0, owner's config, one configured stdio server S, ephemeral thread, no turn, full handshake:
+- 1: C1 (S enabled, apps on) → 37 rows; S present `runtimeStatus: "connected"`; codex_apps present `"connected"`; walk 2,062 ms
+- 1: C2 (S disabled, apps off) → 36 rows; S present `runtimeStatus: "disabled"`; codex_apps absent; walk 2,102 ms
+- 1: C3 (as C2, list after 5 s) → 36 rows; S present `"disabled"`; codex_apps absent; walk 754 ms
+- 1: codex_apps → class A. S → class C by the plan's rule: the value is stable and differs from C1, but 0.178's own generated type (`codex app-server generate-ts`, `v2/McpServerConnectionStatus.ts`) is `"notStarted" | "starting" | "connected" | "authenticationRequired" | "failed" | "cancelled"`, which has no `"disabled"`, so the B evidence is missing
+- 1: walk time in C2 is about 2.1 s (over the 1 s gate); C3 shows most of it is server start-up
+- 1: gate: stop before step 2; both points go to the owner
+ and copied into the test as an in-line row; no new fixture file.
 
 ## Done when
 
