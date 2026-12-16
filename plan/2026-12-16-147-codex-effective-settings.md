@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 147
 spec: spec/2026-12-16-147-codex-effective-settings.md
 coders:
