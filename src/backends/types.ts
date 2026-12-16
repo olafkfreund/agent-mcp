@@ -61,6 +61,7 @@ export interface RunSpec {
   profile?: string;
   output_schema?: Record<string, unknown>;
   resume_session?: string;
+  read_dirs?: string[];
   review_target?: ReviewTarget;
   /** Set only for doctor's ACP probe run (#136). */
   acp_probe?: true;

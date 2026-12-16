@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `read_dirs` lets an agy ask or review read named folders outside `cwd`; credential, protected, root and
+  home folders are refused, and implement runs refuse it (#152).
 - Fixed: a Codex native review's `final_text` is the review itself, even when
   Codex sends a closing message after it (#141).
 - Fixed: a resumed Codex run reports only its own tokens, not the thread's
