@@ -32,6 +32,7 @@ import type { ThreadResumeResponse } from "./codex-protocol/0.172/v2/ThreadResum
 import type { ThreadStartParams } from "./codex-protocol/0.172/v2/ThreadStartParams.ts";
 import type { ThreadStartResponse } from "./codex-protocol/0.172/v2/ThreadStartResponse.ts";
 import type { ThreadTokenUsageUpdatedNotification } from "./codex-protocol/0.172/v2/ThreadTokenUsageUpdatedNotification.ts";
+import type { TokenUsageBreakdown } from "./codex-protocol/0.172/v2/TokenUsageBreakdown.ts";
 import type { TurnCompletedNotification } from "./codex-protocol/0.172/v2/TurnCompletedNotification.ts";
 import type { TurnInterruptParams } from "./codex-protocol/0.172/v2/TurnInterruptParams.ts";
 import type { TurnStartParams } from "./codex-protocol/0.172/v2/TurnStartParams.ts";
@@ -347,6 +348,11 @@ async function startAppServer(
   const queued: string[] = [];
   const approvalTimers = new Set<NodeJS.Timeout>();
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
+  let reviewDone = false;
+  let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
+    ? undefined
+    : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  let usageUnknown = false;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
   const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => {
@@ -423,8 +429,13 @@ async function startAppServer(
       case "item/started":
       case "item/completed": {
         const { item } = msg.params as ItemStartedNotification | ItemCompletedNotification;
+        if (method === "item/completed" && item.type === "exitedReviewMode") {
+          outcome.final_text = item.review;
+          reviewDone = true;
+          sink({ t, type: "message", text: item.review });
+        }
         if (method === "item/completed" && item.type === "agentMessage") {
-          outcome.final_text = item.text;
+          if (!reviewDone) outcome.final_text = item.text;
           sink({ t, type: "message", text: item.text });
         }
         if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall"
@@ -436,8 +447,29 @@ async function startAppServer(
         break;
       }
       case "thread/tokenUsage/updated": {
-        const { total } = (msg.params as ThreadTokenUsageUpdatedNotification).tokenUsage;
-        outcome.usage = { input_tokens: total.inputTokens, output_tokens: total.outputTokens, total_tokens: total.totalTokens };
+        if (usageUnknown) break;
+        const { total, last }: { total: TokenUsageBreakdown; last?: TokenUsageBreakdown } = (
+          msg.params as ThreadTokenUsageUpdatedNotification
+        ).tokenUsage;
+        if (!baseline) {
+          if (!last) {
+            usageUnknown = true;
+            break;
+          }
+          baseline = {
+            inputTokens: total.inputTokens - last.inputTokens,
+            outputTokens: total.outputTokens - last.outputTokens,
+            totalTokens: total.totalTokens - last.totalTokens,
+          };
+        }
+        const input_tokens = total.inputTokens - baseline.inputTokens;
+        const output_tokens = total.outputTokens - baseline.outputTokens;
+        const total_tokens = total.totalTokens - baseline.totalTokens;
+        if (input_tokens < 0 || output_tokens < 0 || total_tokens < 0) {
+          outcome.usage = undefined;
+          break;
+        }
+        outcome.usage = { input_tokens, output_tokens, total_tokens };
         sink({ t, type: "usage", usage: outcome.usage });
         break;
       }
@@ -467,6 +499,7 @@ async function startAppServer(
     if (terminal || cancelled || !sessionId) return;
     const turn: ActiveTurn = { review };
     active = turn;
+    reviewDone = false;
     outcome.final_text = "";
     const params: TurnStartParams = {
       threadId: sessionId, input: input(prompt), effort: spec.effort as TurnStartParams["effort"],

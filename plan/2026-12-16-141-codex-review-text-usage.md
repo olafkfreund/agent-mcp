@@ -93,6 +93,9 @@ None yet.
 
 ## Evidence
 
+- 1: `npm run check` → 628 pass, 0 fail
+- 1 red: `node --test test/codex.test.ts` (old src) → 2 fail
+
 ## Review triage
 - codex-plan r1: 5 findings
 - codex-plan r1 F1 review text guard was run-level; a follow-up turn would lose its answer => fixed (plan r2: per turn)

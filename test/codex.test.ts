@@ -819,3 +819,117 @@ test("Codex records each declined approval by method and kind, and never its par
   assert.ok(!JSON.stringify(fake.events).includes("SENT"));
   assert.ok(!JSON.stringify(fake.events).includes("printf example"));
 });
+
+test("Codex native review takes final_text from exitedReviewMode and preserves follow-up answers (#141)", { timeout: 20_000 }, async (t) => {
+  const reviewText = "The only change appends `b` to `f.txt`. No repository code or tests consume the file, and no documented constraint is violated.";
+  const reviewSlice = recorded.slice(review);
+  const isCompletedAgentMsg = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "item/completed"
+    && (record.msg.params?.item as { type?: string } | undefined)?.type === "agentMessage";
+
+  // Review item only (trailing agentMessage completed item removed).
+  const reviewOnly = await harness(t, [...setup, ...reviewSlice.filter((record) => !isCompletedAgentMsg(record))]);
+  const onlyResult = await (await reviewOnly.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
+  assert.equal(onlyResult.status, "succeeded");
+  assert.equal(onlyResult.final_text, reviewText);
+
+  // Both present with distinct trailing agentMessage text: final_text stays reviewText, both message events emit in order.
+  const distinct = reviewSlice.map((record) => {
+    if (!isCompletedAgentMsg(record)) return record;
+    const item = record.msg as Message;
+    return {
+      ...record,
+      msg: {
+        ...item,
+        params: { ...item.params, item: { ...(item.params?.item as object), text: "Trailing agent message." } },
+      },
+    };
+  });
+  const both = await harness(t, [...setup, ...distinct]);
+  const bothResult = await (await both.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
+  assert.equal(bothResult.status, "succeeded");
+  assert.equal(bothResult.final_text, reviewText);
+  assert.deepEqual(
+    both.events.flatMap((event) => (event.type === "message" ? [event.text] : [])),
+    [reviewText, "Trailing agent message."],
+  );
+
+  // Native review followed by a queued ordinary follow-up: final_text is the follow-up's answer.
+  const withFollowUp = await harness(t, [...setup, ...reviewSlice.slice(0, -2), ...second]);
+  let sentFollowUp: Promise<void> | undefined;
+  const handle = await withFollowUp.start({ kind: "review", review_target: "uncommitted", role: "reviewer" }, (event) => {
+    if (event.type === "tool_call" && !sentFollowUp) sentFollowUp = handle.send("Follow-up", "follow_up");
+  });
+  const followUpResult = await handle.done;
+  await sentFollowUp;
+  assert.equal(followUpResult.status, "succeeded");
+  assert.match(followUpResult.final_text, /read-only/);
+});
+
+test("Codex reports per-run usage on resumed threads using baseline subtraction (#141)", { timeout: 20_000 }, async (t) => {
+  const session = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const resumeRecords = (records: RecordLine[]) => records.map((record) => (
+    record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start"
+      ? { ...record, msg: { ...record.msg, method: "thread/resume" } }
+      : record
+  ));
+  const isUsage = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "thread/tokenUsage/updated";
+
+  // Resumed setup + second: baseline = 59,761 - 32,658 = 27,103; final = 92,496 - 27,103 = 65,393.
+  const resumed = await harness(t, resumeRecords([...setup, ...second]));
+  const resumedResult = await (await resumed.start({ resume_session: session })).done;
+  assert.equal(resumedResult.status, "succeeded");
+  assert.deepEqual(resumedResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+
+  // Same second-turn slice on a new thread reports total as-is (all-zero baseline).
+  const fresh = await harness(t, [...setup, ...second]);
+  const freshResult = await (await fresh.start()).done;
+  assert.equal(freshResult.status, "succeeded");
+  assert.deepEqual(freshResult.usage, { input_tokens: 92_396, output_tokens: 100, total_tokens: 92_496 });
+
+  // Repeating a usage notification in a resumed replay still gives 65,393 (subtraction, not summing last).
+  const secondUsageIdx = second.findLastIndex(isUsage);
+  const repeatedSecond = [...second.slice(0, secondUsageIdx + 1), second[secondUsageIdx], ...second.slice(secondUsageIdx + 1)];
+  const repeated = await harness(t, resumeRecords([...setup, ...repeatedSecond]));
+  const repeatedResult = await (await repeated.start({ resume_session: session })).done;
+  assert.equal(repeatedResult.status, "succeeded");
+  assert.deepEqual(repeatedResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+
+  // Resumed first update without `last` leaves usage unknown for the whole run.
+  const firstUsageIdx = second.findIndex(isUsage);
+  const missingLastSecond = second.map((record, index) => {
+    if (index !== firstUsageIdx) return record;
+    const msg = record.msg as Message;
+    const tokenUsage = { ...(msg.params?.tokenUsage as Record<string, unknown>) };
+    delete tokenUsage.last;
+    return { ...record, msg: { ...msg, params: { ...msg.params, tokenUsage } } };
+  });
+  const missingLast = await harness(t, resumeRecords([...setup, ...missingLastSecond]));
+  const missingLastResult = await (await missingLast.start({ resume_session: session })).done;
+  assert.equal(missingLastResult.status, "succeeded");
+  assert.equal(missingLastResult.usage, undefined);
+  assert.ok(!missingLast.events.some((event) => event.type === "usage"));
+
+  // An update giving a negative field sets outcome.usage = undefined and emits no usage event for it.
+  const negativeSecond = second.map((record, index) => {
+    if (index !== secondUsageIdx) return record;
+    const msg = record.msg as Message;
+    const tokenUsage = msg.params?.tokenUsage as { total: Record<string, number> };
+    return {
+      ...record,
+      msg: {
+        ...msg,
+        params: {
+          ...msg.params,
+          tokenUsage: { ...tokenUsage, total: { ...tokenUsage.total, outputTokens: 10 } },
+        },
+      },
+    };
+  });
+  const negative = await harness(t, resumeRecords([...setup, ...negativeSecond]));
+  const negativeResult = await (await negative.start({ resume_session: session })).done;
+  assert.equal(negativeResult.status, "succeeded");
+  assert.equal(negativeResult.usage, undefined);
+  assert.equal(negative.events.filter((event) => event.type === "usage").length, 1);
+});
