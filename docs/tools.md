@@ -365,7 +365,7 @@ fixed values and checked tokens only, never the call's input text:
   `^[a-z][a-z0-9_.+-]{0,23}$`.
 - `path?`: a workspace-relative path, only when `where` is `workspace`.
 - `reason?` (agy over ACP only): `credential_path`, `server_not_allowed`,
-  `tool_rule`, `read_only` or `no_option`.
+  `tool_rule`, `read_only`, `no_option` or `delegation`.
 
 `run_status` events show a denial's `name` only.
 

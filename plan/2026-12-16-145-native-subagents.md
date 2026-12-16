@@ -255,6 +255,8 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - 4: `node --test test/agy-acp.test.ts test/denials.test.ts` → 87 pass, 0 fail
 - 4 red: `node --test test/agy-acp.test.ts` on the old src → 6 fail, 3 cancelled (the `ask` stop tests stall)
 - 4: `npm run check` → 688 pass, 0 fail
+- 5: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#145"` → 1; the tools.md reason list → 1 `delegation`
+- 5: `npm run check` → 688 pass, 0 fail
 
 ## Review triage
 - codex r1: 5 findings

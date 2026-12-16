@@ -104,8 +104,9 @@ prints each role's. See [security](security.md#5-child-mcp-allowlist).
 
 ### `allow_delegate`
 
-Allows `agent-mcp` itself in `child_mcp` and is required for `"inherit"`.
-Defaults to `false`. Switching from `true` to `false` is **safe**. Other
+Allows `agent-mcp` itself in `child_mcp` and is required for `"inherit"`. It
+also governs each backend's native sub-agents; see
+[security](security.md#6-delegation-depth) (#145). Defaults to `false`. Switching from `true` to `false` is **safe**. Other
 changes are **loosening**.
 
 ### `allowed_models`

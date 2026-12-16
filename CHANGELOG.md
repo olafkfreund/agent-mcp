@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Security: a role without `allow_delegate` keeps native sub-agents out: Codex
+  runs disable its multi-agent features, and agy ACP runs fail on a delegation
+  tool call (detected, not prevented) (#145).
 - Added: `read_dirs` lets an agy ask or review read named folders outside `cwd`; credential, protected, root and
   home folders are refused, and implement runs refuse it (#152).
 - Fixed: a Codex native review's `final_text` is the review itself, even when
