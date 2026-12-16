@@ -248,3 +248,4 @@ None yet.
 - codex r2: 2 findings
 - codex r2 F1 [blocker] the probe could pass after a failed or unconfirmed mode selection => fixed (plan)
 - codex r2 F2 [blocker] the ask and review image tests expect success where step 4 requires failure => fixed (plan)
+- codex r3: 0 findings
