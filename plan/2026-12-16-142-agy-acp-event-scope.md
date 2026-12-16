@@ -107,13 +107,20 @@ Revert the squash commit.
 
 ## Deviations
 
-None yet.
+- `test/runs.test.ts` is changed by step 1 (the manager-level `unsupported` check the step asks for) but is
+  not in `files:`.
 
 ## Evidence
 
 - 1: `npm run check` → 630 pass, 0 fail
 - 1 red: `node --test test/agy-acp.test.ts test/runs.test.ts` (old src) → 5 fail
 - 2: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c '#142'` → 2
+- O1: `node --test test/agy-acp.test.ts` → replay during load and foreign-session updates are not recorded (in the 630 pass)
+- O2: `node --test test/agy-acp.test.ts` → duplicate completed update gives one tool_result
+- O3: `node --test test/agy-acp.test.ts test/runs.test.ts` → resume without loadSession fails unsupported; load_session spelling resumes
+- O4: `node --test test/agy-acp.test.ts` → permission sent on cancel answered cancelled, no denial recorded
+- O5: `node --test test/agy-acp.test.ts` → six usage fields give the approved sums
+- O6: live p620, branch RunManager, scratch state: ask FIRST-MARK (run 6212666b), then review resuming its session (run 9f61b4d0) → both succeeded on session 272f4e2f; the review's events contain SECOND-MARK 1 time, FIRST-MARK 0 times
 
 ## Review triage
 - codex-plan r1: 5 findings
@@ -122,3 +129,5 @@ None yet.
 - codex-plan r1 F3 O4 test would not exercise the cancel race => fixed (plan r2: request sent on cancel)
 - codex-plan r1 F4 O3 needs adapter and result assertions, both spellings => fixed (plan r2)
 - codex-plan r1 F5 O6 live check could pass vacuously => fixed (plan r2: two markers, review kind)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 test/runs.test.ts changed but not in files: => fixed (recorded under Deviations)
