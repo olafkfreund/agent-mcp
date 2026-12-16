@@ -5,11 +5,11 @@ tiers:
   1: "standard — one shared rule in three adapters, with a regression test per adapter"
   2: "light — changelog line, with the check from step 1"
 reviewers:
-  - codex    # plan review (team policy: a standard step)
-  - codex    # diff review: the manager (Claude) implements; Codex did not
+  - codex-plan  # plan review (team policy: a standard step)
+  - codex-diff  # diff review: the manager (Claude) implements; Codex did not
 files:
   - plan/2026-12-16-158-sigterm-exit-code.md
-  - src/backends/codex.ts            # launch(): the shared rule next to terminated()
+  - src/backends/codex.ts            # launch(): signalGroup result, stoppedByUs in place of terminated()
   - src/backends/agy.ts
   - src/backends/agy-acp.ts
   - src/backends/claude.ts
@@ -39,8 +39,9 @@ code (143 by convention), so `exit.signal` is null and finished work is reported
 - **O1.** An answered agy ACP run whose child ignores stdin EOF and exits 143 on agent-mcp's SIGTERM ends
   `succeeded`.
 - **O2.** The same holds for the agy print transport and for Claude.
-- **O3.** A child that exits with any other code after agent-mcp's SIGTERM, or with 143 without one, still
-  ends `failed` (`exit_nonzero`): an exit code the child chose is kept.
+- **O3.** An ordinary answered run (not cancelled, not an ACP policy stop) whose child exits with any other
+  nonzero code after agent-mcp's SIGTERM, or with 143 when agent-mcp sent no SIGTERM, still ends `failed` with
+  that exit code: a nonzero code the child chose is kept.
 - **O4.** Runs that end on their own are unchanged; `npm run check` passes.
 
 ## Design
@@ -57,9 +58,15 @@ expressions (the object `launch()` returns; its type is inferred):
 
 ```ts
 // Our SIGTERM ended it: by signal, or by the conventional 128+15 code a child that traps SIGTERM exits with (#158).
-const stoppedByUs = (exit: { exit_code: number | null; signal: NodeJS.Signals | null }) =>
-  killTimer !== undefined && (exit.signal !== null || exit.exit_code === 143);
+const stoppedByUs = (exit: Pick<BackendOutcome, "exit_code" | "signal">) =>
+  signalled && (exit.signal !== null || exit.exit_code === 143);
 ```
+
+`signalled` is true only when `terminate()`'s SIGTERM was delivered: `signalGroup()` returns whether
+`process.kill()` succeeded (false when the child had already exited or on `ESRCH`), and `terminate()` records
+it. A child that exited 143 on its own before our signal could reach it is therefore not counted as ours.
+`killTimer` is still set as now, so the SIGKILL fallback is unchanged. The argument type is the one
+`launch().closed` already resolves to (`signal` is `string | null`).
 
 returned as `stoppedByUs` in place of `terminated`. Each adapter's expression becomes
 `answered && child.stoppedByUs(exit) ? 0 : exit.exit_code` (agy-acp keeps its `policyStopped ||` prefix).
@@ -75,14 +82,16 @@ Rejected:
 |---|---|---|
 | O1 ACP run, exit 143 on our SIGTERM, succeeds | agy-acp.test.ts termExit 143 case | pre-merge |
 | O2 print transport and Claude do the same | agy.test.ts and claude.test.ts --term-exit 143 cases | pre-merge |
-| O3 other codes, or 143 without our signal, still fail | the code-1 case per adapter; the existing exit-code tests | pre-merge |
+| O3 other nonzero codes, or 143 without our signal, still fail | the code-1 case per adapter; the spontaneous 143 case | pre-merge |
 | O4 self-ending runs unchanged; check passes | `npm run check` | pre-merge |
 
 ## Steps
 
 1. Code and tests:
-   - `src/backends/codex.ts:382-384`: replace `terminated` with `stoppedByUs` as above, in the declaration and
-     the returned object; `grep -rn "terminated()" src` must then find nothing.
+   - `src/backends/codex.ts:360-384`: `signalGroup()` returns `true` only after `process.kill()` succeeds
+     (`false` on the early return and on `ESRCH`); its other callers ignore the result. `terminate()` sets
+     `signalled = signalGroup("SIGTERM")`. Replace `terminated` with `stoppedByUs` as above, in the declaration
+     and the returned object; `grep -rn "terminated()" src` must then find nothing.
    - `src/backends/agy.ts:181-183`, `src/backends/claude.ts:344-345`, `src/backends/agy-acp.ts:717-719`: use
      `child.stoppedByUs(exit)` (`running.stoppedByUs` in claude.ts); update each comment to "our signal, or the
      143 a child that traps it exits with, counts; any other code the child chose is kept".
@@ -94,11 +103,15 @@ Rejected:
    - Tests, one pair per adapter, next to the existing shutdown tests: an answered turn whose child exits 143 on
      SIGTERM → `succeeded`, exit_code 0; the same with exit 1 → `failed`, reason `exit_nonzero`. Each waits the
      5 s shutdown grace: give the tests `{ timeout: 20_000 }`.
+   - One more test in `test/agy.test.ts`: an answered print replay with the existing `--exit 143` (the child
+     exits 143 on its own at stdin EOF, no SIGTERM) → `failed`, raw `exit_code` 143. It passes before and after
+     and guards against forgiving 143 without our signal. (`exit_nonzero` itself comes from `verdict()`, whose
+     policy test already covers it.)
    - Red run: the three 143 tests against the old src
      (`git diff -- src > p; git checkout -q -- src; node --test --test-name-pattern="#158" test/...; git apply p`)
      must fail; the code-1 tests pass both before and after.
    → verify by `node --test --test-name-pattern="#158" test/agy.test.ts test/agy-acp.test.ts test/claude.test.ts`
-   (6 pass) and `npm run check`.
+   (7 pass) and `npm run check`.
    Deps: none
    Traps: tests need the real 5 s timer (no fake clock in these suites); keep the comment rule (why only); the
    fakes must not print anything new on stdout (the adapters parse it).
@@ -116,7 +129,7 @@ Rejected:
 
 ## Tests
 
-- `node --test --test-name-pattern="#158" test/agy.test.ts test/agy-acp.test.ts test/claude.test.ts` → 6 pass.
+- `node --test --test-name-pattern="#158" test/agy.test.ts test/agy-acp.test.ts test/claude.test.ts` → 7 pass.
 - `npm run check` → all pass, none skipped.
 
 ## Rollback
@@ -130,3 +143,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 4 findings
+- codex-plan r1 F1 [blocker] the helper's `NodeJS.Signals` argument type rejects `closed`'s `string | null` signal => fixed (argument is `Pick<BackendOutcome, "exit_code" | "signal">`)
+- codex-plan r1 F2 [blocker] no test that a spontaneous 143 without our SIGTERM still fails => fixed (agy print `--exit 143` case)
+- codex-plan r1 F3 `killTimer` records a SIGTERM attempt even when delivery failed => fixed (`signalled` from `signalGroup()`'s result)
+- codex-plan r1 F4 O3's wording covered exit 0, cancel and policy stops => fixed (O3 scoped to ordinary answered runs and nonzero codes)
