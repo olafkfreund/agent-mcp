@@ -163,3 +163,6 @@ None yet.
 - codex-plan r2: 2 findings
 - codex-plan r2 F1 [blocker] a group send can succeed after the leader already exited 143 while a descendant lives, so 143 is counted as ours => fixed (O3 stated as a delivered group SIGTERM; the limit documented and accepted in Design)
 - codex-plan r2 F2 the code-1 cases asserted only `failed`, not the kept code => fixed (assert raw `exit_code` 1)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 the reviewer could not run the seven #158 tests (EROFS under /tmp in its sandbox) => rejected: a sandbox limit, not a product failure; the lead's runs are in Evidence and CI runs them
+- codex-diff r1 F2 the step 2 Evidence line quoted the wrong grep output => fixed (corrected to line 6)
