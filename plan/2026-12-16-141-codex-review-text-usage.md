@@ -16,6 +16,7 @@ files:
   - src/backends/codex.ts
   - src/backends/types.ts       # step 3: thread_usage and usage_baseline
   - src/runs.ts                 # step 3: record and look up the thread total
+  - src/run-schemas.ts          # step 3: Meta declaration (thread_usage)
   - test/runs.test.ts
   - test/codex.test.ts
   - test/fixtures/codex/*.ndjson   # derived replay fixtures only if the step needs them
@@ -87,21 +88,24 @@ Steps 1 and 2 are done (`837e03c`, `45e30b5`); step 3 replaces step 1's `total �
      for a resumed thread `spec.usage_baseline` when set, else `usageUnknown = true` from the start. Each
      accepted update stores `total` (input, output, total) in `outcome.thread_usage`, also when usage is unknown
      or negative. Report `total − baseline` per field as now.
-   - `src/runs.ts`: `Meta` gains `thread_usage?: Usage`, written next to `session_id` at finish (line ~1032,
-     never in `toResult` or summaries). Before the spec is built (line ~643), when `request.resume_session` is
+   - `src/run-schemas.ts:181-202` (the `Meta` declaration, next to `session_id`): `Meta` gains
+     `thread_usage?: Usage`. `src/runs.ts:1032` writes it next to `session_id` at finish (never in `toResult`
+     or summaries). Before the spec is built (line ~643), when `request.resume_session` is
      set and the backend is `codex`, read `this.records()` and take the newest (`created_at`) record with the
-     same backend and `session_id` whose `thread_usage` is set; pass it as `spec.usage_baseline`. A read error
+     same backend and `session_id`; if that record has `thread_usage`, pass it as `spec.usage_baseline`,
+     otherwise leave it unset (an older record's total would miss the newer run's tokens). A read error
      leaves it unset (usage unknown), never fails the run.
    Tests:
    - `test/codex.test.ts`: replace the r1 `total − last` usage tests. Resumed `setup + second` replay with
-     `usage_baseline` = the setup's final total (27,103 total, its input/output split from the fixture) →
-     65,308 / 85 / 65,393; resumed without `usage_baseline` → no usage event and `usage` undefined; resumed with
-     the baseline and an interrupt that repeats the previous totals with no new call (the
-     `steer-interrupt.ndjson:35,53` shape) → 0 / 0 / 0, not the previous call; a new thread → unchanged;
+     `usage_baseline` = the `first` turn's total (`ask-schema-review.ndjson:26`, 27,103 total, its
+     input/output split from that line) → 65,308 / 85 / 65,393; resumed without `usage_baseline` → no usage
+     event and `usage` undefined; resumed with `usage_baseline` = the total at `steer-interrupt.ndjson:35`
+     (51,865) and the repeated update at line 53 replayed as the run's first update → 0 / 0 / 0, not 25,954; a new thread → unchanged;
      `thread_usage` equals the last update's total in each case.
    - `test/runs.test.ts`: with a fake codex adapter that captures its spec and returns `thread_usage`, a second
-     run resuming the first's `session_id` gets `usage_baseline` equal to the first's `thread_usage`; a resume
-     of an unknown session gets none; a run on another backend with the same id is ignored.
+     run resuming the first's `session_id` gets `usage_baseline` equal to the first's `thread_usage`; with run
+     A (total recorded) then run B on the same session (no total), run C gets no baseline; a resume of an
+     unknown session gets none; a run on another backend with the same id is ignored.
    → verify by `node --test test/codex.test.ts test/runs.test.ts`, then `npm run check`; red: the interrupt
    test fails on the step-1 code.
    Deps: 1
@@ -145,3 +149,7 @@ Revert the squash commit.
 - codex-plan r1 F5 changelog grep accepts any mention => fixed (plan r2: two lines under Unreleased)
 - codex-diff r1: 1 finding
 - codex-diff r1 F1 [blocker] a replayed prior call counted as resumed-run usage => fixed (spec reopened; plan step 3)
+- codex-plan r2: 3 findings
+- codex-plan r2 F1 [blocker] lookup filtered for thread_usage first, so a stale total could be used => fixed (newest record first; A/B/C test)
+- codex-plan r2 F2 [blocker] Meta is declared in src/run-schemas.ts, not in files => fixed (files and step 3)
+- codex-plan r2 F3 baseline source lines misnamed => fixed (first turn line 26; steer-interrupt 35 and 53)
