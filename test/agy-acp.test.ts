@@ -346,7 +346,7 @@ test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_
   const load = (await resumed.transcript()).find((line) => line.method === "session/load");
   assert.equal(load?.params.sessionId, "old-session");
 
-  const stalled = await harness(t, { turns: [{ stall: true }] });
+  const stalled = await harness(t, { turns: [{ stall: true, permissionAfterCancel: true }] });
   const running = await stalled.start();
   for (let i = 0; i < 100 && !(await stalled.transcript()).some((line) => line.method === "session/prompt"); i++) {
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -356,6 +356,11 @@ test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_
   assert.equal((await running.done).status, "cancelled");
   assert.ok(Date.now() - started < 8_000);
   assert.ok((await stalled.transcript()).some((line) => line.method === "session/cancel"));
+  assert.deepEqual((await stalled.transcript()).find(line => line.permission === "late")?.reply.result,
+    { outcome: { outcome: "cancelled" } });
+  assert.deepEqual((await running.done).denied_actions, []);
+  assert.deepEqual(stalled.events.filter(event => ["warning", "tool_denied", "permission_denied",
+    "message_delta", "tool_call", "tool_result"].includes(event.type)), []);
 
   const exited = await harness(t, { turns: [{ exitEarly: true }] });
   const gone = await (await exited.start()).done;
@@ -376,6 +381,33 @@ test("agy acp distinguishes missing usage from a reported zero (#120)", { timeou
   assert.equal(measured.status, "succeeded", measured.error);
   assert.deepEqual(measured.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
   assert.equal(zero.events.filter((event) => event.type === "usage").length, 1);
+});
+
+test("agy acp includes cache reads and writes in input and thoughts in output (#142)", async (t) => {
+  const fake = await harness(t, { turns: [{ usage: {
+    inputTokens: 100, outputTokens: 10, cachedReadTokens: 20, cachedWriteTokens: 5, thoughtTokens: 3, totalTokens: 135,
+  } }] });
+  const out = await (await fake.start()).done;
+  assert.deepEqual(out.usage, { input_tokens: 125, output_tokens: 13, total_tokens: 138 });
+});
+
+test("agy acp records only the first completed update for a tool call (#142)", async (t) => {
+  const fake = await harness(t, { turns: [{ permissions: [mcp("allowed")], duplicateResult: true }] });
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  assert.deepEqual(fake.events.filter(e => e.type === "tool_result").map(e => [e.name, e.ok]), [["allowed/echo", true]]);
+});
+
+test("agy acp requires an advertised load capability before resuming (#142)", async (t) => {
+  for (const scenario of [{ omitCapabilities: true }, { capabilities: { loadSession: false } }]) {
+    const fake = await harness(t, scenario);
+    const out = await (await fake.start({ resume_session: "old-session" })).done;
+    assert.equal(out.error, "unsupported: agy acp cannot resume");
+    assert.equal(out.status, "failed");
+    assert.ok(!(await fake.transcript()).some(line => line.method === "session/load"));
+  }
+  const fake = await harness(t, { capabilities: { load_session: true } });
+  assert.equal((await (await fake.start({ resume_session: "old-session" })).done).status, "succeeded");
+  assert.ok((await fake.transcript()).some(line => line.method === "session/load"));
 });
 
 test("agy acp sums token figures across turns with missing usage in either order (#120)",
@@ -582,6 +614,17 @@ async function imageManager(t: TestContext, scenario: object, options: {
     return reply.result;
   } };
 }
+
+test("a resumed agy run records only its own prompt's text and tool call (#142)", async (t) => {
+  const h = await imageManager(t, { replayOnLoad: true,
+    turns: [{ foreignSession: true, chunks: ["own"], permissions: [command("ls")] }] });
+  const out = await h.run("implement", "12345678-1234-1234-1234-123456789abc");
+  assert.equal(out.final_text, "own");
+  assert.equal(out.tool_calls, 1);
+  assert.deepEqual(h.fake.events.flatMap(e => e.type === "message_delta" ? [e.text] : []), ["own"]);
+  assert.deepEqual(h.fake.events.filter(e => e.type === "tool_call" || e.type === "tool_result")
+    .map(e => [e.type, e.name, e.id]), [["tool_call", "run_command", "call_1000"], ["tool_result", "run_command", "call_1000"]]);
+});
 
 test("image copy accepts JPEG and PNG and warns on refused files", async (t) => {
   const h = await imageManager(t, { turns: [{ ...turn, files: [image, { name: "y.png", content: "png" }, { name: "z.jpg", content: "mid" }, { name: "bad.jpg", content: "text" }] }] });

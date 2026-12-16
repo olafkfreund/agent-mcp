@@ -271,7 +271,7 @@ enforce it is refused with `tool_rules_unenforced`.
 | Backend | How |
 | --- | --- |
 | Claude | a `PreToolUse` hook on `mcp__.*`, carrying the rules in its command. It blocks a refused call, and fails closed on any input it can't read |
-| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the thread's own inventory is checked against that list |
+| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the thread's own inventory is checked against that list, for the servers that have rules only: a server the thread reports with no rules is not refused (#146) |
 | Codex (exec mode, or a profile) | refused: exec mode has no thread to check |
 | agy (ACP) | each `call_mcp_tool` permission request is checked by its `ToolName`; a ruled server's call without one is refused |
 | agy (`transport: "print"`) | refused: deny rules can't express an allow list |
@@ -285,7 +285,9 @@ enforce it is refused with `tool_rules_unenforced`.
   added the hook input and `onFailure: "block"` the gate relies on.
 - **Codex's residual limit.** An environment registration that the
   thread-scoped `mcpServerStatus/list` doesn't report is outside what
-  agent-mcp can see. A registration it does report refuses the run.
+  agent-mcp can see. A registration it reports under a server that has
+  tool rules refuses the run; one under a server without rules is not
+  refused (#146).
 - **Claude's record.** The enforcement is the hook, which the run can't
   rewrite: the rules travel only in the settings passed at launch. The
   `tool_denied` record is read from the blocked call's result, which must
@@ -361,7 +363,8 @@ owner, prints it.
 ## Credential paths
 
 Children are kept from the files in `policy.credential_paths` (17 defaults:
-SSH, cloud, Git, registry and the three agents' own logins) plus
+SSH, cloud, Git, registry and the three agents' own logins; agy's settings
+folders under `~/.gemini` are not among them, #149) plus
 `policy.extra_credential_paths` and any project `credential_paths` (#88).
 How far depends on the backend, and `agents_list` and `doctor` report it:
 

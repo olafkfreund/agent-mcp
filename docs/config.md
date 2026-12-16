@@ -137,15 +137,17 @@ included. Without that list, and for other changes, it is **loosening**.
 
 #### `effort`
 
-Optional reasoning effort. agy model names usually carry it. Changing it in
-an existing binding, including removing it, is **safe**.
+Optional reasoning effort. agy model names usually carry it. On agy's ACP
+transport (the default) it is `low`, `medium`, `high` or `xhigh`; `max` is
+print-only. Changing it in an existing binding, including removing it, is **safe**.
 
 #### `mode`
 
-agy's `--mode` for `implement`, defaulting to `accept-edits`. Changes are
-**loosening**. On ACP (the default transport) `default` and `accept-edits` behave
-the same: agy edits workspace files without asking either way (probed on agy
-1.5.31, #144).
+agy's `--mode` for `implement`, defaulting to `accept-edits`. On ACP it is
+`accept-edits` or `default`; `auto` is refused because agy may not ask before
+commands in it. On the print transport it is `accept-edits` or `auto`. Changes
+are **loosening**. On ACP `default` and `accept-edits` behave the same: agy
+edits workspace files without asking either way (probed on agy 1.5.31, #144).
 
 #### `sandbox`
 
@@ -156,8 +158,11 @@ Codex accepts `read-only`, `workspace-write` (default for `implement`) or
 #### `permission_mode`
 
 Claude defaults to `acceptEdits` for `implement` because headless
-`default` mode denies edits. For agy, `bypassPermissions` skips permission
-prompts on `implement`; `review` and `ask` always skip them. Changes are **loosening**.
+`default` mode denies edits. For agy on the print transport,
+`bypassPermissions` skips permission prompts on `implement`, and `review` and
+`ask` always skip them. On ACP (the default) the setting has no effect:
+agent-mcp answers every permission request itself, and denies commands on
+`review` and `ask`. Changes are **loosening**.
 
 #### `agent`
 
@@ -283,7 +288,9 @@ absolute or `~/` paths (#88). Defaults to 17 entries: `~/.ssh`, `~/.aws`,
 `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
 `~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
 `~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json` and
-`~/.gemini/oauth_creds.json`. Setting it replaces the default; `[]` turns
+`~/.gemini/oauth_creds.json`. agy's own settings (`~/.gemini/config`, and
+`~/.gemini/antigravity-cli`, which also holds agent-mcp's `agent-mcp-child`
+folder) are not in the list (#149). Setting it replaces the default; `[]` turns
 the feature off. How each backend enforces it is in
 [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is

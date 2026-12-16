@@ -354,6 +354,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   const denied: string[] = [];
   const queued: string[] = [];
   const tools = new Map<string, string>();
+  const finished = new Set<string>();
   const mcpCalls = new Map<string, string>();
   const pending = new Map<Id, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>();
   const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
@@ -406,7 +407,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         const { answer, allowed, name, ruleDenied, reason } = live ? decided
           : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name, ruleDenied: undefined,
             reason: undefined };
-        if (!allowed) {
+        if (!allowed && !cancelled) {
           denied.push(name);
           sink({ t, type: "warning", text: `denied ${name}` });
           if (ruleDenied) sink({ t, type: "tool_denied", name: ruleDenied });
@@ -429,7 +430,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       else waiter.resolve(message.result);
       return;
     }
-    if (message.method !== "session/update") return;
+    if (message.method !== "session/update" || !prompting || cancelled || message.params?.sessionId !== sessionId) return;
     const update = message.params?.update;
     if (!update || typeof update !== "object") return;
     if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
@@ -461,7 +462,10 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         tools.set(id, name);
         sink({ t, type: "tool_call", name, id });
       }
-      if (call.status === "completed" || call.status === "failed") sink({ t, type: "tool_result", name, id, ok: call.status === "completed" });
+      if ((call.status === "completed" || call.status === "failed") && !finished.has(id)) {
+        finished.add(id);
+        sink({ t, type: "tool_result", name, id, ok: call.status === "completed" });
+      }
     }
   }
 
@@ -470,11 +474,15 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     const result = await request<{ stopReason?: unknown; usage?: Record<string, unknown> }>("session/prompt",
       { sessionId, prompt: [{ type: "text", text }] });
     const finite = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
-    const inputTokens = finite(result?.usage?.inputTokens);
-    const outputTokens = finite(result?.usage?.outputTokens);
-    if (inputTokens !== undefined || outputTokens !== undefined) {
-      const input = (usage?.input_tokens ?? 0) + (inputTokens ?? 0);
-      const output = (usage?.output_tokens ?? 0) + (outputTokens ?? 0);
+    const figures = result?.usage;
+    const inputTokens = finite(figures?.inputTokens);
+    const cacheRead = finite(figures?.cachedReadTokens);
+    const cacheWrite = finite(figures?.cachedWriteTokens);
+    const outputTokens = finite(figures?.outputTokens);
+    const thoughts = finite(figures?.thoughtTokens);
+    if ([inputTokens, cacheRead, cacheWrite, outputTokens, thoughts].some(value => value !== undefined)) {
+      const input = (usage?.input_tokens ?? 0) + (inputTokens ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+      const output = (usage?.output_tokens ?? 0) + (outputTokens ?? 0) + (thoughts ?? 0);
       usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
       sink({ t: Date.now(), type: "usage", usage });
     }
@@ -517,9 +525,15 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   }
 
   const flow = (async () => {
-    const [init, names] = await Promise.all([request<unknown>("initialize", INITIALIZE_PARAMS), configuredServers(binary, spec.cwd, env)]);
+    const [init, names] = await Promise.all([
+      request<{ agentCapabilities?: { loadSession?: unknown; load_session?: unknown } }>("initialize", INITIALIZE_PARAMS),
+      configuredServers(binary, spec.cwd, env)]);
     servers = names;
     if (!handshakeOf(init)) throw new Error("agy acp handshake failed");
+    const caps = init.agentCapabilities;
+    if (spec.resume_session && caps?.loadSession !== true && caps?.load_session !== true) {
+      throw new Error("unsupported: agy acp cannot resume");
+    }
     const session = await request<{ sessionId?: unknown }>(spec.resume_session ? "session/load" : "session/new",
       { ...(spec.resume_session && { sessionId: spec.resume_session }), cwd: spec.cwd, mcpServers: [] });
     if (!spec.resume_session) {
