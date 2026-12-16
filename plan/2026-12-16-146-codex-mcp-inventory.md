@@ -284,3 +284,4 @@ None yet.
 - codex r3: 2 findings
 - codex r3 F1 an app-server exit mid-walk could end as the generic exit error => fixed (plan)
 - codex r3 F2 the new deadline changed ruled inherit runs => fixed (plan)
+- codex r4: 0 findings
