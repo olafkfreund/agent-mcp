@@ -334,3 +334,4 @@ None yet.
 - codex r2 F2 grouped-effort test passed a parser that ignored groups => fixed (lead: `medium` against a group offering only `high` → unsupported before set_config_option; a thought_level entry with no parsed values fails closed)
 - codex r3: 1 finding
 - codex r3 F1 no check needed SHA-256: every file case was caught by mtime or presence => fixed (same-length rewrite with mtime restored must fail; symlinked file fingerprint holds the target hash; unit case)
+- codex r4: 0 findings
