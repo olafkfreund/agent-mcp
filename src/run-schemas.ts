@@ -11,7 +11,8 @@ export type { WaitingOn } from "./states.ts";
 
 export const waitSeconds = z.number().min(0).max(50);
 
-const name = z.string().min(1);
+// Enforce nonempty names without repeating minLength in agy's size-limited tool declaration.
+const name = z.string().min(1).meta({ minLength: undefined });
 export const validTier = /^[A-Za-z0-9._-]{1,64}$/;
 export const validSessionId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** "<work_class>" or "<work_class>/<domain>" (#118); each part follows the tier rule. */
@@ -42,6 +43,7 @@ export const runRequestSchema = z.strictObject({
   agent: name.optional(),
   output_schema: z.record(z.string(), z.unknown()).refine((schema) => schemaCheck(schema) !== undefined).optional(),
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
+  read_dirs: z.array(z.string().min(1)).min(1).max(8).optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
   // min, not positive: agy rejects exclusiveMinimum (#15). The max keeps timeout_s * 1000 a valid setTimeout delay.
@@ -70,7 +72,7 @@ export const FINDINGS_SCHEMA = {
   },
 };
 export const batchRequestSchema = runRequestSchema.pick({
-  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true, skills: true, route: true, tier: true,
+  kind: true, prompt: true, cwd: true, role: true, timeout_s: true, wait_s: true, skills: true, read_dirs: true, route: true, tier: true,
 }).extend({
   prompt: runRequestSchema.shape.prompt.unwrap(),
   kind: z.enum(["review", "ask"]),

@@ -193,6 +193,7 @@ export function firstPrompt(spec: RunSpec, diff?: string): string {
     diffBlock = `Diff for ${spec.review_target}, produced by agent-mcp:\n${fence}\n${diff}${newline}${fence}`;
   }
   return [(spec.kind === "review" || spec.kind === "ask") && !spec.acp_probe && NO_SHELL_NOTE,
+    spec.read_dirs && `Readable folders: ${JSON.stringify([spec.cwd, ...spec.read_dirs])}. Reads elsewhere are denied and fail the run.`,
     spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`,
     diffBlock, spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
     .filter(Boolean).join("\n\n");
@@ -535,7 +536,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       throw new Error("unsupported: agy acp cannot resume");
     }
     const session = await request<{ sessionId?: unknown }>(spec.resume_session ? "session/load" : "session/new",
-      { ...(spec.resume_session && { sessionId: spec.resume_session }), cwd: spec.cwd, mcpServers: [] });
+      { ...(spec.resume_session && { sessionId: spec.resume_session }), cwd: spec.cwd, mcpServers: [],
+        ...(spec.read_dirs && { additionalDirectories: spec.read_dirs }) });
     if (!spec.resume_session) {
       if (typeof session?.sessionId !== "string") throw new Error("agy acp request failed: session/new");
       sessionId = session.sessionId;

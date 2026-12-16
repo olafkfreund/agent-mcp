@@ -3,7 +3,7 @@ import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -498,6 +498,59 @@ test("a run carries the effective credential paths, project additions included a
   await statusIs(manager, idOf(await manager.start({ ...request, cwd: project }, deadline())), "succeeded");
   await statusIs(manager, idOf(await manager.start({ ...request, cwd: other }, deadline())), "succeeded");
   assert.deepEqual(seen, [["/u/.ssh", "/u/x", "/proj/only"], ["/u/.ssh", "/u/x"]]);
+});
+
+test("read_dirs admission uses resolved folders and effective policy before starting an adapter", async t => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const seen: (string[] | undefined)[] = [];
+  const start = adapter.start;
+  adapter.start = (spec, sink) => { seen.push(spec.read_dirs); return start(spec, sink); };
+  const { manager, request, root, cwd, adapters } = await setup(t, adapter);
+  const at = (name: string) => join(root, name);
+  for (const dir of ["good", "workspace/sub", "credential/..private", "private", "guard/sub", "actual", "absent"]) {
+    await mkdir(at(dir), { recursive: true });
+  }
+  await writeFile(at("plain-file"), "");
+  await writeFile(at("private/key"), "");
+  await writeFile(at("actual/key"), "");
+  await symlink(at("good"), at("alias"));
+  await symlink(at("actual/key"), at("key-link"));
+  await symlink(at("absent"), at("alias-parent"));
+  await git(cwd, "init", "-q");
+  const policy = {
+    credential_paths: [at("credential"), at("private/key"), at("key-link")],
+    extra_credential_paths: [at("alias-parent/missing/key")], protected_paths: [at("guard")],
+  };
+  manager.useConfig(configSchema.parse({ ...config, policy }), adapters);
+  await t.test("resolved spec drops duplicates and cwd descendants", async () => {
+    const ok = await manager.start({ ...request, kind: "review", role: "explorer", read_dirs: [at("alias"), at("good"), cwd, join(cwd, "sub")], wait_s: 3 }, deadline());
+    assert.equal(ok.state, "succeeded");
+    assert.deepEqual(seen.at(-1), [await realpath(at("good"))]);
+  });
+  async function check(path: string, reason: string, dry_run = false, kind: RunSpec["kind"] = "ask") {
+    const input = { ...request, dry_run, wait_s: 3 };
+    const control = await manager.start({ ...input, read_dirs: [at("good")] }, deadline());
+    assert.equal(dry_run ? wire(control).admitted : control.state, dry_run ? true : "succeeded");
+    const count = seen.length;
+    const refused = await manager.start({ ...input, kind, read_dirs: [path] }, deadline());
+    assert.equal(refused.reason, reason);
+    assert.equal(seen.length, count);
+  }
+  for (const [label, path, reason] of [
+    ["relative", "relative"], ["missing", at("missing")], ["file", at("plain-file")],
+    ["home", homedir()], ["root", "/"], ["credential", at("credential")],
+    ["descendant", at("credential/..private")], ["contains credential file", at("private")],
+    ["symlinked file", at("actual")], ["missing under symlink", at("absent")],
+    ["protected", at("guard/sub"), "protected_path"],
+  ] as const) await t.test(label, () => check(path, reason ?? "invalid_request"));
+  manager.useConfig(configSchema.parse({ ...config, policy: { credential_paths: [] } }), adapters);
+  for (const path of [homedir(), "/"]) await t.test("empty credentials " + path, () => check(path, "invalid_request"));
+  await t.test("implement", () => check(at("good"), "invalid_request", false, "implement"));
+  await writeFile(join(cwd, ".agent-mcp.json"), JSON.stringify({ protected_paths: [at("guard")], credential_paths: [at("private/key")] }));
+  for (const dry of [false, true]) {
+    await t.test("project protected dry=" + dry, () => check(at("guard/sub"), "protected_path", dry));
+    await t.test("project credential dry=" + dry, () => check(at("private"), "invalid_request", dry));
+  }
 });
 
 test("a full queue returns promptly and drains in FIFO order", async (t) => {
