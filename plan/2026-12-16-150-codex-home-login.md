@@ -275,3 +275,4 @@ None yet.
 - codex r5 F1 [blocker] generated entries were resolved after read_dirs admission, so a relative CODEX_HOME folder could be granted => fixed (plan: resolve before line 517, again after a worktree; read_dirs refusal test)
 - codex r6: 1 finding
 - codex r6 F1 no test proved a relative CODEX_HOME follows a worktree's final cwd => fixed (plan: worktree run test, red without the second resolution)
+- codex r7: 0 findings
