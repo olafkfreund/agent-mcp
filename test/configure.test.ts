@@ -320,7 +320,14 @@ test("a loaded config's generated Codex logins keep coder-marker values out of r
   assert.ok(redacted.includes("/server/codex/auth.json"));
 });
 
-test("making the default credential_paths explicit drops the generated Codex login, which is loosening (#150)", () => {
+test("making the default credential_paths explicit drops the generated Codex login, which is loosening (#150)", (t) => {
+  // The server's own CODEX_HOME also generates a login, so the test sets it explicitly.
+  const saved = process.env.CODEX_HOME;
+  t.after(() => {
+    if (saved === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = saved;
+  });
+  delete process.env.CODEX_HOME;
   const defaults = configSchema.parse({}).policy.credential_paths;
   const resulting = configSchema.parse({
     policy: { credential_paths: defaults, coder_markers: { codex: { CODEX_HOME: "rel/codex" } } },
@@ -331,6 +338,9 @@ test("making the default credential_paths explicit drops the generated Codex log
   assert.ok(loosening({}, { policy: { credential_paths: [...defaults, "/fixture/auth.json"] } }, absolute).includes("policy.credential_paths"));
   // Without a generated login, an explicit copy of the defaults is safe as before.
   assert.deepEqual(loosening({}, { policy: { credential_paths: defaults } }), []);
+  // The server's CODEX_HOME alone makes it loosening.
+  process.env.CODEX_HOME = "/server/codex";
+  assert.ok(loosening({}, { policy: { credential_paths: defaults } }).includes("policy.credential_paths"));
 });
 
 test("redaction drops a root CODEX_HOME marker's generated login (#150)", () => {

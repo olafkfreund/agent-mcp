@@ -273,6 +273,7 @@ Revert the squash commit.
 - O2: live p620 `agent-mcp doctor --backend codex` (step 2 Evidence) → ChatGPT login ok before any launch
 - O3: `npm run check` → 692 pass, 0 fail; doctor rows on p620 unchanged (step 2 Evidence)
 - O1: after r2: `node --test test/configure.test.ts` → 19 pass (an explicit list is loosening while a generated login exists; a root marker home is redacted); pre-fix src → 2 fail; `npm run check` → 693 pass, 0 fail
+- O1: after r3: `node --test test/configure.test.ts` → 19 pass with `CODEX_HOME` unset and with `CODEX_HOME=/fixture`; `npm run check` → 693 pass, 0 fail
 
 ## Review triage
 
@@ -303,3 +304,5 @@ Revert the squash commit.
 - codex-diff r2 F1 an explicit list that names the generated path still ended its per-run symlink resolution => fixed (any explicit `credential_paths` is loosening while a generated login exists; test)
 - codex-diff r2 F2 doctor's injected env can differ from the env the Codex adapter probes with => rejected: the only production caller (`src/commands.ts:67`) passes `process.env`, the env the adapter reads; the option is a test seam
 - codex-diff r2 F3 redaction built `//auth.json` for a root marker home => fixed (same construction as `loadConfig`; test)
+- codex-diff r3: 1 finding
+- codex-diff r3 F1 the loosening control assertion inherited the caller's CODEX_HOME => fixed (the test sets CODEX_HOME itself and asserts the server-only case)
