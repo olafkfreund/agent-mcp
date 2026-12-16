@@ -168,6 +168,9 @@ const expectedSandbox: Record<NonNullable<ThreadStartParams["sandbox"]>, Sandbox
   "danger-full-access": "dangerFullAccess",
 };
 
+// Codex reports canonical paths; a `.` or `..` part is malformed, since Node's realpath folds `..` before links.
+const dotted = (path: string) => path.split("/").some((part) => part === "." || part === "..");
+
 /** First mismatched or malformed effective setting from a Codex thread/start or thread/resume reply (#147). */
 function settingsMismatch(
   reply: Partial<Pick<ThreadStartResponse, "cwd" | "approvalPolicy" | "sandbox">>,
@@ -176,7 +179,7 @@ function settingsMismatch(
 ) {
   const cwd: unknown = reply.cwd;
   if (cwd !== undefined) {
-    if (typeof cwd !== "string" || !isAbsolute(cwd)) return "cwd";
+    if (typeof cwd !== "string" || !isAbsolute(cwd) || dotted(cwd)) return "cwd";
     try {
       if (realpathSync(cwd) !== realpathSync(spec.cwd)) return "cwd";
     } catch {
@@ -206,7 +209,7 @@ function settingsMismatch(
       }
       const prefix = base.endsWith(sep) ? base : base + sep;
       for (const root of writableRoots as unknown[]) {
-        if (typeof root !== "string" || !isAbsolute(root)) return "sandbox.writableRoots";
+        if (typeof root !== "string" || !isAbsolute(root) || dotted(root)) return "sandbox.writableRoots";
         const real = denyTarget(root);
         if (real === undefined || (real !== base && !real.startsWith(prefix))) return "sandbox.writableRoots";
       }
@@ -607,6 +610,8 @@ async function startAppServer(
     const reply = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
       : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
     const { thread } = reply;
+    const id: unknown = thread?.id;
+    if (typeof id !== "string" || !id || (resume && id !== resume.threadId)) throw new Error("effective_settings_mismatch: thread");
     sessionId = thread.id;
     const safeName = (value: unknown) => typeof value === "string" && toolName.test(value) ? value : undefined;
     const model = safeName(reply.model);

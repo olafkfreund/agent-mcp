@@ -1093,6 +1093,12 @@ test("Codex fails before the first turn on mismatched or malformed effective set
       async () => workspaceSandbox([tmpdir()])],
     ["writableRoots relative", "sandbox.writableRoots", workspaceSpec,
       async () => workspaceSandbox(["sub"])],
+    ["writableRoots with a .. part", "sandbox.writableRoots", workspaceSpec,
+      async (cwd) => workspaceSandbox([join(cwd, "sub") + "/.."])],
+    ["cwd with a .. part", "cwd", {},
+      async (cwd) => ({ cwd: `${cwd}/sub/..`, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["thread id malformed", "thread", {},
+      async () => ({ thread: { id: 7 }, sandbox: { type: "readOnly", networkAccess: false } })],
     ["writableRoots missing descendant under symlink outside cwd", "sandbox.writableRoots", workspaceSpec, async (cwd, st) => {
       const outside = await mkdtemp(join(tmpdir(), "agent-mcp-codex-outside-"));
       st.after(() => rm(outside, { recursive: true, force: true }));
@@ -1130,6 +1136,15 @@ test("Codex checks effective settings on thread/resume before the first turn (#1
     const result = await (await fake.start({ resume_session: session })).done;
     assert.equal(result.status, "succeeded");
     assert.ok((await fake.messages()).some(({ method }) => method === "turn/start"));
+  });
+
+  await t.test("resume answered with another thread fails before turn", async (st) => {
+    const fake = await harness(st, lines, { reply: async () => ({ thread: { id: "01a22c96-0000-7000-8000-000000000000" } }) });
+    const result = await (await fake.start({ resume_session: session })).done;
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /^effective_settings_mismatch: thread$/);
+    const methods = (await fake.messages()).map(({ method }) => method);
+    assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
   });
 
   await t.test("mismatched resume fails before turn", async (st) => {

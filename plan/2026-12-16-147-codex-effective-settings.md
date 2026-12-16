@@ -231,6 +231,9 @@ Revert the squash commit.
 - Step 1, case f: a thread made by `thread/start` with no turn has no rollout, so `thread/resume` of case b's
   thread failed with "no rollout found". The lead resumed an earlier agent-mcp Codex thread instead (no turn
   started), with the same params as case b; the gate is unchanged.
+- Diff review r1: reported paths with a `.` or `..` part are malformed, and the thread id must be a non-empty
+  string equal to the requested one on resume (`effective_settings_mismatch: thread`); the plan kept the unchecked
+  assignment.
 
 ## Evidence
 
@@ -250,6 +253,10 @@ Revert the squash commit.
 - 3: `npm run check` → 705 pass, 0 fail
 - 4: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#147"` → 1
 - 4: `grep -c effective_settings_mismatch docs/security.md docs/tools.md` → 1 each; `npm run check` → 705 pass, 0 fail
+- O3: live p620, branch, scratch state, owner's Codex config: ask → succeeded; resume of the ask → succeeded; native review `review_target: uncommitted` → succeeded; implement (worktree, workspace-write, default credential_paths) → succeeded, `hello.txt` added; each run has one `init` event with model and provider
+- O1: `node --test test/codex.test.ts` → 66 pass, 0 fail (adds `..` parts in cwd and writableRoots, a malformed thread id, a resume answered with another thread)
+- O1 red: same file on the pre-fix src → 5 fail
+- O1: `npm run check` → 709 pass, 0 fail
 
 ## Review triage
 - codex r1: 4 findings
@@ -261,3 +268,7 @@ Revert the squash commit.
 - codex r2 F1 a relative reported cwd could pass via process-cwd resolution => fixed (plan: isAbsolute first; test)
 - codex r2 F2 workspace-profile test put the policy at the top level, so sandbox went unchecked => fixed (plan)
 - codex r3: 0 findings
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 [blocker] Node's realpathSync folds `..` before links, so a reported cwd or root with `..` could resolve elsewhere => fixed (a `.` or `..` part is malformed; tests)
+- codex-diff r1 F2 O3 lacked its pre-merge live ask, review, implement and resume => fixed (O3 Evidence line)
+- codex-diff r1 F3 a malformed thread id, or a resume answered with another thread, could reach a turn => fixed (thread id validated; tests)
