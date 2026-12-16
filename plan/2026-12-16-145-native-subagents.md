@@ -246,6 +246,10 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - 2: `node --test --test-name-pattern="#145" test/runs.test.ts` → 1 pass (codex spec gets false and true by role, no lean)
 - 2 red: same on the old src → 1 fail (`undefined` for the role without allow_delegate)
 - 2: `npm run check` → 680 pass, 0 fail; `allow_delegate` is not in `src/run-schemas.ts` or `src/server.ts`
+- 3: `node --test test/codex.test.ts` → 37 pass, 0 fail
+- 3 red: `node --test test/codex.test.ts` on the old src → 1 fail (no `--disable` for an unset allow_delegate)
+- 3: `npm run check` → 681 pass, 0 fail
+- 3: live p620, branch, scratch state: Codex ask with role `manager` (no allow_delegate) → app-server `succeeded`, exec (`profile_mode: exec`) `succeeded`; exec argv carries `--disable multi_agent --disable multi_agent_v2`
 
 ## Review triage
 - codex r1: 5 findings
