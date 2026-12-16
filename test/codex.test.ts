@@ -1236,7 +1236,8 @@ test("Codex real binary parses adapter argv in an isolated environment (#148)", 
     ["(c) ask", argvC, "Test prompt\n"],
   ] as const) {
     const { code, stdout, stderr } = await runIsolated(argv, stdin);
-    assert.notEqual(code, 0, `${label}: expected non-zero exit`);
+    // A timeout or signal gives null: only a real non-zero exit counts.
+    assert.ok(typeof code === "number" && code !== 0, `${label}: expected a non-zero exit, got ${String(code)}`);
     assert.ok(stderr.includes(notLoggedIn), `${label}: expected not-logged-in error, got stderr: ${stderr}`);
     assert.ok(!/unexpected argument|unrecognized|unknown option|invalid value/i.test(stderr), `${label}: unexpected flag error: ${stderr}`);
     for (const line of stdout.split("\n").filter(Boolean)) {
@@ -1284,7 +1285,8 @@ test("Codex real binary parses adapter argv in an isolated environment (#148)", 
   assert.ok(initReply?.result !== undefined, `(e) app-server: expected initialize result, got: ${resE.stdout}`);
   const threadReply = replies.find((msg) => msg.id === 2);
   assert.ok(
-    threadReply?.result !== undefined || threadReply?.error?.message?.includes("Not logged in") || resE.stderr.includes(notLoggedIn),
+    // thread/start needs no login (step 1), so a reply to id 2 must arrive; login text alone does not count.
+    threadReply !== undefined && (threadReply.result !== undefined || threadReply.error !== undefined),
     `(e) app-server: expected thread/start reply or not-logged-in error, got stdout: ${resE.stdout}, stderr: ${resE.stderr}`,
   );
 });

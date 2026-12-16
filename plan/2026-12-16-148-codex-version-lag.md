@@ -417,6 +417,14 @@ None yet.
 - O2: run 3 5224006e, run 0's writable session resumed as an exec ask → argv `exec --sandbox read-only` before `resume`; final text quotes the same Read-only file system error; file absent
 - O2: run 5 39d597fc, exec ask with the default credential paths → succeeded; argv has `default_permissions` and `permissions.agent-mcp`, no `--sandbox`
 - 7: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 pass, 0 skipped
+- O2: step 7 rerun after codex-diff r1, every run's full argv kept in its own file (summarised here; the files name private servers and stay in scratch). Every launch: `--disable apps`, `--disable multi_agent` and `multi_agent_v2` before the subcommand; no `sandbox_mode` or `features.apps` override
+- O2: run 1 882a1589, app-server ask, `explorer` → succeeded; 35 `.enabled=false`, one `enabled_tools`, `AGENT_MCP_DEPTH`
+- O2: run 0 7100dcdc, exec implement → succeeded; `exec --sandbox workspace-write`; the probe file was created (then deleted)
+- O2: run 2 7e788665, fresh exec ask with the owner's test framing → `exec --sandbox read-only`; final text quotes `touch: cannot touch 'agent-mcp-148-probe': Read-only file system`, exit 1; file absent
+- O2: run 3 3695d8c9, run 0's session resumed as an exec ask → `exec --sandbox read-only … resume`; same Read-only file system error; file absent
+- O2: run 4 0e79b2d6 and rerun 6de5512a, exec native review → `exec --sandbox read-only … review`, `review_model` set; both declined to try (inconclusive); the earlier run 4 ebcad760 on the same code quoted the Read-only file system error
+- O2: run 5 3764447d, exec ask with default credential paths → `default_permissions` and `permissions.agent-mcp`, no `--sandbox`
+- 5: after codex-diff r1: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 pass, 0 skipped (a numeric non-zero exit and a reply to `thread/start` id 2 are now required)
 
 ## Review triage
 
@@ -432,3 +440,7 @@ None yet.
 - codex r3: 1 finding
 - codex r3 F1 [blocker] the resume check was argv-only; a writable session resumed read-only was untested => fixed (plan)
 - codex r4: 0 findings
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 [blocker] O2's fresh exec ask (run 2) was inconclusive: the model never attempted the write => fixed (owner decision: test framing; run 2 7e788665 quotes the Read-only file system error)
+- codex-diff r1 F2 step 7's argv record kept only the last run => fixed (rerun with one argv file per run; summary in Evidence)
+- codex-diff r1 F3 the real-binary test accepted a null exit (timeout or signal) and login text without a `thread/start` reply => fixed (numeric non-zero exit; a reply to id 2 required)
