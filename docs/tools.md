@@ -115,7 +115,7 @@ Listing entries that aren't plain names are dropped.
 | `mode` | no | can only lower the role's permissions |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
-| `resume_session` | no | the `session_id` of an earlier run |
+| `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140) |
 | `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default `defaults.wait_s` (20) |
@@ -150,7 +150,8 @@ and the output is kept (#82).
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
 doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
-instructions. On agy and Claude the target is added to the prompt.
+instructions. On agy and Claude the target is added to the prompt. On agy (ACP), `review_target` makes agent-mcp
+put the target's diff in the prompt, which agy follows (#139).
 
 **agy images (#104).** On agy `implement` runs over `acp` (the default transport), a completed `image-generator`
 subagent call copies each new JPEG or PNG from the session's folder into `agy-images/` in the worktree. `print` runs,
