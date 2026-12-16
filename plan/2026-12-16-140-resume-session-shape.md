@@ -97,6 +97,10 @@ None yet.
 - 1: `npm run check` → 626 pass, 0 fail
 - 1 red: `node --test test/runs.test.ts test/server.test.ts test/codex.test.ts` (old src) → 4 fail
 - 2: `grep -c '#140' docs/tools.md` → 1; Security line under Unreleased → 1
+- O1: `node --test test/runs.test.ts test/server.test.ts` → the four bad values refused at both boundaries (in the 626 pass)
+- O2: `node --test test/codex.test.ts` → exec resume argv ends `--`, id, `-`
+- O3: live p620, branch RunManager, codex profile_mode exec, scratch state: ask "Remember the word PELICAN-7" (run 30ca9ddb) then resume (run 202f550f) → both succeeded, same session, answered PELICAN-7
+- O4: `npm run check` → 626 pass, 0 fail; `git diff origin/main -- src/run-schemas.ts src/server.ts` → only resume_session and the import
 
 ## Review triage
 - codex-plan r1: 4 findings
@@ -104,3 +108,6 @@ None yet.
 - codex-plan r1 F2 O4 had no check that other request fields are unchanged => fixed (plan r2: scoped diff)
 - codex-plan r1 F3 docs grep passes on the changelog alone => fixed (plan r2: separate checks)
 - codex-plan r1 F4 live O3 check could run on app-server; needs exec and a marker word => fixed (plan r2)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 live O3 resume result not recorded => fixed (O3 evidence line)
+- codex-diff r1 F2 tools.md promised invalid_request; the MCP tool gives an input-validation error => fixed (tools.md row)
