@@ -297,9 +297,9 @@ expanded (#150). Setting it replaces the default; `[]` turns
 the feature off. How each backend enforces it is in
 [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is
-**loosening**. So is setting it at all while a `CODEX_HOME` is set, even to a
-copy of the defaults, since an explicit list ends the generated login above;
-use `extra_credential_paths` to extend the default instead (#150).
+**loosening**. So is making the default list explicit while a `CODEX_HOME` is
+set, even as a copy of the defaults, since an explicit list ends the generated
+login above; use `extra_credential_paths` to extend the default instead.
 
 ### `extra_credential_paths`
 

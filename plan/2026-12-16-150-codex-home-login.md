@@ -308,3 +308,6 @@ Revert the squash commit.
 - codex-diff r3 F1 the loosening control assertion inherited the caller's CODEX_HOME => fixed (the test sets CODEX_HOME itself and asserts the server-only case)
 - codex-diff r4: 1 finding
 - codex-diff r4 F1 the config guide called any added-to list safe, but an explicit list ends the generated login => fixed (docs/config.md names the exception and points to `extra_credential_paths`)
+- codex-diff r5: 2 findings
+- codex-diff r5 F1 [blocker] the r4 sentence added a second `#150` to docs/config.md, so step 3's check returned 2 => fixed (reference removed; `grep -c "#150" docs/config.md` → 1)
+- codex-diff r5 F2 "setting it at all" overstated it: only making the default explicit is loosening => fixed (reworded)
