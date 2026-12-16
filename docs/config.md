@@ -290,11 +290,16 @@ absolute or `~/` paths (#88). Defaults to 17 entries: `~/.ssh`, `~/.aws`,
 `~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json` and
 `~/.gemini/oauth_creds.json`. agy's own settings (`~/.gemini/config`, and
 `~/.gemini/antigravity-cli`, which also holds agent-mcp's `agent-mcp-child`
-folder) are not in the list (#149). Setting it replaces the default; `[]` turns
+folder) are not in the list (#149). With the default list, `auth.json` under a
+set `CODEX_HOME` (the server's, or one from `coder_markers`) is protected too; a
+relative `CODEX_HOME` resolves against the run's cwd and `~` in it is not
+expanded (#150). Setting it replaces the default; `[]` turns
 the feature off. How each backend enforces it is in
 [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is
-**loosening**.
+**loosening**. So is making the default list explicit while a `CODEX_HOME` is
+set, even as a copy of the defaults, since an explicit list ends the generated
+login above; use `extra_credential_paths` to extend the default instead.
 
 ### `extra_credential_paths`
 
