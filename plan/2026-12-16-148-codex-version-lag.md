@@ -374,6 +374,14 @@ None yet.
 
 ## Evidence
 
+- 1: p620, codex 0.178.0, `unshare -rn true` → 0; every shape under `env -i`, scratch HOME and CODEX_HOME, `unshare -rn`, `timeout 30`
+- 1: (a) implement + profile → exit 1, "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.", no thread/turn line → parsed
+- 1: (b) native review `exec --sandbox read-only … review --uncommitted` → exit 1, same message, no thread/turn line → parsed
+- 1: (c) ask `exec --sandbox read-only` → exit 1, same message → parsed
+- 1: (d) resume `exec --sandbox read-only … resume` → exit 1, same message → parsed
+- 1: (e) app-server with root `--disable apps` and `enabled_tools` → initialize and thread/start both answered with results (thread/start needs no login) → inconclusive by the rule; its proof moves to step 7
+- 1: no deprecation warning names a `-c` key; the only warning is that a CODEX_HOME under the temp folder gets no helper aliases
+
 ## Review triage
 
 - codex r1: 5 findings
