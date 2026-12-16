@@ -134,6 +134,11 @@ Revert the squash commit.
 - Diff review r1 found that `total − last` at the first update counts the previous run's last call when a
   resumed run's first update repeats old totals (an interrupt before any call). The spec was reopened and
   re-approved (`9ada2bb`); step 3 is the fix. This plan change needs re-approval.
+- Step 3, after diff review r2: the lookup also matches a record whose `request.resume_session` names the
+  session (the run record now stores it at admission, `src/run-schemas.ts` `Meta.request`), so a resume
+  that died before finishing makes the next resume's usage unknown; any unfinished run on the session also
+  makes it unknown; exec-mode Codex (`profile_mode: exec` or a role profile) skips the lookup. Same spec
+  decision: baseline = the newest earlier run's recorded total, else unknown.
 
 ## Evidence
 
@@ -142,6 +147,10 @@ Revert the squash commit.
 - 2: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c '#141'` → 2
 - 3: `npm run check` → 649 pass, 0 fail
 - 3 red: `node --test test/codex.test.ts test/runs.test.ts` (step-2 src) → 2 fail (recorded baseline, lookup)
+- 3: `node --test --test-name-pattern="#141" test/runs.test.ts` → 2 pass (open run, unrecorded run, exec)
+- 3 red: same test on the r2 code → 1 fail
+- 3: `npm run check` → 650 pass, 0 fail
+- O2: live p620, branch RunManager, scratch state: Codex ask (run dde0a0a7) recorded 45,576 total; resume (run 01a9278f) reported 23,516 = 69,092 − 45,576
 
 ## Review triage
 - codex-plan r1: 5 findings
@@ -156,3 +165,7 @@ Revert the squash commit.
 - codex-plan r2 F1 [blocker] lookup filtered for thread_usage first, so a stale total could be used => fixed (newest record first; A/B/C test)
 - codex-plan r2 F2 [blocker] Meta is declared in src/run-schemas.ts, not in files => fixed (files and step 3)
 - codex-plan r2 F3 baseline source lines misnamed => fixed (first turn line 26; steer-interrupt 35 and 53)
+- codex-diff r2: 3 findings
+- codex-diff r2 F1 [blocker] a queued resume used a total that another open run would make stale => fixed (open run on the session → unknown; test)
+- codex-diff r2 F2 [blocker] a resume that died before finish was skipped, so an older total was used => fixed (request.resume_session recorded and matched; test)
+- codex-diff r2 F3 exec resumes scanned every record for nothing => fixed (lookup gated on app-server)

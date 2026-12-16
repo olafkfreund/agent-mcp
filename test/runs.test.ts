@@ -4265,6 +4265,64 @@ test("run_status still filters tool names in older logs (#133)", async (t) => {
   assert.equal(status?.progress?.last_tool, "Bash");
 });
 
+test("a resume gets no usage_baseline while another run on the session is open, after an unrecorded run, or on exec (#141 review)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-baseline2-"));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd);
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const specs: RunSpec[] = [];
+  const outcomes: Array<Promise<BackendOutcome>> = [];
+  const stub: Adapter = {
+    ...fakeAdapter({ id: "codex" }),
+    async start(spec: RunSpec) {
+      specs.push(spec);
+      const done = outcomes.shift() ?? Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "ok",
+        denied_actions: [] } satisfies BackendOutcome);
+      return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {}, done };
+    },
+  };
+  let clock = 1_000;
+  const make = (profile_mode: "app-server" | "exec") => new RunManager({
+    config: configSchema.parse({ backends: { codex: { enabled: true, profile_mode } },
+      roles: { worker: { codex: { model: "fake-model" } } } }),
+    adapters: new Map([["codex", stub]]), stateDir: join(root, "state"), now: () => ++clock,
+  });
+  const manager = make("app-server");
+  const req = { backend: "codex", kind: "ask", role: "worker", prompt: "test", cwd, wait_s: 2 } as const;
+  const started = async (count: number) => {
+    for (let i = 0; i < 200 && specs.length < count; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(specs.length, count);
+  };
+  const total = { input_tokens: 100, output_tokens: 20, total_tokens: 120 };
+  outcomes.push(Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [],
+    session_id: "s", thread_usage: total }));
+  await manager.start(req, deadline());
+
+  // B resumes s and stays open; C, admitted meanwhile, must not use A's total.
+  let finishB!: (outcome: BackendOutcome) => void;
+  outcomes.push(new Promise((resolve) => { finishB = resolve; }));
+  const b = idOf(await manager.start({ ...req, resume_session: "s", wait_s: 0 }, deadline()));
+  await started(2);
+  assert.deepEqual(specs.at(-1)?.usage_baseline, total);
+  await manager.start({ ...req, resume_session: "s", wait_s: 0 }, deadline());
+  await started(3);
+  assert.equal(specs.at(-1)?.usage_baseline, undefined);
+
+  // B ends without recording session_id or thread_usage (as an orphaned run does): the next resume is unknown too.
+  finishB({ status: "failed", exit_code: 1, signal: null, final_text: "", denied_actions: [] });
+  await manager.status(b, { until: "terminal", wait_s: 5, deadlineAt: Date.now() + 10_000 });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await manager.start({ ...req, resume_session: "s" }, deadline());
+  assert.equal(specs.at(-1)?.usage_baseline, undefined);
+
+  // Exec never uses a baseline, so it never scans for one.
+  outcomes.push(Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "ok", denied_actions: [],
+    session_id: "e", thread_usage: total }));
+  await manager.start(req, deadline());
+  await make("exec").start({ ...req, resume_session: "e" }, deadline());
+  assert.equal(specs.at(-1)?.usage_baseline, undefined);
+});
+
 test("resumed codex runs pass the newest prior run's thread_usage as usage_baseline (#141)", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-baseline-"));
   const stateDir = join(root, "state");
