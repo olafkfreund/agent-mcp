@@ -39,28 +39,36 @@ longer replaces it. Usage: `thread/tokenUsage/updated` carries `total` and `last
 ## Steps
 
 1. `src/backends/codex.ts:426-441` (notification switch, `item/completed` and `thread/tokenUsage/updated`):
-   - keep a run-level `reviewText: string | undefined`. On `item/completed` with `item.type ===
-     "exitedReviewMode"`, set `outcome.final_text = item.review`, `reviewText = item.review`, emit
-     `{ type: "message", text: item.review }`. On `agentMessage`, set `final_text` only when `reviewText` is
-     undefined (still emit the message event).
+   - keep a per-turn flag `reviewDone`, reset to false in `startTurn` (line 466). On `item/completed` with
+     `item.type === "exitedReviewMode"`, set `outcome.final_text = item.review`, `reviewDone = true`, emit
+     `{ type: "message", text: item.review }`. On `agentMessage`, always emit the message event; set
+     `final_text` only when `reviewDone` is false. A queued follow-up turn after a review therefore still
+     sets `final_text` from its own answer.
    - keep `baseline` (undefined until the first update). New thread (`!spec.resume_session`): baseline is
-     all zeros. Resumed: at the first update, baseline = `total − last` per field. Report
-     `total − baseline` per field; if any field is negative, or the first update had no `last`, set
-     `outcome.usage = undefined` and emit no usage event.
+     all zeros. Resumed: at the run's first update, baseline = `total − last` per field. If that first
+     update has no `last`, usage stays unknown for the whole run (later updates do not set a baseline).
+     Report `total − baseline` per field; if any field is negative, set `outcome.usage = undefined` and emit
+     no usage event for that update.
    Tests in `test/codex.test.ts`, replaying `test/fixtures/codex/ask-schema-review.ndjson` (review item line
-   86, message line 88):
-   - review item only (message line removed in-test) → final_text is the review text;
-   - both present → the review text wins;
-   - the same fixture as a resumed run → usage equals the sum of the run's `last` values, not 92,496;
-   - as a new run → usage as today (the final `total`).
-   → verify by `node --test test/codex.test.ts`, then `npm run check`. Red: the new tests fail on
-   `origin/main`.
+   86, message line 88; usage updates at lines 26, 36, 67):
+   - review item only (message line removed in-test) → final_text is the review text (red on main);
+   - both present, the trailing `agentMessage` given distinct text in-test → final_text is the review text
+     and both `message` events appear in order (red on main);
+   - a native review followed by a queued ordinary follow-up → final_text is the follow-up's answer;
+   - usage, using the existing resumed `setup + second` replay (test at line 244): resumed → 65,308 input,
+     85 output, 65,393 total (baseline 59,761 − 32,658 = 27,103; red on main); the same second-turn slice as
+     a new thread → 92,396 input, 100 output, 92,496 total; the resumed replay with one usage notification
+     repeated still gives 65,393 (subtraction, not summing `last`);
+   - a resumed first update without `last` → no usage at all; an update giving a negative field → no usage
+     event for it.
+   → verify by `node --test test/codex.test.ts`, then `npm run check`.
    Deps: none
-   Traps: notifications are already filtered to the active turn (`codex.ts:408`), so updates before a turn
-   starts never reach the handler; use the pinned 0.172 types (`ThreadItem`, `ThreadTokenUsage`) without `any`;
+   Traps: notifications are dropped while no turn is active (`codex.ts:408`), so updates before the first
+   turn never reach the handler (the turn-id comparison applies only when both ids exist); use the pinned 0.172 types (`ThreadItem`, `ThreadTokenUsage`) without `any`;
    exec (`useExec`) paths must not change; oxlint `--deny-warnings`.
    Skills: none
-2. `CHANGELOG.md` Unreleased: two Fixed lines (#141). → verify by `grep -n "#141" CHANGELOG.md`.
+2. `CHANGELOG.md` Unreleased: two Fixed lines (#141), one for review text, one for usage. → verify by
+   `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#141"` → 2.
    Deps: 1
    Traps: none
    Skills: none
@@ -86,3 +94,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 5 findings
+- codex-plan r1 F1 review text guard was run-level; a follow-up turn would lose its answer => fixed (plan r2: per turn)
+- codex-plan r1 F2 O2 replay had no turn or expected counts => fixed (plan r2: setup+second, exact counts)
+- codex-plan r1 F3 precedence test passes on main (identical texts) => fixed (plan r2: distinct text)
+- codex-plan r1 F4 unknown-usage branch untested => fixed (plan r2: missing last, negative field)
+- codex-plan r1 F5 changelog grep accepts any mention => fixed (plan r2: two lines under Unreleased)
