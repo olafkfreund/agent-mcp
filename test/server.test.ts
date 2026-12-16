@@ -489,7 +489,7 @@ test("a run goes from start to result, resources and the list", { timeout: 15_00
     const { messages } = await server.client.getPrompt({ name, arguments: args });
     const content = (messages[0].content as { text: string }).text;
     assert.match(content, /run_start[\s\S]*run_status[\s\S]*until[\s\S]*run_result[\s\S]*TASK-X/);
-    if (name === "second-opinion") assert.match(content, /review_target only for a plain native review[\s\S]*prompt_ignored/);
+    if (name === "second-opinion") assert.match(content, /review_target only for a plain native review on Codex[\s\S]*prompt_ignored[\s\S]*On agy \(ACP\)[\s\S]*diff in agy's prompt/);
   }
   const configure = await server.client.getPrompt({ name: "configure" });
   assert.match((configure.messages[0].content as { text: string }).text, /config_preview[\s\S]*config_apply[\s\S]*owner_action/);
@@ -920,9 +920,12 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
     { wait_s: "SENTINEL-VALUE" }, { timeout_s: 1.5 }, { output_schema: "SENTINEL-VALUE" },
     { tier: "SENTINEL/VALUE" }, { escalated_from: "../SENTINEL" },
     { route: "SENTINEL/VALUE/x" }, { route: "SENTINEL VALUE" }, { route: "/SENTINEL" },
+    { resume_session: "--dangerously-bypass-approvals-and-sandbox" }, { resume_session: "a b" },
+    { resume_session: "x\ny" }, { resume_session: "a".repeat(129) },
   ]) {
     const result = await server.client.callTool({ name: "run_start", arguments: server.request("claude", input) });
     assert.equal(result.isError, true, JSON.stringify(input));
+    assert.equal(result.structuredContent, undefined, JSON.stringify(result));
     assert.ok(!JSON.stringify(result).includes("SENTINEL"), JSON.stringify(result));
   }
   const refused = await server.call("run_start", server.request("claude", { cwd: "SENTINEL-VALUE" }), undefined, true);

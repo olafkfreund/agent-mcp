@@ -67,8 +67,8 @@ versions are refused until `agent-mcp doctor --probe` passes for them.
 A transport with its own protocol handshake can gate on that instead: set
 `testedHandshake` and implement `handshake()`, which starts the CLI, makes no
 model turn and returns the handshake value or `undefined`. A mismatch is
-refused even with `allow_unverified`, and `implement` repeats it before each
-start. The guards and `doctor --probe` stay keyed by the CLI version.
+refused even with `allow_unverified`, and the handshake runs again before
+every run, whatever its kind (`src/runs.ts`, the `adapter.handshake` check). The guards and `doctor --probe` stay keyed by the CLI version.
 
 ### agy over ACP
 

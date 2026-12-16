@@ -236,7 +236,9 @@ On ACP, agy asks before each shell command and MCP tool call, and agent-mcp
 answers: a `review` or `ask` run has every command denied, and an `implement`
 run has them allowed. agy does not ask before workspace edits on ACP, so those
 still rely on plan mode and the workspace checks. Because commands are denied,
-an agy reviewer can't run `git diff`: pass the diff in the prompt.
+an agy reviewer can't run `git diff`; for a `review` with `review_target`,
+agent-mcp runs git itself (hooks, fsmonitor, external diff and textconv off)
+and puts up to 200,000 characters of the diff in the first prompt (#139).
 A `review` or `ask` run's first prompt also tells agy it has no shell and to
 work from file reads, except doctor's probe run, which must still try a
 command (#136).
@@ -256,7 +258,7 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 | Backend | How |
 | --- | --- |
 | Codex | every other configured server is disabled with a config override, as is the built-in apps server |
-| agy (ACP, default) | each `call_mcp_tool` permission request is allowed only when its server is on the list (any server for `"inherit"`); every other request is denied |
+| agy (ACP, default) | each `call_mcp_tool` permission request is allowed only when its server is on the list (any server for `"inherit"`); every other request is denied. An eager tool (`mcp_<server>_<tool>`) is resolved against the server names `agy mcp list` reports at start and must match exactly one, then is checked the same way; otherwise it is denied (#144). agy reads MCP resources (`list_resources`, `read_resource`) without asking: a read of a server not on the list is detected, recorded as a denial and the turn is stopped, so the run fails, but the read itself is not prevented (#144) |
 | agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
 | Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
 
@@ -269,7 +271,7 @@ enforce it is refused with `tool_rules_unenforced`.
 | Backend | How |
 | --- | --- |
 | Claude | a `PreToolUse` hook on `mcp__.*`, carrying the rules in its command. It blocks a refused call, and fails closed on any input it can't read |
-| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the thread's own inventory is checked against that list |
+| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the thread's own inventory is checked against that list, for the servers that have rules only: a server the thread reports with no rules is not refused (#146) |
 | Codex (exec mode, or a profile) | refused: exec mode has no thread to check |
 | agy (ACP) | each `call_mcp_tool` permission request is checked by its `ToolName`; a ruled server's call without one is refused |
 | agy (`transport: "print"`) | refused: deny rules can't express an allow list |
@@ -283,7 +285,9 @@ enforce it is refused with `tool_rules_unenforced`.
   added the hook input and `onFailure: "block"` the gate relies on.
 - **Codex's residual limit.** An environment registration that the
   thread-scoped `mcpServerStatus/list` doesn't report is outside what
-  agent-mcp can see. A registration it does report refuses the run.
+  agent-mcp can see. A registration it reports under a server that has
+  tool rules refuses the run; one under a server without rules is not
+  refused (#146).
 - **Claude's record.** The enforcement is the hook, which the run can't
   rewrite: the rules travel only in the settings passed at launch. The
   `tool_denied` record is read from the blocked call's result, which must
@@ -359,7 +363,8 @@ owner, prints it.
 ## Credential paths
 
 Children are kept from the files in `policy.credential_paths` (17 defaults:
-SSH, cloud, Git, registry and the three agents' own logins) plus
+SSH, cloud, Git, registry and the three agents' own logins; agy's settings
+folders under `~/.gemini` are not among them, #149) plus
 `policy.extra_credential_paths` and any project `credential_paths` (#88).
 How far depends on the backend, and `agents_list` and `doctor` report it:
 

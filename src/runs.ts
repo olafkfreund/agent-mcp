@@ -148,6 +148,7 @@ export function failureHint(failure: Failure, backend: string): string {
 /** A result carries a fixed code only: backend error text can name accounts. The text stays in the event log. */
 function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
+  if (error.startsWith("review_diff_failed")) return "review_diff_failed";
   if (error.startsWith("owner_action:")) return "owner_action";
   if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
   if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
