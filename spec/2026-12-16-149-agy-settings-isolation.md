@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 149
 intent: intent/2026-12-16-149-agy-settings-isolation.md
 ---
@@ -22,9 +22,12 @@ intent: intent/2026-12-16-149-agy-settings-isolation.md
 ## Design
 
 1. **Commands (O1):** for agy implement runs, `answerPermission` always adds
-   `~/.gemini/config` and `~/.gemini/antigravity-cli/settings.json` to the credential paths it checks
+   the agy settings paths to the credential paths it checks: `~/.gemini/antigravity-cli/settings.json`,
+   `~/.gemini/config/{config.json,hooks.json,mcp_config.json}` and the folders `~/.gemini/config/{hooks,
+   plugins}` (owner's decision: not `~/.gemini/config/skills`, agy's default skill folder, which would make
+   those skills `skill_untrusted`; step 2's fingerprint still watches it)
    (built in, so `credential_paths: []` can't turn it off); a command naming them is denied with
-   `credential_path`. `credentialDefaults` (`src/config.ts:105`) also gains both, so Claude and Codex runs
+   `credential_path`. `credentialDefaults` (`src/config.ts:105`) also gains the same paths, so Claude and Codex runs
    protect them too.
 2. **Edits and anything else (O2, detect):** before and after every agy run of any kind, agent-mcp takes a
    fingerprint (path, size, mtime, SHA-256) of: `settings.json`, `~/.gemini/config/{config.json,
@@ -59,3 +62,10 @@ intent: intent/2026-12-16-149-agy-settings-isolation.md
   `agy_settings_changed`; untouched → succeeds.
 - O3: fake `session/new` listing modes without `accept-edits` → `unsupported`; without lists → today's checks.
 - O4: `npm run check`; live agy review and implement on p620 succeed.
+
+## Owner decisions while planning
+
+- The protected agy paths leave out `~/.gemini/config/skills` (option a).
+- A settings change by a cancelled or timed-out run, or by a process agy leaves behind, is not reported; the
+  next run's first fingerprint includes it. Accepted as a documented gap; follow-up issue to move the check
+  into `RunManager`.
