@@ -381,6 +381,11 @@ None yet.
 - 1: (d) resume `exec --sandbox read-only … resume` → exit 1, same message → parsed
 - 1: (e) app-server with root `--disable apps` and `enabled_tools` → initialize and thread/start both answered with results (thread/start needs no login) → inconclusive by the rule; its proof moves to step 7
 - 1: no deprecation warning names a `-c` key; the only warning is that a CODEX_HOME under the temp folder gets no helper aliases
+- 3: `node --test test/codex.test.ts` → 36 pass (agy run 4b696dda, rerun by the lead)
+- 3 red: `node --test test/codex.test.ts` with the new assertions and the old `src` → 3 fail
+- 4: `node --test test/codex.test.ts test/server.test.ts` → 104 pass (agy run f004aba6, rerun by the lead)
+- 4 red: `node --test test/codex.test.ts test/server.test.ts` with the new tests and the old `src` → 2 fail
+- 3: `npm run check` with steps 3 and 4 together → 680 pass, 0 fail (before the rebase on main)
 
 ## Review triage
 

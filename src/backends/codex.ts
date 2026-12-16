@@ -617,13 +617,13 @@ async function startExec(
   const permissions = profile && ["-c", 'default_permissions="agent-mcp"', "-c",
     `permissions.agent-mcp={extends=${JSON.stringify(profile.extends)},filesystem={${
       Object.keys(profile.filesystem).map((path) => `${JSON.stringify(path).replaceAll("\x7f", "\\u007f")}="deny"`).join(",")}}}`];
-  const argv = [...login, ...overrides, ...(permissions || ["-c", `sandbox_mode=${JSON.stringify(sandbox)}`]),
-    "-c", 'approval_policy="never"'];
+  const argv = [...login, ...overrides, ...(permissions ?? []), "-c", 'approval_policy="never"'];
   if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);
   if (spec.effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(spec.effort)}`);
   if (native) argv.push("-c", `review_model=${JSON.stringify(spec.model)}`);
   if (spec.role === "reviewer") argv.push("-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");
   argv.push("exec");
+  if (!permissions) argv.push("--sandbox", sandbox);
   if (spec.profile) argv.push("-p", spec.profile);
   argv.push("-C", spec.cwd);
   if (native) argv.push("review");
@@ -730,7 +730,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       });
     // Codex Apps is built in and absent from "mcp list".
     const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
-      ? ["-c", "features.apps=false"] : [];
+      ? ["--disable", "apps"] : [];
     for (const { name, transport } of await servers) {
       const path = `mcp_servers.${name}`;
       if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) overrides.push("-c", `${path}.enabled=false`);
@@ -819,16 +819,22 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       return inspect(probeEnv(), async (rpc) => {
         const models = new Set<string>();
         const efforts = new Set<string>();
+        const model_efforts: Record<string, { supported: string[]; default?: string }> = Object.create(null);
         let cursor: string | null = null;
         do {
           const page: ModelListResponse = await rpc.request("model/list", cursor ? { cursor } : {});
           for (const model of page.data) {
             models.add(model.model);
             for (const choice of model.supportedReasoningEfforts) efforts.add(choice.reasoningEffort);
+            const def: string | null | undefined = model.defaultReasoningEffort;
+            model_efforts[model.model] = {
+              supported: model.supportedReasoningEfforts.map((c) => c.reasoningEffort),
+              ...(def ? { default: def } : {}),
+            };
           }
           cursor = page.nextCursor;
         } while (cursor);
-        return { models: [...models], efforts: [...efforts], modes: [], agents: [] };
+        return { models: [...models], efforts: [...efforts], modes: [], agents: [], model_efforts };
       });
     },
     async start(spec, sink) {

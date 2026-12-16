@@ -129,6 +129,7 @@ export const outputSchemas = {
     backends: z.array(z.strictObject({
       id: text, available: z.boolean(), version: maybe, problems: names,
       models: names, efforts: names, modes: names, agents: names,
+      model_efforts: z.record(z.string(), z.strictObject({ supported: names, default: z.string().optional() })),
       delegation_allowed: z.boolean(), mcp_allowlist: z.enum(["enforced", "unenforced"]),
       doctor: z.enum(["verified", "unverified", "failed"]),
       probes: z.strictObject({ model: probeStatus, guard: probeStatus, acp: probeStatus.optional() }),
@@ -335,7 +336,10 @@ type Context = {
 };
 
 async function describeBackend(id: string, adapter: Adapter, enabled: boolean, at: number) {
-  const none = { models: [] as string[], efforts: [] as string[], modes: [] as string[], agents: [] as string[] };
+  const none = {
+    models: [] as string[], efforts: [] as string[], modes: [] as string[], agents: [] as string[],
+    model_efforts: {} as Record<string, { supported: string[]; default?: string }>,
+  };
   const base = { id, capabilities: adapter.capabilities() };
   if (!enabled) return { ...base, available: false, version: undefined, problems: ["disabled in config"], ...none };
   // Fixed problem text: a rejection can carry the child's stderr.
@@ -344,13 +348,22 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
     within(Promise.resolve().then(() => adapter.probe()).catch(() => late), at, () => late),
     within(Promise.resolve().then(() => adapter.describe()).catch(() => undefined), at, () => undefined),
   ]);
-  const { models, efforts, modes, agents } = info ?? none;
+  const { models, efforts, modes, agents, model_efforts: rawModelEfforts } = info ?? none;
   // Listings come from CLI output, so anything that is not shaped like a name is dropped.
   const safe = (list: string[]) => list.filter((item) => safeName.test(item));
+  const model_efforts: Record<string, { supported: string[]; default?: string }> = Object.create(null);
+  for (const [model, entry] of Object.entries(rawModelEfforts ?? {})) {
+    if (!safeName.test(model)) continue;
+    model_efforts[model] = {
+      supported: safe(entry.supported),
+      ...(entry.default && safeName.test(entry.default) ? { default: entry.default } : {}),
+    };
+  }
   return {
     ...base, available: probe.available, version: probe.version,
     problems: [...probe.problems, ...(info ? [] : ["model and agent discovery failed or timed out"])],
     models: safe(models), efforts: safe(efforts), modes: safe(modes), agents: safe(agents),
+    model_efforts,
   };
 }
 

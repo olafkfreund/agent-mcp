@@ -102,7 +102,10 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.ok(!argv.includes("-p"));
   assert.ok(argv.includes("mcp_servers.blocked.enabled=false"));
   assert.ok(argv.includes("mcp_servers.wrapper.enabled=false"));
-  assert.ok(argv.includes("features.apps=false"));
+  const disable = argv.indexOf("--disable");
+  assert.ok(disable >= 0 && disable < argv.indexOf("app-server"));
+  assert.equal(argv[disable + 1], "apps");
+  assert.ok(!argv.includes("features.apps=false"));
   assert.ok(!argv.some((arg) => /mcp_servers\.(allowed|nested)\.enabled=false/.test(arg)));
   assert.ok(argv.includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="2"'));
   assert.ok(argv.includes('mcp_servers.wrapper.env.AGENT_MCP_DEPTH="2"'));
@@ -129,7 +132,7 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.equal(calls.filter(isList).length, 2);
   const launched = calls.filter((args) => !isList(args));
   assert.ok(!launched[1].some((arg) => arg.endsWith(".enabled=false")));
-  assert.ok(!launched[1].includes("features.apps=false"));
+  assert.ok(!launched[1].includes("--disable"));
   assert.ok(launched[1].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
 });
 
@@ -317,24 +320,26 @@ test("Codex app-server resume carries the same credential profile, :workspace fo
   });
 });
 
-test("Codex exec passes the credential profile instead of sandbox_mode; full access and an empty list keep it (#88)",
+test("Codex exec passes the credential profile instead of --sandbox; full access and an empty list keep it (#88)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });
   const cases: [Partial<RunSpec>, string][] = [
     [{ kind: "ask", sandbox: "danger-full-access", credential_paths: credentials }, ":read-only"],
     [{ kind: "implement", sandbox: "workspace-write", credential_paths: credentials }, ":workspace"],
-    [{ kind: "implement", sandbox: "danger-full-access", credential_paths: credentials }, 'sandbox_mode="danger-full-access"'],
-    [{ kind: "implement", sandbox: "workspace-write", credential_paths: [] }, 'sandbox_mode="workspace-write"'],
+    [{ kind: "implement", sandbox: "danger-full-access", credential_paths: credentials }, "danger-full-access"],
+    [{ kind: "implement", sandbox: "workspace-write", credential_paths: [] }, "workspace-write"],
   ];
   for (const [spec, expected] of cases) {
     assert.equal((await (await fake.start(spec)).done).status, "succeeded");
     const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
-    if (expected.startsWith("sandbox_mode=")) {
-      assert.ok(argv.includes(expected));
+    assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
+    if (!expected.startsWith(":")) {
+      const execIndex = argv.indexOf("exec");
+      assert.deepEqual(argv.slice(execIndex, execIndex + 3), ["exec", "--sandbox", expected]);
       assert.ok(!argv.some((arg) => arg.startsWith("default_permissions") || arg.startsWith("permissions.")));
       continue;
     }
-    assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
+    assert.ok(!argv.includes("--sandbox"));
     assert.ok(argv.includes('default_permissions="agent-mcp"'));
     const profile = argv.find((arg) => arg.startsWith("permissions.agent-mcp="));
     assert.equal(profile, `permissions.agent-mcp={extends="${expected}",filesystem={"/c/a"="deny","/c/q\\"b\\\\"="deny","/c/del\\u007f"="deny"}}`);
@@ -416,7 +421,8 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   const calls = await fake.argv();
   const [discovery, first, second, third] = [calls[0], ...calls.filter((args) => !args.includes("list"))];
   assert.deepEqual(discovery.slice(-5), ["-p", "test", "mcp", "list", "--json"]);
-  assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")), ["exec", "-p", "test", "-C", fake.cwd]);
+  assert.deepEqual(first.slice(first.indexOf("exec"), first.indexOf("--json")),
+    ["exec", "--sandbox", "read-only", "-p", "test", "-C", fake.cwd]);
   assert.ok(!first.includes("--"));
   assert.deepEqual(second.slice(second.indexOf("resume"), second.indexOf("--json")), ["resume"]);
   assert.deepEqual(second.slice(second.indexOf("--")), ["--", "exec-session", "-"]);
@@ -429,7 +435,9 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
     assert.deepEqual(argv.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);
     assert.equal(argv[argv.indexOf('model_reasoning_effort="low"') - 1], "-c");
     assert.ok(argv.includes("--skip-git-repo-check"));
-    assert.ok(argv.includes('sandbox_mode="read-only"'));
+    const execIndex = argv.indexOf("exec");
+    assert.deepEqual(argv.slice(execIndex, execIndex + 3), ["exec", "--sandbox", "read-only"]);
+    assert.ok(!argv.some((arg) => arg.startsWith("sandbox_mode")));
     assert.ok(argv.includes(join(fake.cwd, "last.md")));
     assert.ok(!argv.includes("--output-schema"));
     assert.ok(!argv.includes("app-server"));
@@ -496,6 +504,14 @@ test("Codex probe initializes and describe reads the model catalog without start
   const description = await fake.adapter.describe();
   assert.ok(description.models.includes("gpt-6-luna"));
   assert.ok(description.efforts.includes("low"));
+  assert.deepEqual(description.model_efforts?.["gpt-6.2-sol"], {
+    supported: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    default: "low",
+  });
+  assert.deepEqual(description.model_efforts?.["gpt-6-luna"], {
+    supported: ["low", "medium", "high", "xhigh", "max"],
+    default: "medium",
+  });
   assert.deepEqual((await fake.messages()).map(({ method }) => method), ["initialize", "initialized", "initialize", "initialized", "model/list"]);
 });
 

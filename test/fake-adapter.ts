@@ -19,6 +19,7 @@ export interface FakeOptions {
   describeDelayMs?: number;
   versionDelayMs?: number;
   models?: string[];
+  modelEfforts?: Record<string, { supported: string[]; default?: string }>;
   killAfterMs?: number;
   /** A tool_call event with this name, sent when the run starts (#66). */
   toolCall?: string;
@@ -47,7 +48,13 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     probe: async () => ({ available: true, version: "0.0.0", auth: "subscription", problems: [] }),
     async describe() {
       if (options.describeDelayMs) await sleep(options.describeDelayMs, undefined, { ref: false });
-      return { models: options.models ?? ["fake-model"], efforts: ["low"], modes: [], agents: [] };
+      return {
+        models: options.models ?? ["fake-model"],
+        efforts: ["low"],
+        modes: [],
+        agents: [],
+        ...(options.modelEfforts !== undefined && { model_efforts: options.modelEfforts }),
+      };
     },
     capabilities: () => capabilities,
     async start(spec, sink) {
