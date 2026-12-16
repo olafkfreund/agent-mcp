@@ -152,6 +152,7 @@ None yet.
 - O2: `node --test --test-name-pattern="#158" test/agy.test.ts test/claude.test.ts` → the 143 cases end succeeded
 - O3: `node --test --test-name-pattern="#158" test/agy.test.ts test/agy-acp.test.ts test/claude.test.ts` → the code-1 cases end failed with exit_code 1; the spontaneous 143 ends failed with exit_code 143
 - O4: `npm run check` → 784 pass, 0 fail, 0 skipped
+- 2: `grep -n "#158" CHANGELOG.md` → 5:- Fixed: a finished agy or Claude turn …
 
 ## Review triage
 - codex-plan r1: 4 findings
