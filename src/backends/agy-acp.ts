@@ -70,7 +70,7 @@ export async function workspaceServers(cwd: string): Promise<string[]> {
 async function configuredServers(binary: string, cwd: string, env: Record<string, string>): Promise<string[]> {
   try {
     const { stdout } = await promisify(execFile)(binary, ["mcp", "list"], { cwd, env: stripSecrets(env), timeout: 10_000, killSignal: "SIGKILL" });
-    return [...parseServers(stdout), ...await workspaceServers(cwd)];
+    return [...new Set([...parseServers(stdout), ...await workspaceServers(cwd)])];
   } catch {
     return [];
   }

@@ -56,6 +56,16 @@ for (const [label, name, childMcp, reason] of [
   });
 }
 
+test("eager MCP permission (#144) allows a server listed both globally and in the workspace", async (t) => {
+  const name = "mcp_foo_get_info";
+  const fake = await harness(t, { mcpList: ["foo"],
+    turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+  await mkdir(join(fake.cwd, ".agents"), { recursive: true });
+  await writeFile(join(fake.cwd, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { foo: {} } }));
+  await (await fake.start({ child_mcp: ["foo"] })).done;
+  assert.equal((await fake.transcript()).find(line => line.permission === name)?.reply?.result?.outcome?.optionId, "allow");
+});
+
 test("eager MCP permission (#144) counts workspace servers that agy mcp list omits", async (t) => {
   const name = "mcp_foo_bar_baz";
   const fake = await harness(t, { mcpList: ["foo"],

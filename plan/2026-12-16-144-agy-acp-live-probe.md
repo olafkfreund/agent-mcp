@@ -142,6 +142,7 @@ Revert the squash commit.
 - 2: `npm run check` → 641 pass, 0 fail
 - O3: `node --test test/agy-acp.test.ts` → eager, ambiguity, workspace-server, resource-stop and slash tests pass
 - O4: live p620, branch RunManager, scratch state: doctor `--probe --backend agy` → acp-probe ok; agy review base:main (run d4fa0292) → succeeded, found the off-by-one; ask using llm-index status (run d68f61db) → succeeded; ask using context7 (run 5452876d) → failed denied_actions, server_not_allowed
+- 2: `node --test --test-name-pattern="both globally" test/agy-acp.test.ts` → 1 pass (dedup)
 
 ## Review triage
 - codex-plan r1: 6 findings
@@ -156,3 +157,5 @@ Revert the squash commit.
 - agy-diff r1 F2 docs/notes not in files: => fixed (recorded under Deviations)
 - agy-diff r1 F3 probe script logged server/tool names and titles => fixed (shape-only fields)
 - agy-diff r1 F4 policy stop with output_schema warned about JSON => fixed (guard and test)
+- agy-diff r2: 1 finding
+- agy-diff r2 F1 a server named in both lists became ambiguous and was denied => fixed (dedup and test)
