@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 140
 author: olafkfreund
 ---
@@ -38,6 +38,8 @@ razer at the next bump.
 
 ## Open questions
 
-1. **The shape.** Proposed: `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. This allows every id the three backends
+None open. Owner's decisions:
+
+1. **The shape.** Decided (owner, 2026-12-16, as proposed): `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. This allows every id the three backends
    hand out and refuses option-like and multi-word values.
-2. **The reason code.** Proposed: the existing `invalid_request`, as for other malformed fields.
+2. **The reason code.** Decided (owner, 2026-12-16, as proposed): the existing `invalid_request`, as for other malformed fields.
