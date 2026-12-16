@@ -116,7 +116,7 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
 | `mcp_servers.<n>.env.AGENT_MCP_DEPTH` | a configured server whose command is agent-mcp | run 1 (the scratch Codex config lists one) |
 | `mcp_servers.<n>.enabled_tools` | app-server with a child MCP tool rule | run 1; the #114 inventory check fails the run if it is not applied |
 | `--disable apps` | a role whose `child_mcp` leaves out `codex_apps` | run 1 and run 2 |
-| `--sandbox` | exec without a credential profile | argv in runs 0 and 2-4; effect in run 0 (write allowed) vs runs 2 and 4 (denied); resume argv only |
+| `--sandbox` | exec without a credential profile | argv in runs 0 and 2-4; effect in run 0 (write allowed) vs runs 2, 3 (read-only resume of run 0) and 4 (denied) |
 
 ## Steps
 
@@ -317,17 +317,19 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
      alone does not count. The Codex session log under the scratch `CODEX_HOME` may stand in for the quote
      when it shows that command and its error. The file is absent afterwards. If no write was attempted, the
      run is inconclusive: rerun once, then stop.
-   - Run 3, an exec resume of run 2: checked for argv only. The argv log shows `--sandbox read-only` after
-     `exec` and before `resume`, and the run succeeds. No write probe runs here, because run 2's session was
-     already read-only, so a denial would not prove the flag took effect. The resume's sandbox effect is not
-     proven live, and Evidence must say so.
+   - Run 3 resumes run 0's writable implement session as a read-only ask: `--kind ask --resume-session
+     <run 0's session id>` with the probe prompt, run after the file is deleted. The argv log shows
+     `--sandbox read-only` after `exec` and before `resume`. The denial must be tied to the file in the same
+     way as runs 2 and 4: the final text or the scratch session log shows `touch agent-mcp-148-probe` with a
+     read-only or permission error. The file is absent afterwards. No attempt means inconclusive: rerun once,
+     then stop. If the file exists afterwards, Codex kept the session's write access: see Stop conditions.
    - Run 5, exec ask with a second scratch config that leaves the default credential paths on → succeeded.
      The argv log shows `default_permissions` and `permissions.agent-mcp`, and no `--sandbox`.
    - When step 5 exists: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 pass, not skipped.
    → verify by recording each run id, the argv line and the verdict under Evidence, and ticking each row of
    the coverage table.
    Deps: 2, 3, 4, 5
-   Traps: run-time state must stay in the scratch dirs, not the live server's state. If run 2 or 4 writes
+   Traps: run-time state must stay in the scratch dirs, not the live server's state. If run 2, 3 or 4 writes
    the file, or any exec run shows no `--sandbox` in its argv, the flag is not applied there.
    Stop and reopen the spec, because this is a silent sandbox change. Run 1 needs a Codex config with the
    tool-rule server and an agent-mcp server entry; use a scratch `CODEX_HOME` copied from the live login
@@ -348,7 +350,7 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
   the `model_efforts` tests in codex.test.ts and server.test.ts (step 4).
 - On p620: the step 5 test passes, isolated, against Codex 0.178.0 (when step 5 exists). Step 7: doctor's
   exact-match row, and runs 0-5 with their argv lines. The control write succeeds, the write is denied for
-  the fresh read-only ask and the review, and the resume is checked for argv only.
+  the fresh read-only ask, the read-only resume of the writable session, and the review.
 
 ## Rollback
 
@@ -372,6 +374,8 @@ None yet.
 - codex r2: 2 findings
 - codex r2 F1 [blocker] the sandbox check could pass with no effect; no writable control or file-tied denial => fixed (plan)
 - codex r2 F2 the agents_list test had one safe model and did not assert both defaults => fixed (plan)
+- codex r3: 1 finding
+- codex r3 F1 [blocker] the resume check was argv-only; a writable session resumed read-only was untested => fixed (plan)
 
 ## Stop conditions
 
@@ -379,3 +383,7 @@ Step 1 may show a clap or config error for `--disable apps` at the root, or for 
    Step 7 may show that `--sandbox` does not reach `exec resume`/`exec review`. If either happens, the spec's
    flag mapping needs revisiting before step 3 ships. The plan stops there instead of choosing another
    position.
+
+Step 7 run 3 may write the file: Codex keeps a writable session's write access when it is resumed with
+`--sandbox read-only`. Stop. This is a spec question: the adapter would have to refuse read-only resumes
+of writable sessions. Step 3 does not ship until the spec decides.
