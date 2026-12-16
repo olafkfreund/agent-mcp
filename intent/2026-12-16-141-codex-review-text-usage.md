@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 141
 author: olafkfreund
 ---
@@ -35,6 +35,8 @@ razer at the next bump.
 Nothing that works today may break; recorded fixtures stay valid.
 
 ## Open questions
+
+None open. Owner's decisions:
 
 1. **Resumed runs with no starting total.** If Codex sends no usage before the first turn, proposed: take the
    first `thread/tokenUsage/updated` of the run's turn minus its `last` figure as the baseline; if that can't
