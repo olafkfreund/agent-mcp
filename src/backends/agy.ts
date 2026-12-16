@@ -179,8 +179,8 @@ export function agyAdapter(config: Config): Adapter {
     const done = child.closed.then((exit): BackendOutcome => {
       const answered = !pending && !queued.length && result?.status === "SUCCESS";
       // A shutdown the server started counts as success.
-      // Only our own signal counts; an exit code the child chose is kept.
-      const exit_code = answered && child.terminated() && exit.signal ? 0 : exit.exit_code;
+      // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
+      const exit_code = answered && child.stoppedByUs(exit) ? 0 : exit.exit_code;
       const status = cancelled ? "cancelled" : answered && exit_code === 0 ? "succeeded" : "failed";
       const final_text = result?.response ?? "";
       let structured_output: unknown;

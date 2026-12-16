@@ -298,3 +298,19 @@ for (const home of [undefined, "relative"]) {
     assert.equal(fake.exists("argv.ndjson"), false);
   });
 }
+
+for (const [code, status] of [[143, "succeeded"], [1, "failed"]] as const) {
+  test(`#158 agy print: a finished turn whose child exits ${code} on our SIGTERM ends ${status}`, { timeout: 20_000 }, async (t) => {
+    const fake = await harness(t, fixture("ask"), { fakeFlags: ["--term-exit", String(code)] });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, status);
+    assert.equal(result.exit_code, code === 143 ? 0 : 1);
+  });
+}
+
+test("#158 agy print: a child that exits 143 by itself, with no SIGTERM, still fails", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, fixture("ask"), { fakeFlags: ["--exit", "143"] });
+  const result = await (await fake.start()).done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.exit_code, 143);
+});

@@ -341,8 +341,8 @@ export function claudeAdapter(config: Config): Adapter {
       clearTimeout(interruptTimer);
       const removed = await removeMcp().then(() => true, () => false);
       const answered = !fatal && !pending && !queued.length && result?.subtype === "success" && !result.is_error;
-      // Only our own signal counts; an exit code the child chose is kept.
-      const exit_code = answered && running.terminated() && exit.signal ? 0 : exit.exit_code;
+      // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
+      const exit_code = answered && running.stoppedByUs(exit) ? 0 : exit.exit_code;
       const status = cancelled ? "cancelled" : removed && answered && exit_code === 0 ? "succeeded" : "failed";
       // A signed-out or out-of-quota reply may carry account text: never returned, even when cleanup also failed (#89).
       const withheld = status === "failed" && apiError !== undefined;

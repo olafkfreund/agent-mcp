@@ -230,3 +230,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ id, error: { code: -32601, message: "Method not found" } });
   }
 }
+
+// Linger past stdin EOF and exit with this code on SIGTERM, as an agy that traps it does (#158).
+if (scenario.termExit !== undefined) {
+  process.on("SIGTERM", () => process.exit(scenario.termExit));
+  setInterval(() => {}, 1000);
+}

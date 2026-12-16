@@ -568,3 +568,12 @@ test("Claude denials keep no input text and never copy tool_name (#123)", { time
   assert.deepEqual(claudeDenial("Read", { file_path: "~/.ssh/id" }, { cwd: "/w", credentialPaths: ["/h/.ssh"], home: "/h" }),
     { name: "Read", kind: "path", where: "credential" });
 });
+
+for (const [code, status] of [[143, "succeeded"], [1, "failed"]] as const) {
+  test(`#158 claude: a finished turn whose child exits ${code} on our SIGTERM ends ${status}`, { timeout: 20_000 }, async (t) => {
+    const fake = await harness(t, [init(), answer("ok")], { fakeFlags: ["--term-exit", String(code)] });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, status);
+    assert.equal(result.exit_code, code === 143 ? 0 : 1);
+  });
+}

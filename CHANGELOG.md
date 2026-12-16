@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a finished agy or Claude turn is no longer failed when the child, stopped by agent-mcp's SIGTERM after
+  the turn, exits with code 143 (#158).
 - Changed: Codex's tested version is now 0.178.0; any other version needs `agent-mcp doctor --probe` (#148).
 - Changed: Codex exec passes the sandbox as `--sandbox`, and Codex Apps is disabled with `--disable apps`,
   instead of `-c` overrides (#148).
