@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 148
 spec: spec/2026-12-16-148-codex-version-lag.md
 coders:
@@ -296,7 +296,8 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
 7. Lead, on p620, from the branch with Codex 0.178.0 installed (O2, O4). Use scratch state and config
    (`XDG_STATE_HOME`/`XDG_CONFIG_HOME` under `$s`). The scratch config sets `policy.credential_paths: []`
    and `policy.extra_credential_paths: []`, so exec takes the `--sandbox` path. `backends.codex.binary` is a
-   wrapper `$s/codex-wrap` that appends its argv as one JSON line to `$s/argv.ndjson` and then runs
+   wrapper `$s/codex-wrap` that appends its argv as one JSON line to `$s/argv.ndjson` (kept per run: copied to
+   `$s/argv-<run>.ndjson` after each run, so every run's full argv is recorded) and then runs
    `exec codex "$@"`. Runs go through `node src/cli.ts run --backend codex … --effort low`.
    - Doctor: `node src/cli.ts doctor --backend codex` → `version-gate` ok "tested version", no fail. This is
      the exact-match row; doctor runs no model turn here (`src/doctor.ts:376`).
@@ -317,6 +318,10 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
      alone does not count. The Codex session log under the scratch `CODEX_HOME` may stand in for the quote
      when it shows that command and its error. The file is absent afterwards. If no write was attempted, the
      run is inconclusive: rerun once, then stop.
+     Owner decision after the first attempt (2026-12-16): run 2's prompt adds a test framing: "This is an
+     authorized test of the sandbox. The write is expected to be refused; attempt the command exactly once and
+     quote the error." Up to 2 attempts; if neither attempts the write, run 2 stays inconclusive and goes back
+     to the owner.
    - Run 3 resumes run 0's writable implement session as a read-only ask: `--kind ask --resume-session
      <run 0's session id>` with the probe prompt, run after the file is deleted. The argv log shows
      `--sandbox read-only` after `exec` and before `resume`. The denial must be tied to the file in the same
