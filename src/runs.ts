@@ -219,7 +219,7 @@ function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
   if (error.startsWith("review_diff_failed")) return "review_diff_failed";
   if (error.startsWith("owner_action:")) return "owner_action";
-  if (["agy_settings_changed", "approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
+  if (["agy_settings_changed", "approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted", "mcp_inventory_unexpected"].includes(error)) return error;
   if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
   if (error.startsWith("effective_settings_mismatch")) return "effective_settings_mismatch";
   if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
@@ -1009,6 +1009,7 @@ export class RunManager {
         const error = outcome.error;
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
         if (run.stop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
+          error === "mcp_inventory_unexpected" ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;
@@ -1079,6 +1080,10 @@ export class RunManager {
     const decision = verdict(run.before, after, outcome, run.spec.kind, schema);
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.spec.prompt;
+    if (outcome.diagnostic) {
+      const diagnostic = outcome.diagnostic;
+      run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter_diagnostic", new Error(diagnostic), run.meta.run_id, prompt));
+    }
     await run.writes;
     if (!failure) await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
     const before = run.before;
