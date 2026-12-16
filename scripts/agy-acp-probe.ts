@@ -20,11 +20,16 @@ const base = await mkdtemp(join(tmpdir(), "agy-acp-probe-"));
 const outDir = process.argv[3] ?? base;
 function session(label: string, kind: "ask" | "implement" | "review") {
   const p = spawn("agy", ["acp", "--cli_dir_name", "agent-mcp-child"], { cwd: base, env, stdio: ["pipe", "pipe", "ignore"] });
-  let id = 0, buf = ""; const waits = new Map<number, (m: any) => void>(); let updates = 0; let mode: string | undefined; let sessionId: string | undefined;
+  let id = 0, buf = ""; const waits = new Map<number, (m: any) => void>(); let updates = 0; let mode: string | undefined; let sessionId: string | undefined; let prompting = false;
   p.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1);
     let m: any; try { m = JSON.parse(line); } catch { continue; }
     if (m.id !== undefined && m.method === undefined && waits.has(m.id)) { waits.get(m.id)!(m); waits.delete(m.id); continue; }
-    if (m.method === "session/request_permission") {
+    // Evidence counts only for this session while a probe prompt runs.
+    const ours = m.params?.sessionId === sessionId && prompting;
+    if (m.method === "session/request_permission" && !ours) {
+      log({ label, ev: "permission_ignored" });
+      p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "cancelled" } } }) + "\n");
+    } else if (m.method === "session/request_permission") {
       const c = m.params?.toolCall ?? {};
       const d2 = answerPermission(kind, m.params, ["context7"], [], undefined, undefined);
       log({ label, ev: "permission", name: c.name, kind: c.kind, rawKeys: Object.keys(c.rawInput ?? {}), locations: (c.locations ?? []).length,
@@ -33,7 +38,8 @@ function session(label: string, kind: "ask" | "implement" | "review") {
     } else if (m.method === "session/update") {
       updates++;
       const u = m.params?.update ?? {};
-      if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") log({ label, ev: u.sessionUpdate, name: u.name, kind: u.kind, status: u.status, rawKeys: Object.keys(u.rawInput ?? {}), ...(typeName(u.rawInput?.TypeName) && { typeName: u.rawInput.TypeName }), ...(typeof u.rawInput?.ServerName === "string" && { serverInAllowList: ["context7"].includes(u.rawInput.ServerName), serverIsAgentMcp: u.rawInput.ServerName === "agent-mcp" }) });
+      if ((u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") && !ours) log({ label, ev: "tool_frame_ignored" });
+      else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") log({ label, ev: u.sessionUpdate, name: u.name, kind: u.kind, status: u.status, rawKeys: Object.keys(u.rawInput ?? {}), ...(typeName(u.rawInput?.TypeName) && { typeName: u.rawInput.TypeName }), ...(typeof u.rawInput?.ServerName === "string" && { serverInAllowList: ["context7"].includes(u.rawInput.ServerName), serverIsAgentMcp: u.rawInput.ServerName === "agent-mcp" }) });
       else if (u.sessionUpdate === "current_mode_update") { if (m.params?.sessionId === sessionId) mode = u.currentModeId; log({ label, ev: "update", type: u.sessionUpdate, modeId: u.currentModeId }); }
       else if (u.sessionUpdate !== "agent_message_chunk" && u.sessionUpdate !== "agent_thought_chunk") log({ label, ev: "update", type: u.sessionUpdate });
       if (u.sessionUpdate === "agent_message_chunk") text += u.content?.text ?? "";
@@ -48,7 +54,7 @@ function session(label: string, kind: "ask" | "implement" | "review") {
     p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: n, method, params }) + "\n"); });
   return { p, req, get text() { return text; }, reset() { text = ""; }, get updates() { return updates; }, zero() { updates = 0; }, get mode() { return mode; },
     // Only a mode report for this session, after the request starts, confirms it.
-    expectMode(sid: string) { sessionId = sid; mode = undefined; } };
+    expectMode(sid: string) { sessionId = sid; mode = undefined; }, set prompting(v: boolean) { prompting = v; } };
 }
 async function run(label: string, kind: "ask" | "implement" | "review", mode: string, prompts: string[], cwd: string, extra: string[] = []) {
   const s = session(label, kind);
@@ -57,6 +63,7 @@ async function run(label: string, kind: "ask" | "implement" | "review", mode: st
   const ns = await s.req("session/new", { cwd, mcpServers: [], ...(extra.length && { additionalDirectories: extra }) }, 60_000);
   if (extra.length) log({ label, ev: "session_new", error: ns.error?.message ?? "ok" });
   const sid = ns.result?.sessionId;
+  if (typeof sid !== "string" || !sid) { failed = true; log({ label, ev: "session_new", error: "no session id" }); s.p.kill("SIGTERM"); return sid; }
   log({ label, ev: "session", modes: ns.result?.modes?.availableModes?.map((m: any) => m.id), configOptions: (ns.result?.configOptions ?? []).map((o: any) => `${o.id}:${o.category}`), keys: Object.keys(ns.result ?? {}) });
   s.expectMode(sid);
   const set = await s.req("session/set_mode", { sessionId: sid, modeId: mode }, 30_000);
@@ -70,7 +77,9 @@ async function run(label: string, kind: "ask" | "implement" | "review", mode: st
   if (model.timeout || model.error) { failed = true; s.p.kill("SIGTERM"); return sid; }
   for (const [index, text] of prompts.entries()) {
     s.reset();
+    s.prompting = true;
     const r = await s.req("session/prompt", { sessionId: sid, prompt: [{ type: "text", text }] });
+    s.prompting = false;
     if (r.timeout || r.error || r.result?.stopReason !== "end_turn") failed = true;
     log({ label, ev: "prompt_done", prompt: index, timeout: r.timeout === true, stop: r.result?.stopReason, usageKeys: Object.keys(r.result?.usage ?? {}), usage: r.result?.usage, error: r.error?.code, replyLength: s.text.length });
   }
