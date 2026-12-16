@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 142
 intent: intent/2026-12-16-142-agy-acp-event-scope.md
 ---
@@ -25,9 +25,13 @@ intent: intent/2026-12-16-142-agy-acp-event-scope.md
 3. **Resume capability:** before `session/load`, if `initialize` did not advertise `loadSession` (either
    spelling), the run fails with `Error("unsupported: agy acp cannot resume")`, which maps to the fixed code
    `unsupported`.
-4. **No denial after a cancel** (`agy-acp.ts:335-339`): when the request is not live, it is answered
-   `cancelled` and nothing is recorded.
-5. **Usage — owner approved this change to the intent's decision 1 (2026-12-16).** The probe shows agy's `totalTokens` includes cache
+4. **No denial after a cancel** (`agy-acp.ts:335-339`, reopened after the plan review): a request that
+   arrives after the run was cancelled is answered `cancelled` and nothing is recorded. Other non-live
+   requests (before the prompt, or for another session) are still answered `cancelled` **and** recorded as a
+   denial, as today (`test/agy-acp.test.ts:390-395`): agy asking before it was given work is suspicious, and
+   recording it fails the run.
+5. **Usage — owner approved this change to the intent's decision 1 (2026-12-16).** The probe shows agy's
+   `totalTokens` includes cache
    reads, and `inputTokens` excludes them; Codex's `input_tokens` includes cached input and its output
    includes reasoning. To make the two comparable in `agent-mcp report`, proposed:
    `input_tokens = inputTokens + cachedReadTokens + cachedWriteTokens`,
