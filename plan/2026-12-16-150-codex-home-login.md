@@ -49,19 +49,24 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
   used at load and at admission). Every run protects all of them: the set is fixed by the config and the
   server environment and covers each child's actual value; a Codex login is a secret for any backend's child.
 - "Default applies" is read from the merged raw config in `loadConfig` (`Object.hasOwn(raw.policy,
-  "credential_paths")`): the parsed config cannot tell a default from an explicit copy of it.
+  "credential_paths")`): the parsed config cannot tell a default from an explicit copy of it. The decision is
+  carried to admission as `config.generated_credentials` (r3), set only when the default applies.
+- Explicit lists (spec, stricter than lead r3 decision 2): the spec adds the entry only "when the default list
+  applies", so an explicit `credential_paths` gets no generated entry at all and reaches every run exactly as
+  written; no resolved-form comparison is needed.
 - Entry shape (r2, lead): built the way Codex opens it, never through `join`/`resolve`, which drop `..` before
   symlinks resolve. At load the entry is the string `` `${v}/auth.json` ``, unnormalised.
-- Resolution (lead 2, 3; r2): in `runs.ts`, before skills load, each entry equal to `` `${v}/auth.json` `` for
-  a candidate `v` is resolved: `dir` = `v` if absolute, else `` `${cwd}/${v}` `` (plain prefix, run's final
+- Resolution (lead 2, 3; r2, r3): in `runs.ts`, before skills load, each `generated_credentials` entry is
+  resolved: `dir` = `v` if absolute, else `` `${cwd}/${v}` `` (plain prefix, run's final
   cwd); then the nearest existing ancestor of `dir` (found by repeated `dirname`, which does not normalise
-  `..`) is passed to `realpath`, and the remaining segments are appended as written, then `/auth.json`. A
-  relative entry is replaced by its resolved form; an absolute one stays and its resolved form is appended if
-  different. This is the realpath step the Codex deny code (`denyTarget`, `src/backends/codex.ts:130-144`)
+  `..`) is passed to `realpath`, and the remaining segments are appended as written, then `/auth.json`
+  (path `P`). If `P` exists and `lstat` says it is a symlink (r3), its target is protected too: `realpath(P)`,
+  or for a dangling link the link target resolved the same way. A relative generated entry is replaced by
+  its resolved forms; an absolute one stays and its resolved forms are appended if different.
+  This is the realpath step the Codex deny code (`denyTarget`, `src/backends/codex.ts:130-144`)
   already does, made once so Claude's deny list, `denials.ts:49` (lexical `resolve`) and the skill check see
-  the real file. No other entry is touched: explicit entries stay byte-identical (`/x/link/../protected`
-  stays as written). An explicit entry that happens to equal a candidate string stays too and only gains its
-  resolved twin, since additions happen only when the default applies.
+  the real file. No other entry is touched: default and explicit entries stay byte-identical
+  (`/x/link/../protected` stays as written).
 - Tilde (lead 5): an environment value is not a config path and is not expanded. A literal value `~/.codex`
   (quoted, e.g. `CODEX_HOME='~/.codex'`) is relative and becomes `<cwd>/~/.codex/auth.json`; the default
   `<home>/.codex/auth.json` stays. An unquoted shell assignment `CODEX_HOME=~/.codex` reaches agent-mcp as the
@@ -84,20 +89,25 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
 ## Steps
 
 1. O1, credential path (spec decision 1):
+   - `src/config.ts:246`: `export type Config = z.infer<typeof configSchema> & { generated_credentials?:
+     string[] }`. Not in the schema, so no config file can set it; `structuredClone` in `effectiveConfig`
+     (`src/project.ts:28`) keeps it.
    - `src/config.ts` `loadConfig` (lines 341-373), after the expansions at lines 362-363: when
-     `!(isObject(raw) && isObject(raw.policy) && Object.hasOwn(raw.policy, "credential_paths"))`, for each
-     `v` of `codexHomes(config, env)` (new export: [`env.CODEX_HOME`, ...each `policy.coder_markers[id]
-     .CODEX_HOME`], non-empty, trailing `/` dropped, deduped), push `` `${v}/auth.json` `` onto
-     `policy.credential_paths` unless already listed. No `join`, no `~` expansion. `isObject` is at line 277.
-     One-line comment: the Codex login follows `CODEX_HOME`, the server's and any a child gets from
-     `coder_markers`; it is resolved per run.
+     `!(isObject(raw) && isObject(raw.policy) && Object.hasOwn(raw.policy, "credential_paths"))`, set
+     `config.generated_credentials` to `` `${v}/auth.json` `` for each `v` of `codexHomes(config, env)` (new
+     export: [`env.CODEX_HOME`, ...each `policy.coder_markers[id].CODEX_HOME`], non-empty, trailing `/`
+     dropped, deduped), minus strings already in `policy.credential_paths`, and push the absolute ones onto
+     `policy.credential_paths`. No `join`, no `~` expansion. `isObject` is at line 277. With an explicit
+     `credential_paths` the field stays unset and the list is untouched. One-line comment: the Codex login
+     follows `CODEX_HOME`, the server's and any a child gets from `coder_markers`; it is resolved per run.
    - `src/runs.ts`: just before the skills load at line 636 (after the worktree may move `cwd`, line 595),
-     if any entry equals `` `${v}/auth.json` `` for `v` of `codexHomes(config, process.env)`, replace
-     `config` (a `let`, line 463) with a copy whose `policy.credential_paths` holds the resolved entries as in
-     "Resolution" above (relative replaced, absolute kept plus resolved twin, deduped, order kept).
-     `resolveSkills` (`src/policy.ts:406`) and the spec at line 648 then both see them. Add `realpath` to the
-     `node:fs/promises` import at line 3 and `isAbsolute`, `dirname` to the `node:path` import at line 4.
-     Do not touch line 648.
+     when `config.generated_credentials` is non-empty, replace `config` (a `let`, line 463) with a copy whose
+     `policy.credential_paths` holds the default entries as they are plus, for each generated entry, its
+     resolved forms as in "Resolution" above (path and, for a symlinked file, its realpath), deduped, order
+     kept; a relative generated string is not kept. Only `generated_credentials` drives this: no string
+     matching against the list. `resolveSkills` (`src/policy.ts:406`) and the spec at line 648 then both see
+     them. `lstat` is already imported (line 3); add `realpath` there and `isAbsolute`, `dirname` to the
+     `node:path` import at line 4. Do not touch line 648.
    Tests:
    - `test/config.test.ts`, next to the #88 test (lines 115-134), using `setup` (lines 13-27) with env added:
      - `CODEX_HOME=/x/codex` → `/x/codex/auth.json` and `<home>/.codex/auth.json`, 18 entries.
@@ -110,23 +120,33 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
      - Explicit lists with `CODEX_HOME=/x/codex` and a coder marker set: `[]` → `[]`;
        `["/x/link/../protected"]` → exactly `["/x/link/../protected"]`.
      - The existing test (no `CODEX_HOME`) stays unchanged: 17 entries, all under home.
-   - `test/runs.test.ts`, next to the #88 run test (lines 481-500), configs from `configSchema.parse` with the
-     relative entry pushed after parsing (the schema refuses relative entries; `loadConfig` is their only
-     producer):
-     The candidate `v` comes from a `coder_markers.<backend>.CODEX_HOME` on an implement run, or from
-     `process.env.CODEX_HOME` set in-test and restored with `t.after`.
+     - `config.generated_credentials` is set only with the default list: with `CODEX_HOME` and no
+       `credential_paths` key it lists the generated strings; with an explicit list it is undefined.
+   - `test/runs.test.ts`, next to the #88 run test (lines 481-500). Configs come from `loadConfig` (temp
+     HOME and config file, `env.CODEX_HOME`), or from `configSchema.parse` with `generated_credentials` set
+     the way `loadConfig` sets it:
      - `rel/codex` → the spec has `` `${await realpath(spec.cwd)}/rel/codex/auth.json` `` and no relative
-       entry; an explicit `"/x/link/../protected"` in the same list reaches the spec unchanged.
+       entry.
+     - Explicit list (lead r3): `CODEX_HOME` is a symlinked folder `R/home-link` → `R/home`, config
+       `credential_paths: ["R/home-link/auth.json", "/x/link/../protected"]` (absolute) → the spec's
+       `credential_paths` deep-equals that list exactly (no resolved twin, no generated entry).
+     - Shared file symlink (lead r3): `R/a/auth.json` and `R/b/auth.json` are symlinks to one fake file
+       `R/shared/login`; server `CODEX_HOME=R/a` and a coder marker `CODEX_HOME=R/b` on an implement run →
+       the spec has `R/a/auth.json`, `R/b/auth.json` (realpath'd folders) and `realpath(R/shared/login)`
+       once. A dangling `auth.json` link still adds its resolved target path.
      - Symlink with `..` (r2): temp `R`; `R/t/sub` and `R/t/x` exist; `R/links/link` is a symlink to `R/t/sub`;
        `CODEX_HOME=R/links/link/../x` (absolute) → the spec has `` `${realpath(R/t)}/x/auth.json` `` and not
-       `R/links/x/auth.json`; the original string entry stays. Again with `R/t/x` absent → the same resolved
+       `R/links/x/auth.json`; the original absolute string stays. Again with `R/t/x` absent → the same resolved
        entry (nearest existing ancestor `R/links/link/..`, tail `x` appended).
      - Skill trust, modelled on the skill test at lines 3686-3700: the trusted skill folder holds a fake
        `auth.json` (test-made text, never a real login) under a folder the run's relative `CODEX_HOME` entry
-       names, and `probe/SKILL.md` is a symlink to it → the run is refused with `skill_untrusted`.
+       names, and `probe/SKILL.md` is a symlink to it → the run is refused with `skill_untrusted`. Variant:
+       that `auth.json` is itself a symlink to a fake file elsewhere in the trusted folder, and the skill
+       links to that target → also refused.
    → verify by `node --test test/config.test.ts test/runs.test.ts`, then `npm run check`.
    Red: the `/x/codex` and coder-marker config cases, the relative runs case, the symlink case and the skill
-   case fail on the current src (the skill loads today). The symlink case also fails with a `join`-based
+   case fail on the current src (the skill loads today); the shared-symlink case fails on the r2 rule.
+   The symlink case also fails with a `join`-based
    entry, so it guards against that regression.
    Deps: none
    Traps: never read, print or create a real `auth.json`; tests use temp folders and fake text only. #152 (not
@@ -217,3 +237,6 @@ None yet.
 - codex r1 F5 tilde cases were ambiguous => fixed (plan: literal and absolute cases tested separately)
 - codex r2: 1 finding
 - codex r2 F1 join() dropped .. before symlinks resolved => fixed (plan: unnormalised entry, nearest existing ancestor; test)
+- codex r3: 2 findings
+- codex r3 F1 a symlinked auth.json was protected only by its link path => fixed (plan: link path and realpath; shared-file test)
+- codex r3 F2 admission matched generated entries by string, changing explicit lists => fixed (plan: generated_credentials from load; exact-list test)
