@@ -919,6 +919,28 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   assert.equal(interruptResult.status, "cancelled");
   assert.deepEqual(interruptResult.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
 
+  // Codex diff review r4: usage belongs to a turn by id, not by arrival order.
+  const priorUpdate = (turnId: string, extra: number): RecordLine => {
+    const msg = resumeReport.msg as Message;
+    const tokenUsage = msg.params?.tokenUsage as { total: Record<string, number> };
+    return { ...resumeReport, msg: { ...msg, params: { ...msg.params, turnId, tokenUsage: { ...tokenUsage,
+      total: { ...tokenUsage.total, inputTokens: tokenUsage.total.inputTokens + extra,
+        totalTokens: tokenUsage.total.totalTokens + extra } } } } };
+  };
+  // Two earlier turns report while this run's start reply is pending: the later total is the baseline.
+  const twoPrior = await harness(t, resumeRecords([...setup, second[0], resumeReport, priorUpdate("prior-b", 1_000),
+    ...second.slice(1)]));
+  const twoPriorResult = await (await twoPrior.start({ resume_session: session })).done;
+  assert.deepEqual(twoPriorResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393 });
+  // A late update for the resumed earlier turn, after this run's first own update, does not move the baseline.
+  const isOwnUsage = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "thread/tokenUsage/updated";
+  const firstOwn = second.findIndex(isOwnUsage);
+  const late = await harness(t, resumeRecords([...setup, resumeReport, ...second.slice(0, firstOwn + 1),
+    priorUpdate(((resumeReport.msg as Message).params as { turnId: string }).turnId, -1_000), ...second.slice(firstOwn + 1)]));
+  const lateResult = await (await late.start({ resume_session: session })).done;
+  assert.deepEqual(lateResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+
   // Same second-turn slice on a new thread reports total as-is (all-zero baseline).
   const fresh = await harness(t, [...setup, ...second]);
   const freshResult = await (await fresh.start()).done;

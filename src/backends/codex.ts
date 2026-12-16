@@ -352,7 +352,12 @@ async function startAppServer(
   let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
     ? undefined
     : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  let priorTurn: string | undefined;
+  // Usage belongs to a turn by id (#141): this run's own ids come from the start replies; an update for a turn
+  // not yet known waits until the reply names it. A resumed run's baseline is the last earlier turn's total seen
+  // before its first own update, then frozen.
+  const ownTurns = new Set<string>();
+  let pendingUsage: ThreadTokenUsageUpdatedNotification[] = [];
+  let ownUsageSeen = false;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
   const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => {
@@ -415,13 +420,11 @@ async function startAppServer(
     if (terminal || !threadId || !msg.params || typeof msg.params !== "object") return;
     const params = msg.params as { threadId?: string; turnId?: string };
     if (params.threadId !== threadId) return;
-    if (method === "thread/tokenUsage/updated" && spec.resume_session && (!active?.id || params.turnId === priorTurn)) {
-      const { turnId, tokenUsage: { total } } = msg.params as ThreadTokenUsageUpdatedNotification;
-      priorTurn ??= turnId;
-      if (turnId === priorTurn) {
-        baseline = { inputTokens: total.inputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
-        return;
-      }
+    if (method === "thread/tokenUsage/updated") {
+      const update = msg.params as ThreadTokenUsageUpdatedNotification;
+      if (!ownTurns.has(update.turnId) && active && !active.id) pendingUsage.push(update);
+      else usageUpdate(update);
+      return;
     }
     if (!active || (active.id && params.turnId && params.turnId !== active.id)) return;
     const t = Date.now();
@@ -429,7 +432,7 @@ async function startAppServer(
       case "turn/started": {
         const { turn } = msg.params as TurnCompletedNotification;
         // A review's turn/started names another turn; its id comes from the review/start reply.
-        if (!active.review) active.id ??= turn.id;
+        if (!active.review && !active.id) ownTurn(active, turn.id);
         if (cancelled) interrupt();
         break;
       }
@@ -456,20 +459,6 @@ async function startAppServer(
         }
         break;
       }
-      case "thread/tokenUsage/updated": {
-        const { total } = (msg.params as ThreadTokenUsageUpdatedNotification).tokenUsage;
-        if (!baseline) break;
-        const input_tokens = total.inputTokens - baseline.inputTokens;
-        const output_tokens = total.outputTokens - baseline.outputTokens;
-        const total_tokens = total.totalTokens - baseline.totalTokens;
-        if (input_tokens < 0 || output_tokens < 0 || total_tokens < 0) {
-          outcome.usage = undefined;
-          break;
-        }
-        outcome.usage = { input_tokens, output_tokens, total_tokens };
-        sink({ t, type: "usage", usage: outcome.usage });
-        break;
-      }
       case "error": {
         const { error, willRetry } = msg.params as ErrorNotification;
         if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
@@ -492,6 +481,34 @@ async function startAppServer(
     void rpc.request("turn/interrupt", params).catch(() => {});
   }
 
+  function ownTurn(turn: ActiveTurn, id: string) {
+    turn.id = id;
+    ownTurns.add(id);
+    const pending = pendingUsage;
+    pendingUsage = [];
+    for (const update of pending) usageUpdate(update);
+  }
+
+  function usageUpdate({ turnId, tokenUsage: { total } }: ThreadTokenUsageUpdatedNotification) {
+    if (!ownTurns.has(turnId)) {
+      if (spec.resume_session && !ownUsageSeen) {
+        baseline = { inputTokens: total.inputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
+      }
+      return;
+    }
+    ownUsageSeen = true;
+    if (!baseline) return;
+    const input_tokens = total.inputTokens - baseline.inputTokens;
+    const output_tokens = total.outputTokens - baseline.outputTokens;
+    const total_tokens = total.totalTokens - baseline.totalTokens;
+    if (input_tokens < 0 || output_tokens < 0 || total_tokens < 0) {
+      outcome.usage = undefined;
+      return;
+    }
+    outcome.usage = { input_tokens, output_tokens, total_tokens };
+    sink({ t: Date.now(), type: "usage", usage: outcome.usage });
+  }
+
   function startTurn(prompt: string, review = false) {
     if (terminal || cancelled || !sessionId) return;
     const turn: ActiveTurn = { review };
@@ -507,7 +524,7 @@ async function startAppServer(
       : rpc.request<TurnStartResponse>("turn/start", params);
     void request.then(({ turn: started }) => {
       if (active !== turn || terminal) return;
-      turn.id ??= started.id;
+      if (!turn.id) ownTurn(turn, started.id);
       if (cancelled) interrupt();
     }).catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
   }
