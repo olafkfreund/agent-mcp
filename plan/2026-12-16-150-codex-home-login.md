@@ -252,9 +252,14 @@ Revert the squash commit.
 
 ## Deviations
 
-None yet.
+- Step 1: a literal `CODEX_HOME` of `~/.codex` keeps the load-time `credential_paths` at 17 entries. The step text
+  pushes only absolute entries, and the Tests line expecting 18 contradicted it. `generated_credentials` holds
+  `~/.codex/auth.json` and each run resolves it to `<realpath(cwd)>/~/.codex/auth.json`.
 
 ## Evidence
+- 1: `node --test test/config.test.ts test/runs.test.ts` → 239 pass, 0 fail
+- 1 red: `node --test test/config.test.ts test/runs.test.ts` on the old src → 9 fail
+- 1: `npm run check` → 689 pass, 0 fail
 
 ## Review triage
 
