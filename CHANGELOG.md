@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Security: `resume_session` must look like a session id, and Codex exec passes it
+  after `--`, so an id can never be read as an option (#140).
 - Fixed: agy on ACP records only its own turn: history agy replays on resume,
   updates for other sessions, repeated tool results and permission requests after
   a cancel no longer reach the run's log or result; a resume against an agy that
