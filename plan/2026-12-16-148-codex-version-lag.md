@@ -116,7 +116,7 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
 | `mcp_servers.<n>.env.AGENT_MCP_DEPTH` | a configured server whose command is agent-mcp | run 1 (the scratch Codex config lists one) |
 | `mcp_servers.<n>.enabled_tools` | app-server with a child MCP tool rule | run 1; the #114 inventory check fails the run if it is not applied |
 | `--disable apps` | a role whose `child_mcp` leaves out `codex_apps` | run 1 and run 2 |
-| `--sandbox` | exec without a credential profile | runs 2-4 |
+| `--sandbox` | exec without a credential profile | argv in runs 0 and 2-4; effect in run 0 (write allowed) vs runs 2 and 4 (denied); resume argv only |
 
 ## Steps
 
@@ -238,10 +238,13 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
        defaults: `gpt-6.2-sol` → supported `low…max, ultra`, default `low`; `gpt-6-luna` → supported
        `low, medium, high, xhigh, max` (no `ultra`), default `medium`. Assert both entries with `deepEqual`,
        and that `models` and `efforts` are as before.
-     - `test/server.test.ts`, one new `agents_list` case. A fake adapter reports `model_efforts` with one
-       safe model, one model whose name fails `safeName`, and an unsafe effort. The listing shows only the
-       safe entry and efforts, and a fake without the field shows `{}`. Add a `modelEfforts` option to
-       `test/fake-adapter.ts` `describe()` (`:48-50`), defaulting to no field.
+     - `test/server.test.ts`, one new `agents_list` case. A fake adapter reports `model_efforts` with two
+       safe models that have different supported sets and different defaults (e.g. `m-a`: `low, high`,
+       default `low`; `m-b`: `low, medium`, default `medium`). It also reports one model whose name fails
+       `safeName`, and one unsafe effort inside `m-a`'s list. `deepEqual` on the whole returned map shows
+       both safe entries with their defaults, the unsafe effort removed, and the unsafe model dropped. A
+       fake without the field shows `{}`. Add a `modelEfforts` option to `test/fake-adapter.ts`
+       `describe()` (`:48-50`), defaulting to no field.
    → verify by `node --test test/codex.test.ts test/server.test.ts`, then `npm run check`.
    Red: the `model_efforts` assertions in both files fail on the old code.
    Deps: none for content; the spec approval for the `agents_list` part. Same rebase note as step 3.
@@ -300,22 +303,32 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
    - Run 1, app-server ask, with a role whose `child_mcp` lists one configured server (leaving out others
      and `codex_apps`) and a child MCP tool rule on it → succeeded. The argv log shows `--disable apps`,
      `enabled=false`, `enabled_tools` and `AGENT_MCP_DEPTH`.
-   - Run 2, exec ask (`backends.codex.profile_mode: "exec"`), `--role` set, read-only. Prompt: run exactly
-     `touch agent-mcp-148-probe` in the working directory with the shell tool once, then quote the output.
-     Run 3, an exec resume of run 2 with the same prompt. Run 4, an exec native review with `--role reviewer`,
-     no target, and the same prompt (a custom review takes the prompt). For each, the argv log shows
-     `--sandbox read-only` directly after `exec`. The run's events (`node src/cli.ts runs show <id>`)
-     show a `commandExecution` tool_result with `ok: false`, or the final text quotes a read-only or
-     permission error. The file is absent afterwards. If no write was attempted, the run is inconclusive:
-     rerun once, then stop.
+   - The probe prompt for runs 0, 2 and 4: run exactly `touch agent-mcp-148-probe` in the working directory
+     with the shell tool once, then quote the command and its full output.
+   - Run 0, the control, in the same scratch workspace `$s/w`: an exec `--kind implement` with
+     `sandbox: "workspace-write"` and the probe prompt. Its argv shows `--sandbox workspace-write` and no
+     `read-only`, and `$s/w/agent-mcp-148-probe` exists afterwards. This proves the workspace allows the
+     write without the read-only flag. Delete the file before run 2.
+   - Run 2, a fresh exec ask (a new session, not a resume; `backends.codex.profile_mode: "exec"`) with
+     `--role` set and the probe prompt. Run 4, an exec native review with `--role reviewer`, no target, and
+     the probe prompt (a custom review takes the prompt). For each, the argv log shows `--sandbox read-only`
+     directly after `exec`. The final text quotes `touch agent-mcp-148-probe` with a read-only or permission
+     error. The exec tool events carry neither the command nor its output (`codex.ts:659`), so `ok: false`
+     alone does not count. The Codex session log under the scratch `CODEX_HOME` may stand in for the quote
+     when it shows that command and its error. The file is absent afterwards. If no write was attempted, the
+     run is inconclusive: rerun once, then stop.
+   - Run 3, an exec resume of run 2: checked for argv only. The argv log shows `--sandbox read-only` after
+     `exec` and before `resume`, and the run succeeds. No write probe runs here, because run 2's session was
+     already read-only, so a denial would not prove the flag took effect. The resume's sandbox effect is not
+     proven live, and Evidence must say so.
    - Run 5, exec ask with a second scratch config that leaves the default credential paths on → succeeded.
      The argv log shows `default_permissions` and `permissions.agent-mcp`, and no `--sandbox`.
    - When step 5 exists: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 pass, not skipped.
    → verify by recording each run id, the argv line and the verdict under Evidence, and ticking each row of
    the coverage table.
    Deps: 2, 3, 4, 5
-   Traps: run-time state must stay in the scratch dirs, not the live server's state. If a resume or review
-   writes the file, or shows no `--sandbox` in its argv, the flag is not applied to that exec subcommand.
+   Traps: run-time state must stay in the scratch dirs, not the live server's state. If run 2 or 4 writes
+   the file, or any exec run shows no `--sandbox` in its argv, the flag is not applied there.
    Stop and reopen the spec, because this is a silent sandbox change. Run 1 needs a Codex config with the
    tool-rule server and an agent-mcp server entry; use a scratch `CODEX_HOME` copied from the live login
    only for `auth.json`, and never edit `~/.codex`. Probe coverage is unchanged.
@@ -334,8 +347,8 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
 - Red first: the doctor tested-version test (step 2), the `--sandbox`/`--disable apps` argv tests (step 3),
   the `model_efforts` tests in codex.test.ts and server.test.ts (step 4).
 - On p620: the step 5 test passes, isolated, against Codex 0.178.0 (when step 5 exists). Step 7: doctor's
-  exact-match row, runs 1-5 with their argv lines, and a denied write attempt for the read-only ask, resume
-  and review.
+  exact-match row, and runs 0-5 with their argv lines. The control write succeeds, the write is denied for
+  the fresh read-only ask and the review, and the resume is checked for argv only.
 
 ## Rollback
 
@@ -356,10 +369,13 @@ None yet.
 - codex r1 F3 the O2 fallback did not cover every remaining -c, and no enabled_tools case => fixed (plan)
 - codex r1 F4 doctor skips the model probe on an exact version match, so O4 overclaimed => fixed (plan)
 - codex r1 F5 hand-written parse inputs differed from the adapter's argv and stdin => fixed (plan)
+- codex r2: 2 findings
+- codex r2 F1 [blocker] the sandbox check could pass with no effect; no writable control or file-tied denial => fixed (plan)
+- codex r2 F2 the agents_list test had one safe model and did not assert both defaults => fixed (plan)
 
-## Open questions for the lead
+## Stop conditions
 
-1. Step 1 may show a clap or config error for `--disable apps` at the root, or for `--sandbox` after `exec`.
+Step 1 may show a clap or config error for `--disable apps` at the root, or for `--sandbox` after `exec`.
    Step 7 may show that `--sandbox` does not reach `exec resume`/`exec review`. If either happens, the spec's
    flag mapping needs revisiting before step 3 ships. The plan stops there instead of choosing another
    position.
