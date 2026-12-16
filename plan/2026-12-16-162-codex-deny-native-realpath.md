@@ -140,7 +140,9 @@ Revert the PR's squash commit; `denyTarget` returns to the JS realpath.
 
 ## Deviations
 
-None yet.
+- Not a code deviation, recorded for review: with the approved trailing-slash strip, a configured credential
+  path that names a regular file with a trailing `/` (`~/.npmrc/`) is now denied at the file. Before, Linux's
+  ENOTDIR left it out of the profile. This widens the deny list only, toward what the owner configured.
 
 ## Evidence
 - 1 red: `node --test --test-name-pattern="#162" test/codex.test.ts` (old src) → 3 fail, 1 pass: a and b denied `<cwd>/secret` instead of `<cwd>/real/secret`; d denied nothing; c passed
@@ -166,3 +168,5 @@ None yet.
 - codex-plan r3: 2 findings
 - codex-plan r3 F1 [blocker] the live check could pass with Codex rejecting the profile: the wrapper logs argv before Codex runs => fixed (step 2 requires the same run id to end `succeeded`)
 - codex-plan r3 F2 `## Tests` still said every #162 case fails on the old src => fixed (a, b, d red; c green)
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 a configured file path with a trailing `/` (Linux: ENOTDIR, left out before) is now denied at the file => rejected: the approved spec strips on entry because "must be a directory" adds nothing for a deny target; the change only widens the deny list toward the configured credential (fail-safe); noted in Deviations
