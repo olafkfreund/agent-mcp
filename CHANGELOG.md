@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Security: Codex credential deny targets follow symlinks the way the OS does, so a link whose target holds `..`
+  after another link is denied at its real location (#162).
 - Fixed: a finished agy or Claude turn is no longer failed when the child, stopped by agent-mcp's SIGTERM after
   the turn, exits with code 143 (#158).
 - Changed: Codex's tested version is now 0.178.0; any other version needs `agent-mcp doctor --probe` (#148).

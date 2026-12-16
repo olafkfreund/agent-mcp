@@ -149,6 +149,9 @@ None yet.
 - O1: `node --test --test-name-pattern="#162 case" test/codex.test.ts` → cases a and b deny `<root>/real/secret`, not `<root>/secret`
 - O2: `node --test --test-name-pattern="#162|#96" test/codex.test.ts` → the #96 test and cases c and d pass
 - 1: `npm run check` → 788 pass, 0 fail, 0 skipped
+- 2: live on p620, scratch state, config and credential layout (no real credential): run e7ee60f2, Codex exec ask → `succeeded`; its exec argv's `permissions.agent-mcp` profile denies one path, `<scratch>/f/real/secret`, and not `<scratch>/f/secret`
+- O3: run e7ee60f2 → `succeeded`, profile denies the native target only
+- 3: `grep -n "#162" CHANGELOG.md` → 6:  after another link is denied at its real location (#162).
 
 ## Review triage
 - codex-plan r1: 3 findings
