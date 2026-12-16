@@ -191,7 +191,7 @@ test("Claude denies Read and Edit on each credential path in absolute // form, k
   const rules: string[] = JSON.parse(await fake.read("settings.json")).permissions.deny;
   assert.equal(fake.adapter.capabilities().credential_paths, "partial");
   assert.deepEqual(rules, defaults.flatMap((path) => [`Read(/${path})`, `Edit(/${path})`]));
-  assert.equal(rules.length, 17 * 2);
+  assert.equal(rules.length, 23 * 2);
   assert.ok(!rules.some((rule) => /\(\/\/home\/u\/\.claude(\/\*\*)?\)$/.test(rule)));
 });
 

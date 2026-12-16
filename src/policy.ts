@@ -752,6 +752,7 @@ export function verdict(
   }
   if (outcome.error?.startsWith("unsupported:")) return failed("unsupported");
   if (outcome.error === "backend_unverified") return failed("backend_unverified");
+  if (outcome.error === "agy_settings_changed") return failed("agy_settings_changed");
   if (outcome.exit_code !== 0) return failed("exit_nonzero");
   if (outcome.status !== "succeeded") return failed("backend_failed");
   if (outcome.denied_actions.length) return failed("denied_actions");

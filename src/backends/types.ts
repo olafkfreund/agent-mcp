@@ -84,7 +84,8 @@ export interface RunSpec {
   skill_dirs?: string[];
   /** Claude only: the role's lean start settings (#106), from config, never from the request. */
   lean?: ClaudeLean;
-  /** Claude only: the role's allow_delegate; false keeps the subagent tool out (#106). */
+  /** The role's allow_delegate, from config only. Every backend reads it: Claude keeps its subagent tool out (#106),
+   * Codex disables its multi-agent features and agy ACP stops on its delegation tools (#145). */
   allow_delegate?: boolean;
 }
 
@@ -128,7 +129,7 @@ export type RunEvent = { t: number } & (
   | { type: "tool_result"; name: string; id?: string; ok: boolean; output?: string }
   | { type: "subagent"; name: string; status: string }
   | { type: "usage"; usage: Usage }
-  | { type: "status"; status: string }
+  | { type: "status"; status: string; model?: string; provider?: string }
   // A tool call refused by child_mcp_tools, named server/tool (#114).
   | { type: "tool_denied"; name: string }
   // The exact tools a backend registered for a ruled server (#114).

@@ -10,11 +10,11 @@ const example = JSON.parse(read("examples/config.example.json"));
 const overlay = JSON.parse(read("examples/owner-overlay.example.json"));
 
 // A temporary HOME holding an optional base config and overlay.
-function setup(t: TestContext, base?: unknown, over?: unknown) {
+function setup(t: TestContext, base?: unknown, over?: unknown, extra?: Record<string, string>) {
   const home = mkdtempSync(join(tmpdir(), "agent-mcp-config-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const text = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
-  const env: Record<string, string> = { HOME: home };
+  const env: Record<string, string> = { HOME: home, ...extra };
   if (base !== undefined) {
     mkdirSync(join(home, ".config/agent-mcp"), { recursive: true });
     writeFileSync(join(home, ".config/agent-mcp/config.json"), text(base));
@@ -115,14 +115,22 @@ test("bad configs are rejected, naming the file and path", (t) => {
 test("credential paths: defaults, additions and replacement expand ~; relative paths are refused (#88)", (t) => {
   const { home, env } = setup(t, example);
   const policy = loadConfig(env).policy;
-  assert.equal(policy.credential_paths.length, 17);
+  assert.equal(policy.credential_paths.length, 23);
   assert.ok(policy.credential_paths.includes(join(home, ".ssh")));
   assert.ok(policy.credential_paths.includes(join(home, ".gemini/oauth_creds.json")));
+  for (const entry of ["antigravity-cli/settings.json", "config/config.json", "config/hooks.json",
+    "config/mcp_config.json", "config/hooks", "config/plugins"]) {
+    assert.ok(policy.credential_paths.includes(join(home, ".gemini", entry)), entry);
+  }
+  for (const dir of ["config", "config/skills"]) {
+    const folder = join(home, ".gemini", dir);
+    assert.ok(policy.credential_paths.every((path) => folder !== path && !folder.startsWith(path + "/")), folder);
+  }
   assert.ok(policy.credential_paths.every((path) => path.startsWith(home + "/")));
   assert.deepEqual(policy.extra_credential_paths, []);
   const extra = setup(t, example, { policy: { extra_credential_paths: ["~/cred/", "/srv/cred//", "/"] } });
   const added = loadConfig(extra.env).policy;
-  assert.equal(added.credential_paths.length, 17);
+  assert.equal(added.credential_paths.length, 23);
   // A trailing slash is dropped, so a command naming the bare path still matches (#88 review).
   assert.deepEqual(added.extra_credential_paths, [join(extra.home, "cred"), "/srv/cred", "/"]);
   const replaced = loadConfig(setup(t, example, { policy: { credential_paths: [] } }).env).policy;
@@ -131,6 +139,82 @@ test("credential paths: defaults, additions and replacement expand ~; relative p
     const { env: bad } = setup(t, example, { policy: { [key]: ["relative"] } });
     assert.throws(() => loadConfig(bad), new RegExp(`policy\\.${key}`));
   }
+});
+
+test("CODEX_HOME adds its auth.json only with the default credential list (#150)", (t) => {
+  const plain = setup(t, example);
+  assert.equal(loadConfig(plain.env).generated_credentials, undefined);
+
+  const abs = setup(t, example, undefined, { CODEX_HOME: "/x/codex/" });
+  const absConfig = loadConfig(abs.env);
+  assert.equal(absConfig.policy.credential_paths.length, 24);
+  assert.ok(absConfig.policy.credential_paths.includes("/x/codex/auth.json"));
+  assert.ok(absConfig.policy.credential_paths.includes(join(abs.home, ".codex/auth.json")));
+  assert.deepEqual(absConfig.generated_credentials, ["/x/codex/auth.json"]);
+
+  const markers = setup(
+    t,
+    example,
+    { policy: { coder_markers: { codex: { CODEX_HOME: "/child/" } } } },
+    { CODEX_HOME: "/parent" },
+  );
+  const markersConfig = loadConfig(markers.env);
+  assert.equal(markersConfig.policy.credential_paths.length, 25);
+  assert.ok(markersConfig.policy.credential_paths.includes("/parent/auth.json"));
+  assert.ok(markersConfig.policy.credential_paths.includes("/child/auth.json"));
+  assert.deepEqual(markersConfig.generated_credentials, ["/parent/auth.json", "/child/auth.json"]);
+
+  const sameMarker = setup(
+    t,
+    example,
+    { policy: { coder_markers: { codex: { CODEX_HOME: "/parent/" } } } },
+    { CODEX_HOME: "/parent" },
+  );
+  const sameConfig = loadConfig(sameMarker.env);
+  assert.equal(sameConfig.policy.credential_paths.filter((p) => p === "/parent/auth.json").length, 1);
+  assert.deepEqual(sameConfig.generated_credentials, ["/parent/auth.json"]);
+
+  const rel = setup(t, example, undefined, { CODEX_HOME: "rel/codex" });
+  const relConfig = loadConfig(rel.env);
+  assert.equal(relConfig.policy.credential_paths.length, 23);
+  assert.deepEqual(relConfig.generated_credentials, ["rel/codex/auth.json"]);
+
+  const dotdot = setup(t, example, undefined, { CODEX_HOME: "/a/link/../x" });
+  const dotdotConfig = loadConfig(dotdot.env);
+  assert.ok(dotdotConfig.policy.credential_paths.includes("/a/link/../x/auth.json"));
+  assert.ok(!dotdotConfig.policy.credential_paths.includes("/a/x/auth.json"));
+  assert.deepEqual(dotdotConfig.generated_credentials, ["/a/link/../x/auth.json"]);
+
+  const literalTilde = setup(t, example, undefined, { CODEX_HOME: "~/.codex" });
+  const tildeConfig = loadConfig(literalTilde.env);
+  assert.equal(tildeConfig.policy.credential_paths.length, 23);
+  assert.ok(tildeConfig.policy.credential_paths.includes(join(literalTilde.home, ".codex/auth.json")));
+  assert.deepEqual(tildeConfig.generated_credentials, ["~/.codex/auth.json"]);
+
+  const defaultHome = setup(t, example);
+  const defaultHomeConfig = loadConfig({ ...defaultHome.env, CODEX_HOME: join(defaultHome.home, ".codex") });
+  assert.equal(defaultHomeConfig.policy.credential_paths.length, 23);
+  assert.deepEqual(defaultHomeConfig.generated_credentials, [join(defaultHome.home, ".codex/auth.json")]);
+
+  const explicitEmpty = setup(
+    t,
+    example,
+    { policy: { credential_paths: [], coder_markers: { codex: { CODEX_HOME: "/child" } } } },
+    { CODEX_HOME: "/x/codex" },
+  );
+  const emptyConfig = loadConfig(explicitEmpty.env);
+  assert.deepEqual(emptyConfig.policy.credential_paths, []);
+  assert.equal(emptyConfig.generated_credentials, undefined);
+
+  const explicitList = setup(
+    t,
+    example,
+    { policy: { credential_paths: ["/x/link/../protected"], coder_markers: { codex: { CODEX_HOME: "/child" } } } },
+    { CODEX_HOME: "/x/codex" },
+  );
+  const listConfig = loadConfig(explicitList.env);
+  assert.deepEqual(listConfig.policy.credential_paths, ["/x/link/../protected"]);
+  assert.equal(listConfig.generated_credentials, undefined);
 });
 
 test("the committed JSON Schema is current", () => {

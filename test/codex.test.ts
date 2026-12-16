@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexAdapter, launch } from "../src/backends/codex.ts";
@@ -33,13 +34,14 @@ const schema = { type: "object", properties: { answer: { type: "string" } }, req
 async function harness(
   t: TestContext,
   records: RecordLine[] = [],
-  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, fakeFlags = [], execEvents, settings = {} }: {
+  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, fakeFlags = [], execEvents, settings = {}, reply }: {
     mode?: "app-server" | "exec";
     approvalTimeoutMs?: number;
     discoveryTimeoutMs?: number;
     fakeFlags?: string[];
     execEvents?: object[];
     settings?: Record<string, unknown>;
+    reply?: (cwd: string) => Promise<Record<string, unknown>>;
   } = {},
 ) {
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
@@ -48,9 +50,26 @@ async function harness(
     await Promise.all(handles.map((handle) => handle.cancel()));
     await rm(cwd, { force: true, recursive: true });
   });
+  const replyPatch = reply ? await reply(cwd) : undefined;
   const binary = join(cwd, "codex");
   const trace = join(cwd, "fixture.ndjson");
-  const fixtureLines = execEvents ?? records;
+  const normalized = records.map((record) => {
+    if (record.dir !== "in" || typeof record.msg !== "object" || !record.msg.result || typeof record.msg.result !== "object") {
+      return record;
+    }
+    const result = record.msg.result as Record<string, unknown>;
+    if (!("thread" in result) || !("cwd" in result)) return record;
+    const next: Record<string, unknown> = { ...result, cwd, approvalPolicy: "never" };
+    delete next.sandbox;
+    if (replyPatch) {
+      for (const [key, value] of Object.entries(replyPatch)) {
+        if (value === undefined) delete next[key];
+        else next[key] = value;
+      }
+    }
+    return { ...record, msg: { ...record.msg, result: next } };
+  });
+  const fixtureLines = execEvents ?? normalized;
   await writeFile(trace, fixtureLines.map((line) => JSON.stringify(line)).join("\n") + "\n");
   const args = ["--codex", "--capture", cwd, execEvents ? "--replay" : "--jsonrpc", trace, ...fakeFlags];
   await writeFile(binary, `#!/bin/sh\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
@@ -1001,4 +1020,219 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   assert.equal(negativeResult.status, "succeeded");
   assert.equal(negativeResult.usage, undefined);
   assert.equal(negative.events.filter((event) => event.type === "usage").length, 1);
+});
+
+test("Codex disables multi-agent features on both transports unless allow_delegate is true (#145)", { timeout: 20_000 }, async (t) => {
+  const expected = ["multi_agent", "multi_agent_v2"];
+  for (const mode of ["app-server", "exec"] as const) {
+    const fake = await harness(t, mode === "exec" ? undefined : [...setup, ...first],
+      { mode, execEvents: mode === "exec" ? execEvents : undefined });
+    for (const allowDelegate of [undefined, false, true] as const) {
+      const overrides: Partial<RunSpec> = allowDelegate === undefined ? {} : { allow_delegate: allowDelegate };
+      const label = `${mode} allow_delegate=${String(allowDelegate)}`;
+      assert.equal((await (await fake.start(overrides)).done).status, "succeeded", label);
+      const calls = await fake.argv();
+      const discovery = calls.filter((args) => args.includes("list")).at(-1)!;
+      assert.ok(!discovery.includes("--disable"), `${label}: mcp list takes no overrides`);
+      const argv = calls.filter((args) => !args.includes("list")).at(-1)!;
+      const subcommand = argv.indexOf(mode);
+      assert.ok(subcommand > 0, `${label}: missing ${mode}`);
+      const disabled: string[] = [];
+      for (let i = 0; i < argv.length; i++) {
+        if (argv[i] !== "--disable") continue;
+        assert.ok(i + 1 < subcommand, `${label}: --disable must appear before ${mode}`);
+        disabled.push(argv[i + 1]);
+      }
+      assert.deepEqual(disabled, allowDelegate === true ? [] : expected, label);
+    }
+  }
+});
+
+test("Codex proceeds when effective settings match or are absent, and rejects a mismatched profile sandbox (#147)",
+  { timeout: 60_000 }, async (t) => {
+    const readOnlyReply = async () => ({ sandbox: { type: "readOnly", networkAccess: false } });
+    const workspaceReply = (type: "workspaceWrite" | "readOnly") => async (cwd: string) => {
+      await mkdir(join(cwd, "sub"));
+      return {
+        sandbox: {
+          type, writableRoots: [join(cwd, "sub"), join(cwd, "sub", "missing")],
+          networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+        },
+      };
+    };
+
+    const okCases: [string, Partial<RunSpec>, (cwd: string) => Promise<Record<string, unknown>>][] = [
+      ["read-only ask", {}, readOnlyReply],
+      ["read-only ask with credential profile", { credential_paths: credentials }, readOnlyReply],
+      ["workspace-write implement with credential profile",
+        { kind: "implement", sandbox: "workspace-write", credential_paths: credentials }, workspaceReply("workspaceWrite")],
+      ["symlinked cwd", {}, async (cwd) => {
+        await symlink(cwd, join(cwd, "self"));
+        return { cwd: join(cwd, "self"), sandbox: { type: "readOnly", networkAccess: false } };
+      }],
+      ["all checked fields absent", {}, async () => ({ cwd: undefined, approvalPolicy: undefined, sandbox: undefined })],
+    ];
+    for (const [label, spec, reply] of okCases) {
+      await t.test(label, async (st) => {
+        const fake = await harness(st, [...setup, ...first], { reply });
+        const result = await (await fake.start(spec)).done;
+        assert.equal(result.status, "succeeded", label);
+        assert.ok((await fake.messages()).some(({ method }) => method === "turn/start"), label);
+      });
+    }
+
+    await t.test("workspace-write profile rejects readOnly reply", async (st) => {
+      const fake = await harness(st, [...setup, ...first], { reply: workspaceReply("readOnly") });
+      const result = await (await fake.start({ kind: "implement", sandbox: "workspace-write", credential_paths: credentials })).done;
+      assert.equal(result.status, "failed");
+      assert.match(result.error ?? "", /^effective_settings_mismatch: sandbox$/);
+      const methods = (await fake.messages()).map(({ method }) => method);
+      assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
+    });
+  });
+
+test("Codex fails before the first turn on mismatched or malformed effective settings (#147)", { timeout: 60_000 }, async (t) => {
+  const workspaceSpec: Partial<RunSpec> = { kind: "implement", sandbox: "workspace-write" };
+  const workspaceSandbox = (writableRoots: unknown) => ({
+    sandbox: { type: "workspaceWrite", writableRoots, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+  });
+  const cases: [string, string, Partial<RunSpec>, (cwd: string, st: TestContext) => Promise<Record<string, unknown>>][] = [
+    ["networkAccess true on readOnly", "sandbox.networkAccess", {},
+      async () => ({ sandbox: { type: "readOnly", networkAccess: true } })],
+    ["approvalPolicy on-request", "approvalPolicy", {},
+      async () => ({ approvalPolicy: "on-request", sandbox: { type: "readOnly", networkAccess: false } })],
+    ["approvalPolicy malformed", "approvalPolicy", {},
+      async () => ({ approvalPolicy: 7, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["cwd another directory", "cwd", {}, async (_cwd, st) => {
+      const other = await mkdtemp(join(tmpdir(), "agent-mcp-codex-other-"));
+      st.after(() => rm(other, { recursive: true, force: true }));
+      return { cwd: other, sandbox: { type: "readOnly", networkAccess: false } };
+    }],
+    ["cwd relative path", "cwd", {},
+      async (cwd) => ({ cwd: relative(process.cwd(), cwd), sandbox: { type: "readOnly", networkAccess: false } })],
+    ["workspaceWrite asked, readOnly replied", "sandbox", workspaceSpec,
+      async () => ({ sandbox: { type: "readOnly", networkAccess: false } })],
+    ["externalSandbox", "sandbox", {},
+      async () => ({ sandbox: { type: "externalSandbox", networkAccess: "restricted" } })],
+    ["sandbox missing type", "sandbox", {},
+      async () => ({ sandbox: { networkAccess: false } })],
+    ["writableRoots tmpdir", "sandbox.writableRoots", workspaceSpec,
+      async () => workspaceSandbox([tmpdir()])],
+    ["writableRoots relative", "sandbox.writableRoots", workspaceSpec,
+      async () => workspaceSandbox(["sub"])],
+    ["writableRoots with a .. part", "sandbox.writableRoots", workspaceSpec,
+      async (cwd) => workspaceSandbox([join(cwd, "sub") + "/.."])],
+    ["cwd with a .. part", "cwd", {},
+      async (cwd) => ({ cwd: `${cwd}/sub/..`, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["thread id malformed", "thread", {},
+      async () => ({ thread: { id: 7 }, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["writableRoots missing descendant under symlink outside cwd", "sandbox.writableRoots", workspaceSpec, async (cwd, st) => {
+      const outside = await mkdtemp(join(tmpdir(), "agent-mcp-codex-outside-"));
+      st.after(() => rm(outside, { recursive: true, force: true }));
+      await symlink(outside, join(cwd, "out"));
+      return workspaceSandbox([join(cwd, "out", "missing")]);
+    }],
+    ["writableRoots link whose target's .. leaves cwd", "sandbox.writableRoots", workspaceSpec, async (cwd, st) => {
+      const outside = await mkdtemp(join(tmpdir(), "agent-mcp-codex-outside-"));
+      st.after(() => rm(outside, { recursive: true, force: true }));
+      await mkdir(join(outside, "deep", "dir"), { recursive: true });
+      await symlink(join(outside, "deep", "dir"), join(cwd, "jump"));
+      // Node's realpath folds `jump/..` to cwd; the OS follows `jump` first and lands in outside/deep.
+      await symlink("jump/..", join(cwd, "esc"));
+      return workspaceSandbox([join(cwd, "esc")]);
+    }],
+    ["writableRoots dangling link with a trailing slash", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink(join(tmpdir(), "agent-mcp-codex-absent", "target"), join(cwd, "dangling"));
+      return workspaceSandbox([`${join(cwd, "dangling")}/`]);
+    }],
+    ["writableRoots a dangling link reached through //", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink(join(tmpdir(), "agent-mcp-codex-absent", "target"), join(cwd, "dangling"));
+      return workspaceSandbox([`${join(cwd, "dangling")}//missing`]);
+    }],
+    ["writableRoots a file named with a trailing slash", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await writeFile(join(cwd, "plain"), "");
+      return workspaceSandbox([`${join(cwd, "plain")}/`]);
+    }],
+    ["cwd with a trailing slash", "cwd", {},
+      async (cwd) => ({ cwd: `${cwd}/`, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["writableRoots a FIFO in cwd", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      execFileSync("mkfifo", [join(cwd, "fifo")]);
+      return workspaceSandbox([join(cwd, "fifo")]);
+    }],
+    ["writableRoots unresolvable symlink loop", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink("loop", join(cwd, "loop"));
+      return workspaceSandbox([join(cwd, "loop", "x")]);
+    }],
+  ];
+
+  for (const [label, field, spec, makeReply] of cases) {
+    await t.test(label, async (st) => {
+      const fake = await harness(st, [...setup, ...first], { reply: (cwd) => makeReply(cwd, st) });
+      const result = await (await fake.start(spec)).done;
+      assert.equal(result.status, "failed", label);
+      assert.match(result.error ?? "", new RegExp(`^effective_settings_mismatch: ${field.replaceAll(".", "\\.")}$`), label);
+      const methods = (await fake.messages()).map(({ method }) => method);
+      assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"), label);
+    });
+  }
+});
+
+test("Codex checks effective settings on thread/resume before the first turn (#147)", { timeout: 60_000 }, async (t) => {
+  const session = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const lines = [...setup, ...first].map((record) => (
+    record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start"
+      ? { ...record, msg: { ...record.msg, method: "thread/resume" } }
+      : record
+  ));
+
+  await t.test("matching resume succeeds", async (st) => {
+    const fake = await harness(st, lines, { reply: async () => ({ sandbox: { type: "readOnly", networkAccess: false } }) });
+    const result = await (await fake.start({ resume_session: session })).done;
+    assert.equal(result.status, "succeeded");
+    assert.ok((await fake.messages()).some(({ method }) => method === "turn/start"));
+  });
+
+  await t.test("resume answered with another thread fails before turn", async (st) => {
+    const fake = await harness(st, lines, { reply: async () => ({ thread: { id: "01a22c96-0000-7000-8000-000000000000" } }) });
+    const result = await (await fake.start({ resume_session: session })).done;
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /^effective_settings_mismatch: thread$/);
+    const methods = (await fake.messages()).map(({ method }) => method);
+    assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
+    assert.deepEqual(fake.events.filter((event) => event.type === "status").map(({ status }) => status), ["init"]);
+  });
+
+  await t.test("mismatched resume fails before turn", async (st) => {
+    const fake = await harness(st, lines, { reply: async () => ({ sandbox: { type: "readOnly", networkAccess: true } }) });
+    const result = await (await fake.start({ resume_session: session })).done;
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /^effective_settings_mismatch: sandbox\.networkAccess$/);
+    const methods = (await fake.messages()).map(({ method }) => method);
+    assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
+  });
+});
+
+test("Codex records safe effective model and provider in an init status event (#147)", { timeout: 30_000 }, async (t) => {
+  await t.test("safe model and provider", async (st) => {
+    const fake = await harness(st, [...setup, ...first], { reply: async () => ({ sandbox: { type: "readOnly", networkAccess: false } }) });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, "succeeded");
+    const statuses = fake.events.filter((event) => event.type === "status")
+      // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+      .map(({ t: _, type: _type, ...event }) => event);
+    assert.deepEqual(statuses, [{ status: "init", model: "gpt-6-luna", provider: "openai" }]);
+  });
+
+  await t.test("unsafe model is omitted", async (st) => {
+    const fake = await harness(st, [...setup, ...first], {
+      reply: async () => ({ model: "bad model\n", sandbox: { type: "readOnly", networkAccess: false } }),
+    });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, "succeeded");
+    const statuses = fake.events.filter((event) => event.type === "status")
+      // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+      .map(({ t: _, type: _type, ...event }) => event);
+    assert.deepEqual(statuses, [{ status: "init", provider: "openai" }]);
+    assert.equal(Object.hasOwn(statuses[0], "model"), false);
+  });
 });

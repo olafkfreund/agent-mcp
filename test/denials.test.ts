@@ -77,5 +77,5 @@ test("no rejected sentinel survives any classifier (#123)", async (t) => {
     }
   }
   assert.deepEqual([...KINDS], ["command", "path", "url", "mcp", "patch", "permissions", "elicitation", "other"]);
-  assert.deepEqual([...REASONS], ["credential_path", "server_not_allowed", "tool_rule", "read_only", "no_option"]);
+  assert.deepEqual([...REASONS], ["credential_path", "server_not_allowed", "tool_rule", "read_only", "no_option", "delegation"]);
 });

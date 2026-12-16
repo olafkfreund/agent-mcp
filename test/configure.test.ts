@@ -309,6 +309,46 @@ test("redaction keeps environment names and removes environment values and guard
   assert.equal(config.policy.coder_markers.codex.MARKER_NAME, "SENTINEL");
 });
 
+test("a loaded config's generated Codex logins keep coder-marker values out of redaction (#150)", async (t) => {
+  const { env, target } = await setup(t);
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, JSON.stringify({ policy: { coder_markers: { codex: { CODEX_HOME: "/SENTINEL-home" }, claude: { CODEX_HOME: "rel-SENTINEL" } } } }));
+  const loaded = loadConfig({ ...env, CODEX_HOME: "/server/codex" });
+  assert.ok(loaded.policy.credential_paths.includes("/SENTINEL-home/auth.json"));
+  const redacted = JSON.stringify(redact(loaded));
+  assert.ok(!redacted.includes("SENTINEL"), redacted);
+  assert.ok(redacted.includes("/server/codex/auth.json"));
+});
+
+test("making the default credential_paths explicit drops the generated Codex login, which is loosening (#150)", (t) => {
+  // The server's own CODEX_HOME also generates a login, so the test sets it explicitly.
+  const saved = process.env.CODEX_HOME;
+  t.after(() => {
+    if (saved === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = saved;
+  });
+  delete process.env.CODEX_HOME;
+  const defaults = configSchema.parse({}).policy.credential_paths;
+  const resulting = configSchema.parse({
+    policy: { credential_paths: defaults, coder_markers: { codex: { CODEX_HOME: "rel/codex" } } },
+  });
+  assert.ok(loosening({}, { policy: { credential_paths: defaults } }, resulting).includes("policy.credential_paths"));
+  // Listing the generated path too still ends its per-run resolution (symlinked logins).
+  const absolute = configSchema.parse({ policy: { credential_paths: defaults, coder_markers: { codex: { CODEX_HOME: "/fixture" } } } });
+  assert.ok(loosening({}, { policy: { credential_paths: [...defaults, "/fixture/auth.json"] } }, absolute).includes("policy.credential_paths"));
+  // Without a generated login, an explicit copy of the defaults is safe as before.
+  assert.deepEqual(loosening({}, { policy: { credential_paths: defaults } }), []);
+  // The server's CODEX_HOME alone makes it loosening.
+  process.env.CODEX_HOME = "/server/codex";
+  assert.ok(loosening({}, { policy: { credential_paths: defaults } }).includes("policy.credential_paths"));
+});
+
+test("redaction drops a root CODEX_HOME marker's generated login (#150)", () => {
+  const config = { ...configSchema.parse({ policy: { coder_markers: { codex: { CODEX_HOME: "/" } } } }), generated_credentials: ["/auth.json"] };
+  config.policy.credential_paths.push("/auth.json");
+  assert.ok(!JSON.stringify(redact(config)).includes("\"/auth.json\""));
+});
+
 test("managed detection checks the resolved symlink target, permissions and protected paths", async (t) => {
   const { root, env, target } = await setup(t);
   const fakeStore = join(root, "store");

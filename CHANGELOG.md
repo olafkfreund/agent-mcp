@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Security: a role without `allow_delegate` keeps native sub-agents out: Codex
+  runs disable its multi-agent features, and agy ACP runs fail on a delegation
+  tool call (detected, not prevented) (#145).
+- Security: agy implement runs deny commands naming agy's settings files, and
+  those six paths are default credential paths for every backend (#149).
+- Security: a run that changes agy's settings fails with `agy_settings_changed`
+  and a warning naming the file (#149).
+- Security: agy ACP runs check the requested mode and effort against the lists
+  agy offers and refuse one it does not (#149).
+- Security: the default credential paths also protect `auth.json` under the
+  `CODEX_HOME` the server and its Codex children use (#150).
+- Fixed: doctor checks the Codex login before starting Codex with a forced
+  ChatGPT login, and skips the probe and model listing for any other login
+  (#150).
+- Security: Codex app-server runs fail before the first turn when Codex reports a
+  cwd, approval policy or sandbox other than the one asked for; the effective
+  model and provider are recorded in the run's `init` event (#147).
 - Added: `read_dirs` lets an agy ask or review read named folders outside `cwd`; credential, protected, root and
   home folders are refused, and implement runs refuse it (#152).
 - Fixed: a Codex native review's `final_text` is the review itself, even when
