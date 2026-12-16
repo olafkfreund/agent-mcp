@@ -113,6 +113,7 @@ None yet.
 
 - 1: `npm run check` → 630 pass, 0 fail
 - 1 red: `node --test test/agy-acp.test.ts test/runs.test.ts` (old src) → 5 fail
+- 2: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c '#142'` → 2
 
 ## Review triage
 - codex-plan r1: 5 findings

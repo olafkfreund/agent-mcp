@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed: agy on ACP records only its own turn: history agy replays on resume,
+  updates for other sessions, repeated tool results and permission requests after
+  a cancel no longer reach the run's log or result; a resume against an agy that
+  can't resume fails as `unsupported` (#142).
+- Changed: agy token counts now include cached input and thinking tokens, so
+  they compare with Codex's; expect higher agy figures from this release (#142).
 - Added: an agy review on ACP with `review_target` gets the target's diff in its
   prompt, produced by agent-mcp with its git safety flags and cut at 200,000
   characters; a target git can't resolve fails with `review_diff_failed` (#139).
