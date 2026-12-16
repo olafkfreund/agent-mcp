@@ -226,6 +226,8 @@ Revert the squash commit.
 
 ## Deviations
 
+- Step 4: the cited doc lines had moved (A5 ends at `docs/security.md:429`, the `error` list at
+  `docs/tools.md:459`); the text is as planned.
 - Step 1, case f: a thread made by `thread/start` with no turn has no rollout, so `thread/resume` of case b's
   thread failed with "no rollout found". The lead resumed an earlier agent-mcp Codex thread instead (no turn
   started), with the same params as case b; the gate is unchanged.
@@ -246,6 +248,8 @@ Revert the squash commit.
 - 3: `node --test --test-name-pattern="known adapter errors" test/runs.test.ts` → 1 pass, 0 fail
 - 3: red on the old src → 1 fail (`backend_error` instead of `effective_settings_mismatch`)
 - 3: `npm run check` → 705 pass, 0 fail
+- 4: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#147"` → 1
+- 4: `grep -c effective_settings_mismatch docs/security.md docs/tools.md` → 1 each; `npm run check` → 705 pass, 0 fail
 
 ## Review triage
 - codex r1: 4 findings
