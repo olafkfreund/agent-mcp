@@ -326,8 +326,17 @@ test("making the default credential_paths explicit drops the generated Codex log
     policy: { credential_paths: defaults, coder_markers: { codex: { CODEX_HOME: "rel/codex" } } },
   });
   assert.ok(loosening({}, { policy: { credential_paths: defaults } }, resulting).includes("policy.credential_paths"));
-  assert.deepEqual(loosening({}, { policy: { credential_paths: [...defaults, "rel/codex/auth.json"] } }, resulting), []);
+  // Listing the generated path too still ends its per-run resolution (symlinked logins).
+  const absolute = configSchema.parse({ policy: { credential_paths: defaults, coder_markers: { codex: { CODEX_HOME: "/fixture" } } } });
+  assert.ok(loosening({}, { policy: { credential_paths: [...defaults, "/fixture/auth.json"] } }, absolute).includes("policy.credential_paths"));
+  // Without a generated login, an explicit copy of the defaults is safe as before.
   assert.deepEqual(loosening({}, { policy: { credential_paths: defaults } }), []);
+});
+
+test("redaction drops a root CODEX_HOME marker's generated login (#150)", () => {
+  const config = { ...configSchema.parse({ policy: { coder_markers: { codex: { CODEX_HOME: "/" } } } }), generated_credentials: ["/auth.json"] };
+  config.policy.credential_paths.push("/auth.json");
+  assert.ok(!JSON.stringify(redact(config)).includes("\"/auth.json\""));
 });
 
 test("managed detection checks the resolved symlink target, permissions and protected paths", async (t) => {

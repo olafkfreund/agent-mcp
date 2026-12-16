@@ -42,10 +42,13 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
   if (section === "policy" && path.length === 2) {
     if (key === "protected_paths" || key === "protected_branches" || key === "credential_paths"
       || key === "extra_credential_paths") {
-      // An omitted credential_paths also protects the Codex login under CODEX_HOME (#150).
-      const generated = key === "credential_paths" && before === undefined && isObject(resulting) && isObject(resulting.policy)
-        ? codexHomes({ policy: { coder_markers: isObject(resulting.policy.coder_markers) ? resulting.policy.coder_markers : {} } } as Pick<Config, "policy">).map((home) => (home === "/" ? "/auth.json" : `${home}/auth.json`)) : [];
-      return includesAll(after, before === undefined ? [...defaults[key], ...generated] : before, isString);
+      // An omitted credential_paths also protects, and resolves per run, the Codex login under CODEX_HOME;
+      // any explicit list turns that off, so it is loosening while such a login exists (#150).
+      if (key === "credential_paths" && before === undefined && isObject(resulting) && isObject(resulting.policy)
+        && codexHomes({ policy: { coder_markers: isObject(resulting.policy.coder_markers) ? resulting.policy.coder_markers : {} } } as Pick<Config, "policy">).length) {
+        return false;
+      }
+      return includesAll(after, before === undefined ? defaults[key] : before, isString);
     }
     if (key === "max_depth" || key === "max_timeout_s") {
       return typeof before === "number" && typeof after === "number" && after < before;
@@ -125,7 +128,8 @@ export function redact(config: unknown): unknown {
   const { generated_credentials: generated, ...rest } = config;
   if (Array.isArray(generated) && isObject(policy.coder_markers) && Array.isArray(policy.credential_paths)) {
     const markerLogins = new Set(Object.values(policy.coder_markers).flatMap((markers) =>
-      isObject(markers) && typeof markers.CODEX_HOME === "string" ? [`${markers.CODEX_HOME.replace(/(?<=.)\/+$/, "")}/auth.json`] : []));
+      isObject(markers) && typeof markers.CODEX_HOME === "string" ? [markers.CODEX_HOME.replace(/(?<=.)\/+$/, "")] : [])
+      .map((home) => (home === "/" ? "/auth.json" : `${home}/auth.json`)));
     policy.credential_paths = policy.credential_paths.filter((path) => !markerLogins.has(path as string));
   }
   if (isObject(policy.coder_markers)) {
