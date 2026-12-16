@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Docs: agy's ACP effort and mode lists, `permission_mode` per transport, when the
+  handshake runs, the Codex inventory check's scope and agy's unlisted settings
+  folders now match the code (#143).
 - Added: an agy review on ACP with `review_target` gets the target's diff in its
   prompt, produced by agent-mcp with its git safety flags and cut at 200,000
   characters; a target git can't resolve fails with `review_diff_failed` (#139).
