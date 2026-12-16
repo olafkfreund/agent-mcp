@@ -21,7 +21,7 @@ two lexical steps change:
    ```ts
    if (link !== undefined) {
      if (isAbsolute(link)) return denyTarget(link, hops + 1);
-     const dir = denyTarget(dirname(path), hops + 1);
+     const dir = denyTarget(dirname(path), hops);
      return dir === undefined ? undefined : denyTarget(`${dir === "/" ? "" : dir}/${link}`, hops + 1);
    }
    ```
@@ -34,7 +34,8 @@ two lexical steps change:
    not a change.
 
 4. **Trailing slashes.** On entry, `denyTarget` strips trailing slashes except on `/`
-   (`path.replace(/(?<=.)\/+$/, "")`). Linux follows a final symlink when the path ends in `/`, so
+   (`path = path.replace(/\/+$/, "") || "/"`: a JavaScript `$` without the `m` flag is the end of the input,
+   so a name ending in a newline is handled, and an all-slashes input stays `/`). Linux follows a final symlink when the path ends in `/`, so
    `readlinkSync("…/alias/")` would read through `alias` instead of reading it. Then a link `cred → alias/` with
    `alias → future` dangling would be denied at `…/alias` rather than at `…/future`. The old `resolve` dropped the
    slash; the new string concatenation keeps it, so the strip is needed. For a deny target, "must be a directory"
@@ -75,9 +76,12 @@ target must still name the link's target, which may appear mid-run.
   - Case a: `real/secret` exists, and the profile denies `real/secret`.
   - Case b: `real/secret` is missing (a dangling link), and the profile still denies `real/secret`.
   - Both cases are red against the old code.
-- O2: two new cases, red against the old code:
-  - `cred → alias/` with `alias → future`, where `future` is missing, is denied at `…/future`;
-  - a path 41 missing components deep under an existing folder is denied at that path.
+- O2: two new cases:
+  - `cred2 → alias/` with `alias → future`, where `future` is missing, is denied at `…/future`. This is a
+    regression guard: the old `resolve` also dropped the slash, so it passes before and after; it fails only on
+    the new concatenation without the strip.
+  - a path 41 missing components deep under an existing folder is denied at that path, red against the old code
+    (its hop guard counted missing components).
   The existing #96 test is unchanged and passes: a plain symlink to its real file, a dangling link at its
   target, `/dev/null` left out. So are the profile tests at `test/codex.test.ts:349-352`.
 - O3: `npm run check`; one live restricted Codex exec run on p620 (scratch state, scratch credential files,

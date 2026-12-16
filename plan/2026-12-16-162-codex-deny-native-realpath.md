@@ -31,7 +31,8 @@ Approved decisions (spec):
 - An absolute link target recurses directly.
 - The missing-tail step (`join(real, basename(path))`) is unchanged; a `..` under a missing folder keeps today's
   answer (a documented limit).
-- On entry, trailing slashes are stripped except on `/` (`path.replace(/(?<=.)\/+$/, "")`), so a link text
+- On entry, trailing slashes are stripped and an all-slashes path stays `/` (`path.replace(/\/+$/, "") || "/"`;
+  a JavaScript `$` without `m` is the end of the input, so a name ending in a newline is covered), so a link text
   ending in `/` is read as the link itself.
 - `hops` counts only links followed (link-target recursion); the `dirname` walks keep `hops`, since they
   shorten the path. More than 40 missing components no longer drop the deny rule.
@@ -56,12 +57,12 @@ Approved decisions (spec):
        if (link !== undefined) {
          if (isAbsolute(link)) return denyTarget(link, hops + 1);
          // Not join/resolve: they fold the link's `..` before the OS follows the links in front of it (#162).
-         const dir = denyTarget(dirname(path), hops + 1);
+         const dir = denyTarget(dirname(path), hops);
          return dir === undefined ? undefined : denyTarget(`${dir === "/" ? "" : dir}/${link}`, hops + 1);
        }
        ```
 
-     - First line of the body: `path = path.replace(/(?<=.)\/+$/, "");` (Linux follows a final link before a
+     - First line of the body: `path = path.replace(/\/+$/, "") || "/";` (Linux follows a final link before a
        trailing `/`).
      - `hops + 1` only on the two link-target recursions (`denyTarget(link, …)` and the concatenated path); the
        two `dirname` recursions pass `hops` unchanged.
@@ -70,16 +71,27 @@ Approved decisions (spec):
    - Test, next to the #96 test (`test/codex.test.ts:654`), name containing `#162`:
      - Layout in `fake.cwd`: folder `real/inner/`, link `hop → real/inner`, link `cred → hop/../secret`.
      - Case a: create `real/secret`. Case b: no `real/secret` (dangling).
-     - Case c: links `cred2 → alias/` and `alias → future`, with no `future`: denied at `<root>/future`.
-     - Case d: 41 missing components under `fake.cwd` (`a1/a2/…/a41`): denied at that full path.
-     - Each case is its own `test()` or `t.test()`, so each reports separately.
-     - For each case, start an implement run with `sandbox: "workspace-write"` and
-       `credential_paths: [join(fake.cwd, "cred")]`. Read the profile's `filesystem` keys from the launch argv,
-       as the #96 test does.
-     - Assert the keys equal `[realpath(join(fake.cwd, "real", "secret"))]` (case b: the realpath of `real`,
-       plus `/secret`), and that `join(fake.cwd, "secret")` is not among them.
+     - Case c: links `cred2 → alias/` and `alias → future`, with no `future`.
+     - Case d: a path 41 missing components deep under `fake.cwd` (`a1/a2/…/a41`).
+     - Each case is its own `test()` or `t.test()`, so each reports separately. Let `root` be
+       `await realpath(fake.cwd)`.
+     - For each case, start an implement run with `sandbox: "workspace-write"` and that case's single credential
+       path. Read the profile's `filesystem` keys from the launch argv, as the #96 test does, and assert they
+       equal exactly the expected list:
+
+       | Case | `credential_paths` | Expected keys |
+       |---|---|---|
+       | a | `fake.cwd/cred`, `real/secret` present | `root/real/secret` |
+       | b | `fake.cwd/cred`, `real/secret` absent | `root/real/secret` |
+       | c | `fake.cwd/cred2` | `root/future` |
+       | d | `fake.cwd/a1/…/a41` | `root/a1/…/a41` |
+
+       In a and b, also assert that `root/secret` is not a key.
    - Red first: write the tests, then run `node --test --test-name-pattern="#162" test/codex.test.ts` before
-     editing `src`. Cases a, b, c and d must each fail on their assertion; record each failure. Then edit `src`.
+     editing `src`.
+     - Cases a, b and d must each fail on their assertion; record each failure.
+     - Case c passes before (the old `resolve` dropped the slash); it guards the new code.
+     - Then edit `src`.
    → verify by `node --test --test-name-pattern="#162|#96" test/codex.test.ts` (all pass, cases a-d included)
    and `npm run check`.
    Deps: none
@@ -135,3 +147,8 @@ None yet.
 - codex-plan r1 F1 [blocker] a link whose text ends in `/` (`cred → alias/`, `alias → future` dangling) would be denied at `alias`, not `future`: Linux follows a final link before a trailing slash => fixed (spec amended: strip trailing slashes on entry; case c)
 - codex-plan r1 F2 the 40-hop guard also counts missing components, so a deep missing path got no deny rule => fixed (spec amended: hops count links only; case d)
 - codex-plan r1 F3 the red command's exit status was masked by `git apply`, and it checked out all of src => fixed (tests written and run red before editing src, one test per case)
+- codex-plan r2: 4 findings
+- codex-plan r2 F1 [blocker] case c cannot be red: the old `resolve` also dropped the trailing slash => fixed (spec and plan: case c is a regression guard, green before and after)
+- codex-plan r2 F2 [blocker] the strip regex `(?<=.)\/+$` misses a name ending in a newline => fixed (`replace(/\/+$/, "") || "/"`)
+- codex-plan r2 F3 [blocker] cases c and d reused case a's input and expected key => fixed (a per-case table of inputs and exact expected keys)
+- codex-plan r2 F4 both code snippets still passed `hops + 1` on the `dirname` walk => fixed (`hops` unchanged in spec and plan)
