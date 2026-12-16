@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 162
 intent: intent/2026-12-16-162-codex-deny-native-realpath.md
 ---
@@ -33,6 +33,17 @@ two lexical steps change:
    folder will be created as a plain directory, which is the same answer as now. This is a documented limit,
    not a change.
 
+4. **Trailing slashes.** On entry, `denyTarget` strips trailing slashes except on `/`
+   (`path.replace(/(?<=.)\/+$/, "")`). Linux follows a final symlink when the path ends in `/`, so
+   `readlinkSync("…/alias/")` would read through `alias` instead of reading it. Then a link `cred → alias/` with
+   `alias → future` dangling would be denied at `…/alias` rather than at `…/future`. The old `resolve` dropped the
+   slash; the new string concatenation keeps it, so the strip is needed. For a deny target, "must be a directory"
+   adds nothing.
+5. **Recursion guard.** `hops` counts only links followed: it rises when recursing into a link's target, and
+   stays the same on the ancestor walks (`dirname`), which shorten the path and so always end. Today every
+   absent component uses a hop, so a path with more than 40 missing components under an existing folder gets no
+   deny rule at all. That limit goes.
+
 The doc comment above `denyTarget` gains one line: resolution is the OS's (`realpathSync.native`), so a link
 target's `..` follows the link. `nativeTarget` (#147) is not reused: it fails on a dangling link, but a deny
 target must still name the link's target, which may appear mid-run.
@@ -49,7 +60,8 @@ target must still name the link's target, which may appear mid-run.
 ## Risks
 
 - A link chain that the JS realpath resolved and `.native` refuses: realpath(3) fails with ELOOP after the
-  kernel's limit (40), close to the existing `hops > 40` guard. Either way the path is left out, as now.
+  kernel's limit (40 links). The `hops > 40` guard now counts links only, so the two agree; either way the path
+  is left out, as now.
 - `realpathSync.native` error codes differ slightly from the JS version (for example ENOTDIR against ENOENT).
   The code treats every non-ENOENT error as "unreachable, leave out", as now. The existing #96 test covers
   the dangling, device and plain-link cases on both.
@@ -63,7 +75,10 @@ target must still name the link's target, which may appear mid-run.
   - Case a: `real/secret` exists, and the profile denies `real/secret`.
   - Case b: `real/secret` is missing (a dangling link), and the profile still denies `real/secret`.
   - Both cases are red against the old code.
-- O2: the existing #96 test is unchanged and passes: a plain symlink to its real file, a dangling link at its
+- O2: two new cases, red against the old code:
+  - `cred → alias/` with `alias → future`, where `future` is missing, is denied at `…/future`;
+  - a path 41 missing components deep under an existing folder is denied at that path.
+  The existing #96 test is unchanged and passes: a plain symlink to its real file, a dangling link at its
   target, `/dev/null` left out. So are the profile tests at `test/codex.test.ts:349-352`.
 - O3: `npm run check`; one live restricted Codex exec run on p620 (scratch state, scratch credential files,
   never a real credential's contents). Its credential list holds the `cred` link from O1, and the recorded

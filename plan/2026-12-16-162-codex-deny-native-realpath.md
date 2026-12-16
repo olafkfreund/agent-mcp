@@ -31,6 +31,10 @@ Approved decisions (spec):
 - An absolute link target recurses directly.
 - The missing-tail step (`join(real, basename(path))`) is unchanged; a `..` under a missing folder keeps today's
   answer (a documented limit).
+- On entry, trailing slashes are stripped except on `/` (`path.replace(/(?<=.)\/+$/, "")`), so a link text
+  ending in `/` is read as the link itself.
+- `hops` counts only links followed (link-target recursion); the `dirname` walks keep `hops`, since they
+  shorten the path. More than 40 missing components no longer drop the deny rule.
 - `nativeTarget` is not reused, because it fails on a dangling link.
 
 ## Done when
@@ -38,7 +42,7 @@ Approved decisions (spec):
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 denied where the OS resolves it, through a link whose target has `..` after another link | new test, cases a and b, red before | pre-merge |
-| O2 existing deny cases unchanged | #96 test and profile tests at `test/codex.test.ts:349-352` | pre-merge |
+| O2 existing deny cases unchanged; a trailing-slash link and a deep missing path are denied | #96 test; profile tests at `test/codex.test.ts:349-352`; the new cases c and d | pre-merge |
 | O3 check passes; live profile on p620 denies the native target | `npm run check`; step 2 argv | pre-merge |
 
 ## Steps
@@ -57,19 +61,27 @@ Approved decisions (spec):
        }
        ```
 
-     - Add one doc-comment line: the OS's resolution (`realpathSync.native`), so a link target's `..` follows the
-       link. Import `isAbsolute` if it is not already imported.
+     - First line of the body: `path = path.replace(/(?<=.)\/+$/, "");` (Linux follows a final link before a
+       trailing `/`).
+     - `hops + 1` only on the two link-target recursions (`denyTarget(link, …)` and the concatenated path); the
+       two `dirname` recursions pass `hops` unchanged.
+     - Add doc-comment lines: the OS's resolution (`realpathSync.native`), so a link target's `..` follows the
+       link; `hops` counts links. Import `isAbsolute` if it is not already imported.
    - Test, next to the #96 test (`test/codex.test.ts:654`), name containing `#162`:
      - Layout in `fake.cwd`: folder `real/inner/`, link `hop → real/inner`, link `cred → hop/../secret`.
      - Case a: create `real/secret`. Case b: no `real/secret` (dangling).
+     - Case c: links `cred2 → alias/` and `alias → future`, with no `future`: denied at `<root>/future`.
+     - Case d: 41 missing components under `fake.cwd` (`a1/a2/…/a41`): denied at that full path.
+     - Each case is its own `test()` or `t.test()`, so each reports separately.
      - For each case, start an implement run with `sandbox: "workspace-write"` and
        `credential_paths: [join(fake.cwd, "cred")]`. Read the profile's `filesystem` keys from the launch argv,
        as the #96 test does.
      - Assert the keys equal `[realpath(join(fake.cwd, "real", "secret"))]` (case b: the realpath of `real`,
        plus `/secret`), and that `join(fake.cwd, "secret")` is not among them.
-   - Red: `git diff -- src > p; git checkout -q -- src; node --test --test-name-pattern="#162" test/codex.test.ts;
-     git apply p` must fail both cases.
-   → verify by `node --test --test-name-pattern="#162|#96" test/codex.test.ts` (all pass) and `npm run check`.
+   - Red first: write the tests, then run `node --test --test-name-pattern="#162" test/codex.test.ts` before
+     editing `src`. Cases a, b, c and d must each fail on their assertion; record each failure. Then edit `src`.
+   → verify by `node --test --test-name-pattern="#162|#96" test/codex.test.ts` (all pass, cases a-d included)
+   and `npm run check`.
    Deps: none
    Traps:
    - Use string concatenation as above; any `join` or `resolve` on the link text brings the bug back.
@@ -119,3 +131,7 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 3 findings
+- codex-plan r1 F1 [blocker] a link whose text ends in `/` (`cred → alias/`, `alias → future` dangling) would be denied at `alias`, not `future`: Linux follows a final link before a trailing slash => fixed (spec amended: strip trailing slashes on entry; case c)
+- codex-plan r1 F2 the 40-hop guard also counts missing components, so a deep missing path got no deny rule => fixed (spec amended: hops count links only; case d)
+- codex-plan r1 F3 the red command's exit status was masked by `git apply`, and it checked out all of src => fixed (tests written and run red before editing src, one test per case)
