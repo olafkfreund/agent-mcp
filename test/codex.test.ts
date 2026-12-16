@@ -869,6 +869,24 @@ test("Codex native review takes final_text from exitedReviewMode and preserves f
   assert.match(followUpResult.final_text, /read-only/);
 });
 
+test("Codex native review keeps usage reported before its start reply is handled (#141 review r5)", async (t) => {
+  const slice = recorded.slice(recorded.findIndex((record, index) => index >= 60 && record.dir === "out"
+    && typeof record.msg === "object" && record.msg.method === "review/start"));
+  const reply = slice[1];
+  const completed = slice.findIndex((record) => record.dir === "in" && typeof record.msg === "object"
+    && record.msg.method === "turn/completed");
+  const turnId = ((slice[completed].msg as Message).params as { turn: { id: string } }).turn.id;
+  const total = { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50, reasoningOutputTokens: 0, totalTokens: 1_050 };
+  const usage: RecordLine = { ...slice[completed], msg: { jsonrpc: "2.0", method: "thread/tokenUsage/updated", params: {
+    threadId: ((slice[completed].msg as Message).params as { threadId: string }).threadId, turnId,
+    tokenUsage: { total, last: total, modelContextWindow: null } } } as Message };
+  const replay = await harness(t, [...setup, slice[0], ...slice.slice(2, completed), usage, slice[completed], reply,
+    ...slice.slice(completed + 1)]);
+  const result = await (await replay.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
+  assert.equal(result.status, "succeeded");
+  assert.deepEqual(result.usage, { input_tokens: 1_000, output_tokens: 50, total_tokens: 1_050 });
+});
+
 test("Codex reports per-run usage on resumed threads using the resume report baseline (#141)", { timeout: 20_000 }, async (t) => {
   const session = "01a22c96-5d43-7732-b8f8-e96864819707";
   const resumeRecords = (records: RecordLine[]) => records.map((record) => (
@@ -932,6 +950,11 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
     ...second.slice(1)]));
   const twoPriorResult = await (await twoPrior.start({ resume_session: session })).done;
   assert.deepEqual(twoPriorResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393 });
+  // Codex diff review r5: the older of two earlier reports arriving last does not lower the baseline.
+  const reversed = await harness(t, resumeRecords([...setup, second[0], priorUpdate("prior-b", 1_000), resumeReport,
+    ...second.slice(1)]));
+  const reversedResult = await (await reversed.start({ resume_session: session })).done;
+  assert.deepEqual(reversedResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393 });
   // A late update for the resumed earlier turn, after this run's first own update, does not move the baseline.
   const isOwnUsage = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
     && record.msg.method === "thread/tokenUsage/updated";
@@ -940,6 +963,13 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
     priorUpdate(((resumeReport.msg as Message).params as { turnId: string }).turnId, -1_000), ...second.slice(firstOwn + 1)]));
   const lateResult = await (await late.start({ resume_session: session })).done;
   assert.deepEqual(lateResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+
+  // Codex diff review r5: a stale own snapshot arriving after a newer one does not rewind usage.
+  const lastOwn = second.findLastIndex(isOwnUsage);
+  const stale = await harness(t, [...setup, ...second.slice(0, lastOwn + 1), second[firstOwn],
+    ...second.slice(lastOwn + 1)]);
+  const staleResult = await (await stale.start()).done;
+  assert.deepEqual(staleResult.usage, secondTurnTotal);
 
   // Same second-turn slice on a new thread reports total as-is (all-zero baseline).
   const fresh = await harness(t, [...setup, ...second]);

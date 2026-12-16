@@ -185,6 +185,9 @@ Revert the squash commit.
   the `turn/start`/`review/start` replies (and `turn/started` for ordinary turns). An update for a turn not yet
   known waits until the reply names it. Earlier turns' updates set the baseline only until the run's first own
   update; then it is frozen. Same spec decision.
+- Step 4, after diff review r5 (lead): thread totals only grow, so the baseline is the largest earlier-turn total
+  seen before the first own update, and own usage never moves back to an older snapshot. A turn that completes
+  before its start reply is handled names this run's turn, so its buffered usage is kept.
 
 ## Evidence
 
@@ -206,6 +209,9 @@ Revert the squash commit.
 - 4 red: the two r4 cases on the pre-fix src → each fails alone
 - 4: `npm run check` → 648 pass, 0 fail (after the r4 fix)
 - O2: live p620: ask (run 658ce0fc) 66,664; native review resume (run 4c48a8d4) → no usage, Codex's thread total unchanged at 66,664 (review tokens are outside the thread, as for a fresh native review, run ee1de1fd)
+- 4: `node --test --test-name-pattern="#141" test/codex.test.ts` → 3 pass (r5: reversed earlier reports, a stale own snapshot, a native review completed before its reply)
+- 4 red: each r5 case alone on the r4 src → 1 fail each
+- 4: `npm run check` → 649 pass, 0 fail (after the r5 fix)
 
 ## Review triage
 - codex-plan r1: 5 findings
@@ -232,3 +238,7 @@ Revert the squash commit.
 - codex-diff r4: 2 findings
 - codex-diff r4 F1 [blocker] arrival order stood in for turn ownership => fixed (own turn ids from start replies; pending updates; test)
 - codex-diff r4 F2 a late earlier-turn update could move the baseline => fixed (frozen at the first own update; test)
+- codex-diff r5: 3 findings
+- codex-diff r5 F1 [blocker] an older earlier-turn report could lower the baseline => fixed (largest total; test)
+- codex-diff r5 F2 a stale own snapshot could rewind usage => fixed (own usage only moves forward; test)
+- codex-diff r5 F3 a native review completed before its start reply lost its usage => fixed (completion names the turn; test)

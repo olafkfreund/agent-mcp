@@ -358,6 +358,8 @@ async function startAppServer(
   const ownTurns = new Set<string>();
   let pendingUsage: ThreadTokenUsageUpdatedNotification[] = [];
   let ownUsageSeen = false;
+  // Thread totals only grow, so an older snapshot arriving late never lowers the baseline or rewinds usage.
+  let ownLatest = -1;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
   const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => {
@@ -467,6 +469,8 @@ async function startAppServer(
       case "turn/completed": {
         const { turn } = msg.params as TurnCompletedNotification;
         if (active.id && turn.id !== active.id) return;
+        // Completed before its start reply was handled (same stdout chunk): the completion names this run's turn.
+        if (!active.id) ownTurn(active, turn.id);
         if (approvalTimers.size && !cancelled) completedTurn = turn;
         else completeTurn(turn);
         break;
@@ -491,12 +495,14 @@ async function startAppServer(
 
   function usageUpdate({ turnId, tokenUsage: { total } }: ThreadTokenUsageUpdatedNotification) {
     if (!ownTurns.has(turnId)) {
-      if (spec.resume_session && !ownUsageSeen) {
+      if (spec.resume_session && !ownUsageSeen && total.totalTokens > (baseline?.totalTokens ?? -1)) {
         baseline = { inputTokens: total.inputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
       }
       return;
     }
     ownUsageSeen = true;
+    if (total.totalTokens < ownLatest) return;
+    ownLatest = total.totalTokens;
     if (!baseline) return;
     const input_tokens = total.inputTokens - baseline.inputTokens;
     const output_tokens = total.outputTokens - baseline.outputTokens;
