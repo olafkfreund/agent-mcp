@@ -38,7 +38,7 @@ const live = (pid: number) => {
 };
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
-  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents"
+  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -4036,6 +4036,21 @@ test("a failed isolated ACP record leaves backends without a handshake alone, an
     await recordProbe(stateDir, ACP_PROBE_KEY("agy"), "9.9.9", { ok: true });
     assert.equal((await manager.start({ ...request, dry_run: true }, deadline()) as { admitted?: boolean }).admitted, true);
   });
+
+test("RunManager marks only the doctor's ACP probe spec (#136)", async (t) => {
+  const adapter = acpLike();
+  const specs: RunSpec[] = [];
+  const start = adapter.start;
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const { manager, request } = await setup(t, adapter);
+  assert.equal((await manager.start({ ...request, wait_s: 3 }, deadline())).state, "succeeded");
+  assert.equal(specs.length, 1);
+  assert.equal(Object.hasOwn(specs[0]!, "acp_probe"), false);
+  const probing = await setup(t, adapter, { acpProbe: true });
+  assert.equal((await probing.manager.start({ ...probing.request, wait_s: 3 }, deadline())).state, "succeeded");
+  assert.equal(specs.length, 2);
+  assert.equal(specs[1]!.acp_probe, true);
+});
 
 // #123: a denial reaches the result as fixed values, once its event is in events.ndjson.
 const denial = (i: number, name = `tool${i}`): RunEvent =>

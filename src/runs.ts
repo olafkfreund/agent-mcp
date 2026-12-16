@@ -641,6 +641,7 @@ export class RunManager {
         kind, prompt: prompt ?? "", cwd, role, instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
+        ...(this.acpProbe && { acp_probe: true as const }),
         ...(rules && { child_mcp_tools: rules }),
         depth: depth + 1, runDir, binary: path,
         credential_paths: [...new Set([...config.policy.credential_paths, ...config.policy.extra_credential_paths])],
