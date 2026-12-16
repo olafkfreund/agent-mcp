@@ -153,6 +153,9 @@ async function fingerprintFile(path: string): Promise<string> {
 
 async function fingerprintTree(path: string): Promise<string> {
   const root = await realpath(path);
+  // A folder replaced by a file must not read as absent, which opendir's ENOTDIR would give.
+  const rootInfo = await stat(root, { bigint: true });
+  if (!rootInfo.isDirectory()) return `type:${fileType(rootInfo)}`;
   const visited = new Set<string>();
   const rows: string[] = [];
   let count = 0;
@@ -217,7 +220,9 @@ export function settingsChanges(before: Map<string, string>, after: Map<string, 
 }
 
 function namesAgySetting(line: unknown, settingsHome?: string): boolean {
-  return typeof line === "string" && !!settingsHome && namesCredential(line, agySettingsPaths(settingsHome), settingsHome);
+  // namesCredential matches `~` forms by `home + "/"`, so a trailing slash on HOME must go first.
+  const home = settingsHome?.replace(/(?<=.)\/+$/, "");
+  return typeof line === "string" && !!home && namesCredential(line, agySettingsPaths(home), home);
 }
 
 /** An ACP denial as fixed values (#123): the command's program only for this run's own live request. */

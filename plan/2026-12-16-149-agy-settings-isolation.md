@@ -325,6 +325,8 @@ Revert the squash commit. No state, config or agy file is written by this change
   file the plan did not list).
 - Step 4: `schema/config.schema.json` is regenerated (`npm run schema`) for the six new defaults, and
   `test/claude.test.ts:194` expects 23 deny-rule pairs, not 17; files the plan did not list.
+- Live O1 check: agy blocked `cat ~/.gemini/config/hooks.json` itself without a permission request, so the
+  planned live `credential_path` denial was not observed; the adapter tests carry it.
 
 ## Evidence
 - 1: `node --test test/agy-acp.test.ts` → 77 pass, 0 fail
@@ -341,6 +343,10 @@ Revert the squash commit. No state, config or agy file is written by this change
 - 4: `npm run check` → 706 pass, 2 fail: `batch members use ordinary slots…` and `a failing chained review logs review_chain…`, both 5 s timing tests, while p620's load average was 390 (another session's clang build); the batch test fails the same way on the #147 branch and without step 4's src, so CI decides
 - 5: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#149"` → 3
 - 5: `grep -c agy_settings_changed docs/tools.md docs/security.md` → 2 and 1
+- O1: after agy-diff r1: `node --test test/agy-acp.test.ts` → 103 pass (adds a settings folder replaced by a file, and a child HOME ending in `/`); pre-fix src → 2 fail
+- O4: `npm run check` → 710 pass, 0 fail (p620 load average 15)
+- O4: live p620, branch, scratch state, owner's agy login and settings: ACP review `review_target: uncommitted` → succeeded; ACP implement in a worktree → succeeded, `hello.txt` added; neither had `agy_settings_changed`; requested modes (`plan`, `accept-edits`) and efforts passed the step-3 check
+- O1: live implement asked to `cat ~/.gemini/config/hooks.json` → the `run_command` result was not ok with no output and agy's reply says it was blocked; agy sent no permission request, so agent-mcp's `credential_path` denial was not exercised live (covered by the adapter tests)
 
 ## Review triage
 - codex r1: 4 findings
@@ -354,3 +360,9 @@ Revert the squash commit. No state, config or agy file is written by this change
 - codex r3: 1 finding
 - codex r3 F1 no check needed SHA-256: every file case was caught by mtime or presence => fixed (same-length rewrite with mtime restored must fail; symlinked file fingerprint holds the target hash; unit case)
 - codex r4: 0 findings
+- agy-diff r1: 5 findings
+- agy-diff r1 F1 O4 lacked a clean `npm run check` and the live agy runs => fixed (O4 Evidence lines)
+- agy-diff r1 F2 a settings folder replaced by a file fingerprinted as absent both times => fixed (the tree root is stat'ed first; test)
+- agy-diff r1 F3 trees record size and mtime, not content, and `skills/` is not denied, so a same-size edit with a restored mtime is missed => rejected: the approved spec fingerprints trees by listing, not content, and the owner left `skills/` out of the denial; detection is documented as after the fact
+- agy-diff r1 F4 a child HOME ending in `/` skipped the `~` and `$HOME` forms of the denial => fixed (HOME's trailing slashes dropped first; test)
+- agy-diff r1 F5 three changed files are not in `files:` => rejected: each is recorded under Deviations, and this repo has no `files:` check

@@ -1225,6 +1225,23 @@ test("settingsFingerprint hashes a symlinked config file's target", async t => {
   assert.notEqual(values[0], values[1]);
 });
 
+test("settingsFingerprint sees a settings folder replaced by a file (#149 review)", async t => {
+  const fake = await harness(t, {});
+  const before = await settingsFingerprint(fake.cwd);
+  await mkdir(join(fake.cwd, ".gemini/config"), { recursive: true });
+  await writeFile(join(fake.cwd, ".gemini/config/hooks"), "not a folder");
+  const after = await settingsFingerprint(fake.cwd);
+  assert.notDeepEqual([...after], [...before]);
+});
+
+test("answerPermission protects agy settings when the child's HOME ends in a slash (#149 review)", () => {
+  const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+  for (const line of ["cat ~/.gemini/config/hooks.json", "cat $HOME/.gemini/config/config.json"]) {
+    const decision = answerPermission("implement", { toolCall: command(line), options }, [], [], "/home/u", undefined, [], "/srv/child/");
+    assert.equal(decision.allowed, false, line);
+  }
+});
+
 test("agy settings failure takes precedence over clean exit", () => {
   const snapshot = { workspace_unverified: true } as const;
   assert.equal(verdict(snapshot, snapshot, { status: "failed", exit_code: 0, signal: null, denied_actions: [],
