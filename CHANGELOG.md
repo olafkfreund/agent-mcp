@@ -4,6 +4,12 @@
 
 - Security: `resume_session` must look like a session id, and Codex exec passes it
   after `--`, so an id can never be read as an option (#140).
+- Fixed: agy on ACP records only its own turn: history agy replays on resume,
+  updates for other sessions, repeated tool results and permission requests after
+  a cancel no longer reach the run's log or result; a resume against an agy that
+  can't resume fails as `unsupported` (#142).
+- Changed: agy token counts now include cached input and thinking tokens, so
+  they compare with Codex's; expect higher agy figures from this release (#142).
 - Docs: agy's ACP effort and mode lists, `permission_mode` per transport, when the
   handshake runs, the Codex inventory check's scope and agy's unlisted settings
   folders now match the code (#143).
