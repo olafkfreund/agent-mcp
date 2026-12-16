@@ -447,3 +447,4 @@ None yet.
 - codex-diff r1 F3 the real-binary test accepted a null exit (timeout or signal) and login text without a `thread/start` reply => fixed (numeric non-zero exit; a reply to id 2 required)
 - codex-diff r2: 1 finding
 - codex-diff r2 F1 [blocker] the app-server check accepted any `thread/start` error, not only a login error => fixed (a result or a "not logged in" error only; unit test with an unrelated error)
+- codex-diff r3: 0 findings
