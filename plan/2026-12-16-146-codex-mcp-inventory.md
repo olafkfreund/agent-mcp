@@ -19,7 +19,7 @@ files:
   - src/runs.ts                        # step 2: errorCode row; diagnostic to debug.log
   - test/codex.test.ts
   - test/runs.test.ts                  # step 2: run_result code and debug.log diagnostic
-  - test/fake-backend.ts               # step 2: default empty inventory page when no --mcp-status is given
+  - test/fake-backend.ts               # step 2: default empty inventory page; "exit" and delayMs pages
   - docs/security.md
   - CHANGELOG.md
   - plan/2026-12-16-146-codex-mcp-inventory.md
@@ -61,12 +61,16 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
   cursor throws at once (today's lenient path for discovery is untouched). The bound is a check around the walk:
   a `Promise.race` with `sleep(timeoutMs)`, as `inspect` does (`codex.ts:775-780`), using the adapter's
   `discoveryTimeoutMs` (default 15 s), passed to `startAppServer`. A pending request left behind is dropped when
-  the run finishes and the app-server shuts down.
-- Inherit runs (lead, after plan review r2): the allow-list check runs only when `child_mcp` is a list. Today's
-  tool-rule thread check still runs whenever tool rules are set (`enabled.size`), `"inherit"` included
-  (`src/config.ts:73` allows rules under inherit), with today's codes, now under the same bounded strict walk
-  (a timeout or empty cursor there is `tool_rules_unenforced`, as any read failure is today). An inherit run
-  without rules sends no inventory request.
+  the run finishes and the app-server shuts down. Strict mode and the bound apply to list runs only.
+- App-server exit mid-walk (lead, after plan review r3): a flag `inventoryCheck` is true while a list run's
+  check is in flight. The `rpc.closed` handler (`codex.ts:561-566`) checks it first and finishes the run with
+  `mcp_inventory_unexpected`, so the close path never reports the generic exit text for this phase. The check's
+  own rejection (pending requests rejected at `codex.ts:285-288`) throws the same code, so either order of the
+  two gives one result (`finish` is idempotent, line 374).
+- Inherit runs (lead, after plan reviews r2 and r3): the allow-list check runs only when `child_mcp` is a list.
+  Today's tool-rule thread check still runs whenever tool rules are set (`enabled.size`), `"inherit"` included
+  (`src/config.ts:73` allows rules under inherit), exactly as today: lenient `statusRows`, no deadline, today's
+  codes. An inherit run without rules sends no inventory request.
 - The allow-list check runs before the tool-rule checks on the same rows: an unlisted server is the wider fault.
 - The fake backend answers `mcpServerStatus/list` with an empty page when a test gives no `--mcp-status` file, so
   the other restricted replay tests need no fixture edits (an empty inventory passes the allow-list).
@@ -127,11 +131,12 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
      The discovery caller at line 748 passes nothing and behaves as today.
    - `src/backends/codex.ts:66-86` (`checkThreadTools`): becomes the one check of the thread inventory. Signature
      `(request, threadId, allowed: string[] | undefined, enabled: Map<string, string[]>, disabled: Set<string>,
-     timeoutMs: number)`, returning the unexpected names. Walk once with `statusRows(..., { strict: true })` raced
-     against `sleep(timeoutMs, undefined, { signal, ref: false })` (abort the timer in `finally`, as `inspect`
-     does at lines 773-783). Any read failure (error reply, malformed page or row, empty or repeated cursor,
-     timeout) throws `Error("mcp_inventory_unexpected")` when `allowed` is a list, and today's
-     `tool_rules_unenforced: Codex thread tool check failed` when `allowed` is undefined (inherit with rules).
+     timeoutMs: number)`, returning the unexpected names. When `allowed` is a list: walk once with
+     `statusRows(..., { strict: true })` raced against `sleep(timeoutMs, undefined, { signal, ref: false })`
+     (abort the timer in `finally`, as `inspect` does at lines 773-783); any read failure (error reply, app-server
+     exit, malformed page or row, empty or repeated cursor, timeout) throws `Error("mcp_inventory_unexpected")`.
+     When `allowed` is undefined (inherit with rules): today's walk exactly, lenient and unbounded, and today's
+     `tool_rules_unenforced: Codex thread tool check failed` on a read failure.
      Then, when `allowed` is a list, collect every row name not in it (B: and not an exempt disabled row as
      step 1 defines it); if any, return them. Then run the existing per-server tool-rule loop (lines 76-85)
      unchanged, which keeps `tool_rules_unenforced` (an empty `enabled` makes it a no-op). Update the doc comment.
@@ -141,7 +146,10 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
      returns names: set `outcome.diagnostic = "mcp_inventory_unexpected: " + names.filter((name) =>
      toolName.test(name)).join(", ")` (import `toolName` from `../states.ts`), then
      `finish("failed", "mcp_inventory_unexpected")` and return. A throw reaches the existing `.catch` at line 559.
-     Either way no `turn/start` or `review/start` is sent (`startTurn`, line 558).
+     Either way no `turn/start` or `review/start` is sent (`startTurn`, line 558). Set `inventoryCheck = true`
+     just before the list-run call and false right after it returns or throws (`try`/`finally`).
+   - `src/backends/codex.ts:561-566` (`rpc.closed` handler): first branch under `!terminal`: `if (inventoryCheck)
+     finish("failed", "mcp_inventory_unexpected")`; the other branches unchanged.
    - `src/backends/codex.ts:336-339` and `:845`: `startAppServer` gains a `timeoutMs` parameter, passed
      `options.discoveryTimeoutMs ?? 15_000` from `start` (the same bound the discovery uses at line 749).
    - B only: `src/backends/codex.ts:732-736` (`mcpOverrides`) collects `disabled`: each name it writes
@@ -157,6 +165,9 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
      run.spec.prompt)` into `run.writes`, as line 924 does. `diagnostic` is not read anywhere else.
    - `test/fake-backend.ts:100,106`: with no `--mcp-status` file, answer `mcpServerStatus/list` with
      `{ data: [], nextCursor: null }` (read the status as `{}` and drop `|| !status` from the early return).
+     Two page forms next to `"hang"` (line 112): `"exit"` ends the process at once (`process.exit(0)`) without
+     replying; a page with `delayMs` is written after `await sleep(delayMs)` (the extra key is ignored by
+     `parseStatusPage`).
    - `test/codex.test.ts`, new tests titled with `(#146)`, using `ruled()` (lines 657-666):
      - start, resume (the `resumed` records built at lines 767-768) and native review (`[...setup,
        ...recorded.slice(review)]`, as at line 753), no tool rules: page one `[row allowed]` with cursor `"1"`,
@@ -168,11 +179,14 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
        (`{...row([]), tools: ["a"]}`); repeated cursor; an empty cursor on page one followed by a valid final
        page, asserting exactly one thread `mcpServerStatus/list` was sent (immediate rejection; the fake maps
        `""` to page 0, so only the request count proves it); a thread page `"hang"` with `discoveryTimeoutMs:
-       1_000` (from `ruled()`), finishing well inside the test timeout;
+       1_000` (from `ruled()`), finishing well inside the test timeout; a thread page `"exit"` (the child exits
+       mid-walk) → `error === "mcp_inventory_unexpected"`, not the app-server exit text (red without the
+       close-handler branch);
      - inherit: `child_mcp: "inherit"` with `child_mcp_tools: {allowed: {allow: ["status"]}}` and a thread row
        `allowed` with tools `["status", "search"]` → `failed`, `/^tool_rules_unenforced/`, no `turn/start` (red
        if the guard drops the inherit path); the same with a conforming `allowed` row plus a `blocked` row →
-       succeeded (no allow-list check under inherit);
+       succeeded (no allow-list check under inherit); a conforming thread page with `delayMs: 1_500`, past the
+       1 s `discoveryTimeoutMs` → succeeded and `turn/start` sent (no deadline under inherit);
      - `child_mcp: []` with an `allowed` row → failed; `child_mcp: ["allowed", "codex_apps"]` with rows
        `allowed` and `codex_apps` → succeeded;
      - B only: a disabled server's row with V → succeeded; the same V on a `ghost` row (not in `codex mcp list`,
@@ -201,9 +215,9 @@ Plan decisions (left open by the spec, or decided by the lead after plan review 
    `succeeded`); the runs.test case fails before the `errorCode` row (`backend_error`).
    Deps: 1 (results A and/or B only)
    Traps: #147, #148 and #150 change `src/backends/codex.ts` on parallel branches: touch only lines 51-86,
-   336-339, 555, 845, the import block, and for B 732-736, 764, 840-844; no reformatting or moved code. Leave the
-   per-server discovery at 746-763 alone (it calls `statusRows` without `strict`). The ruled-inherit path must
-   keep today's checks and codes: only the allow-list part is gated on a list.
+   336-339, 555, 561-566, 845, the import block, and for B 732-736, 764, 840-844; no reformatting or moved code.
+   Leave the per-server discovery at 746-763 alone (it calls `statusRows` without `strict`).
+   The ruled-inherit path must keep today's checks and codes: only the allow-list part is gated on a list.
    App-server only: `startExec`, `capabilities()` (lines 798-807) and the exec tests' asserts stay as they are.
    The pinned 0.172 closure has no `mcpServerStatus`; keep the hand-written types in
    `codex-mcp-status.ts`, validated at runtime, no `any`. Do not edit `test/fixtures/codex/*.ndjson`: the fake
@@ -267,3 +281,6 @@ None yet.
 - codex r2 F1 [blocker] the inherit guard dropped the tool-rule thread check for ruled inherit runs => fixed (plan)
 - codex r2 F2 step 1 could read an unobserved row as absent; handshake lacked version => fixed (plan)
 - codex r2 F3 empty cursor and an unanswered page did not give the inventory code => fixed (plan)
+- codex r3: 2 findings
+- codex r3 F1 an app-server exit mid-walk could end as the generic exit error => fixed (plan)
+- codex r3 F2 the new deadline changed ruled inherit runs => fixed (plan)
