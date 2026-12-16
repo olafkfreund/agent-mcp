@@ -37,8 +37,8 @@ options before an end-of-options marker: `resume`, the flags, `--`, the id, `-`.
 |---|---|---|
 | O1 a bad-shaped resume_session is refused as invalid_request before any process starts | runs.test.ts and server.test.ts cases | pre-merge |
 | O2 Codex exec passes the id after `--` | codex.test.ts argv assertion, red first | pre-merge |
-| O3 real ids still resume on Codex (both transports), Claude and agy | existing resume tests unchanged; live Codex exec resume on p620 | pre-merge |
-| O4 npm run check passes; no other request field changes | `npm run check` | pre-merge |
+| O3 real ids still resume on Codex (both transports), Claude and agy | existing resume scenarios pass (only two exec argv-order assertions change); live exec resume | pre-merge |
+| O4 npm run check passes; no other request field changes | `npm run check`; `git diff origin/main -- src/run-schemas.ts src/server.ts` shows only resume_session and its import | pre-merge |
 
 ## Steps
 
@@ -51,7 +51,10 @@ options before an end-of-options marker: `resume`, the flags, `--`, the id, `-`.
    - `test/runs.test.ts` (near the `invalid_request` loop at line 866): `resume_session` values
      `--dangerously-bypass-approvals-and-sandbox`, `a b`, `x\ny`, `"a".repeat(129)` each return
      `{ state: "failed", reason: "invalid_request" }` and start no adapter; a UUID is accepted.
-   - `test/server.test.ts`: `run_start` with `resume_session: "-x"` is refused by the tool schema.
+   - `test/server.test.ts` (in the schema-rejection loop at line 918): the same four values as
+     `{ resume_session: ... }` each give `result.isError === true` from `callTool`, the input-validation
+     error the other fields get, not a manager `invalid_request` (which would pass even without the tool
+     schema refine).
    - `test/codex.test.ts:420` and `:519`: update the argv slices to the new order and assert
      `args.slice(args.indexOf("--"))` is `["--", "<id>", "-"]`; a first-run argv test still has no `--`.
    → verify by `node --test test/runs.test.ts test/server.test.ts test/codex.test.ts`, then `npm run check`.
@@ -63,7 +66,9 @@ options before an end-of-options marker: `resume`, the flags, `--`, the id, `-`.
    Skills: none
 2. `docs/tools.md` (the `resume_session` row near line 118): state the accepted shape. `CHANGELOG.md` under
    Unreleased: `Security: resume_session must look like a session id, and Codex exec passes it after --
-   (#140).` → verify by `grep -n "#140" docs/tools.md CHANGELOG.md` and `npm run check`.
+   (#140).` → verify by `grep -n "resume_session" docs/tools.md` (the row names the shape),
+   `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep "#140"` (the Security line is under Unreleased)
+   and `npm run check`.
    Deps: 1
    Traps: none
    Skills: none
@@ -75,8 +80,9 @@ options before an end-of-options marker: `resume`, the flags, `--`, the id, `-`.
 ## Tests
 
 - `npm run check` → 0 fail.
-- Live on p620 from the branch, scratch `XDG_STATE_HOME`: a Codex exec ask, then a resume of its session with
-  a follow-up prompt → succeeded and answers from the earlier turn.
+- Live on p620 from the branch, scratch `XDG_STATE_HOME`, a `RunManager` driver whose config sets
+  `backends.codex.profile_mode: "exec"`: an ask "Remember the word PELICAN-7; reply ok.", then a resume of its
+  session asking "Which word did I ask you to remember?" → both succeeded, the second answers PELICAN-7.
 
 ## Rollback
 
@@ -89,3 +95,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 4 findings
+- codex-plan r1 F1 [blocker] MCP tool boundary tested with one value; must test all four as schema errors => fixed (plan r2)
+- codex-plan r1 F2 O4 had no check that other request fields are unchanged => fixed (plan r2: scoped diff)
+- codex-plan r1 F3 docs grep passes on the changelog alone => fixed (plan r2: separate checks)
+- codex-plan r1 F4 live O3 check could run on app-server; needs exec and a marker word => fixed (plan r2)
