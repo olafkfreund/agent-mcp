@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 149
 intent: intent/2026-12-16-149-agy-settings-isolation.md
 ---
