@@ -357,6 +357,17 @@ Each remaining `-c` key or flag, the agent-mcp invocation that carries it, and t
 Revert the squash commit. Hosts on 0.178 then need a probe record again (`doctor --probe`), as before this
 change. No state or schema migration is involved.
 
+## Stop conditions
+
+Step 1 may show a clap or config error for `--disable apps` at the root, or for `--sandbox` after `exec`.
+   Step 7 may show that `--sandbox` does not reach `exec resume`/`exec review`. If either happens, the spec's
+   flag mapping needs revisiting before step 3 ships. The plan stops there instead of choosing another
+   position.
+
+Step 7 run 3 may write the file: Codex keeps a writable session's write access when it is resumed with
+`--sandbox read-only`. Stop. This is a spec question: the adapter would have to refuse read-only resumes
+of writable sessions. Step 3 does not ship until the spec decides.
+
 ## Deviations
 
 None yet.
@@ -376,14 +387,4 @@ None yet.
 - codex r2 F2 the agents_list test had one safe model and did not assert both defaults => fixed (plan)
 - codex r3: 1 finding
 - codex r3 F1 [blocker] the resume check was argv-only; a writable session resumed read-only was untested => fixed (plan)
-
-## Stop conditions
-
-Step 1 may show a clap or config error for `--disable apps` at the root, or for `--sandbox` after `exec`.
-   Step 7 may show that `--sandbox` does not reach `exec resume`/`exec review`. If either happens, the spec's
-   flag mapping needs revisiting before step 3 ships. The plan stops there instead of choosing another
-   position.
-
-Step 7 run 3 may write the file: Codex keeps a writable session's write access when it is resumed with
-`--sandbox read-only`. Stop. This is a spec question: the adapter would have to refuse read-only resumes
-of writable sessions. Step 3 does not ship until the spec decides.
+- codex r4: 0 findings
