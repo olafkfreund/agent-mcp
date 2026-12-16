@@ -21,7 +21,7 @@ import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
-import { waitSeconds } from "./run-schemas.ts";
+import { validSessionId, waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
@@ -216,7 +216,7 @@ const startInput = z.object({
   review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
   cwd: z.string().min(1),
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
-  resume_session: z.string().optional(),
+  resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
   review_by: z.string().optional(),
   skills: z.array(z.string()).optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
