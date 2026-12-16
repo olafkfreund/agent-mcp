@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 148
 author: olafkfreund
 ---
@@ -34,5 +34,5 @@ Older installed Codex versions must still be refused or work as today; no silent
 
 ## Open questions
 
-1. **Probe coverage.** Proposed: leave the probe as is here, and add review/resume/inventory checks only if
+1. **Probe coverage.** Decided (owner, 2026-12-16, as proposed): leave the probe as is here, and add review/resume/inventory checks only if
    #141, #146 and #147 show they are version-sensitive.
