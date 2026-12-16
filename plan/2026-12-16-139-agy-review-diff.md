@@ -190,3 +190,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 7 findings
+- codex-plan r1 F1 [blocker] diffs could leave a subfolder workspace; add pathspec -- . => fixed (84857bc)
+- codex-plan r1 F2 [blocker] git show followed repo format, notes and signatures; pin them => fixed (84857bc)
+- codex-plan r1 F3 [blocker] O5 driver lacked cwd, owner config and host => fixed (104d249)
+- codex-plan r1 F4 ACP failure test must expect a rejected start => fixed (104d249)
+- codex-plan r1 F5 dropped debug diagnostics; keep fixed step and status => fixed (84857bc)
+- codex-plan r1 F6 base test could not tell merge-base from tip diff => fixed (104d249)
+- codex-plan r1 F7 caller guidance contradicted itself; scope per backend => fixed (104d249)
