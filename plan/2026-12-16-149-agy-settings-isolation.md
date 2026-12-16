@@ -6,12 +6,12 @@ coders:
   1: codex   # owner's split: Codex implements agy-side fixes
   2: codex   # owner's split: Codex implements agy-side fixes
   3: codex   # owner's split: Codex implements agy-side fixes
-  4: codex   # owner's split: Codex implements agy-side fixes (blocked by open question Q1)
+  4: codex   # owner's split: Codex implements agy-side fixes
 tiers:
   1: "heavy — security: built-in command denial for agy's settings paths, regardless of size"
   2: "heavy — security: settings tamper detection over files that sit next to secrets; content must never be recorded"
   3: "heavy — security gate: the agy mode decides whether agy asks before commands"
-  4: "heavy — security defaults for every backend; touches skill trust (open question Q1)"
+  4: "heavy — security defaults for every backend; touches skill trust"
   5: "light — docs and changelog only, two checks by grep"
 reviewers:
   - codex    # plan review (team policy)
@@ -20,7 +20,7 @@ files:
   - src/backends/agy-acp.ts
   - src/backends/agy.ts            # step 2: before/after check around both transports
   - src/policy.ts                  # step 2: verdict reason
-  - src/runs.ts                    # step 2: result error code
+  - src/runs.ts                    # step 2: result error code, no retry
   - src/config.ts                  # step 4: credentialDefaults
   - test/agy-acp.test.ts
   - test/agy.test.ts               # step 2: print transport case
@@ -41,11 +41,14 @@ reads are shared with the owner's interactive agy: `~/.gemini/antigravity-cli/se
 (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugins/`, `skills/`). agy writes files without asking,
 so only commands pass through `answerPermission`. agent-mcp never writes, resets or restores these files.
 
-1. **Commands (O1):** for agy implement runs, `answerPermission` always adds `~/.gemini/config` and
-   `~/.gemini/antigravity-cli/settings.json` to the credential paths it checks. They are built in, so
-   `credential_paths: []` can't turn them off. A command naming them (expanded, `~`, `$HOME`, `${HOME}`, quoted
-   forms, as `namesCredential` matches today) is denied with reason `credential_path`. `credentialDefaults`
-   (`src/config.ts:105`) also gains both, so Claude and Codex runs protect them too (blocked: open question Q1).
+1. **Commands (O1):** for agy implement runs, `answerPermission` always adds the agy settings paths to the
+   credential paths it checks: `~/.gemini/antigravity-cli/settings.json`,
+   `~/.gemini/config/{config.json,hooks.json,mcp_config.json}` and the folders `~/.gemini/config/{hooks,plugins}`.
+   Not `~/.gemini/config/skills` (owner's decision: agy's default skill folder, which `resolveSkills` would refuse
+   as `skill_untrusted`; decision 2's fingerprint still watches it). They are built in, so `credential_paths: []`
+   can't turn them off. A command naming them (expanded, `~`, `$HOME`, `${HOME}`, quoted forms, as
+   `namesCredential` matches today) is denied with reason `credential_path`. `credentialDefaults`
+   (`src/config.ts:105`) gains the same six paths, so Claude and Codex runs protect them too.
 2. **Edits and anything else (O2, detect):** before and after every agy run of any kind, agent-mcp takes a fingerprint
    (path, size, mtime, SHA-256) of `settings.json` and `~/.gemini/config/{config.json,hooks.json,mcp_config.json}`,
    and the file lists (names, sizes, mtimes) of `~/.gemini/config/{hooks,plugins,skills}`, bounded to 2,000 entries
@@ -59,6 +62,11 @@ so only commands pass through `answerPermission`. agent-mcp never writes, resets
 4. **Docs:** `docs/security.md` gets the shared settings, what is detected versus prevented, and the brain folder
    write; `CHANGELOG.md` gets Security lines.
 
+Owner decisions while planning (spec): `skills/` is left out of the protected paths (above). A settings change by a
+cancelled or timed-out run, or by a process agy leaves behind, is not reported (`src/runs.ts:918-921` and `:996`
+replace the outcome on a stop; leftover processes are stopped after `done`, `:942-946`), and the next run's first
+fingerprint includes it. Accepted as a documented gap; moving the check into `RunManager` is issue #159.
+
 Rejected (spec): a fresh `--cli_dir_name` per run (cache and logs only); resetting settings before read-only runs
 (changes the owner's agy); `--gemini-dir` per run (loses the login and MCP servers).
 
@@ -66,19 +74,24 @@ Plan decisions where the spec leaves a choice:
 
 - The before/after check wraps the adapter's `start` in `src/backends/agy.ts`, so ACP and print runs both get it,
   and the ACP probe too: "every agy run of any kind".
-- The settings paths are taken from the child's `spec.env.HOME` for the fingerprint (agy reads its own HOME) and
-  from `answerPermission`'s `home` (default `homedir()`) for commands, the home the `~` forms are matched against.
-  A run whose `spec.env.HOME` is unset or not absolute is refused before launch with `unsupported:`; without it
-  agy's settings location is unknown.
+- One home for both halves: the child's `spec.env.HOME`, validated absolute in the new `start` (else refused before
+  launch with `unsupported:`, since agy's settings location is unknown). agy and its shell expand `~` to that HOME.
+  The settings paths for command denial and for the denial's `where` are built from it and matched with it as the
+  home; configured `credential_paths` keep today's matching against `homedir()` (so the #88 test at
+  `test/agy-acp.test.ts:309-318` is unchanged).
 - The four files are read through symlinks (home-manager links them into the store) and hashed only when the target
-  is a regular file of at most 16 MiB; a larger file counts as changed, a non-regular one records its type only,
-  so a FIFO can't hang the check. Trees are walked with `lstat` without following symlinks (a symlink records its
-  `readlink` text), so a link into the Nix store or a loop can't blow the bound.
+  is a regular file of at most 16 MiB; a larger file counts as changed; a non-regular one records its type only, so
+  a FIFO can't hang the check.
+- A tree root that is a symlink is followed: the value records the root's `realpath` and the walk of the target.
+  Failing closed would fail every run on a host whose home-manager links `skills/` or `hooks/` as a whole folder;
+  following it still catches a re-pointed link (realpath changes) and changes in a mutable target. Inside a tree,
+  links are not followed (no loops, no walks into the store): a link records its `readlink` text and its target's
+  `stat` size and mtime when the target is a regular file, so a changed file reached through a link is seen.
 - A read error other than `ENOENT`/`ENOTDIR` records its error code, so an entry made unreadable during a run
   counts as changed while one unreadable both times does not.
 - The changed labels go out as one `warning` event each, `agy_settings_changed: <label>`; the outcome becomes
-  `status: "failed"`, `error: "agy_settings_changed"`. `verdict` maps that error to the reason and `errorCode`
-  passes it through as the result's `error`.
+  `status: "failed"`, `error: "agy_settings_changed"`. `verdict` maps that error to the reason, `errorCode`
+  passes it through as the result's `error`, and `RunManager` never retries it, whatever the transient patterns.
 - Mode and effort lists are also checked after `session/load`, when present: a resumed session must not skip the
   check. `thought_level` values are `configOptions[].options[].value` strings, one level of
   `{ options: [...] }` groups flattened (ACP's select-option shape); no string values means no list.
@@ -89,37 +102,43 @@ Plan decisions where the spec leaves a choice:
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 an implement command naming agy's settings is denied as credential_path | agy-acp.test.ts answerPermission and adapter tests, red first, also with credential_paths [] | pre-merge |
-| O2 a change to agy's settings during a run fails it with agy_settings_changed | agy-acp.test.ts fake HOME (ACP edit, ask run, created file, over bound) and RunManager reason; agy.test.ts print case | pre-merge |
+| O1 an implement command naming agy's settings is denied as credential_path | agy-acp.test.ts answerPermission and adapter tests with an absolute child HOME distinct from the manager's, red first, also with credential_paths [] | pre-merge |
+| O2 a change to agy's settings during a run fails it with agy_settings_changed | agy-acp.test.ts scratch HOME (file edit, created file, tree add/remove/modify, symlinked root, over bound), RunManager reason with no retry; agy.test.ts print case | pre-merge |
 | O3 effort and mode are checked against session/new, falling back to today's lists | agy-acp.test.ts fake session/new without accept-edits, without an effort value, without lists | pre-merge |
 | O4 npm run check passes; live agy review and implement on p620 still work | `npm run check`; lead's live runs in Tests | pre-merge |
 
 ## Steps
 
-1. Built-in command denial (decision 1, first half), `src/backends/agy-acp.ts`:
-   - Next to `namesCredential` (lines 99-109): export `agySettingsPaths(home: string): string[]` returning
-     `join(home, ".gemini", "config")` and `join(home, ".gemini", "antigravity-cli", "settings.json")`.
-   - `answerPermission` implement branch (lines 153-157): check `namesCredential(line, [...credentialPaths,
-     ...agySettingsPaths(home)], home)`; reason stays `credential_path`. Review and ask still deny every command.
-   - `acpDenial` (lines 112-120): its ctx `credentialPaths` (line 116) adds `agySettingsPaths(homedir())`, so the
-     denial's `where` is `credential` for these commands too.
+1. Built-in command denial (decision 1), `src/backends/agy-acp.ts`:
+   - Next to `namesCredential` (lines 99-109): export `agySettingsPaths(home: string): string[]` returning, under
+     `home`, `.gemini/antigravity-cli/settings.json`, `.gemini/config/config.json`, `.gemini/config/hooks.json`,
+     `.gemini/config/mcp_config.json`, `.gemini/config/hooks` and `.gemini/config/plugins` (six; `credentialDefaults`
+     in step 4 gets the same six).
+   - `answerPermission` (lines 122-172) gains a last parameter `settingsHome?: string`. Implement branch (lines
+     153-157): denied when `namesCredential(line, credentialPaths, home)` or, with `settingsHome` set,
+     `namesCredential(line, agySettingsPaths(settingsHome), settingsHome)`; reason stays `credential_path`.
+   - The call at line 400 passes `spec.env.HOME` as `settingsHome`; `acpDenial` (lines 112-120) sets `where:
+     "credential"` when either check matches, using the same two homes.
    Tests in `test/agy-acp.test.ts`, next to the #88 test at lines 290-307:
-   - `answerPermission("implement", ...)` with `home = "/home/u"` and `credentialPaths = []`: `cat
-     ~/.gemini/config/hooks.json`, `cat $HOME/.gemini/antigravity-cli/settings.json`, `cat "${HOME}"/.gemini/config/x`
-     and `cp x /home/u/.gemini/config/hooks/` → denied, reason `credential_path`; `ls ~/.gemini/antigravity-cli/brain`
-     and `cat README.md` → allowed.
-   - Adapter: harness implement run with `credential_paths: []` and a permission for `cat ~/.gemini/config/MARKER`
-     → `denied_actions` `["run_command"]`, a `permission_denied` event with `reason: "credential_path"` and
-     `where: "credential"`, and `MARKER` in no event or outcome.
-   - The existing line 306 assertion (`~/.ssh` allowed without credential paths) stays green.
-   → verify by `node --test test/agy-acp.test.ts`, then `npm run check`. Red: the new answerPermission cases fail
-   on the current src (the command is allowed).
+   - `answerPermission("implement", ...)` with `home = "/home/u"`, `settingsHome = "/srv/child"`,
+     `credentialPaths = []`: `cat /srv/child/.gemini/config/hooks.json`, `cat ~/.gemini/config/hooks.json`,
+     `cat $HOME/.gemini/antigravity-cli/settings.json`, `cat "${HOME}"/.gemini/config/mcp_config.json` and
+     `cp x /srv/child/.gemini/config/plugins/` → denied, reason `credential_path`;
+     `ls ~/.gemini/config/skills`, `ls ~/.gemini/antigravity-cli/brain` and `cat README.md` → allowed.
+   - Adapter: the harness's child HOME is its `mkdtemp` folder (`test/agy-acp.test.ts:129`, `:144`), absolute and
+     not `homedir()`; assert that first. Implement run with `credential_paths: []` and permissions for
+     `cat <childHOME>/.gemini/config/hooks.json#MARKER` and `cat ~/.gemini/config/config.json` → both denied,
+     `denied_actions` `["run_command", "run_command"]`, `permission_denied` events with `reason:
+     "credential_path"` and `where: "credential"`, and `MARKER` in no event or outcome.
+   - The existing line 306 assertion and the #88 adapter test (lines 309-318) stay green unchanged.
+   → verify by `node --test test/agy-acp.test.ts`, then `npm run check`. Red: the new answerPermission and adapter
+   cases fail on the current src (the commands are allowed).
    Deps: none
-   Traps: `namesCredential` is a substring match, so `~/.gemini/configX` is denied too (accepted overdenial); do not
-   widen the list to `~/.gemini` (that holds `antigravity-cli/brain`, which agy writes in plan mode). The print
-   transport has no permission hook: no change there. Never put command text in events (existing #123 rule).
-   #152 (not merged) changes credential handling in `src/policy.ts` (`resolveReadDirs`): keep this step inside
-   `agy-acp.ts`. oxlint `--deny-warnings`.
+   Traps: `namesCredential` is a substring match, so `hooks.json.bak` is denied too (accepted overdenial). Do not add
+   `skills/` or the whole `~/.gemini` (owner's decision; `brain/` is written by agy in plan mode). Do not change how
+   configured `credential_paths` match (`homedir()`), or the #88 test breaks. The print transport has no permission
+   hook: no change there. Never put command text in events (#123). #152 (not merged) changes credential handling in
+   `src/policy.ts` (`resolveReadDirs`): keep this step inside `agy-acp.ts`. oxlint `--deny-warnings`.
    Skills: none
 
 2. Settings fingerprint around every agy run (decision 2):
@@ -127,9 +146,9 @@ Plan decisions where the spec leaves a choice:
      Promise<Map<string, string>>` keyed by the fixed labels `settings.json`, `config.json`, `hooks.json`,
      `mcp_config.json`, `hooks/`, `plugins/`, `skills/`, and `settingsChanges(before, after): string[]` returning the
      labels whose values differ or are the over-bound marker in either. File value: `absent`, `error:<code>`,
-     `type:<kind>`, `over`, or `size:mtimeNs:sha256` (plan decisions above). Tree value: sorted
-     `relative path, type, size, mtimeNs[, readlink]` lines, `absent` when the folder is missing, `over` past 2,000
-     entries (stop walking there). Use `node:crypto` `createHash("sha256")`; keep every value in memory only.
+     `type:<kind>`, `over`, or `size:mtimeNs:sha256`. Tree value: the root's realpath, then sorted
+     `relative path, type, size, mtimeNs[, readlink, target size, target mtimeNs]` lines; `absent` when missing;
+     `over` past 2,000 entries (stop walking there). Use `node:crypto` `createHash("sha256")`; values stay in memory.
    - `src/backends/agy.ts`: rename the current `start` (lines 77-221) to `startTransport`; a new `start` checks
      `spec.env.HOME` (absolute, else `throw new Error("unsupported: agy needs an absolute HOME")`), takes
      `before = await settingsFingerprint(spec.env.HOME)`, calls `startTransport`, and returns
@@ -140,34 +159,47 @@ Plan decisions where the spec leaves a choice:
    - `src/policy.ts` `verdict` (lines 685-713): after line 694 add `if (outcome.error === "agy_settings_changed")
      return failed("agy_settings_changed");` (before the exit-code check, so a clean exit still fails).
    - `src/runs.ts` `errorCode` (lines 149-160): add `"agy_settings_changed"` to the pass-through list at line 153.
-   - `test/fixtures/agy/fake-acp.mjs` `runPrompt` (lines 110-155): a turn key `settingsWrite: "<path under
-     .gemini>"` writes `SETTINGS_SENTINEL` to `join(process.env.HOME, ".gemini", path)` (mkdir recursive) before
-     the chunks (next to `writeImageFiles`, line 148).
-   Tests (all with the harness's scratch HOME, `test/agy-acp.test.ts:128-156`, which is the run's cwd):
-   - ACP implement, turn `settingsWrite: "config/hooks.json"` with `hooks.json` seeded before start →
-     `status: "failed"`, `error: "agy_settings_changed"`, a `warning` `agy_settings_changed: hooks.json`, and
-     `SETTINGS_SENTINEL` in no event or outcome (red on the current src: succeeds).
+     Retry decision (lines 931-933): add `error === "agy_settings_changed"` to the `break` condition, next to
+     `outcome.failure`, so a transient pattern that matches it never starts a second attempt (a retry would take the
+     changed settings as its baseline and pass).
+   - `test/fixtures/agy/fake-acp.mjs` `runPrompt` (lines 110-155): a turn key `settingsWrite: { path, op }` (`op`
+     `write` (default), `remove`) writes `SETTINGS_SENTINEL` to, or removes, `join(process.env.HOME, ".gemini",
+     path)` (mkdir recursive) before the chunks (next to `writeImageFiles`, line 148), then records
+     `{ settingsWrite: path, op }` in the transcript.
+   Tests (all with the harness's scratch HOME, `test/agy-acp.test.ts:128-156`). Each changing case first asserts
+   the transcript has the `settingsWrite` record and the scratch file's new state (contents read by the test
+   only), so a red result can't come from a fake that wrote nothing:
+   - ACP implement, `hooks.json` seeded, turn writes `config/hooks.json` → `status: "failed"`, `error:
+     "agy_settings_changed"`, a `warning` `agy_settings_changed: hooks.json`, `SETTINGS_SENTINEL` in no event or
+     outcome (red on the step-1 src: succeeds).
    - Same run without `settingsWrite` → succeeds; no `.gemini` at all → succeeds (missing both times).
    - ACP ask run writing `antigravity-cli/settings.json` (absent before) → failed, label `settings.json`.
-   - 2,001 files seeded in `.gemini/config/skills/` → failed, label `skills/`; a symlink loop in `plugins/` →
-     the run finishes (no hang).
-   - `imageManager` (`test/agy-acp.test.ts:577`) implement with `settingsWrite` → result `reason` and `error` both
+   - Under the bound, `config/skills/` seeded with two files: one run adds a third, one removes one, one rewrites
+     one with a different size → each failed, label `skills/`; an untouched seeded tree → succeeds.
+   - `config/hooks` as a symlink to a scratch folder outside `.gemini`: a write inside the target → failed, label
+     `hooks/`; re-pointing the link during the run (test's event callback) → failed. A symlink loop inside
+     `plugins/` → the run finishes (no hang) and succeeds.
+   - 2,001 files seeded in `config/skills/` → failed, label `skills/`.
+   - `imageManager` (`test/agy-acp.test.ts:577`, gains an optional `policy` override) implement with
+     `settingsWrite` and `transient_errors: ["settings_changed"]` → result `reason` and `error` both
+     `agy_settings_changed`, the run meta has no `retried`, and the transcript has one `initialize` (one attempt).
+   - `verdict` unit case: `status: "failed"`, `exit_code: 0`, `error: "agy_settings_changed"` → reason
      `agy_settings_changed`.
-   - `verdict` unit case: an outcome with `status: "failed"`, `exit_code: 0`, `error: "agy_settings_changed"` →
-     reason `agy_settings_changed`.
    - `test/agy.test.ts` print transport (harness lines 18-62): the test's event callback writes
-     `.gemini/config/hooks.json` under the harness HOME on the first event → failed, `agy_settings_changed`.
-   - A spec with `HOME` missing → `start` rejects with `unsupported:`.
-   → verify by `node --test test/agy-acp.test.ts test/agy.test.ts`, then `npm run check`. Red: the ACP implement
-   and print cases fail on the step-1 src.
+     `.gemini/config/hooks.json` under the harness HOME on the first event; assert the file exists, then →
+     failed, `agy_settings_changed`.
+   - A spec with `HOME` missing or relative → `start` rejects with `unsupported:`.
+   → verify by `node --test test/agy-acp.test.ts test/agy.test.ts`, then `npm run check`. Red: the ACP implement,
+   tree, retry and print cases fail on the step-1 src, after their fixture assertions pass.
    Deps: 1 (same file)
    Traps: never read, log or test against the real `~/.gemini`: the owner's interactive agy shares these files, so
    every test uses the harness's scratch HOME (`HOME: cwd`); `test/server.test.ts` and `test/cli.test.ts` already
    pass scratch HOMEs, keep it so. Never put file contents, hashes or paths in events, errors or the run record:
-   labels only. On a stop (cancel, timeout) `src/runs.ts:918-921` and `:996` replace the outcome, so the after-check
-   only emits its warnings there (open question Q2). The fake ACP and the print fake (`test/fake-adapter.ts`) must
-   keep passing every existing test, whose HOME has no `.gemini`. The ACP probe (`spec.acp_probe`) also goes through
-   `start`. oxlint `--deny-warnings` (no unused imports after the rename; no `any`).
+   labels only. Stopped runs and leftover processes are the accepted gap (#159): emit the warnings where `done`
+   still runs, do not try to fix it here. The fake ACP and the print fake (`test/fake-adapter.ts`) must keep passing
+   every existing test, whose HOME has no `.gemini`. The ACP probe (`spec.acp_probe`) also goes through `start`.
+   A coarse mtime alone can miss a same-size rewrite: the file hash covers the four files; the tree tests change
+   size. oxlint `--deny-warnings` (no unused imports after the rename; no `any`).
    Skills: none
 
 3. Modes and efforts from `session/new` (decision 3), `src/backends/agy-acp.ts`:
@@ -181,9 +213,11 @@ Plan decisions where the spec leaves a choice:
      them, else `throw new Error("unsupported: agy acp does not offer the requested effort")`.
    - `test/fixtures/agy/fake-acp.mjs` line 190: scenario keys `sessionModes` (ids → `modes: { currentModeId,
      availableModes: [{ id, name }] }`) and `thoughtLevels` (values → `configOptions: [{ id: "thought_level",
-     category: "thought_level", type: "select", currentValue, options: [{ value, name }] }]`), on both `session/new`
-     and `session/load`.
-   Tests in `test/agy-acp.test.ts`:
+     category: "thought_level", type: "select", currentValue, options: [{ value, name }] }]`, or the scenario's
+     grouped shape as given), on both `session/new` and `session/load`; when it sends either, it records
+     `{ advertised: { modes, thoughtLevels } }` in the transcript.
+   Tests in `test/agy-acp.test.ts`; each first asserts the transcript's `advertised` record holds the restricted
+   list:
    - `sessionModes: ["default", "plan"]`, implement with the default mode `accept-edits` → `status: "failed"`,
      `error` starts `unsupported:`, no `session/set_mode` or `session/prompt` in the transcript (red: today it runs).
    - `sessionModes: ["default", "accept-edits", "auto", "plan"]`, implement `mode: "auto"` → still refused before
@@ -191,9 +225,10 @@ Plan decisions where the spec leaves a choice:
    - `sessionModes` without `plan`, ask run → unsupported.
    - `thoughtLevels: ["low", "high"]`, `effort: "medium"` → unsupported; `effort: "high"` → succeeds and sends
      `set_config_option` with `high`; grouped options (`[{ options: [{ value: "high" }] }]`) → `high` accepted.
-   - No `sessionModes`/`thoughtLevels` (every existing test) → today's behaviour.
+   - No `sessionModes`/`thoughtLevels` (every existing test) → today's behaviour, no `advertised` record.
    - A resumed run (`session/load`) with `sessionModes` lacking the mode → unsupported.
-   → verify by `node --test test/agy-acp.test.ts`, then `npm run check`. Red: the first case fails on the step-2 src.
+   → verify by `node --test test/agy-acp.test.ts`, then `npm run check`. Red: the first and effort cases fail on the
+   step-2 src, after their `advertised` assertions pass.
    Deps: 2 (same file)
    Traps: the `unsupported:` prefix is what `verdict` (`src/policy.ts:693`) and `errorCode` (`src/runs.ts:150`)
    read; an `UnsupportedError` thrown inside `flow` would lose it (`flow` keeps only `error.message`). agy's list
@@ -201,34 +236,37 @@ Plan decisions where the spec leaves a choice:
    The print transport is unchanged. oxlint `--deny-warnings`.
    Skills: none
 
-4. `credentialDefaults` (decision 1, second half). **Blocked by open question Q1**; do not start until the lead
-   answers. As the spec reads: `src/config.ts:105-110` gains `"~/.gemini/config"` and
-   `"~/.gemini/antigravity-cli/settings.json"`; `test/config.test.ts:118` and `:125` expect 19; a new assertion
-   that both expanded paths are in the defaults.
-   → verify by `node --test test/config.test.ts`, then `npm run check`. Red: the count assertion fails on the
-   step-3 src.
-   Deps: none (separate files), but after Q1
+4. `credentialDefaults` (decision 1), `src/config.ts:105-110`: add `"~/.gemini/antigravity-cli/settings.json"`,
+   `"~/.gemini/config/config.json"`, `"~/.gemini/config/hooks.json"`, `"~/.gemini/config/mcp_config.json"`,
+   `"~/.gemini/config/hooks"` and `"~/.gemini/config/plugins"` (17 + 6 = 23). `test/config.test.ts:118` and `:125`
+   expect 23; new assertions that the six expanded paths are in the defaults and that no default is or contains
+   `~/.gemini/config/skills` or `~/.gemini/config` itself.
+   → verify by `node --test test/config.test.ts test/policy.test.ts`, then `npm run check`. Red: the count assertion
+   fails on the step-3 src (17).
+   Deps: none (separate files)
    Traps: `resolveSkills` (`src/policy.ts:406-410`) refuses any skill under a credential path, and
    `skillDirectory("agy")` is `~/.gemini/config/skills` (`src/config.ts:14`, searched by `skillFolders`, line 22):
-   see Q1. #152 also changes credential defaults or their use in `src/policy.ts`; expect a rebase conflict and keep
-   both sets. Adding defaults is a config "safe" change, but existing owner configs that set `credential_paths`
-   replace the default and won't get them (the built-in agy list in step 1 still applies to agy).
+   that is why `skills/` and the whole folder stay out. #152 also changes credential defaults or their use in
+   `src/policy.ts`; expect a rebase conflict and keep both sets. Owner configs that set `credential_paths` replace
+   the default and won't get these (step 1's built-in list still applies to agy). oxlint `--deny-warnings`.
    Skills: none
 
 5. Docs and changelog (decision 4), manager:
    - `docs/security.md`: lines 212-215 (the `--cli_dir_name` bullet) say the folder isolates cache and logs only,
-     and the owner's `settings.json` and `~/.gemini/config` are shared; lines 363-381 (Credential paths): the count
-     and the #149 sentence (367) per step 4's outcome, and the agy ACP row (375) names the built-in settings paths;
-     a new `## agy settings` section before `## agy image work` (line 383): which files are shared, that commands
-     naming them are denied (prevented) while edits and anything else are detected after the run
-     (`agy_settings_changed`, check the named file; agent-mcp never restores it), the 2,000-entry bound, that a
-     stopped run and a process left after exit are not checked (per Q2), and that plan mode writes
-     `implementation_plan.md` under `~/.gemini/antigravity-cli/brain/`, outside the workspace.
-   - `docs/config.md` lines 283-297 (`credential_paths`): the count and the #149 sentence (lines 291-293).
+     and the owner's `settings.json` and `~/.gemini/config` are shared; lines 363-381 (Credential paths): 23
+     defaults, the #149 sentence (367) names the six agy entries and why `skills/` is left out, and the agy ACP row
+     (375) names the built-in settings paths; a new `## agy settings` section before `## agy image work` (line 383):
+     which files are shared, that commands naming them are denied (prevented) while edits and anything else are
+     detected after the run (`agy_settings_changed`, check the named file; agent-mcp never restores it; never
+     retried), the 2,000-entry bound and symlinked folders, the accepted gap for stopped runs and leftover processes
+     (#159), and that plan mode writes `implementation_plan.md` under `~/.gemini/antigravity-cli/brain/`, outside
+     the workspace.
+   - `docs/config.md` lines 283-297 (`credential_paths`): 23 entries, the six agy entries, and the #149 sentence
+     (lines 291-293).
    - `docs/tools.md`: `agy_settings_changed` in the verdict list (lines 431-434) and the result `error` list
      (lines 440-443).
-   - `CHANGELOG.md` Unreleased (line 3): three Security lines (#149): settings commands denied; settings changes
-     fail the run; modes and efforts checked against agy's lists.
+   - `CHANGELOG.md` Unreleased (line 3): three Security lines (#149): settings commands denied and in the default
+     credential paths; settings changes fail the run; modes and efforts checked against agy's lists.
    → verify by `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#149"` → 3, and
    `grep -c agy_settings_changed docs/tools.md docs/security.md` → at least 2 and 1.
    Deps: 1, 2, 3, 4
@@ -263,20 +301,8 @@ None yet.
 ## Evidence
 
 ## Review triage
-
-## Open questions for the lead
-
-- **Q1 (spec decision 1 conflicts with skills).** Adding `~/.gemini/config` to `credentialDefaults` makes every
-  skill in agy's default skill folder `~/.gemini/config/skills` untrusted: `resolveSkills` refuses a skill path
-  inside any credential path (`src/policy.ts:406-410`), and `skillFolders` searches that folder by default
-  (`src/config.ts:14`, `:22`). Any role skill found only there would fail with `skill_untrusted`. Options:
-  (a) defaults gain only `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/{config.json,hooks.json,
-  mcp_config.json}` and `~/.gemini/config/{hooks,plugins}`, leaving `skills/` (step 1's built-in agy list keeps the
-  whole folder; the fingerprint still covers `skills/`); (b) as the spec says, accepting that agy-folder skills
-  stop working unless also in `~/.agents/skills` or another trusted folder. Step 4 waits for the answer.
-- **Q2 (cancelled runs and leftovers).** On a cancel or timeout, `src/runs.ts:918-921` and `:996` replace the
-  adapter's outcome, and a process agy leaves in its group is stopped only after `done` (`src/runs.ts:942-946`).
-  So a change made by a stopped run, or by a leftover process after the after-check, is not reported in the result,
-  and the next run's before-fingerprint already includes it. The plan emits the warnings where it can and documents
-  the gap. Closing it would need the after-check in `RunManager` after `stopGroup` (a backend hook), which the spec
-  does not describe: accept the gap, or reopen the spec?
+- codex r1: 4 findings
+- codex r1 F1 command denial used the manager's home, not the child's HOME => fixed (child HOME for agy paths and `where`; adapter test with an absolute child HOME distinct from `homedir()`)
+- codex r1 F2 a transient pattern could retry `agy_settings_changed` away => fixed (step 2: `break` at `src/runs.ts:931-933`; RunManager test with a matching pattern, one attempt)
+- codex r1 F3 no under-limit tree change test; symlinked tree root unspecified => fixed (add/remove/modify cases; root followed by realpath, inner links record target stat; tests)
+- codex r1 F4 red tests could pass with a fake that wrote nothing => fixed (fixtures record `settingsWrite` and `advertised`; tests assert them before the refusal)
