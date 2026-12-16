@@ -1105,6 +1105,15 @@ test("Codex fails before the first turn on mismatched or malformed effective set
       await symlink(outside, join(cwd, "out"));
       return workspaceSandbox([join(cwd, "out", "missing")]);
     }],
+    ["writableRoots link whose target's .. leaves cwd", "sandbox.writableRoots", workspaceSpec, async (cwd, st) => {
+      const outside = await mkdtemp(join(tmpdir(), "agent-mcp-codex-outside-"));
+      st.after(() => rm(outside, { recursive: true, force: true }));
+      await mkdir(join(outside, "deep", "dir"), { recursive: true });
+      await symlink(join(outside, "deep", "dir"), join(cwd, "jump"));
+      // Node's realpath folds `jump/..` to cwd; the OS follows `jump` first and lands in outside/deep.
+      await symlink("jump/..", join(cwd, "esc"));
+      return workspaceSandbox([join(cwd, "esc")]);
+    }],
     ["writableRoots unresolvable symlink loop", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
       await symlink("loop", join(cwd, "loop"));
       return workspaceSandbox([join(cwd, "loop", "x")]);
@@ -1145,6 +1154,7 @@ test("Codex checks effective settings on thread/resume before the first turn (#1
     assert.match(result.error ?? "", /^effective_settings_mismatch: thread$/);
     const methods = (await fake.messages()).map(({ method }) => method);
     assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
+    assert.deepEqual(fake.events.filter((event) => event.type === "status").map(({ status }) => status), ["init"]);
   });
 
   await t.test("mismatched resume fails before turn", async (st) => {

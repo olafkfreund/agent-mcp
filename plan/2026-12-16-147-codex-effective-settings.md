@@ -234,6 +234,8 @@ Revert the squash commit.
 - Diff review r1: reported paths with a `.` or `..` part are malformed, and the thread id must be a non-empty
   string equal to the requested one on resume (`effective_settings_mismatch: thread`); the plan kept the unchecked
   assignment.
+- Diff review r2: cwd and writable roots resolve with `realpathSync.native` (OS semantics) in a new `nativeTarget`,
+  not the plan's `realpathSync`/`denyTarget`; a dangling link is malformed.
 
 ## Evidence
 
@@ -257,6 +259,8 @@ Revert the squash commit.
 - O1: `node --test test/codex.test.ts` → 66 pass, 0 fail (adds `..` parts in cwd and writableRoots, a malformed thread id, a resume answered with another thread)
 - O1 red: same file on the pre-fix src → 5 fail
 - O1: `npm run check` → 709 pass, 0 fail
+- O1: after r2: `node --test test/codex.test.ts` → 67 pass (adds a root through a link whose target's `..` leaves cwd, and the init event on a thread mismatch); pre-fix src → 4 fail; `npm run check` → 710 pass, 0 fail
+- O3: after r2, the same four live p620 runs (ask, resume, native review, implement) → all succeeded, one `init` event each
 
 ## Review triage
 - codex r1: 4 findings
@@ -272,3 +276,6 @@ Revert the squash commit.
 - codex-diff r1 F1 [blocker] Node's realpathSync folds `..` before links, so a reported cwd or root with `..` could resolve elsewhere => fixed (a `.` or `..` part is malformed; tests)
 - codex-diff r1 F2 O3 lacked its pre-merge live ask, review, implement and resume => fixed (O3 Evidence line)
 - codex-diff r1 F3 a malformed thread id, or a resume answered with another thread, could reach a turn => fixed (thread id validated; tests)
+- codex-diff r2: 2 findings
+- codex-diff r2 F1 [blocker] a link target containing `..` is still folded by Node's realpath, so a root could resolve outside cwd => fixed (cwd and roots resolve with `realpathSync.native`, missing tails on the nearest existing ancestor, dangling links fail; test)
+- codex-diff r2 F2 a thread mismatch dropped the init event => fixed (event before the id check; test)

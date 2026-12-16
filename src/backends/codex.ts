@@ -1,4 +1,4 @@
-import { readlinkSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
@@ -171,6 +171,27 @@ const expectedSandbox: Record<NonNullable<ThreadStartParams["sandbox"]>, Sandbox
 // Codex reports canonical paths; a `.` or `..` part is malformed, since Node's realpath folds `..` before links.
 const dotted = (path: string) => path.split("/").some((part) => part === "." || part === "..");
 
+/** Where the OS resolves a path (realpath(3), so a link target's `..` follows the link); a missing tail is
+ * appended to its nearest existing ancestor. Undefined when it cannot be resolved, a dangling link included. */
+function nativeTarget(path: string): string | undefined {
+  const tail: string[] = [];
+  for (let current = path; ;) {
+    try {
+      return join(realpathSync.native(current), ...tail);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+    }
+    try {
+      lstatSync(current);
+      return undefined;
+    } catch {}
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    tail.unshift(basename(current));
+    current = parent;
+  }
+}
+
 /** First mismatched or malformed effective setting from a Codex thread/start or thread/resume reply (#147). */
 function settingsMismatch(
   reply: Partial<Pick<ThreadStartResponse, "cwd" | "approvalPolicy" | "sandbox">>,
@@ -180,11 +201,8 @@ function settingsMismatch(
   const cwd: unknown = reply.cwd;
   if (cwd !== undefined) {
     if (typeof cwd !== "string" || !isAbsolute(cwd) || dotted(cwd)) return "cwd";
-    try {
-      if (realpathSync(cwd) !== realpathSync(spec.cwd)) return "cwd";
-    } catch {
-      return "cwd";
-    }
+    const real = nativeTarget(cwd);
+    if (real === undefined || real !== nativeTarget(spec.cwd)) return "cwd";
   }
   const approval: unknown = reply.approvalPolicy;
   if (approval !== undefined && approval !== "never") return "approvalPolicy";
@@ -201,16 +219,12 @@ function settingsMismatch(
     }
     if (expected === "workspaceWrite") {
       if (!Array.isArray(writableRoots)) return "sandbox.writableRoots";
-      let base: string;
-      try {
-        base = realpathSync(spec.cwd);
-      } catch {
-        return "sandbox.writableRoots";
-      }
+      const base = nativeTarget(spec.cwd);
+      if (base === undefined) return "sandbox.writableRoots";
       const prefix = base.endsWith(sep) ? base : base + sep;
       for (const root of writableRoots as unknown[]) {
         if (typeof root !== "string" || !isAbsolute(root) || dotted(root)) return "sandbox.writableRoots";
-        const real = denyTarget(root);
+        const real = nativeTarget(root);
         if (real === undefined || (real !== base && !real.startsWith(prefix))) return "sandbox.writableRoots";
       }
     }
@@ -610,13 +624,13 @@ async function startAppServer(
     const reply = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
       : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
     const { thread } = reply;
-    const id: unknown = thread?.id;
-    if (typeof id !== "string" || !id || (resume && id !== resume.threadId)) throw new Error("effective_settings_mismatch: thread");
-    sessionId = thread.id;
     const safeName = (value: unknown) => typeof value === "string" && toolName.test(value) ? value : undefined;
     const model = safeName(reply.model);
     const provider = safeName(reply.modelProvider);
     sink({ t: Date.now(), type: "status", status: "init", ...(model && { model }), ...(provider && { provider }) });
+    const id: unknown = thread?.id;
+    if (typeof id !== "string" || !id || (resume && id !== resume.threadId)) throw new Error("effective_settings_mismatch: thread");
+    sessionId = thread.id;
     const field = settingsMismatch(reply, spec, sandbox);
     if (field) throw new Error(`effective_settings_mismatch: ${field}`);
     if (enabled.size) await checkThreadTools(rpc.request, thread.id, enabled);
