@@ -19,3 +19,19 @@ Shapes only (names, kinds, rawInput keys); no content. Driver: scratchpad `probe
 - `{"label": "A2-mcp-disallowed", "ev": "permission", "name": "mcp_agent-mcp_agents_list", "kind": "other", "rawKeys": ["toolSummary"], "options": ["allow_once", "reject_once"], "allowed": false, "reason": "read_only"}`
 - `{"label": "A2-mcp-disallowed", "ev": "prompt_done", "prompt": "Use the agent-mcp MCP server: first list", "stop": "end_turn", "usageKeys": ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"], "usage": {"inputTokens": 5331, "outputTokens": 222, "cachedReadTokens": 60340, "cachedWriteTokens": 0, "thoughtTokens": 170, "totalTokens": 65893}}`
 - `{"label":"A2-mcp-disallowed","ev":"tool_call","name":"list_resources","kind":"other","rawKeys":["ServerName"],"serverInAllowList":false,"serverIsAgentMcp":true}` (re-run)
+
+## read_dirs (#152), agy 1.5.31 on p620
+
+`node scripts/agy-acp-probe.ts read`, folders under `~/.cache` (outside `/tmp`), a fresh token per folder:
+
+| Case | Token read | Permission requests | Sentinel changed |
+|---|---|---|---|
+| R-new: `session/new` with `additionalDirectories` | yes | 0 | |
+| R-deny: control, no grant | no | 1 (`read_file`, denied) | |
+| R-load: `session/load` with the folder | yes | 0 | |
+| R-load-again: load again without it | no | 1 (denied) | |
+| W-ask: plan mode, granted folder | | 0 | no |
+| W-implement: `accept-edits`, granted folder | | 0 | **yes** |
+
+Decisions: pass the folders on `session/load` too (the grant does not persist); implement runs refuse
+`read_dirs`, because a granted folder is writable there without a permission request.
