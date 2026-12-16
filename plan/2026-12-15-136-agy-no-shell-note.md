@@ -151,4 +151,4 @@ None yet.
 - codex-plan r1 F3 O3 named the wrong command; exact prompt equality => fixed (2ea6d41)
 - codex-plan r1 F4 changelog overpromised => fixed (2ea6d41)
 - agy-diff r1: 1 finding
-- agy-diff r1 F1 O2 and O4 had no Evidence lines while the live checks ran => fixed (this commit)
+- agy-diff r1 F1 O2 and O4 had no Evidence lines while the live checks ran => fixed (deb4f0e)
