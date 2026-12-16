@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 139
 intent: intent/2026-12-16-139-agy-review-diff.md
 ---
@@ -16,7 +16,14 @@ intent: intent/2026-12-16-139-agy-review-diff.md
    - each ref is resolved first with `rev-parse --verify --quiet --end-of-options <ref>^{commit}`, and only the
      resolved SHA reaches the diff command.
 
-   Per target, matching Codex's native review:
+   Every diff, `show` and `ls-files` is limited to the run's workspace with the pathspec `-- .` (git runs with
+   `-C <cwd>`), so a review started in a subfolder of a repository never sends another folder's changes; the
+   ACP policy already denies agy reads outside its workspace (`docs/security.md:370`). `git show` also gets a
+   pinned presentation: `--format=medium --no-notes --no-show-signature`, so the repository's `format.pretty`,
+   notes and `log.showSignature` (which runs a signature verifier) don't apply.
+
+   Per target, as Codex's native review, except that `uncommitted` sends only the names of untracked files,
+   where Codex reviews their content (owner's decision 3):
    - `uncommitted`: `git diff HEAD` (staged and unstaged tracked changes), then the names of untracked files
      from `ls-files --others --exclude-standard -z` under a line saying their content is not included (owner's
      decision 3);
@@ -28,9 +35,12 @@ intent: intent/2026-12-16-139-agy-review-diff.md
    <N> characters`. Each git call has a 60-second limit.
 3. **Failure before agy starts (O3).** In `startAcp` (`src/backends/agy-acp.ts:263`), before agy is spawned,
    a `review` with `review_target` that is not the doctor probe calls `reviewDiff`. If any git call fails, the
-   ref is refused or the limit passes, `startAcp` throws `Error("review_diff_failed")`. agy is never started.
-   `errorCode` (`src/runs.ts:148`) gains `review_diff_failed` as a fixed code. No git text reaches the result;
-   it stays in the debug log, as other start errors do. An empty diff is not a failure: the prompt then says
+   ref is refused or the limit passes, `startAcp` throws an `Error` whose message is
+   `review_diff_failed: <step> <status>`, built only from fixed parts: the step (`rev-parse`, `merge-base`,
+   `diff`, `show`, `ls-files`, `ref`) and the exit code, signal or `timeout`. agy is never started.
+   `errorCode` (`src/runs.ts:149`) maps any message starting with `review_diff_failed` to that fixed code.
+   git's own output (stderr, which can echo the caller's ref or paths) is never kept; the debug log, which
+   records the error message (`src/debuglog.ts:21`), gets the step and status only. An empty diff is not a failure: the prompt then says
    `agent-mcp: the diff for <target> is empty`.
 4. **The prompt.** `firstPrompt(spec, diff?)` puts the diff after the `Review target:` line, which stays:
    `Diff for <target>, produced by agent-mcp:`, then the text in a fenced block. The fence is one backtick
@@ -69,7 +79,9 @@ intent: intent/2026-12-16-139-agy-review-diff.md
 
 ## Verification
 
-- O1: `test/diff.test.ts` on a temporary git repository: `uncommitted` holds a staged and an unstaged change
+- O1: `test/diff.test.ts` on a temporary git repository (a workspace in a subfolder sees only its own
+  changes, for all three targets; a repository with `format.pretty`, notes and `log.showSignature` set still
+  gives the commit's message): `uncommitted` holds a staged and an unstaged change
   plus an untracked file's name (not its content); `base:main` holds the branch's commits; `commit:<sha>`
   holds that commit. `test/agy-acp.test.ts`: a review with `review_target` has the `Diff for` block in its
   prompt, after the `Review target:` line.
