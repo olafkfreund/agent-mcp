@@ -1009,6 +1009,7 @@ export class RunManager {
         const error = outcome.error;
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
         if (run.stop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
+          error === "mcp_inventory_unexpected" ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;

@@ -290,6 +290,11 @@ None yet.
 - O1: live on p620 from the branch, scratch state, Codex 0.178.0: a restricted reviewer ask (`child_mcp` lists 1 of the host's 37 Codex MCP servers) → succeeded, and a native review → succeeded; the 36 disabled servers passed the inventory check as `"disabled"`
 - O1: the live failing case (an unlisted server enabled by a project config) was not set up; the replay tests carry it
 - 3: `sed -n '/^## Unreleased/,/^## [0-9]/p' CHANGELOG.md | grep -c "#146"` → 1; `grep -c "is not refused (#146)" docs/security.md` → 0
+- 2: after codex-diff r1: `node --test --test-name-pattern="#146" test/codex.test.ts test/runs.test.ts` → 6 pass (HTTP exempt; `sse` and untyped transports not exempt; one start under a matching transient pattern)
+- 2 red: the same tests with the pre-fix `src` → 2 fail
+- O3: `npm run check` → 774 pass, 0 fail
+- O1: capture (step 1's script) for each of the host's 7 `streamable_http` servers → C1 `"connected"` (6) or `"failed"` (1), C2 and C3 `"disabled"` (7 of 7)
+- O1: live on p620 with the stdio-only exemption → restricted ask and native review failed `mcp_inventory_unexpected`; the 7 unexpected names were exactly the HTTP servers (compared as sets, not printed); with stdio and HTTP exempt → both succeeded
 
 ## Review triage
 
@@ -307,3 +312,7 @@ None yet.
 - codex r3 F1 an app-server exit mid-walk could end as the generic exit error => fixed (plan)
 - codex r3 F2 the new deadline changed ruled inherit runs => fixed (plan)
 - codex r4: 0 findings
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 [blocker] the disabled-server exemption covered every transport, past the owner's stdio-only decision => fixed (only `stdio` and `streamable_http`, the latter after a live capture and a second owner decision; tests)
+- codex-diff r1 F2 a matching transient pattern could retry an inventory refusal and lose its diagnostic => fixed (`mcp_inventory_unexpected` is never retried; test asserts one start)
+- codex-diff r1 F3 a tool-rule mismatch (#114) names the allowed, ruled server in its error event => deferred: #167

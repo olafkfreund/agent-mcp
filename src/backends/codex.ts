@@ -847,7 +847,7 @@ async function startExec(
   };
 }
 
-type McpServer = { name: string; transport: { command?: string; args?: string[] } };
+type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[] } };
 
 export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Adapter {
   const settings = config.backends.codex;
@@ -877,7 +877,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       const path = `mcp_servers.${name}`;
       if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) {
         overrides.push("-c", `${path}.enabled=false`);
-        if (name !== "codex_apps") disabled.add(name);
+        // "disabled" was confirmed live for stdio and streamable_http servers only (#146); others are never exempt.
+        if (name !== "codex_apps" && (transport.type === "stdio" || transport.type === "streamable_http")) disabled.add(name);
       }
       if (basename(transport.command ?? "") === "agent-mcp" || transport.args?.some((arg) => arg.includes("agent-mcp"))) {
         overrides.push("-c", `${path}.env.AGENT_MCP_DEPTH=${JSON.stringify(spec.env.AGENT_MCP_DEPTH ?? String(spec.depth))}`);

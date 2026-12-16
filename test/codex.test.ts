@@ -921,6 +921,21 @@ test("Codex MCP inventory allow-list and disabled stdio server exemption (#146)"
   assert.equal(ghostResult.error, "mcp_inventory_unexpected");
   assert.ok(!(await ghost.messages()).some(({ method }) => method === "turn/start"));
 
+  // "disabled" was confirmed live for stdio and streamable_http only: a disabled HTTP server is exempt, and a
+  // disabled server of any other (or no) transport is not, even reporting "disabled".
+  for (const [transport, expected] of [[{ type: "streamable_http", url: "http://127.0.0.1:1/mcp" }, "succeeded"],
+    [{ type: "sse", url: "http://127.0.0.1:1/sse" }, "failed"], [{ command: "server" }, "failed"]] as const) {
+    const list = JSON.stringify([{ name: "allowed", transport: { type: "stdio", command: "server" } }, { name: "remote", transport }]);
+    const fake = await ruled(t, { thread: [page([row([]), row([], { name: "remote", runtimeStatus: "disabled" })])] },
+      undefined, { fakeFlags: ["--mcp-list", list] });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, expected, JSON.stringify(transport));
+    if (expected === "failed") {
+      assert.equal(result.error, "mcp_inventory_unexpected");
+      assert.ok(!(await fake.messages()).some(({ method }) => method === "turn/start"));
+    }
+  }
+
   // A disabled stdio server reporting "connected" fails.
   const connected = await ruled(t, { thread: [page([row([]), row([], { name: "blocked", runtimeStatus: "connected" })])] });
   const connectedResult = await (await connected.start()).done;

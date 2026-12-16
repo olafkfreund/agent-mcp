@@ -60,10 +60,10 @@ if (values.codex && argv.includes("mcp") && argv.includes("list")) {
     process.exit(process.exitCode);
   }
   console.log(JSON.stringify([
-    { name: "allowed", transport: { command: "server" } },
-    { name: "blocked", transport: { command: "server" } },
-    { name: "nested", transport: { command: "/bin/agent-mcp" } },
-    { name: "wrapper", transport: { command: "/bin/sh", args: ["-c", "exec agent-mcp serve"] } },
+    { name: "allowed", transport: { type: "stdio", command: "server" } },
+    { name: "blocked", transport: { type: "stdio", command: "server" } },
+    { name: "nested", transport: { type: "stdio", command: "/bin/agent-mcp" } },
+    { name: "wrapper", transport: { type: "stdio", command: "/bin/sh", args: ["-c", "exec agent-mcp serve"] } },
   ]));
   process.exit(0);
 }

@@ -4148,7 +4148,9 @@ test("tool rules: an adapter's tool_rules_unenforced start failure is the public
 
 test("mcp inventory: mcp_inventory_unexpected stays the public error and diagnostic reaches debug.log only (#146)", async (t) => {
   const adapter = fakeAdapter();
+  let starts = 0;
   adapter.start = async () => ({
+    ...(starts++, {}),
     pid: undefined,
     sessionId: () => undefined,
     async send() {},
@@ -4158,13 +4160,17 @@ test("mcp inventory: mcp_inventory_unexpected stays the public error and diagnos
       error: "mcp_inventory_unexpected", diagnostic: "mcp_inventory_unexpected: srv-safe",
     }),
   });
-  const { manager, request, stateDir } = await setup(t, adapter, { config: ruled({ child_mcp: ["llm-index"] }) });
+  // A matching transient pattern must not retry an inventory refusal.
+  const restricted = ruled({ child_mcp: ["llm-index"] });
+  const { manager, request, stateDir } = await setup(t, adapter,
+    { config: { ...restricted, policy: { ...restricted.policy, transient_errors: ["mcp_inventory"] } } });
   const id = idOf(await manager.start({ ...request, role: "explorer" }, deadline()));
   const status = await statusIs(manager, id, "failed");
   assert.ok(status);
   const result = await manager.result(id, deadline());
   assert.ok(result);
   assert.equal(result.error, "mcp_inventory_unexpected");
+  assert.equal(starts, 1);
   const serialized = JSON.stringify(resultWire(status, id, result));
   assert.ok(!serialized.includes("srv-safe"));
   const metaText = await readFile(join(stateDir, "runs", id, "meta.json"), "utf8");
