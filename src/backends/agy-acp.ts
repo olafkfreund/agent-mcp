@@ -649,12 +649,28 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     if (spec.resume_session && caps?.loadSession !== true && caps?.load_session !== true) {
       throw new Error("unsupported: agy acp cannot resume");
     }
-    const session = await request<{ sessionId?: unknown }>(spec.resume_session ? "session/load" : "session/new",
+    const session = await request<{ sessionId?: unknown; modes?: { availableModes?: unknown }; configOptions?: unknown }>(
+      spec.resume_session ? "session/load" : "session/new",
       { ...(spec.resume_session && { sessionId: spec.resume_session }), cwd: spec.cwd, mcpServers: [],
         ...(spec.read_dirs?.length && { additionalDirectories: spec.read_dirs }) });
     if (!spec.resume_session) {
       if (typeof session?.sessionId !== "string") throw new Error("agy acp request failed: session/new");
       sessionId = session.sessionId;
+    }
+    const availableModes = session?.modes?.availableModes;
+    if (Array.isArray(availableModes) && !availableModes.some(entry => entry?.id === mode)) {
+      throw new Error("unsupported: agy acp does not offer the requested mode");
+    }
+    if (spec.effort && Array.isArray(session?.configOptions)) {
+      const thoughtLevel = session.configOptions.find(entry => entry?.id === "thought_level");
+      if (thoughtLevel) {
+        const advertised: unknown = thoughtLevel.options;
+        const options = Array.isArray(advertised)
+          ? advertised.flatMap(entry => Array.isArray(entry?.options) ? entry.options : [entry]) : [];
+        if (!options.some(option => option?.value === spec.effort)) {
+          throw new Error("unsupported: agy acp does not offer the requested effort");
+        }
+      }
     }
     sink({ t: Date.now(), type: "status", status: "init" });
     await request("session/set_mode", { sessionId, modeId: mode });

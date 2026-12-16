@@ -331,6 +331,9 @@ Revert the squash commit. No state, config or agy file is written by this change
 - 2: `node --test test/agy-acp.test.ts test/agy.test.ts test/cli.test.ts` → 169 pass, 0 fail
 - 2 red: `node --test test/agy-acp.test.ts test/agy.test.ts` on the old src → 4 fail
 - 2: `npm run check` → 699 pass, 0 fail
+- 3: `node --test test/agy-acp.test.ts` → 101 pass, 0 fail
+- 3 red: `node --test test/agy-acp.test.ts` on the step-2 src → 6 fail
+- 3: `npm run check` → 708 pass, 0 fail
 
 ## Review triage
 - codex r1: 4 findings

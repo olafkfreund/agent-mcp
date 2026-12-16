@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
 import { acpHandshake, answerPermission, firstPrompt, handshakeOf, openImageSource, settingsFingerprint } from "../src/backends/agy-acp.ts";
-import type { RunEvent, RunHandle, RunSpec } from "../src/backends/types.ts";
+import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
 import { git, verdict } from "../src/policy.ts";
@@ -317,10 +317,60 @@ test("agy acp implement allows commands, refuses auto mode and unknown effort be
   assert.equal(out.status, "succeeded", out.error);
   assert.deepEqual(out.denied_actions, []);
   const lines = await fake.transcript();
+  assert.ok(!lines.some(line => line.advertised));
   assert.equal(lines.find((line) => line.method === "session/set_mode").params.modeId, "accept-edits");
   await assert.rejects(fake.start({ kind: "implement", mode: "auto" }), /mode auto is not supported/);
   await assert.rejects(fake.start({ effort: "max" }), /effort max is not supported/);
 });
+
+for (const [kind, sessionModes, resume_session] of [
+  ["implement", ["default", "plan"], undefined],
+  ["ask", ["default", "accept-edits"], undefined],
+  ["implement", ["default", "plan"], "old-session"],
+] as const) {
+  test(`agy ACP refuses an unavailable ${kind} mode on session/${resume_session ? "load" : "new"} (#149)`, async t => {
+    const fake = await harness(t, { sessionModes });
+    const out = await (await fake.start({ kind, resume_session })).done;
+    const lines = await fake.transcript();
+    assert.deepEqual(lines.find(line => line.advertised)?.advertised, { modes: sessionModes });
+    assert.ok(lines.some(line => line.method === (resume_session ? "session/load" : "session/new")));
+    assert.equal(out.status, "failed");
+    assert.equal(out.error, "unsupported: agy acp does not offer the requested mode");
+    assert.ok(!lines.some(line => ["session/set_mode", "session/prompt"].includes(line.method)));
+  });
+}
+
+test("agy ACP refuses auto before launch even when the backend offers it (#149)", async t => {
+  const fake = await harness(t, { sessionModes: ["default", "accept-edits", "auto", "plan"] });
+  await assert.rejects(fake.start({ kind: "implement", mode: "auto" }), UnsupportedError);
+  assert.deepEqual(await fake.transcript(), []);
+});
+
+for (const [shape, thoughtLevels, effort, supported] of [
+  ["flat", ["low", "high"], "medium", false],
+  ["flat", ["low", "high"], "high", true],
+  ["grouped", [{ options: [{ value: "high" }] }], "high", true],
+  ["grouped", [{ options: [{ value: "high" }] }], "medium", false],
+  ["unrecognized", [{ group: "x" }], "high", false],
+] as const) {
+  test(`agy ACP checks ${effort} against ${shape} thought levels (#149)`, async t => {
+    const fake = await harness(t, { thoughtLevels });
+    const out = await (await fake.start({ effort })).done;
+    const lines = await fake.transcript();
+    const advertised = shape === "flat" ? [{ value: "low", name: "low" }, { value: "high", name: "high" }] : thoughtLevels;
+    assert.deepEqual(lines.find(line => line.advertised)?.advertised, { thoughtLevels: advertised });
+    const set = lines.find(line => line.method === "session/set_config_option");
+    if (supported) {
+      assert.equal(out.status, "succeeded", out.error);
+      assert.deepEqual(set?.params, { sessionId: "s-acp", configId: "thought_level", value: effort });
+    } else {
+      assert.equal(out.status, "failed");
+      assert.equal(out.error, "unsupported: agy acp does not offer the requested effort");
+      assert.equal(set, undefined);
+      assert.ok(!lines.some(line => line.method === "session/prompt"));
+    }
+  });
+}
 
 test("answerPermission: implement denies a command naming a credential path in any home spelling (#88)", () => {
   const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
