@@ -1,14 +1,16 @@
 ---
-status: approved
+status: draft
 issue: 141
 spec: spec/2026-12-16-141-codex-review-text-usage.md
 coders:
   1: agy     # another provider named: owner wants a Codex/agy team per finding; Codex reviews its own protocol
   3: agy     # another provider named: same team split as step 1
+  4: agy     # another provider named: same team split; Codex reviews
 tiers:
   1: "standard — local new logic in one handler, with fixture-replay regression tests"
   2: "light — changelog only"
   3: "standard — run-record field and adapter baseline, three files, with replay and manager tests"
+  4: "standard — adapter-only baseline from the resume report, removing step 3's record lookup, replay tests"
 reviewers:
   - codex    # plan review (team policy)
   - codex    # diff review: agy implemented step 1; Codex knows its app-server events
@@ -34,13 +36,16 @@ longer replaces it. Usage: `thread/tokenUsage/updated` carries `total` and `last
 recorded by the newest earlier agent-mcp run on the same session; with no such record usage is unset; each
 update reports `total − baseline` per field and a negative field leaves that update unset. Exec is unchanged.
 Steps 1 and 2 are done (`837e03c`, `45e30b5`); step 3 replaces step 1's `total − last` baseline.
+Spec reopened again after diff review r3: step 4 replaces step 3's run-record baseline with the total Codex
+reports right after `thread/resume` (a `thread/tokenUsage/updated` carrying the previous turn's id, before
+any turn; probed on codex 0.178). With no such report before the run's own first update, usage is unknown.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 a native review's final_text is the review item's text | codex.test.ts replay, red first | pre-merge |
-| O2 a resumed run's usage counts only its own tokens | codex.test.ts replays with a recorded baseline, and runs.test.ts lookup | pre-merge |
+| O2 a resumed run's usage counts only its own tokens | codex.test.ts replays with a resume report; live resume on p620 | pre-merge |
 | O3 non-review, new and exec runs report as today | existing codex.test.ts tests unchanged | pre-merge |
 | O4 npm run check passes | `npm run check` | pre-merge |
 
@@ -115,6 +120,38 @@ Steps 1 and 2 are done (`837e03c`, `45e30b5`); step 3 replaces step 1's `total �
    (results are a `Pick` at `runs.ts:1465`). Exec paths (`useExec`) unchanged. oxlint `--deny-warnings`.
    Skills: none
 
+4. Baseline from Codex's resume report (spec reopened after diff review r3):
+   - Remove step 3's run-record parts: `usageBaseline()` and its call and the `app` gate in `src/runs.ts`;
+     the `thread_usage` write at finish; `request.resume_session` at both admission sites (~676, ~738);
+     `Meta.thread_usage` and `Meta.request.resume_session` in `src/run-schemas.ts`; `RunSpec.usage_baseline`
+     and `BackendOutcome.thread_usage` in `src/backends/types.ts`; both #141 manager tests in
+     `test/runs.test.ts`. `git diff origin/main -- src/runs.ts src/run-schemas.ts src/backends/types.ts
+     test/runs.test.ts` is then empty.
+   - `src/backends/codex.ts` `receive` (~412-420), before the `!active` drop: for a resumed run, a
+     `thread/tokenUsage/updated` on this thread received while this run has no own turn id yet (`active?.id`
+     unset) fixes `priorTurn` (first such `turnId`). Every update whose `turnId === priorTurn` sets the
+     baseline to its `total` and is not reported. The handler then returns. Other updates are the run's own:
+     report `total − baseline` per field, or no usage when the baseline is unset (no report came) or a
+     field is negative. A new thread keeps the zero baseline. Drop the `usage_baseline` branch.
+   Tests in `test/codex.test.ts`, replacing step 3's adapter tests:
+   - The resumed `setup + second` replay with a resume report inserted in-test after the
+     `thread/resume` reply (the `first` turn's id and its total from `ask-schema-review.ndjson:26`) →
+     65,308 / 85 / 65,393, and no usage event for the report itself.
+   - The report arriving before `startTurn` (while `active` is unset) → the same result.
+   - Without a report → `usage` undefined and no usage event.
+   - A report with total 51,865 (`steer-interrupt.ndjson:35`'s turn), then line 53's repeated update as this
+     run's own turn → 0 / 0 / 0.
+   - A new thread → unchanged.
+   → verify by `node --test test/codex.test.ts test/runs.test.ts`, then `npm run check`. Red: the
+   report-before-`startTurn` and no-report tests fail on the step-3 code given no `usage_baseline`.
+   Live on p620 (scratch state): a Codex ask, then a resume → the resumed usage equals the resume's
+   thread total minus the first run's.
+   Deps: 3
+   Traps: the report arrives after the `thread/resume` reply, possibly before `startTurn` sets `active`;
+   a review's turn id comes from the `review/start` reply (`active.id` stays unset until then). Exec paths
+   unchanged. oxlint `--deny-warnings`. Do not read `node_modules`.
+   Skills: none
+
 ## Post-merge
 
 1. Deploy with the other wave-1 fixes (p620, razer).
@@ -139,6 +176,9 @@ Revert the squash commit.
   that died before finishing makes the next resume's usage unknown; any unfinished run on the session also
   makes it unknown; exec-mode Codex (`profile_mode: exec` or a role profile) skips the lookup. Same spec
   decision: baseline = the newest earlier run's recorded total, else unknown.
+- Diff review r3 showed record order is not thread order (concurrent admission, queue order, refusals) and
+  that `request.resume_session` leaks into `runs_list`. The spec was reopened (`196d4e0`); step 4 removes
+  the record lookup. This plan change needs re-approval.
 
 ## Evidence
 
@@ -169,3 +209,8 @@ Revert the squash commit.
 - codex-diff r2 F1 [blocker] a queued resume used a total that another open run would make stale => fixed (open run on the session → unknown; test)
 - codex-diff r2 F2 [blocker] a resume that died before finish was skipped, so an older total was used => fixed (request.resume_session recorded and matched; test)
 - codex-diff r2 F3 exec resumes scanned every record for nothing => fixed (lookup gated on app-server)
+- codex-diff r3: 4 findings
+- codex-diff r3 F1 [blocker] request.resume_session leaks into runs_list and breaks its schema => fixed (step 4 removes it)
+- codex-diff r3 F2 [blocker] simultaneous admissions take the same baseline => fixed (step 4: Codex's own total at resume)
+- codex-diff r3 F3 [blocker] admission order is not session order => fixed (step 4)
+- codex-diff r3 F4 a refused resume poisons the lookup => fixed (step 4 removes the lookup)
