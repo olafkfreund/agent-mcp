@@ -386,6 +386,8 @@ None yet.
 - 4: `node --test test/codex.test.ts test/server.test.ts` → 104 pass (agy run f004aba6, rerun by the lead)
 - 4 red: `node --test test/codex.test.ts test/server.test.ts` with the new tests and the old `src` → 2 fail
 - 3: `npm run check` with steps 3 and 4 together → 680 pass, 0 fail (before the rebase on main)
+- 5: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 skipped (tested version is still 0.172.0, installed Codex 0.178.0; agy run 48221a15, rerun by the lead)
+- 5: the same with the gate temporarily compared to "0.178.0" (not committed) → 1 pass, 0 fail against the real binary under `unshare -rn`
 
 ## Review triage
 
