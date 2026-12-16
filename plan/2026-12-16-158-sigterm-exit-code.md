@@ -40,8 +40,8 @@ code (143 by convention), so `exit.signal` is null and finished work is reported
   `succeeded`.
 - **O2.** The same holds for the agy print transport and for Claude.
 - **O3.** An ordinary answered run (not cancelled, not an ACP policy stop) whose child exits with any other
-  nonzero code after agent-mcp's SIGTERM, or with 143 when agent-mcp sent no SIGTERM, still ends `failed` with
-  that exit code: a nonzero code the child chose is kept.
+  nonzero code after agent-mcp's SIGTERM, or with 143 when agent-mcp delivered no SIGTERM to its process group,
+  still ends `failed` with that exit code: a nonzero code the child chose is kept.
 - **O4.** Runs that end on their own are unchanged; `npm run check` passes.
 
 ## Design
@@ -64,7 +64,11 @@ const stoppedByUs = (exit: Pick<BackendOutcome, "exit_code" | "signal">) =>
 
 `signalled` is true only when `terminate()`'s SIGTERM was delivered: `signalGroup()` returns whether
 `process.kill()` succeeded (false when the child had already exited or on `ESRCH`), and `terminate()` records
-it. A child that exited 143 on its own before our signal could reach it is therefore not counted as ours.
+it. A child that exited 143 on its own, with its whole group gone before our signal, is therefore not counted
+as ours. Known limit, accepted: the signal goes to the process group, so if the leader has already exited 143
+but a descendant is still in the group, the send succeeds and the leader's own 143 is counted as ours. That
+needs the leader to exit 143 by itself in the same moment agent-mcp's 5 s grace runs out after a finished turn;
+the cost is one finished run reported `succeeded`, as it would have been had the signal reached it.
 `killTimer` is still set as now, so the SIGKILL fallback is unchanged. The argument type is the one
 `launch().closed` already resolves to (`signal` is `string | null`).
 
@@ -101,7 +105,7 @@ Rejected:
    - `test/fixtures/agy/fake-acp.mjs`: scenario `termExit` (number). When set, the `acp` process installs the
      same SIGTERM handler and does not exit on stdin EOF (keep it alive with an interval).
    - Tests, one pair per adapter, next to the existing shutdown tests: an answered turn whose child exits 143 on
-     SIGTERM → `succeeded`, exit_code 0; the same with exit 1 → `failed`, reason `exit_nonzero`. Each waits the
+     SIGTERM → `succeeded`, exit_code 0; the same with exit 1 → `failed`, raw `exit_code` 1. Each waits the
      5 s shutdown grace: give the tests `{ timeout: 20_000 }`.
    - One more test in `test/agy.test.ts`: an answered print replay with the existing `--exit 143` (the child
      exits 143 on its own at stdin EOF, no SIGTERM) → `failed`, raw `exit_code` 143. It passes before and after
@@ -148,3 +152,6 @@ None yet.
 - codex-plan r1 F2 [blocker] no test that a spontaneous 143 without our SIGTERM still fails => fixed (agy print `--exit 143` case)
 - codex-plan r1 F3 `killTimer` records a SIGTERM attempt even when delivery failed => fixed (`signalled` from `signalGroup()`'s result)
 - codex-plan r1 F4 O3's wording covered exit 0, cancel and policy stops => fixed (O3 scoped to ordinary answered runs and nonzero codes)
+- codex-plan r2: 2 findings
+- codex-plan r2 F1 [blocker] a group send can succeed after the leader already exited 143 while a descendant lives, so 143 is counted as ours => fixed (O3 stated as a delivered group SIGTERM; the limit documented and accepted in Design)
+- codex-plan r2 F2 the code-1 cases asserted only `failed`, not the kept code => fixed (assert raw `exit_code` 1)
