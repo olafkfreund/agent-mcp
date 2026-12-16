@@ -108,13 +108,23 @@ export function namesCredential(line: string, paths: string[], home: string): bo
   });
 }
 
+export function agySettingsPaths(home: string): string[] {
+  const config = join(home, ".gemini/config");
+  return [join(home, ".gemini/antigravity-cli/settings.json"), join(config, "config.json"), join(config, "hooks.json"),
+    join(config, "mcp_config.json"), join(config, "hooks"), join(config, "plugins")];
+}
+
+function namesAgySetting(line: unknown, settingsHome?: string): boolean {
+  return typeof line === "string" && !!settingsHome && namesCredential(line, agySettingsPaths(settingsHome), settingsHome);
+}
+
 /** An ACP denial as fixed values (#123): the command's program only for this run's own live request. */
 function acpDenial(name: string, reason: DenialReason | undefined, liveCall: ToolCall | undefined, spec: RunSpec): Denial {
   const kind = name === "run_command" ? "command"
     : name === "call_mcp_tool" || name.startsWith("mcp_") || name === "list_resources" || name === "read_resource" ? "mcp" : "other";
   const line = kind === "command" ? liveCall?.rawInput?.CommandLine : undefined;
   const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: homedir() };
-  const where = commandWhere(line, ctx);
+  const where = namesAgySetting(line, spec.env.HOME ?? homedir()) ? "credential" : commandWhere(line, ctx);
   const program = programOf(line);
   return { name, kind, ...(where && { where }), ...(program && { program }), ...(reason && { reason }) };
 }
@@ -127,6 +137,7 @@ export function answerPermission(
   home = homedir(),
   rules?: ToolRules,
   servers: string[] = [],
+  settingsHome?: string,
 ): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string; reason?: DenialReason } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
@@ -152,7 +163,7 @@ export function answerPermission(
     }
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     const line = call.rawInput?.CommandLine;
-    allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home);
+    allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home) && !namesAgySetting(line, settingsHome ?? home);
     if (typeof line === "string" && !allowed) reason = "credential_path";
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];
@@ -398,7 +409,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       // A request from agy. Its text never reaches events: only the decision and the tool name.
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
-        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined, spec.child_mcp_tools, servers);
+        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined,
+          spec.child_mcp_tools, servers, spec.env.HOME);
         if (live) {
           const permCall = message.params?.toolCall as ToolCall | undefined;
           const permId = typeof permCall?.toolCallId === "string" ? permCall.toolCallId.slice(0, 128) : undefined;

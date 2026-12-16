@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, symlink, writeFile
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
 import { acpHandshake, answerPermission, firstPrompt, handshakeOf, openImageSource } from "../src/backends/agy-acp.ts";
@@ -338,6 +338,39 @@ test("answerPermission: implement denies a command naming a credential path in a
   for (const line of ["cat README.md", "ls ~/projects", "echo $HOME"]) assert.equal(decide(line).allowed, true, line);
   // No credential paths: the #87 behaviour.
   assert.equal(answerPermission("implement", { toolCall: command("cat ~/.ssh/id_x"), options }, []).allowed, true);
+});
+
+test("answerPermission protects agy settings under the child's HOME (#149)", () => {
+  const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+  const decide = (line: string) =>
+    answerPermission("implement", { toolCall: command(line), options }, [], [], "/home/u", undefined, [], "/srv/child");
+  for (const line of ["cat /srv/child/.gemini/config/hooks.json", "cat ~/.gemini/config/hooks.json",
+    "cat $HOME/.gemini/antigravity-cli/settings.json", 'cat "${HOME}"/.gemini/config/mcp_config.json',
+    "cp x /srv/child/.gemini/config/plugins/", "ls ~/.gemini/config/hooks/"]) {
+    const decision = decide(line);
+    assert.equal(decision.allowed, false, line);
+    assert.equal(decision.reason, "credential_path", line);
+  }
+  for (const line of ["ls ~/.gemini/config/skills", "ls ~/.gemini/antigravity-cli/brain", "cat README.md"]) {
+    assert.equal(decide(line).allowed, true, line);
+  }
+});
+
+test("agy acp denies settings commands with empty credential_paths (#149)", async (t) => {
+  const fake = await harness(t, {});
+  const childHome = fake.spec.env.HOME;
+  assert.equal(childHome, fake.cwd);
+  assert.ok(isAbsolute(childHome));
+  assert.notEqual(childHome, homedir());
+  const permissions = [command(`cat ${childHome}/.gemini/config/hooks.json#MARKER`), command("cat ~/.gemini/config/config.json")];
+  await writeFile(join(fake.cwd, "scenario.json"), JSON.stringify({ turns: [{ permissions }] }));
+  const out = await (await fake.start({ kind: "implement", credential_paths: [] })).done;
+  const replies = (await fake.transcript()).filter(line => line.permission);
+  assert.deepEqual(replies.map(line => line.reply.result.outcome.optionId), ["deny", "deny"]);
+  assert.deepEqual(out.denied_actions, ["run_command", "run_command"]);
+  assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => [e.reason, e.where]),
+    [["credential_path", "credential"], ["credential_path", "credential"]]);
+  assert.ok(!JSON.stringify([fake.events, out]).includes("MARKER"));
 });
 
 test("agy acp implement reports a credential command as denied_actions with the tool name only (#88)", { timeout: 20_000 }, async (t) => {

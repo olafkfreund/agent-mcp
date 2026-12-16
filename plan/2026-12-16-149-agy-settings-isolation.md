@@ -319,9 +319,13 @@ Revert the squash commit. No state, config or agy file is written by this change
 
 ## Deviations
 
-None yet.
+- Step 1: the settings home falls back to the server's home when the child env has no `HOME`, so the check fails
+  closed (the plan passed `spec.env.HOME`, which `policy.ts` copies only when the server has it).
 
 ## Evidence
+- 1: `node --test test/agy-acp.test.ts` → 77 pass, 0 fail
+- 1 red: `node --test test/agy-acp.test.ts` on the old src → 2 fail (hooks.json allowed; both commands answered allow)
+- 1: `npm run check` → 681 pass, 0 fail
 
 ## Review triage
 - codex r1: 4 findings
