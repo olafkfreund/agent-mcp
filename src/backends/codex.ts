@@ -2,7 +2,7 @@ import { readlinkSync, realpathSync, statSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import { herdrWarn, herdrWrap } from "../herdr.ts";
 import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunHandle, type RunSpec } from "./types.ts";
+import { toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.172/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.172/ApplyPatchApprovalResponse.ts";
 import type { ExecCommandApprovalResponse } from "./codex-protocol/0.172/ExecCommandApprovalResponse.ts";
@@ -27,6 +28,7 @@ import type { ModelListResponse } from "./codex-protocol/0.172/v2/ModelListRespo
 import type { PermissionsRequestApprovalResponse } from "./codex-protocol/0.172/v2/PermissionsRequestApprovalResponse.ts";
 import type { ReviewStartParams } from "./codex-protocol/0.172/v2/ReviewStartParams.ts";
 import type { ReviewStartResponse } from "./codex-protocol/0.172/v2/ReviewStartResponse.ts";
+import type { SandboxPolicy } from "./codex-protocol/0.172/v2/SandboxPolicy.ts";
 import type { ThreadResumeParams } from "./codex-protocol/0.172/v2/ThreadResumeParams.ts";
 import type { ThreadResumeResponse } from "./codex-protocol/0.172/v2/ThreadResumeResponse.ts";
 import type { ThreadStartParams } from "./codex-protocol/0.172/v2/ThreadStartParams.ts";
@@ -158,6 +160,59 @@ function permissionsFor(spec: RunSpec) {
   if (!targets.length || sandbox === "danger-full-access") return { sandbox };
   const filesystem = Object.fromEntries(targets.map((path) => [path, "deny" as const]));
   return { sandbox, profile: { extends: sandbox === "read-only" ? ":read-only" : ":workspace", filesystem } };
+}
+
+const expectedSandbox: Record<NonNullable<ThreadStartParams["sandbox"]>, SandboxPolicy["type"]> = {
+  "read-only": "readOnly",
+  "workspace-write": "workspaceWrite",
+  "danger-full-access": "dangerFullAccess",
+};
+
+/** First mismatched or malformed effective setting from a Codex thread/start or thread/resume reply (#147). */
+function settingsMismatch(
+  reply: Partial<Pick<ThreadStartResponse, "cwd" | "approvalPolicy" | "sandbox">>,
+  spec: RunSpec,
+  sandbox: NonNullable<ThreadStartParams["sandbox"]>,
+) {
+  const cwd: unknown = reply.cwd;
+  if (cwd !== undefined) {
+    if (typeof cwd !== "string" || !isAbsolute(cwd)) return "cwd";
+    try {
+      if (realpathSync(cwd) !== realpathSync(spec.cwd)) return "cwd";
+    } catch {
+      return "cwd";
+    }
+  }
+  const approval: unknown = reply.approvalPolicy;
+  if (approval !== undefined && approval !== "never") return "approvalPolicy";
+  const policy: unknown = reply.sandbox;
+  if (policy !== undefined) {
+    if (!policy || typeof policy !== "object" || Array.isArray(policy)) return "sandbox";
+    const { type, networkAccess, writableRoots } = policy as {
+      type?: unknown; networkAccess?: unknown; writableRoots?: unknown;
+    };
+    const expected = expectedSandbox[sandbox];
+    if (type !== expected) return "sandbox";
+    if ((expected === "readOnly" || expected === "workspaceWrite") && networkAccess !== false) {
+      return "sandbox.networkAccess";
+    }
+    if (expected === "workspaceWrite") {
+      if (!Array.isArray(writableRoots)) return "sandbox.writableRoots";
+      let base: string;
+      try {
+        base = realpathSync(spec.cwd);
+      } catch {
+        return "sandbox.writableRoots";
+      }
+      const prefix = base.endsWith(sep) ? base : base + sep;
+      for (const root of writableRoots as unknown[]) {
+        if (typeof root !== "string" || !isAbsolute(root)) return "sandbox.writableRoots";
+        const real = denyTarget(root);
+        if (real === undefined || (real !== base && !real.startsWith(prefix))) return "sandbox.writableRoots";
+      }
+    }
+  }
+  return undefined;
 }
 
 function reviewTarget(spec: RunSpec): ReviewStartParams["target"] {
@@ -549,9 +604,16 @@ async function startAppServer(
     };
     const resume: ThreadResumeParams | undefined = spec.resume_session
       ? { ...params, threadId: spec.resume_session, excludeTurns: true } : undefined;
-    const { thread } = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
+    const reply = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
       : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
+    const { thread } = reply;
     sessionId = thread.id;
+    const safeName = (value: unknown) => typeof value === "string" && toolName.test(value) ? value : undefined;
+    const model = safeName(reply.model);
+    const provider = safeName(reply.modelProvider);
+    sink({ t: Date.now(), type: "status", status: "init", ...(model && { model }), ...(provider && { provider }) });
+    const field = settingsMismatch(reply, spec, sandbox);
+    if (field) throw new Error(`effective_settings_mismatch: ${field}`);
     if (enabled.size) await checkThreadTools(rpc.request, thread.id, enabled);
     if (terminal) return;
     // A review with a schema runs as an ordinary read-only turn: review/start takes no output schema.

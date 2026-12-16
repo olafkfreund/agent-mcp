@@ -240,6 +240,9 @@ Revert the squash commit.
 - 1: e workspace-write + profile → same as b
 - 1: f resume (earlier thread 01a27e7b-aec5-7cd3-9f3d-1afda4b807db, excludeTurns) as b → same as b
 - 1: gate passed: no MISMATCH or MALFORMED, no writable root outside S. Note: the tmp flags are false, so workspace-write also writes /tmp and $TMPDIR (Codex default, unchanged, not a writable root)
+- 2: `node --test test/codex.test.ts` → 62 pass, 0 fail
+- 2 red: `node --test test/codex.test.ts` on the old src → 21 fail (mismatch, malformed, resume and init-event cases)
+- 2: `npm run check` → 704 pass, 1 fail: `slow spawn answers before the deadline` (test/runs.test.ts, untouched; host loaded by three agent runs); alone 3 of 3 pass
 
 ## Review triage
 - codex r1: 4 findings
