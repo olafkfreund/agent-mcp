@@ -32,7 +32,7 @@ Approved decisions (spec): on the app-server transport, the reply to `thread/sta
 whole. Before the first turn, each field it carries is compared with what agent-mcp asked for. A field that
 is absent is not a mismatch; a field that is present but malformed is.
 
-- `cwd`: `realpath` of the reply's `cwd` equals `realpath(spec.cwd)`; a reply path that cannot be resolved is
+- `cwd`: absolute, and its `realpath` equals `realpath(spec.cwd)`; a relative or unresolvable reply path is
   a mismatch.
 - `approvalPolicy`: exactly `"never"` (a string other than that, or the `granular` object, is a mismatch).
 - `sandbox`: its `type` matches the mode asked for: `read-only` → `readOnly`, `workspace-write` →
@@ -123,9 +123,10 @@ Choices the spec left to the plan:
      `reply` is `Partial<Pick<ThreadStartResponse, "cwd" | "approvalPolicy" | "sandbox">>` and `sandbox` is the
      mode from `permissionsFor`. It returns the first mismatching fixed field name, or `undefined`. Each field
      is read as `unknown` and checked with `typeof`/`Array.isArray`, so a malformed value is a mismatch:
-     `cwd` (string, realpath equal, unresolvable → `cwd`); `approvalPolicy` (`=== "never"`); `sandbox` (an object
-     whose `type` is the asked type, else `sandbox`; `externalSandbox` → `sandbox`); for `readOnly` and
-     `workspaceWrite`, `networkAccess === false` else `sandbox.networkAccess`; for `workspaceWrite`,
+     `cwd` (a string, `isAbsolute` before any realpath, realpath equal; relative or unresolvable → `cwd`);
+     `approvalPolicy` (`=== "never"`); `sandbox` (an object whose `type` is the asked type, else `sandbox`;
+     `externalSandbox` → `sandbox`); for `readOnly` and `workspaceWrite`, `networkAccess === false` else
+     `sandbox.networkAccess`; for `workspaceWrite`,
      `writableRoots` an array of strings, each `isAbsolute`, resolved by `denyTarget(root)` to a defined
      path `real`, and inside the cwd (`real === cwd || real.startsWith(cwd.endsWith(sep) ? cwd : cwd + sep)`,
      `cwd` being `realpathSync(spec.cwd)`), else `sandbox.writableRoots`. There is no allow list: agent-mcp adds
@@ -149,16 +150,19 @@ Choices the spec left to the plan:
      - proceeds (`succeeded`, a `turn/start` sent): an ask with `reply.sandbox = { type: "readOnly",
        networkAccess: false }`; an ask with `credential_paths` (profile `:read-only`) and the same reply; an
        implement with `sandbox: "workspace-write"` and `credential_paths` (profile `:workspace`), whose `reply`
-       callback does `mkdir(join(cwd, "sub"))` and returns `{ type: "workspaceWrite", writableRoots:
+       callback does `mkdir(join(cwd, "sub"))` and returns `{ sandbox: { type: "workspaceWrite", writableRoots:
        [join(cwd, "sub"), join(cwd, "sub", "missing")], networkAccess: false, excludeTmpdirEnvVar: false,
-       excludeSlashTmp: false }`; a `reply` callback that does `symlink(cwd, join(cwd, "self"))` and returns
-       `{ cwd: join(cwd, "self") }`; `cwd`, `approvalPolicy` and `sandbox` all absent.
+       excludeSlashTmp: false } }` (under `sandbox`, since the harness merges at the reply's top level); the
+       same implement with the callback's `sandbox.type` changed to `readOnly` fails with `sandbox` and no turn,
+       so the positive case cannot pass with the check broken; a `reply` callback that does `symlink(cwd,
+       join(cwd, "self"))` and returns `{ cwd: join(cwd, "self") }`; `cwd`, `approvalPolicy` and `sandbox` all absent.
      - fails with `result.error` matching `^effective_settings_mismatch: <field>$` and no `turn/start` or
        `review/start` in `fake.messages()`: `networkAccess: true` on `readOnly` (`sandbox.networkAccess`);
        `approvalPolicy: "on-request"` and `approvalPolicy: 7` (`approvalPolicy`); `cwd` another `mkdtemp`
-       directory (`cwd`); `workspaceWrite` asked and `readOnly` replied, `externalSandbox`, and `sandbox` without
-       `type` (`sandbox`); `sandbox.writableRoots` for each of: `[tmpdir()]`; a relative root `["sub"]`; a
-       missing descendant under a symlink pointing outside cwd (callback: `outside = await mkdtemp(...)` removed
+       directory and a relative `cwd`, `relative(process.cwd(), cwd)` from the callback (`cwd`);
+       `workspaceWrite` asked and `readOnly` replied, `externalSandbox`, and `sandbox` without `type` (`sandbox`);
+       `sandbox.writableRoots` for each of: `[tmpdir()]`; a relative root `["sub"]`; a missing descendant
+       under a symlink pointing outside cwd (callback: `outside = await mkdtemp(...)` removed
        in `t.after`, `symlink(outside, join(cwd, "out"))`, root `join(cwd, "out", "missing")`; red against a
        prefix check on the unresolved string); an unresolvable root (callback: `symlink("loop", join(cwd,
        "loop"))`, root `join(cwd, "loop", "x")`).
@@ -232,3 +236,6 @@ None yet.
 - codex r1 F2 [blocker] live probe cannot authorize outside roots; allow list dropped => fixed (plan)
 - codex r1 F3 probe gate missed cwd/type mismatches, incomplete capture and failed resume => fixed (plan)
 - codex r1 F4 static reply override could not use the harness cwd => fixed (plan)
+- codex r2: 2 findings
+- codex r2 F1 a relative reported cwd could pass via process-cwd resolution => fixed (plan: isAbsolute first; test)
+- codex r2 F2 workspace-profile test put the policy at the top level, so sandbox went unchecked => fixed (plan)
