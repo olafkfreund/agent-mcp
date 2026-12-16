@@ -323,6 +323,8 @@ Revert the squash commit. No state, config or agy file is written by this change
   closed (the plan passed `spec.env.HOME`, which `policy.ts` copies only when the server has it).
 - Step 2: `test/cli.test.ts:723`'s agy spec gains `HOME: root`, since an agy run now needs an absolute HOME (a
   file the plan did not list).
+- Step 4: `schema/config.schema.json` is regenerated (`npm run schema`) for the six new defaults, and
+  `test/claude.test.ts:194` expects 23 deny-rule pairs, not 17; files the plan did not list.
 
 ## Evidence
 - 1: `node --test test/agy-acp.test.ts` → 77 pass, 0 fail
@@ -334,6 +336,9 @@ Revert the squash commit. No state, config or agy file is written by this change
 - 3: `node --test test/agy-acp.test.ts` → 101 pass, 0 fail
 - 3 red: `node --test test/agy-acp.test.ts` on the step-2 src → 6 fail
 - 3: `npm run check` → 708 pass, 0 fail
+- 4: `node --test test/config.test.ts test/claude.test.ts` → 47 pass, 0 fail
+- 4 red: `node --test test/config.test.ts` on the step-3 src → 2 fail (17 defaults, not 23)
+- 4: `npm run check` → 706 pass, 2 fail: `batch members use ordinary slots…` and `a failing chained review logs review_chain…`, both 5 s timing tests, while p620's load average was 390 (another session's clang build); the batch test fails the same way on the #147 branch and without step 4's src, so CI decides
 
 ## Review triage
 - codex r1: 4 findings
