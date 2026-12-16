@@ -145,6 +145,13 @@ Revert the PR's squash commit; the three adapters return to the signal-only rule
 None yet.
 
 ## Evidence
+- 1: `node --test --test-name-pattern="#158" test/agy.test.ts test/agy-acp.test.ts test/claude.test.ts` → 7 pass, 0 fail
+- 1 red: `node --test --test-name-pattern="#158" test/agy.test.ts test/agy-acp.test.ts test/claude.test.ts` (old src) → 3 fail (the three exit-143-on-SIGTERM cases), 4 pass
+- 1: `grep -rn "terminated()" src` → no match
+- O1: `node --test --test-name-pattern="#158" test/agy-acp.test.ts` → the 143 case ends succeeded, exit_code 0
+- O2: `node --test --test-name-pattern="#158" test/agy.test.ts test/claude.test.ts` → the 143 cases end succeeded
+- O3: `node --test --test-name-pattern="#158" test/agy.test.ts test/agy-acp.test.ts test/claude.test.ts` → the code-1 cases end failed with exit_code 1; the spontaneous 143 ends failed with exit_code 143
+- O4: `npm run check` → 784 pass, 0 fail, 0 skipped
 
 ## Review triage
 - codex-plan r1: 4 findings

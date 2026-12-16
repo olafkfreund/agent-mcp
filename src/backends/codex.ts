@@ -324,6 +324,7 @@ export async function launch<T>(
   let exited = false;
   let exitTimer: NodeJS.Timeout | undefined;
   let killTimer: NodeJS.Timeout | undefined;
+  let signalled = false;
   const closed = new Promise<Pick<BackendOutcome, "exit_code" | "signal">>((resolve) => {
     let graceTimer: NodeJS.Timeout | undefined;
     child.on("error", () => {});
@@ -357,18 +358,21 @@ export async function launch<T>(
     if (message && typeof message === "object") receive(message);
   });
 
+  // Whether the signal reached the group.
   function signalGroup(signal: NodeJS.Signals) {
-    if (exited || !child.pid) return;
+    if (exited || !child.pid) return false;
     try {
       process.kill(-child.pid, signal);
+      return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      return false;
     }
   }
 
   function terminate() {
     if (exited || killTimer) return;
-    signalGroup("SIGTERM");
+    signalled = signalGroup("SIGTERM");
     killTimer = setTimeout(() => signalGroup("SIGKILL"), 10_000).unref();
   }
 
@@ -379,9 +383,10 @@ export async function launch<T>(
     return true;
   }
 
-  // Whether we had to signal the group to end it.
-  const terminated = () => killTimer !== undefined;
-  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, terminated };
+  // Our SIGTERM ended it: by signal, or by the conventional 128+15 code a child that traps SIGTERM exits with (#158).
+  const stoppedByUs = (exit: Pick<BackendOutcome, "exit_code" | "signal">) =>
+    signalled && (exit.signal !== null || exit.exit_code === 143);
+  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs };
 }
 
 async function connect(

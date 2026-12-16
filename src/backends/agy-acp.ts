@@ -714,9 +714,10 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     clearTimeout(cancelTimer);
     for (const [, waiter] of pending) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
     pending.clear();
-    // A shutdown the server started counts as success; an exit code the child chose is kept.
+    // A shutdown the server started counts as success: our signal, or the 143 a child that traps it exits with;
+    // any other code the child chose is kept (#158).
     // A policy stop completes the transport so verdict() reports its recorded denial.
-    const exit_code = policyStopped || (answered && child.terminated() && exit.signal) ? 0 : exit.exit_code;
+    const exit_code = policyStopped || (answered && child.stoppedByUs(exit)) ? 0 : exit.exit_code;
     const status = cancelled ? "cancelled" : (policyStopped || answered) && exit_code === 0 ? "succeeded" : "failed";
     let structured_output: unknown;
     if (spec.output_schema && status === "succeeded" && !policyStopped) {

@@ -26,6 +26,8 @@ const { values } = parseArgs({
     sleep: { type: "string" },
     exit: { type: "string" },
     "ignore-term": { type: "boolean" },
+    // Linger past stdin EOF and exit with this code on SIGTERM, as a child that traps it does (#158).
+    "term-exit": { type: "string" },
     grandchild: { type: "string" },
     noise: { type: "boolean" },
   },
@@ -161,6 +163,11 @@ if (typeof stream === "string") {
     }
   }
   while (!(await lines.next()).done);
+  if (typeof values["term-exit"] === "string") {
+    process.on("SIGTERM", () => process.exit(Number(values["term-exit"])));
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
   process.exit(process.exitCode);
 }
 

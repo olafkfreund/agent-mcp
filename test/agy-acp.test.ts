@@ -1313,3 +1313,12 @@ test("RunManager preserves agy_settings_changed and never retries it", async t =
   // Gate probes only initialize. Each actual run continues with session/new.
   assert.equal(transcript.filter((e, i) => e.method === "initialize" && transcript[i + 1]?.method === "session/new").length, 1);
 });
+
+for (const [code, status] of [[143, "succeeded"], [1, "failed"]] as const) {
+  test(`#158 agy acp: a finished turn whose child exits ${code} on our SIGTERM ends ${status}`, { timeout: 20_000 }, async (t) => {
+    const fake = await harness(t, { termExit: code, turns: [{ chunks: ["ok"] }] });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, status);
+    assert.equal(result.exit_code, code === 143 ? 0 : 1);
+  });
+}
