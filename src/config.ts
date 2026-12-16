@@ -245,7 +245,7 @@ export const configSchema = z
     }
   });
 
-export type Config = z.infer<typeof configSchema>;
+export type Config = z.infer<typeof configSchema> & { generated_credentials?: string[] };
 
 export function renderSchema(): string {
   return `${JSON.stringify(z.toJSONSchema(configSchema, { io: "input" }), null, 2)}\n`;
@@ -270,6 +270,16 @@ export const worktreeRoot = (env: Env = process.env): string => join(xdg(env, "X
 /** A credential path, expanded and without a trailing slash, so `~/.ssh/` matches like `~/.ssh` (#88). */
 export function credentialPath(path: string, env: Env = process.env): string {
   return expandHome(path, env).replace(/(?<=.)\/+$/, "");
+}
+
+/** Candidate CODEX_HOME values from the server environment and coder_markers, trimmed and deduped (#150). */
+export function codexHomes(config: Pick<Config, "policy">, env: Env = process.env): string[] {
+  const candidates = [
+    env.CODEX_HOME,
+    ...Object.values(config.policy.coder_markers).map((markers) =>
+      Object.hasOwn(markers, "CODEX_HOME") ? markers.CODEX_HOME : undefined),
+  ];
+  return [...new Set(candidates.filter((value): value is string => Boolean(value)).map((value) => value.replace(/(?<=.)\/+$/, "")))];
 }
 
 export function expandHome(path: string, env: Env = process.env): string {
@@ -342,7 +352,7 @@ export function configFiles(env: Env = process.env): string[] {
 
 export function loadConfig(env: Env = process.env): Config {
   let raw: unknown = {};
-  let config = configSchema.parse(raw);
+  let config: Config = configSchema.parse(raw);
   // Validating after each file attributes an error to the file that introduced it.
   for (const [i, file] of configFiles(env).entries()) {
     const kind = i > 0 ? "overlay" : "config";
@@ -363,6 +373,16 @@ export function loadConfig(env: Env = process.env): Config {
   policy.protected_paths = policy.protected_paths.map(expand);
   policy.credential_paths = policy.credential_paths.map((path) => credentialPath(path, env));
   policy.extra_credential_paths = policy.extra_credential_paths.map((path) => credentialPath(path, env));
+  // The Codex login follows CODEX_HOME, the server's and any a child gets from coder_markers; it is resolved per run.
+  if (!(isObject(raw) && isObject(raw.policy) && Object.hasOwn(raw.policy, "credential_paths"))) {
+    const generated = codexHomes(config, env).map((homeDir) => (homeDir === "/" ? "/auth.json" : `${homeDir}/auth.json`));
+    if (generated.length) {
+      config.generated_credentials = generated;
+      for (const path of generated) {
+        if (isAbsolute(path) && !policy.credential_paths.includes(path)) policy.credential_paths.push(path);
+      }
+    }
+  }
   for (const guard of Object.values(policy.required_guards).flat()) guard.path = expand(guard.path);
   for (const [id, command] of Object.entries(policy.guard_probe)) policy.guard_probe[id] = command.map(expand);
   for (const entry of Object.values(config.backends) as Config["backends"]["claude"][]) {
