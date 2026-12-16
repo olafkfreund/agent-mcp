@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 162
 spec: spec/2026-12-16-162-codex-deny-native-realpath.md
 tiers:
