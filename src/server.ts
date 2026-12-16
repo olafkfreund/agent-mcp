@@ -217,6 +217,7 @@ const startInput = z.object({
   cwd: z.string().min(1),
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
+  read_dirs: z.array(z.string().min(1)).min(1).max(8).optional(),
   review_by: z.string().optional(),
   skills: z.array(z.string()).optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.

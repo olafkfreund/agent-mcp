@@ -12,8 +12,7 @@
     "type": "object",
     "properties": {
       "backend": {
-        "type": "string",
-        "minLength": 1
+        "type": "string"
       },
       "kind": {
         "type": "string",
@@ -40,12 +39,10 @@
         ]
       },
       "model": {
-        "type": "string",
-        "minLength": 1
+        "type": "string"
       },
       "effort": {
-        "type": "string",
-        "minLength": 1
+        "type": "string"
       },
       "tier": {
         "type": "string"
@@ -57,12 +54,10 @@
         "type": "string"
       },
       "mode": {
-        "type": "string",
-        "minLength": 1
+        "type": "string"
       },
       "agent": {
-        "type": "string",
-        "minLength": 1
+        "type": "string"
       },
       "output_schema": {
         "type": "object",
@@ -74,6 +69,15 @@
       },
       "resume_session": {
         "type": "string"
+      },
+      "read_dirs": {
+        "minItems": 1,
+        "maxItems": 8,
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
       },
       "review_target": {
         "type": "string"
@@ -119,8 +123,7 @@
         "type": "string"
       },
       "cwd": {
-        "type": "string",
-        "minLength": 1
+        "type": "string"
       },
       "role": {
         "type": "string",
@@ -145,6 +148,15 @@
         "type": "array",
         "items": {
           "type": "string"
+        }
+      },
+      "read_dirs": {
+        "minItems": 1,
+        "maxItems": 8,
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "route": {

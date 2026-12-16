@@ -27,6 +27,9 @@ Call `run_start` with `cwd` set to the repository, the `reviewer` role, and:
   is one.
   An agy reviewer can't run shell commands such as `git diff`, so paste the
   diff into the prompt.
+- **Another repository:** keep `cwd` at the repository under work and pass the
+  other folder in `read_dirs` (agy ask and review only); never widen `cwd` to a
+  parent folder of many repositories (#152).
 - **A plan or a design question:** `kind: ask`, with the file's path in the
   prompt.
 
