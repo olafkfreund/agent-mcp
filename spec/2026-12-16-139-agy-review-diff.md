@@ -40,7 +40,8 @@ intent: intent/2026-12-16-139-agy-review-diff.md
    `diff`, `show`, `ls-files`, `ref`) and the exit code, signal or `timeout`. agy is never started.
    `errorCode` (`src/runs.ts:149`) maps any message starting with `review_diff_failed` to that fixed code.
    git's own output (stderr, which can echo the caller's ref or paths) is never kept; the debug log, which
-   records the error message (`src/debuglog.ts:21`), gets the step and status only. An empty diff is not a failure: the prompt then says
+   records the error message (`src/debuglog.ts:21`), gets the step and status only.
+   An empty diff is not a failure: the prompt then says
    `agent-mcp: the diff for <target> is empty`.
 4. **The prompt.** `firstPrompt(spec, diff?)` puts the diff after the `Review target:` line, which stays:
    `Diff for <target>, produced by agent-mcp:`, then the text in a fenced block. The fence is one backtick
