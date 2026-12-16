@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -544,7 +544,7 @@ test("read_dirs admission uses resolved folders and effective policy before star
     ["protected", at("guard/sub"), "protected_path"],
   ] as const) await t.test(label, () => check(path, reason ?? "invalid_request"));
   manager.useConfig(configSchema.parse({ ...config, policy: { credential_paths: [] } }), adapters);
-  for (const path of [homedir(), "/"]) await t.test("empty credentials " + path, () => check(path, "invalid_request"));
+  for (const path of [homedir(), dirname(homedir()), "/"]) await t.test("empty credentials " + path, () => check(path, "invalid_request"));
   await t.test("implement", () => check(at("good"), "invalid_request", false, "implement"));
   await writeFile(join(cwd, ".agent-mcp.json"), JSON.stringify({ protected_paths: [at("guard")], credential_paths: [at("private/key")] }));
   for (const dry of [false, true]) {

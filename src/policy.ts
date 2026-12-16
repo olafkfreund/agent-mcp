@@ -212,7 +212,9 @@ export async function resolveReadDirs(dirs: string[], cwd: string, config: Confi
     if (locations.some(path => [dir, resolved].some(folder => atOrUnder(folder, path) || atOrUnder(path, folder)))) {
       throw new PolicyError("invalid_request", "read_dirs must not overlap credential paths");
     }
-    if (dirname(resolved) === resolved || resolved === await credentialLocation(home)) {
+    const homeResolved = await credentialLocation(home);
+    // The home folder or any parent of it (e.g. /home) would grant every user's home.
+    if (dirname(resolved) === resolved || [home, homeResolved].some(path => atOrUnder(dir, path) || atOrUnder(resolved, path))) {
       throw new PolicyError("invalid_request", "read_dirs must not grant the filesystem root or home directory");
     }
     if (!atOrUnder(cwd, resolved)) folders.add(resolved);
