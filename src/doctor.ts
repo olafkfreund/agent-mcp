@@ -225,17 +225,38 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       if (auto) options.probed?.push({ backend, version: null, result: "skipped", probes: [] });
       continue;
     }
-    const probe = await adapter.probe().catch(() => undefined);
-    const version = probe?.version && versionShape.test(probe.version) ? probe.version : undefined;
     const childVars = childEnv(env, backend, config, 0);
-    if (!version) {
-      add("binary", "fail", "not found, or its version cannot be read");
-    } else {
-      add("binary", "ok", `version ${version}`);
-      add("handshake", probe!.available ? "ok" : "fail", `${handshake[backend] ?? "probe"} ${probe!.available ? "answered" : "failed"}`);
-      const info = await adapter.describe().catch(() => undefined);
-      if (!info) add("models", "fail", "model listing failed");
-      else add("models", info.models.length ? "ok" : "warn", `${info.models.length} listed`);
+    let version: string | undefined;
+    let codexLogin: [Check["status"], string] | undefined;
+    let unforced = false;
+    // Check Codex login unforced before probe/describe, which force ChatGPT login (#150).
+    if (backend === "codex") {
+      const found = await adapter.version().catch(() => undefined);
+      if (found && versionShape.test(found)) {
+        codexLogin = await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars);
+        unforced = codexLogin[0] !== "ok";
+        if (unforced) {
+          version = found;
+          add("binary", "ok", `version ${version}`);
+          add("handshake", "warn", "not checked: Codex has no ChatGPT login");
+          add("models", "warn", "not listed: Codex has no ChatGPT login");
+        }
+      } else {
+        add("binary", "fail", "not found, or its version cannot be read");
+      }
+    }
+    if (backend !== "codex" || (codexLogin && !unforced)) {
+      const probe = await adapter.probe().catch(() => undefined);
+      version = probe?.version && versionShape.test(probe.version) ? probe.version : undefined;
+      if (!version) {
+        add("binary", "fail", "not found, or its version cannot be read");
+      } else {
+        add("binary", "ok", `version ${version}`);
+        add("handshake", probe!.available ? "ok" : "fail", `${handshake[backend] ?? "probe"} ${probe!.available ? "answered" : "failed"}`);
+        const info = await adapter.describe().catch(() => undefined);
+        if (!info) add("models", "fail", "model listing failed");
+        else add("models", info.models.length ? "ok" : "warn", `${info.models.length} listed`);
+      }
     }
 
     // Children never get these, so only the CLI's own login method can make this a failure.
@@ -244,7 +265,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (set.length) add("api-key", "warn", `${set.sort().join(", ")} set in the server environment; stripped from every child`);
     else add("api-key", "ok", "no API-key variable is set");
     if (version) {
-      add("login", ...await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars));
+      add("login", ...(codexLogin ?? await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars)));
     }
     let credentials: Capabilities["credential_paths"] | undefined;
     try {
@@ -380,6 +401,8 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       const reason = (text?: string) => text && /^[a-z_]{1,40}$/.test(text) ? text : "unknown";
       if (checks.some((check) => check.backend === backend && check.status === "fail" && check.check !== "guard" && check.check !== "guard-probe")) {
         add("version-gate", skipped, "not probed: fix the failed checks first");
+      } else if (unforced) {
+        add("version-gate", skipped, "not probed: Codex has no ChatGPT login");
       } else {
         const result = await modelProbe(config, backend, adapter, stateDir, version);
         // A binary that changed under the probe says nothing about this version: record nothing.

@@ -260,6 +260,10 @@ Revert the squash commit.
 - 1: `node --test test/config.test.ts test/runs.test.ts` → 239 pass, 0 fail
 - 1 red: `node --test test/config.test.ts test/runs.test.ts` on the old src → 9 fail
 - 1: `npm run check` → 689 pass, 0 fail
+- 2: `node --test test/cli.test.ts` → 59 pass, 0 fail
+- 2 red: `node --test test/cli.test.ts` on the old src → 1 fail (API-key login still reached the app server)
+- 2: `npm run check` → 690 pass, 0 fail
+- 2: live p620 `agent-mcp doctor --backend codex` from the branch, scratch state → binary, handshake, models, login ok, rows in today's order
 
 ## Review triage
 

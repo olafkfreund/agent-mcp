@@ -129,13 +129,16 @@ async function home(t: TestContext) {
 }
 
 /** A CLI whose every answer carries an account id. */
-const fakeCodexCli = (version: string, status = "Logged in using ChatGPT") => `
+const fakeCodexCli = (version: string, status = "Logged in using ChatGPT", trace?: string) => {
+  const log = trace ? `printf '%s\\n' "$*" >> ${quote(trace)}; ` : "";
+  return `
 case "$*" in
   --version) echo "codex-cli ${version}" ;;
-  "login status") echo "${status} SENTINEL@example.invalid" >&2 ;;
-  *) echo "SENTINEL@example.invalid" >&2; read line; echo '{"id":1,"result":{}}'; read line; read line;
+  "login status") ${log}echo "${status} SENTINEL@example.invalid" >&2 ;;
+  *) ${log}echo "SENTINEL@example.invalid" >&2; read line; echo '{"id":1,"result":{}}'; read line; read line;
      echo '{"id":2,"result":{"data":[{"model":"m","supportedReasoningEfforts":[]}],"nextCursor":null}}'; cat >/dev/null ;;
 esac`;
+};
 
 test("doctor passes a tested version and fails on an API key, a missing guard and a stale probe", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir, script } = await home(t);
@@ -451,6 +454,55 @@ test("doctor skips the model probe while a non-guard check fails", { timeout: 30
   assert.equal(checks.find(({ check }) => check === "login")?.status, "fail");
   // A probe record is written only after a turn runs.
   assert.equal(existsSync(join(stateDir, "probes.json")), false);
+});
+
+test("doctor checks Codex login unforced before any forced app-server launch (#150)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const trace = join(root, "codex.trace");
+  const runCase = async (name: string, body: string, probe = false) => {
+    await rm(trace, { force: true });
+    const binary = await script(name, body);
+    const config = configSchema.parse({ backends: { codex: { binary } } });
+    const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env, probe });
+    const lines = existsSync(trace) ? (await readFile(trace, "utf8")).trim().split("\n").filter(Boolean) : [];
+    return { byCheck: Object.fromEntries(checks.map((c) => [c.check, c])), lines };
+  };
+
+  // API-key login: login status runs, no app-server launch, handshake and models warn.
+  const apiKey = await runCase("codex-key", fakeCodexCli("0.172.0", "Logged in using an API key", trace));
+  assert.deepEqual(apiKey.lines, ["login status"]);
+  assert.equal(apiKey.byCheck.login.status, "fail");
+  assert.deepEqual([apiKey.byCheck.handshake.status, apiKey.byCheck.handshake.message], ["warn", "not checked: Codex has no ChatGPT login"]);
+  assert.deepEqual([apiKey.byCheck.models.status, apiKey.byCheck.models.message], ["warn", "not listed: Codex has no ChatGPT login"]);
+
+  // Signed out: no app-server launch.
+  const signedOut = await runCase("codex-out", fakeCodexCli("0.172.0", "Not logged in", trace));
+  assert.deepEqual(signedOut.lines, ["login status"]);
+  assert.equal(signedOut.byCheck.login.status, "fail");
+
+  // Unknown status on an untested version with --probe: warns and skips the model probe.
+  const unknown = await runCase("codex-unknown", fakeCodexCli("0.999.0", "Some unexpected status", trace), true);
+  assert.deepEqual(unknown.lines, ["login status"]);
+  assert.equal(unknown.byCheck.login.status, "warn");
+  assert.deepEqual([unknown.byCheck["version-gate"].status, unknown.byCheck["version-gate"].message],
+    ["warn", "not probed: Codex has no ChatGPT login"]);
+  assert.equal(existsSync(join(stateDir, "probes.json")), false);
+
+  // Missing or malformed version: binary fails, neither login status nor app-server runs.
+  const emptyVer = await runCase("codex-empty", `case "$*" in --version) ;; *) printf '%s\\n' "$*" >> ${quote(trace)} ;; esac`);
+  assert.deepEqual(emptyVer.lines, []);
+  assert.equal(emptyVer.byCheck.binary.status, "fail");
+
+  const badVer = await runCase("codex-bad", fakeCodexCli("garbage!", "Logged in using ChatGPT", trace));
+  assert.deepEqual(badVer.lines, []);
+  assert.equal(badVer.byCheck.binary.status, "fail");
+
+  // ChatGPT login: login status runs first, followed by app-server launches.
+  const chatgpt = await runCase("codex-ok", fakeCodexCli("0.172.0", "Logged in using ChatGPT", trace));
+  assert.equal(chatgpt.lines[0], "login status");
+  assert.ok(chatgpt.lines.slice(1).some((line) => line.includes("app-server")), JSON.stringify(chatgpt.lines));
+  assert.equal(chatgpt.byCheck.handshake.status, "ok");
+  assert.deepEqual([chatgpt.byCheck.models.status, chatgpt.byCheck.models.message], ["ok", "1 listed"]);
 });
 
 test("doctor runs the model probe when only the guard probe fails", { timeout: 30_000 }, async (t) => {
