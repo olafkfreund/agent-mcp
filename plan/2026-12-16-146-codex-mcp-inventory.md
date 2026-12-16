@@ -279,6 +279,8 @@ Revert the squash commit. No data or config migration.
 ## Deviations
 
 None yet.
+- Step 3: `docs/tools.md` lists every public `error` code, so `mcp_inventory_unexpected` is added there too
+  (one word, not in the plan's files).
 
 ## Evidence
 - 2: `node --test --test-name-pattern="#146" test/codex.test.ts test/runs.test.ts` → 6 pass (agy run 828b8d5f, rerun by the lead)
@@ -286,6 +288,7 @@ None yet.
 - O3: `npm run check` → 774 pass, 0 fail
 - O1: live on p620 from the branch, scratch state, Codex 0.178.0: a restricted reviewer ask (`child_mcp` lists 1 of the host's 37 Codex MCP servers) → succeeded, and a native review → succeeded; the 36 disabled servers passed the inventory check as `"disabled"`
 - O1: the live failing case (an unlisted server enabled by a project config) was not set up; the replay tests carry it
+- 3: `sed -n '/^## Unreleased/,/^## [0-9]/p' CHANGELOG.md | grep -c "#146"` → 1; `grep -c "is not refused (#146)" docs/security.md` → 0
 
 ## Review triage
 

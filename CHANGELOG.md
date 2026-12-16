@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Security: a restricted Codex app-server run reads the thread's whole MCP inventory before the prompt and fails
+  with `mcp_inventory_unexpected` on any server outside the role's list; exec mode checks the configured list
+  only (#146).
 - Security: a role without `allow_delegate` keeps native sub-agents out: Codex
   runs disable its multi-agent features, and agy ACP runs fail on a delegation
   tool call (detected, not prevented) (#145).
