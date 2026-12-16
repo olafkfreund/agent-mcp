@@ -166,6 +166,10 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
        `CODEX_HOME=../login` with `R/login` existing, an ask with `read_dirs: [R/login]` → refused with
        `invalid_request` ("read_dirs must not overlap credential paths") and the adapter's `start` is never
        called; the same request without the generated entry is admitted (control).
+     - Worktree (r6), modelled on the worktree test at line 1365: an implement run with `worktree: "HEAD"`
+       and generated `CODEX_HOME=rel/codex` → the spec's `cwd` is the new worktree, and its
+       `credential_paths` has `` `${await realpath(spec.cwd)}/rel/codex/auth.json` `` and not the same path
+       under the source checkout. Red if the second `withCodexLogins` call (after line 599) is left out.
    → verify by `node --test test/config.test.ts test/runs.test.ts`, then `npm run check`.
    Red: the `/x/codex` and coder-marker config cases, the relative runs case, the symlink case and the skill
    case fail on the current src (the skill loads today), and so does the `read_dirs` case;
@@ -269,3 +273,5 @@ None yet.
 - codex r4 F1 [blocker] a CODEX_HOME equal to the default home was dropped from generated_credentials, so its symlink targets went unprotected => fixed (plan: keep every candidate, dedupe after resolving; default-path symlink test)
 - codex r5: 1 finding
 - codex r5 F1 [blocker] generated entries were resolved after read_dirs admission, so a relative CODEX_HOME folder could be granted => fixed (plan: resolve before line 517, again after a worktree; read_dirs refusal test)
+- codex r6: 1 finding
+- codex r6 F1 no test proved a relative CODEX_HOME follows a worktree's final cwd => fixed (plan: worktree run test, red without the second resolution)
