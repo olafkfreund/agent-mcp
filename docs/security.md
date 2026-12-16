@@ -285,7 +285,9 @@ enforce it is refused with `tool_rules_unenforced`.
   added the hook input and `onFailure: "block"` the gate relies on.
 - **Codex's residual limit.** An environment registration that the
   thread-scoped `mcpServerStatus/list` doesn't report is outside what
-  agent-mcp can see. A registration it does report refuses the run.
+  agent-mcp can see. A registration it reports under a server that has
+  tool rules refuses the run; one under a server without rules is not
+  refused (#146).
 - **Claude's record.** The enforcement is the hook, which the run can't
   rewrite: the rules travel only in the settings passed at launch. The
   `tool_denied` record is read from the blocked call's result, which must

@@ -145,8 +145,8 @@ print-only. Changing it in an existing binding, including removing it, is **safe
 
 agy's `--mode` for `implement`, defaulting to `accept-edits`. On ACP it is
 `accept-edits` or `default`; `auto` is refused because agy may not ask before
-commands in it. The print transport also accepts `auto`. Changes are
-**loosening**.
+commands in it. On the print transport it is `accept-edits` or `auto`. Changes
+are **loosening**.
 
 #### `sandbox`
 
@@ -287,8 +287,9 @@ absolute or `~/` paths (#88). Defaults to 17 entries: `~/.ssh`, `~/.aws`,
 `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
 `~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
 `~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json` and
-`~/.gemini/oauth_creds.json`. agy's own settings (`~/.gemini/config`,
-`~/.gemini/antigravity-cli`) are not in the list (#149). Setting it replaces the default; `[]` turns
+`~/.gemini/oauth_creds.json`. agy's own settings (`~/.gemini/config`, and
+`~/.gemini/antigravity-cli`, which also holds agent-mcp's `agent-mcp-child`
+folder) are not in the list (#149). Setting it replaces the default; `[]` turns
 the feature off. How each backend enforces it is in
 [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is
