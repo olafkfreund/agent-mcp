@@ -136,6 +136,8 @@ None yet.
 - 1: `node --test test/agy-acp.test.ts test/runs.test.ts test/agy.test.ts` → 248 pass, 0 fail
 - 1: `npm run check` → 614 pass, 0 fail
 - 1 red: `node --test --test-name-pattern="#136|agy acp review" test/agy-acp.test.ts` (old agy-acp.ts) → 3 fail (review, ask)
+- 2: `grep -n "#136" docs/security.md CHANGELOG.md` → CHANGELOG.md:6, docs/security.md:242
+- 2: `npm run check` → 614 pass, 0 fail
 - O1: `node --test test/agy-acp.test.ts` → review and ask prompts start with the note
 - O3: `npm run check` → 614 pass; implement and probe prompts equal today's text
 
