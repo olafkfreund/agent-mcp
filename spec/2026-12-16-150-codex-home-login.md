@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 150
 intent: intent/2026-12-16-150-codex-home-login.md
 ---
