@@ -257,6 +257,7 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - 4: `npm run check` → 688 pass, 0 fail
 - 5: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#145"` → 1; the tools.md reason list → 1 `delegation`
 - 5: `npm run check` → 688 pass, 0 fail
+- 1: after codex-diff r1: `XDG_STATE_HOME=$(mktemp -d) node scripts/agy-acp-probe.ts subagent <scratch>; echo $?` → 0; both sessions `set_mode` confirmed (`plan`, `accept-edits`), `set_model` ok, both prompts `end_turn`
 
 ## Review triage
 - codex r1: 5 findings
@@ -269,3 +270,8 @@ Revert the squash commit. Runs recorded with reason `delegation` then fail the o
 - codex r2 F1 [blocker] the probe could pass after a failed or unconfirmed mode selection => fixed (plan)
 - codex r2 F2 [blocker] the ask and review image tests expect success where step 4 requires failure => fixed (plan)
 - codex r3: 0 findings
+- agy-diff r1: 0 findings
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 the probe accepted a mode report from before `session/set_mode` or from another session => fixed (the report must name the session and arrive after the request starts; probe rerun → exit 0)
+- codex-diff r1 F2 a `session/set_model` timeout was logged as ok => fixed (logged as `timeout` and the probe fails)
+- codex-diff r1 F3 [blocker] O1 and O4 rest on recorded results the reviewer could not rerun => rejected: the reviewer had no live agy or p620 session; the lead's runs are recorded in Evidence (live asks, `npm run check` → 688 pass) and are rerun before merge
