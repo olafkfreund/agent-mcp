@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 141
 intent: intent/2026-12-16-141-codex-review-text-usage.md
 ---
