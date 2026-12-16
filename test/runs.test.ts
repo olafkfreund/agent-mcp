@@ -3957,6 +3957,35 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   assert.equal(specs[1]!.resume_session, "session-1");
 });
 
+test("every backend gets its role's allow_delegate from config (#145)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd);
+  const codexConfig = configSchema.parse({
+    backends: { codex: { enabled: true } },
+    roles: { worker: { allow_delegate: true, codex: { model: "fake-model" } }, reviewer: { codex: { model: "fake-model" } } },
+  });
+  const adapter = fakeAdapter({ id: "codex", args: ["--replay", replay] });
+  const start = adapter.start;
+  const specs: RunSpec[] = [];
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const manager = new RunManager({
+    config: codexConfig, adapters: new Map([["codex", adapter]]), stateDir: join(root, "state"), serverId: "first", killAfterMs: 250,
+  });
+  t.after(async () => {
+    for (const run of await manager.list(deadline())) await manager.cancel(run.run_id, deadline());
+    await rm(root, { recursive: true, force: true });
+  });
+  const request = { backend: "codex", kind: "ask", prompt: "delegate", cwd, wait_s: 0 } satisfies RunRequest;
+  idOf(await manager.start({ ...request, role: "reviewer" }, deadline()));
+  await until(() => specs.length, (n) => n === 1);
+  idOf(await manager.start({ ...request, role: "worker" }, deadline()));
+  await until(() => specs.length, (n) => n === 2);
+  assert.equal(specs[0]!.allow_delegate, false);
+  assert.equal(specs[1]!.allow_delegate, true);
+  assert.equal(specs[0]!.lean, undefined);
+});
+
 test("assigned skills reach the run's instructions and record, and nothing changes without them (#110)", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const cwd = join(root, "workspace");

@@ -104,6 +104,42 @@ for (const [name, server] of [["list_resources", "other"], ["read_resource", "ot
   });
 }
 
+for (const [kind, name] of [["ask", "swarm"], ["ask", "run_workflow"], ["ask", "invoke_subagent"],
+  ["implement", "invoke_subagent"]] as const) {
+  test(`delegation policy stop (#145) on ${kind} ${name}`, { timeout: 5_000 }, async t => {
+    const turn = kind === "ask" ? { resource: { name }, stall: true } : { frames: [{ typeName: "research" }] };
+    const fake = await harness(t, { turns: [turn] });
+    const handle = await fake.start({ kind });
+    await handle.send("queued turn", "follow_up");
+    const out = await handle.done;
+    const snapshot = { workspace_unverified: true } as const;
+    const result = verdict(snapshot, snapshot, out, kind);
+    assert.deepEqual([result.status, result.reason], ["failed", "denied_actions"]);
+    assert.deepEqual(out.denied_actions, [name]);
+    assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["delegation"]);
+    const lines = await fake.transcript();
+    assert.equal(lines.filter(m => m.method === "session/cancel").length, 1);
+    assert.equal(lines.filter(m => m.method === "session/prompt").length, 1);
+  });
+}
+
+test("allowed and foreign delegation frames (#145) let the turn finish", async t => {
+  for (const otherSession of [false, true]) {
+    const fake = await harness(t, { turns: [{ resource: { name: "swarm", otherSession }, chunks: ["ok"] }] });
+    const out = await (await fake.start({ allow_delegate: !otherSession })).done;
+    assert.equal(out.status, "succeeded");
+    assert.deepEqual(out.denied_actions, []);
+  }
+});
+
+test("delegating implement run allows a subagent permission request (#145)", async t => {
+  const name = "invoke_subagent";
+  const fake = await harness(t, { turns: [{ permissions: [{ name, kind: "other" }] }] });
+  const out = await (await fake.start({ kind: "implement", allow_delegate: true })).done;
+  assert.equal((await fake.transcript()).find(m => m.permission === name)?.reply.result.outcome.optionId, "allow");
+  assert.deepEqual(out.denied_actions, []);
+});
+
 test("allowed, inherited, foreign and replayed resource frames (#144)", async (t) => {
   for (const [server, childMcp, otherSession] of [["allowed", ["allowed"], false], ["other", "inherit", false],
     ["other", [], true]] as const) {
@@ -675,15 +711,17 @@ test("agy fixtures carry no session id, token or local path (#104)", async () =>
 });
 
 test("fake agy image scenario: frames and brain files are set separately (#104)", async (t) => {
-  const fake = await harness(t, { uuidSession: true, turns: [{
+  const fake = await harness(t, { uuidSession: true, delayOn: "session/prompt", delayMs: 30, turns: [{
     frames: [{ typeName: "image-generator" }, { session: "other" }, { completes: false }],
     files: [{ name: "a.jpg" }, { name: "b.png", content: "png", folder: "other" }, { name: "c.jpg", mtime: "old" }] }] });
-  const out = await (await fake.start()).done;
+  const out = await (await fake.start({ kind: "implement" })).done;
+  assert.deepEqual(out.denied_actions, []);
   assert.equal(out.status, "succeeded", out.error);
   assert.match(out.session_id ?? "", /^[0-9a-f-]{36}$/);
   const own = join(fake.cwd, ".gemini", "antigravity-cli", "brain", out.session_id!);
   assert.deepEqual((await readFile(join(own, "a.jpg"))).subarray(0, 3), Buffer.from([0xff, 0xd8, 0xff]));
   assert.ok(existsSync(join(own, "c.jpg")) && !existsSync(join(own, "b.png")));
+  if (procFd) assert.deepEqual(await readdir(join(fake.cwd, "agy-images")), ["a.jpg"]);
   const calls = fake.events.filter((event) => event.type === "tool_call" && event.name === "invoke_subagent");
   assert.ok(calls.length >= 1, JSON.stringify(fake.events.map((event) => event.type)));
 });
@@ -771,7 +809,8 @@ for (const [name, frames] of Object.entries({
   test(`image copy rejects ${name}`, async (t) => {
     const h = await imageManager(t, { turns: [{ ...turn, frames }] });
     const out = await h.run();
-    assert.equal(out.verdict?.reason, "empty_diff", `${name} must not authorize an image copy`);
+    assert.equal(out.verdict?.reason, name === "different TypeName" ? "denied_actions" : "empty_diff",
+      `${name} must not authorize an image copy`);
     assert.deepEqual(out.changed_files, []);
   });
 }
@@ -807,7 +846,8 @@ test("completed image call without files preserves the empty_diff verdict and re
 for (const kind of ["ask", "review"] as const) test(`${kind} never copies an image`, async (t) => {
   const h = await imageManager(t, { turns: [turn] });
   const out = await h.run(kind);
-  assert.equal(out.verdict?.status, "succeeded", JSON.stringify(out));
+  assert.deepEqual([out.verdict?.status, out.verdict?.reason], ["failed", "denied_actions"]);
+  assert.deepEqual(out.denials?.map(d => d.reason), ["delegation"]);
   assert.deepEqual(out.changed_files, []);
   assert.ok(!existsSync(join(h.cwd, "agy-images")));
 });
@@ -1070,6 +1110,16 @@ test("doctor --probe replaces a failed isolated ACP result, after which ordinary
     env: { PATH: process.env.PATH ?? "", HOME: fake.cwd } });
   assert.equal(checks.find((check) => check.backend === "agy" && check.check === "acp-probe")?.status, "ok");
   assert.equal((await manager().start(request, deadline) as { admitted?: boolean }).admitted, true);
+});
+
+test("answerPermission allows delegation only on delegating implement runs (#145)", () => {
+  const params = { toolCall: { name: "invoke_subagent" },
+    options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] };
+  for (const [kind, allowDelegate, reason] of [["implement", undefined, "delegation"], ["implement", true, undefined],
+    ["ask", true, "read_only"]] as const) {
+    const decision = answerPermission(kind, params, [], [], undefined, undefined, [], undefined, allowDelegate);
+    assert.deepEqual([decision.allowed, decision.reason], [!reason, reason]);
+  }
 });
 
 test("answerPermission gives each refusal a fixed reason (#123)", () => {

@@ -301,6 +301,16 @@ enforce it is refused with `tool_rules_unenforced`.
 Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is
 refused at `max_depth` (default 2), whatever the allowlist says.
 
+`max_depth` counts agent-mcp runs only. A backend's own sub-agents are governed
+by the role's `allow_delegate` (#145):
+
+| Backend | Without `allow_delegate` |
+| --- | --- |
+| Claude | the subagent tool is kept out of the run (prevented) |
+| Codex | `multi_agent` and `multi_agent_v2` are disabled on both transports (prevented) |
+| agy (ACP) | a call to `invoke_subagent`, `run_workflow` or `swarm` is detected after the fact and fails the run (`denied_actions`, reason `delegation`); image generation on `implement` is allowed |
+| agy (`transport: "print"`) | not covered |
+
 ### 7. Guards
 
 Configured guards must be present before `implement` starts, and a configured

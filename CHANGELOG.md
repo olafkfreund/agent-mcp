@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Security: a role without `allow_delegate` keeps native sub-agents out: Codex
+  runs disable its multi-agent features, and agy ACP runs fail on a delegation
+  tool call (detected, not prevented) (#145).
 - Security: agy implement runs deny commands naming agy's settings files, and
   those six paths are default credential paths for every backend (#149).
 - Security: a run that changes agy's settings fails with `agy_settings_changed`

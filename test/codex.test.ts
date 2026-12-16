@@ -1022,6 +1022,32 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   assert.equal(negative.events.filter((event) => event.type === "usage").length, 1);
 });
 
+test("Codex disables multi-agent features on both transports unless allow_delegate is true (#145)", { timeout: 20_000 }, async (t) => {
+  const expected = ["multi_agent", "multi_agent_v2"];
+  for (const mode of ["app-server", "exec"] as const) {
+    const fake = await harness(t, mode === "exec" ? undefined : [...setup, ...first],
+      { mode, execEvents: mode === "exec" ? execEvents : undefined });
+    for (const allowDelegate of [undefined, false, true] as const) {
+      const overrides: Partial<RunSpec> = allowDelegate === undefined ? {} : { allow_delegate: allowDelegate };
+      const label = `${mode} allow_delegate=${String(allowDelegate)}`;
+      assert.equal((await (await fake.start(overrides)).done).status, "succeeded", label);
+      const calls = await fake.argv();
+      const discovery = calls.filter((args) => args.includes("list")).at(-1)!;
+      assert.ok(!discovery.includes("--disable"), `${label}: mcp list takes no overrides`);
+      const argv = calls.filter((args) => !args.includes("list")).at(-1)!;
+      const subcommand = argv.indexOf(mode);
+      assert.ok(subcommand > 0, `${label}: missing ${mode}`);
+      const disabled: string[] = [];
+      for (let i = 0; i < argv.length; i++) {
+        if (argv[i] !== "--disable") continue;
+        assert.ok(i + 1 < subcommand, `${label}: --disable must appear before ${mode}`);
+        disabled.push(argv[i + 1]);
+      }
+      assert.deepEqual(disabled, allowDelegate === true ? [] : expected, label);
+    }
+  }
+});
+
 test("Codex proceeds when effective settings match or are absent, and rejects a mismatched profile sandbox (#147)",
   { timeout: 60_000 }, async (t) => {
     const readOnlyReply = async () => ({ sandbox: { type: "readOnly", networkAccess: false } });

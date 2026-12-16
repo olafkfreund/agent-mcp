@@ -33,6 +33,10 @@ type Option = { optionId?: unknown; kind?: unknown };
 export type PermissionAnswer = { outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } };
 
 const safeName = /^[\w.-]{1,64}$/;
+const DELEGATION = ["invoke_subagent", "run_workflow", "swarm"];
+const isImageCall = (kind: RunSpec["kind"], call: ToolCall) =>
+  kind === "implement" && call.name === "invoke_subagent" && call.rawInput?.TypeName === "image-generator";
+
 function serverAllowed(server: unknown, childMcp: RunSpec["child_mcp"]): server is string {
   return typeof server === "string" && safeName.test(server) && (childMcp === "inherit" || childMcp.includes(server));
 }
@@ -245,6 +249,7 @@ export function answerPermission(
   rules?: ToolRules,
   servers: string[] = [],
   settingsHome?: string,
+  allowDelegate = false,
 ): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string; reason?: DenialReason } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
@@ -268,6 +273,9 @@ export function answerPermission(
     } else {
       reason = "server_not_allowed";
     }
+  } else if (DELEGATION.includes(name)) {
+    allowed = allowDelegate && kind === "implement";
+    if (!allowDelegate) reason = "delegation";
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     const line = call.rawInput?.CommandLine;
     allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home) && !namesAgySetting(line, settingsHome ?? home);
@@ -517,7 +525,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
         const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined,
-          spec.child_mcp_tools, servers, spec.env.HOME);
+          spec.child_mcp_tools, servers, spec.env.HOME, spec.allow_delegate);
         if (live) {
           const permCall = message.params?.toolCall as ToolCall | undefined;
           const permId = typeof permCall?.toolCallId === "string" ? permCall.toolCallId.slice(0, 128) : undefined;
@@ -558,12 +566,20 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       sink({ t, type: "message_delta", text: update.content.text });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const call = update as ToolCall;
-      if (live && update.sessionUpdate === "tool_call" && (call.name === "list_resources" || call.name === "read_resource")
-        && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
-        policyStopped = true;
-        denied.push(call.name);
-        sink({ t, type: "permission_denied", ...acpDenial(call.name, "server_not_allowed", call, spec) });
-        stopTurn();
+      if (live && update.sessionUpdate === "tool_call") {
+        const name = nameOf(call);
+        let reason: DenialReason | undefined;
+        if ((name === "list_resources" || name === "read_resource") && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
+          reason = "server_not_allowed";
+        } else if (spec.allow_delegate !== true && DELEGATION.includes(name) && !isImageCall(spec.kind, call)) {
+          reason = "delegation";
+        }
+        if (reason) {
+          policyStopped = true;
+          denied.push(name);
+          sink({ t, type: "permission_denied", ...acpDenial(name, reason, call, spec) });
+          stopTurn();
+        }
       }
       const id = typeof call.toolCallId === "string" ? call.toolCallId.slice(0, 128) : undefined;
       if (!id) return;
@@ -573,7 +589,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (implement && live && typeof call.toolCallId === "string") {
         if (update.sessionUpdate === "tool_call") {
           imageStarts.delete(call.toolCallId);
-          if (name === "invoke_subagent" && call.rawInput?.TypeName === "image-generator") imageStarts.add(call.toolCallId);
+          if (isImageCall(spec.kind, call)) imageStarts.add(call.toolCallId);
         }
         if (call.status === "completed" && imageStarts.has(call.toolCallId)) imageCompleted = true;
         if (call.status === "failed" || call.status === "completed") imageStarts.delete(call.toolCallId);

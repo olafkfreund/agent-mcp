@@ -43,6 +43,8 @@ import type { TurnSteerParams } from "./codex-protocol/0.172/v2/TurnSteerParams.
 import type { DenialKind } from "../denials.ts";
 
 export const codexTestedVersion = "0.172.0";
+// Multi-agent features on the tested Codex version (0.178, #145); update alongside codexTestedVersion.
+const multiAgentFeatures = ["multi_agent", "multi_agent_v2"] as const;
 
 const exec = promisify(execFile);
 const login = ["-c", "forced_login_method=chatgpt"];
@@ -929,6 +931,9 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
       const { overrides, enabled } = await mcpOverrides(spec);
+      if (spec.allow_delegate !== true) {
+        for (const feature of multiAgentFeatures) overrides.push("--disable", feature);
+      }
       for (const [name, tools] of enabled) sink({ t: Date.now(), type: "tool_rules", name, tools });
       const herdr = { config, label: "codex" };
       const path = spec.binary ?? binary();
