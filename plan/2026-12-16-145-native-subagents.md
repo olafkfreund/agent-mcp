@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 145
 spec: spec/2026-12-16-145-native-subagents.md
 coders:
