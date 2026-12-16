@@ -375,6 +375,13 @@ None yet.
   Two assertions narrowed to their own flag, since #145 adds `--disable multi_agent`/`multi_agent_v2`: step 3's
   inherit-run check (no `--disable apps`) and #145's test (skips `--disable apps`). `npm run check` → 775 pass,
   0 fail, 1 skipped (the #148 real-binary test until step 2).
+- Step 7: run 1 used the live `CODEX_HOME` unchanged (it already has the tool-rule server and an agent-mcp
+  entry), not a scratch copy, so `auth.json` was never copied or read; `~/.codex` was not edited. The probe runs
+  used a linked worktree `$s/wt` of `$s/w`, because implement refuses a non-linked checkout
+  (`linked_worktree_required`). The scratch config defines the reviewer, worker and explorer roles itself.
+- Step 7 run 2 (fresh exec ask) was inconclusive twice: the model declined to run `touch` under the read-only
+  role contract (reviewer, then worker on the one rerun), so no write was attempted; stopped as the plan says.
+  Its argv still shows `exec --sandbox read-only`, and runs 3 and 4 show the denial on the same exec path.
 
 ## Evidence
 
@@ -397,6 +404,14 @@ None yet.
 - 2: `grep -rn "0\.172" src` → empty; `ls src/backends/codex-protocol` → `0.178`
 - O1: `npm run check` → 776 pass, 0 fail, 0 skipped (the step 5 real-binary test now runs against Codex 0.178.0 and passes)
 - 6: `sed -n '/^## Unreleased/,/^## [0-9]/p' CHANGELOG.md | grep -c "#148"` → 3; `grep -c model_efforts docs/tools.md` → 1
+- O4: `node src/cli.ts doctor --backend codex` (scratch state and config) → `ok codex version-gate tested version`, exit 0
+- O2: run 1 a67e3026, app-server ask, role `explorer` (one allowed server, a tool rule) → succeeded; argv: `--disable apps`, 35 `.enabled=false`, one `enabled_tools`, `AGENT_MCP_DEPTH`
+- O2: run 0 a9915321, exec implement, role `worker` → succeeded; argv `exec --sandbox workspace-write`, no `read-only`; `$s/wt/agent-mcp-148-probe` existed afterwards (deleted before run 2)
+- O2: run 2 08b21710 and rerun bad2f989, fresh exec ask → succeeded, argv `exec --sandbox read-only`; inconclusive (no write attempted); file absent
+- O2: run 4 ebcad760, exec native review, role `reviewer` → argv `exec --sandbox read-only … review`; final text quotes `touch: cannot touch 'agent-mcp-148-probe': Read-only file system`; file absent
+- O2: run 3 5224006e, run 0's writable session resumed as an exec ask → argv `exec --sandbox read-only` before `resume`; final text quotes the same Read-only file system error; file absent
+- O2: run 5 39d597fc, exec ask with the default credential paths → succeeded; argv has `default_permissions` and `permissions.agent-mcp`, no `--sandbox`
+- 7: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 pass, 0 skipped
 
 ## Review triage
 
