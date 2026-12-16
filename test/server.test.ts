@@ -920,9 +920,12 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
     { wait_s: "SENTINEL-VALUE" }, { timeout_s: 1.5 }, { output_schema: "SENTINEL-VALUE" },
     { tier: "SENTINEL/VALUE" }, { escalated_from: "../SENTINEL" },
     { route: "SENTINEL/VALUE/x" }, { route: "SENTINEL VALUE" }, { route: "/SENTINEL" },
+    { resume_session: "--dangerously-bypass-approvals-and-sandbox" }, { resume_session: "a b" },
+    { resume_session: "x\ny" }, { resume_session: "a".repeat(129) },
   ]) {
     const result = await server.client.callTool({ name: "run_start", arguments: server.request("claude", input) });
     assert.equal(result.isError, true, JSON.stringify(input));
+    assert.equal(result.structuredContent, undefined, JSON.stringify(result));
     assert.ok(!JSON.stringify(result).includes("SENTINEL"), JSON.stringify(result));
   }
   const refused = await server.call("run_start", server.request("claude", { cwd: "SENTINEL-VALUE" }), undefined, true);
