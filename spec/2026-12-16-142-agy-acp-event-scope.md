@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 142
 intent: intent/2026-12-16-142-agy-acp-event-scope.md
 ---
@@ -27,7 +27,7 @@ intent: intent/2026-12-16-142-agy-acp-event-scope.md
    `unsupported`.
 4. **No denial after a cancel** (`agy-acp.ts:335-339`): when the request is not live, it is answered
    `cancelled` and nothing is recorded.
-5. **Usage — proposed change to the intent's decision 1.** The probe shows agy's `totalTokens` includes cache
+5. **Usage — owner approved this change to the intent's decision 1 (2026-12-16).** The probe shows agy's `totalTokens` includes cache
    reads, and `inputTokens` excludes them; Codex's `input_tokens` includes cached input and its output
    includes reasoning. To make the two comparable in `agent-mcp report`, proposed:
    `input_tokens = inputTokens + cachedReadTokens + cachedWriteTokens`,
