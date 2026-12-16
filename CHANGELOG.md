@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Security: the default credential paths also protect `auth.json` under the
+  `CODEX_HOME` the server and its Codex children use (#150).
+- Fixed: doctor checks the Codex login before starting Codex with a forced
+  ChatGPT login, and skips the probe and model listing for any other login
+  (#150).
 - Added: `read_dirs` lets an agy ask or review read named folders outside `cwd`; credential, protected, root and
   home folders are refused, and implement runs refuse it (#152).
 - Fixed: a Codex native review's `final_text` is the review itself, even when
