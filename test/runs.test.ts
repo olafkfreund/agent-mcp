@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
-import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
+import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { readJson } from "../src/run-store.ts";
 import { roleContract } from "../src/roles.ts";
 import { launch } from "../src/backends/codex.ts";
@@ -4144,6 +4144,37 @@ test("tool rules: an adapter's tool_rules_unenforced start failure is the public
     { t: named[1]!.t, type: "tool_denied", name: "llm-index/search" },
     { t: named[2]!.t, type: "tool_denied", name: "unknown" },
   ]);
+});
+
+test("mcp inventory: mcp_inventory_unexpected stays the public error and diagnostic reaches debug.log only (#146)", async (t) => {
+  const adapter = fakeAdapter();
+  adapter.start = async () => ({
+    pid: undefined,
+    sessionId: () => undefined,
+    async send() {},
+    async cancel() {},
+    done: Promise.resolve({
+      status: "failed", exit_code: 0, signal: null, final_text: "", denied_actions: [],
+      error: "mcp_inventory_unexpected", diagnostic: "mcp_inventory_unexpected: srv-safe",
+    }),
+  });
+  const { manager, request, stateDir } = await setup(t, adapter, { config: ruled({ child_mcp: ["llm-index"] }) });
+  const id = idOf(await manager.start({ ...request, role: "explorer" }, deadline()));
+  const status = await statusIs(manager, id, "failed");
+  assert.ok(status);
+  const result = await manager.result(id, deadline());
+  assert.ok(result);
+  assert.equal(result.error, "mcp_inventory_unexpected");
+  const serialized = JSON.stringify(resultWire(status, id, result));
+  assert.ok(!serialized.includes("srv-safe"));
+  const metaText = await readFile(join(stateDir, "runs", id, "meta.json"), "utf8");
+  assert.ok(!metaText.includes("srv-safe"));
+  const events = (await manager.events(id, 0, 50))?.events ?? [];
+  assert.ok(!JSON.stringify(events).includes("srv-safe"));
+  const entries = await debugEntries(stateDir, "adapter_diagnostic");
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]?.run_id, id);
+  assert.ok(entries[0]?.error.includes("srv-safe"));
 });
 
 // ---- Cheapest-first routing (#118) ----

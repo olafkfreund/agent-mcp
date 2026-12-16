@@ -281,6 +281,11 @@ Revert the squash commit. No data or config migration.
 None yet.
 
 ## Evidence
+- 2: `node --test --test-name-pattern="#146" test/codex.test.ts test/runs.test.ts` → 6 pass (agy run 828b8d5f, rerun by the lead)
+- 2 red: the same with the new tests and the old `src` → 5 fail, 1 pass (the inherit case)
+- O3: `npm run check` → 774 pass, 0 fail
+- O1: live on p620 from the branch, scratch state, Codex 0.178.0: a restricted reviewer ask (`child_mcp` lists 1 of the host's 37 Codex MCP servers) → succeeded, and a native review → succeeded; the 36 disabled servers passed the inventory check as `"disabled"`
+- O1: the live failing case (an unlisted server enabled by a project config) was not set up; the replay tests carry it
 
 ## Review triage
 

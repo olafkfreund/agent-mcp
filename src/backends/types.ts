@@ -155,6 +155,8 @@ export interface BackendOutcome {
   session_id?: string;
   /** Matched against `transient_errors` for the one retry. */
   error?: string;
+  /** Private detail written to debug.log by the manager; never part of a result or event (#146). */
+  diagnostic?: string;
   /** Set only from a structured backend field (#89): never retried, and the run returns no answer text. */
   failure?: Failure;
 }

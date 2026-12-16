@@ -150,6 +150,8 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.ok(!launched[1].some((arg) => arg.endsWith(".enabled=false")));
   assert.ok(!launched[1].includes("features.apps=false"));
   assert.ok(launched[1].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
+  // Only the restricted run checked the thread inventory; the inherit run sent none (#146).
+  assert.equal((await fake.messages()).filter(({ method }) => method === "mcpServerStatus/list").length, 1);
 });
 
 test("Codex runs native review and refuses a review target with a schema before spawning", { timeout: 20_000 }, async (t) => {
@@ -709,7 +711,7 @@ test("Codex tool rules: the positive enabled_tools list from the discovered cata
 test("Codex tool discovery runs in the run's launch context and follows pagination (#114)", { timeout: 30_000 }, async (t) => {
   const fake = await ruled(t, {
     server: { allowed: [page([], "1"), page([row(["get", "status"])])] },
-    thread: [page([row(["status"], { name: "other" })], "1"), page([row(["status"])])],
+    thread: [page([row(["status"], { name: "nested" })], "1"), page([row(["status"])])],
   });
   // A pinned binary that marks each launch, so the discovery is seen to use spec.binary.
   const pinned = join(fake.cwd, "pinned");
@@ -761,11 +763,6 @@ test("Codex checks the thread's own MCP inventory before the first turn, on star
     ["pluginId", [page([row(["status"], { pluginId: "p" })])]],
     ["failed catalog", [page([row([], { toolsError: "gone" })])]],
     ["missing row", [page([])]],
-    ["error reply", [{ error: "unknown method" }]],
-    ["malformed page", [{ data: "x", nextCursor: null }]],
-    // An empty or repeated cursor is not the end of the catalog.
-    ["empty cursor", [page([row(["status"])], "")]],
-    ["repeated cursor", [page([row(["status"])], "0")]],
   ];
   for (const native of [false, true]) {
     for (const [label, thread] of failing) {
@@ -793,7 +790,7 @@ test("Codex checks the thread's own MCP inventory before the first turn, on star
   assert.ok(!(await resume.messages()).some(({ method }) => method === "turn/start"));
 });
 
-test("Codex exec mode cannot enforce tool rules; no rules means no discovery (#114)", { timeout: 30_000 }, async (t) => {
+test("Codex exec mode cannot enforce tool rules; no rules means no tool discovery (#114, #146)", { timeout: 30_000 }, async (t) => {
   const fake = await harness(t, [...setup, ...first]);
   const rules = { allowed: { allow: ["status"] } };
   assert.equal(fake.adapter.capabilities({ ...fake.spec, child_mcp_tools: rules }).mcp_allowlist, "enforced");
@@ -805,8 +802,131 @@ test("Codex exec mode cannot enforce tool rules; no rules means no discovery (#1
   const result = await (await fake.start()).done;
   assert.equal(result.status, "succeeded");
   assert.equal((await fake.argv()).length, 2, "mcp list and the run only");
-  assert.ok(!(await fake.messages()).some(({ method }) => method === "mcpServerStatus/list"));
+  const asks = (await fake.messages()).filter(({ method }) => method === "mcpServerStatus/list");
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0].params?.threadId, result.session_id);
+  assert.equal(Object.hasOwn(asks[0].params ?? {}, "serverName"), false);
   assert.ok(!fake.events.some((event) => event.type === "tool_rules"));
+});
+
+test("Codex fails restricted start, resume and native review on an unexpected MCP server before the turn (#146)",
+  { timeout: 60_000 }, async (t) => {
+    const resumed = [...setup, ...second].map((record) => record.dir === "out" && typeof record.msg === "object"
+      && record.msg.method === "thread/start" ? { ...record, msg: { ...record.msg, method: "thread/resume" } } : record);
+    const thread = [
+      page([row([])], "1"),
+      page([row([], { name: "blocked" }), row([], { name: "bad name!" })]),
+    ];
+    const cases: [string, RecordLine[], Partial<RunSpec>][] = [
+      ["start", [...setup, ...first], {}],
+      ["resume", resumed, { resume_session: "01a22c96-5d43-7732-b8f8-e96864819707" }],
+      ["native review", [...setup, ...recorded.slice(review)], { kind: "review", review_target: "uncommitted", role: "reviewer" }],
+    ];
+    for (const [label, records, overrides] of cases) {
+      const fake = await ruled(t, { thread }, records);
+      const result = await (await fake.start(overrides)).done;
+      assert.equal(result.status, "failed", label);
+      assert.equal(result.error, "mcp_inventory_unexpected", label);
+      assert.ok(result.diagnostic?.includes("blocked"), label);
+      assert.ok(!result.diagnostic?.includes("bad name!"), label);
+      assert.ok(!result.error.includes("blocked") && !result.error.includes("bad name!"), label);
+      const eventText = JSON.stringify(fake.events);
+      assert.ok(!eventText.includes("blocked") && !eventText.includes("bad name!"), label);
+      const methods = (await fake.messages()).map(({ method }) => method);
+      assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"), label);
+    }
+  });
+
+test("Codex fails restricted runs with mcp_inventory_unexpected when the thread inventory is unreadable (#146)",
+  { timeout: 60_000 }, async (t) => {
+    const discovered = { allowed: [page([row(["get", "status"])])] };
+    const cases: [string, unknown[], { maxThreadAsks?: number }?][] = [
+      ["error reply", [{ error: "unknown method" }]],
+      ["malformed page", [{ data: "x", nextCursor: null }]],
+      ["malformed row", [page([{ ...row([]), tools: ["a"] }])]],
+      ["repeated cursor", [page([row(["status"])], "0")]],
+      ["empty cursor", [page([row(["status"])], ""), page([row(["status"])])], { maxThreadAsks: 1 }],
+      ["timeout", ["hang"]],
+      ["child exit", ["exit"]],
+    ];
+    for (const withRules of [false, true]) {
+      for (const [label, thread, extra] of cases) {
+        const tag = `${label} (${withRules ? "ruled" : "unruled"})`;
+        const fake = await ruled(t, { ...(withRules && { server: discovered }), thread });
+        const result = await (await fake.start(withRules ? { child_mcp_tools: { allowed: { allow: ["status"] } } } : {})).done;
+        assert.equal(result.status, "failed", tag);
+        assert.equal(result.error, "mcp_inventory_unexpected", tag);
+        const messages = await fake.messages();
+        const methods = messages.map(({ method }) => method);
+        assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"), tag);
+        if (extra?.maxThreadAsks !== undefined) {
+          const threadAsks = messages.filter(({ method, params }) => method === "mcpServerStatus/list" && Boolean(params?.threadId));
+          assert.equal(threadAsks.length, extra.maxThreadAsks, tag);
+        }
+      }
+    }
+  });
+
+test("Codex inherit runs with tool rules keep the tool-rule check without allow-list or deadline (#146)",
+  { timeout: 60_000 }, async (t) => {
+    const discovered = { allowed: [page([row(["get", "status"])])] };
+    const spec: Partial<RunSpec> = { child_mcp: "inherit", child_mcp_tools: { allowed: { allow: ["status"] } } };
+
+    const badTool = await ruled(t, { server: discovered, thread: [page([row(["status", "search"])])] });
+    const badResult = await (await badTool.start(spec)).done;
+    assert.equal(badResult.status, "failed");
+    assert.match(badResult.error ?? "", /^tool_rules_unenforced/);
+    assert.ok(!(await badTool.messages()).some(({ method }) => method === "turn/start"));
+
+    const extraServer = await ruled(t, {
+      server: discovered,
+      thread: [page([row(["status"]), row([], { name: "blocked" })])],
+    });
+    assert.equal((await (await extraServer.start(spec)).done).status, "succeeded");
+
+    const slow = await ruled(t, {
+      server: discovered,
+      thread: [{ ...page([row(["status"])]), delayMs: 1_500 }],
+    });
+    assert.equal((await (await slow.start(spec)).done).status, "succeeded");
+    assert.ok((await slow.messages()).some(({ method }) => method === "turn/start"));
+  });
+
+test("Codex MCP inventory allow-list and disabled stdio server exemption (#146)", { timeout: 60_000 }, async (t) => {
+  // Empty allow-list rejects any reported server.
+  const emptyList = await ruled(t, { thread: [page([row([])])] });
+  const emptyResult = await (await emptyList.start({ child_mcp: [] })).done;
+  assert.equal(emptyResult.status, "failed");
+  assert.equal(emptyResult.error, "mcp_inventory_unexpected");
+  assert.ok(!(await emptyList.messages()).some(({ method }) => method === "turn/start"));
+
+  // Explicitly allowed codex_apps succeeds.
+  const withApps = await ruled(t, { thread: [page([row([]), row([], { name: "codex_apps" })])] });
+  assert.equal((await (await withApps.start({ child_mcp: ["allowed", "codex_apps"] })).done).status, "succeeded");
+
+  // codex_apps is class A (absent when disabled), never exempt even with runtimeStatus "disabled".
+  const disabledApps = await ruled(t, { thread: [page([row([]), row([], { name: "codex_apps", runtimeStatus: "disabled" })])] });
+  const disabledAppsResult = await (await disabledApps.start({ child_mcp: ["allowed"] })).done;
+  assert.equal(disabledAppsResult.status, "failed");
+  assert.equal(disabledAppsResult.error, "mcp_inventory_unexpected");
+
+  // A stdio server agent-mcp disabled ("blocked") with runtimeStatus "disabled" is exempt.
+  const disabledStdio = await ruled(t, { thread: [page([row([]), row([], { name: "blocked", runtimeStatus: "disabled" })])] });
+  assert.equal((await (await disabledStdio.start()).done).status, "succeeded");
+
+  // The same "disabled" runtimeStatus on a server not disabled by agent-mcp ("ghost") fails.
+  const ghost = await ruled(t, { thread: [page([row([]), row([], { name: "ghost", runtimeStatus: "disabled" })])] });
+  const ghostResult = await (await ghost.start()).done;
+  assert.equal(ghostResult.status, "failed");
+  assert.equal(ghostResult.error, "mcp_inventory_unexpected");
+  assert.ok(!(await ghost.messages()).some(({ method }) => method === "turn/start"));
+
+  // A disabled stdio server reporting "connected" fails.
+  const connected = await ruled(t, { thread: [page([row([]), row([], { name: "blocked", runtimeStatus: "connected" })])] });
+  const connectedResult = await (await connected.start()).done;
+  assert.equal(connectedResult.status, "failed");
+  assert.equal(connectedResult.error, "mcp_inventory_unexpected");
+  assert.ok(!(await connected.messages()).some(({ method }) => method === "turn/start"));
 });
 
 test("Codex records each declined approval by method and kind, and never its params (#123)", { timeout: 20_000 }, async (t) => {

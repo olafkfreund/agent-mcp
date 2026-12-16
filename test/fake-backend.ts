@@ -97,20 +97,22 @@ stdin.on("close", () => {
 
 if (typeof values.jsonrpc === "string") {
   const replayed = stdin[Symbol.asyncIterator]();
-  const status = typeof values["mcp-status"] === "string" ? JSON.parse(readFileSync(values["mcp-status"], "utf8")) : undefined;
+  const status = typeof values["mcp-status"] === "string" ? JSON.parse(readFileSync(values["mcp-status"], "utf8")) : {};
   // mcpServerStatus/list is answered from its own file and never uses up a replay line; "hang" leaves it unanswered.
   const lines = {
     async next(): Promise<IteratorResult<string>> {
       for (;;) {
         const next = await replayed.next();
-        if (next.done || !status) return next;
+        if (next.done) return next;
         const request = JSON.parse(next.value);
         if (request.method !== "mcpServerStatus/list") return next;
         const { serverName, threadId, cursor } = request.params ?? {};
         const pages = threadId ? status.thread : status.server?.[serverName];
         const page = pages?.[Number(cursor ?? 0)] ?? { data: [], nextCursor: null };
         if (page === "hang") continue;
-        const reply = page.error ? { id: request.id, error: { code: -32603, message: page.error } } : { id: request.id, result: page };
+        if (page === "exit") process.exit(0);
+        if (typeof page?.delayMs === "number") await sleep(page.delayMs);
+        const reply = page?.error ? { id: request.id, error: { code: -32603, message: page.error } } : { id: request.id, result: page };
         process.stdout.write(`${JSON.stringify(reply)}\n`);
       }
     },
