@@ -1174,6 +1174,19 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   assert.equal(negative.events.filter((event) => event.type === "usage").length, 1);
 });
 
+// thread/start needs no login (step 1): a result, or an error about the login; any other error is a regression.
+type ThreadReply = { id?: number; result?: unknown; error?: { message?: string } };
+const threadStartParsed = (reply: ThreadReply | undefined) =>
+  reply !== undefined && (reply.result !== undefined || /not logged in/i.test(reply.error?.message ?? ""));
+
+test("the #148 thread/start check takes a result or a login error, never another error", () => {
+  assert.equal(threadStartParsed({ id: 2, result: { thread: { id: "t" } } }), true);
+  assert.equal(threadStartParsed({ id: 2, error: { message: "Not logged in" } }), true);
+  assert.equal(threadStartParsed({ id: 2, error: { message: "invalid params: unknown field sandbox" } }), false);
+  assert.equal(threadStartParsed({ id: 2, error: {} }), false);
+  assert.equal(threadStartParsed(undefined), false);
+});
+
 const canRunRealCodex = (() => {
   try {
     const out = execFileSync("codex", ["--version"], { encoding: "utf8", timeout: 5_000 });
@@ -1280,13 +1293,12 @@ test("Codex real binary parses adapter argv in an isolated environment (#148)", 
   });
   const resE = await runAppServer(argvE);
   assert.ok(!/unexpected argument|unrecognized|unknown option|invalid value/i.test(resE.stderr), `(e) app-server: unexpected flag error: ${resE.stderr}`);
-  const replies = resE.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } });
+  const replies = resE.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as ThreadReply);
   const initReply = replies.find((msg) => msg.id === 1);
   assert.ok(initReply?.result !== undefined, `(e) app-server: expected initialize result, got: ${resE.stdout}`);
   const threadReply = replies.find((msg) => msg.id === 2);
   assert.ok(
-    // thread/start needs no login (step 1), so a reply to id 2 must arrive; login text alone does not count.
-    threadReply !== undefined && (threadReply.result !== undefined || threadReply.error !== undefined),
+    threadStartParsed(threadReply),
     `(e) app-server: expected thread/start reply or not-logged-in error, got stdout: ${resE.stdout}, stderr: ${resE.stderr}`,
   );
 });

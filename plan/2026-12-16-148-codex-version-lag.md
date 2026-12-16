@@ -425,6 +425,7 @@ None yet.
 - O2: run 4 0e79b2d6 and rerun 6de5512a, exec native review → `exec --sandbox read-only … review`, `review_model` set; both declined to try (inconclusive); the earlier run 4 ebcad760 on the same code quoted the Read-only file system error
 - O2: run 5 3764447d, exec ask with default credential paths → `default_permissions` and `permissions.agent-mcp`, no `--sandbox`
 - 5: after codex-diff r1: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 pass, 0 skipped (a numeric non-zero exit and a reply to `thread/start` id 2 are now required)
+- 5: after codex-diff r2: `node --test --test-name-pattern="#148" test/codex.test.ts` → 2 pass, 0 skipped (the real-binary test, and a unit case that an unrelated `thread/start` error is refused); `npm run check` → 777 pass, 0 fail
 
 ## Review triage
 
@@ -444,3 +445,5 @@ None yet.
 - codex-diff r1 F1 [blocker] O2's fresh exec ask (run 2) was inconclusive: the model never attempted the write => fixed (owner decision: test framing; run 2 7e788665 quotes the Read-only file system error)
 - codex-diff r1 F2 step 7's argv record kept only the last run => fixed (rerun with one argv file per run; summary in Evidence)
 - codex-diff r1 F3 the real-binary test accepted a null exit (timeout or signal) and login text without a `thread/start` reply => fixed (numeric non-zero exit; a reply to id 2 required)
+- codex-diff r2: 1 finding
+- codex-diff r2 F1 [blocker] the app-server check accepted any `thread/start` error, not only a login error => fixed (a result or a "not logged in" error only; unit test with an unrelated error)
