@@ -242,3 +242,4 @@ Revert the squash commit.
 - codex-diff r5 F1 [blocker] an older earlier-turn report could lower the baseline => fixed (largest total; test)
 - codex-diff r5 F2 a stale own snapshot could rewind usage => fixed (own usage only moves forward; test)
 - codex-diff r5 F3 a native review completed before its start reply lost its usage => fixed (completion names the turn; test)
+- codex-diff r6: 0 findings
