@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 import { dirname, join } from "node:path";
@@ -1503,6 +1503,32 @@ test("the debug log never reaches a tool reply, progress, resource or doctor; th
   assert.equal(code, 0);
   assert.match(out, new RegExp(sentinel));
   assert.match(out, / admission run_id=/);
+});
+
+test("read_dirs run_batch forwards resolved folders to every adapter", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "agent-mcp-read-dirs-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const ids = ["claude", "codex"];
+  for (const id of ids) await mkdir(join(folder, id));
+  const server = await setup(t, { fakes: ids.map(id => fake(id, { args: ["--capture", join(folder, id), "--replay", replay] })) });
+  const alias = join(server.root, "alias");
+  await symlink(folder, alias);
+  const batch = await server.call("run_batch", { backends: ids, cwd: server.cwd, kind: "ask", prompt: "p", wait_s: 3, read_dirs: [alias] });
+  assert.deepEqual(batch.members.map((m: Output) => m.state), ["succeeded", "succeeded"]);
+  for (const id of ids) {
+    assert.deepEqual(JSON.parse(await readFile(join(folder, id, "stdin.ndjson"), "utf8")).read_dirs, [await realpath(folder)]);
+  }
+});
+
+test("read_dirs tool input accepts one entry and rejects empty and oversized arrays", async t => {
+  const server = await setup(t);
+  const valid = await server.call("run_start", server.request("claude", { read_dirs: [server.cwd], wait_s: 3 }));
+  assert.equal(valid.state, "succeeded");
+  for (const read_dirs of [[], Array<string>(9).fill(server.cwd)]) {
+    const reply = await server.client.callTool({ name: "run_start", arguments: server.request("claude", { read_dirs }) });
+    assert.equal(reply.isError, true);
+    assert.equal(reply.structuredContent, undefined);
+  }
 });
 
 test("skills travel through run_start, run_batch, run_status and run_result, record only (#110)", { timeout: 20_000 }, async (t) => {

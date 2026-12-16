@@ -97,7 +97,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
       // The child may exit before reading its input.
       child.stdin.on("error", () => {});
       const write = (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`);
-      write({ prompt: spec.prompt });
+      write({ prompt: spec.prompt, read_dirs: spec.read_dirs });
 
       const signalGroup = (signal: NodeJS.Signals) => {
         if (child.exitCode === null && child.signalCode === null) process.kill(-child.pid!, signal);
