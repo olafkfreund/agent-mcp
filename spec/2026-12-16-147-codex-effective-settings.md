@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 147
 intent: intent/2026-12-16-147-codex-effective-settings.md
 ---
