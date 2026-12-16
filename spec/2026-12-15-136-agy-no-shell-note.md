@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 136
 intent: intent/2026-12-15-136-agy-no-shell-note.md
 ---
