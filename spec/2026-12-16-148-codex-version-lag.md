@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 148
 intent: intent/2026-12-16-148-codex-version-lag.md
 ---
@@ -32,6 +32,10 @@ intent: intent/2026-12-16-148-codex-version-lag.md
    not, the check is the live run per transport (O4) and the plan records why.
 4. `describe()` adds `model_efforts: { [model]: { supported: string[], default?: string } }` from the same
    loop; existing fields unchanged.
+   (Reopened while planning: `agents_list` copies only named fields from `describe()` into a strict
+   schema, `src/server.ts:128-131,346-352`, so callers would never see it.) `agents_list` returns
+   `model_efforts` too, with model and effort names passed through the same `safe()` filter as `models`,
+   and its schema gains the field; a backend that does not report it returns `{}`.
 5. Probe coverage unchanged (owner's decision 1). `CHANGELOG.md`: Changed lines.
 
 ## Alternatives rejected
@@ -50,5 +54,5 @@ intent: intent/2026-12-16-148-codex-version-lag.md
 - O1: `npm run check` with the new types; `grep -rn "0.172" src` empty.
 - O2: `test/codex.test.ts` argv assertions for `--sandbox` and `--disable apps`; the parse test above on p620.
 - O3: `test/codex.test.ts`: two models with different supported sets and defaults appear in
-  `model_efforts`.
+  `model_efforts`; a `test/server.test.ts` case shows them in `agents_list`.
 - O4: live doctor probe and one live run per transport on p620.
