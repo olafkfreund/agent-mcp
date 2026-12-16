@@ -21,7 +21,7 @@ import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
-import { waitSeconds } from "./run-schemas.ts";
+import { validSessionId, waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
@@ -216,7 +216,7 @@ const startInput = z.object({
   review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
   cwd: z.string().min(1),
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
-  resume_session: z.string().optional(),
+  resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
   review_by: z.string().optional(),
   skills: z.array(z.string()).optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
@@ -765,8 +765,9 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   }, ({ target }) => prompt([
     "Get a second opinion through agent-mcp from a different agent than the one that did the work.",
     "1. Call run_start with kind `review` for a diff, or `ask` for a plan or a question. Set review_target only for a"
-      + " plain native review. If the reviewer must follow your own instructions, leave it out and name the target in"
-      + " the prompt: with review_target, Codex ignores the prompt and the result says prompt_ignored.",
+      + " plain native review on Codex. If the reviewer must follow your own instructions, leave it out and name the target in"
+      + " the prompt: with review_target, Codex ignores the prompt and the result says prompt_ignored. On agy (ACP),"
+      + " review_target puts the target's diff in agy's prompt, and your prompt is still followed.",
     "2. Poll run_status with until set to terminal. A terminal status carries result; call run_result only when result is missing.",
     "3. Verify each finding yourself. The review is advice only and never an approval.",
     "",

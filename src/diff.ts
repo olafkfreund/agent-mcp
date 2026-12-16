@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { rename, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
+import type { ReviewTarget } from "./backends/types.ts";
 import { gitEnv } from "./git-env.ts";
 import { GIT_SAFE, type Snapshot } from "./policy.ts";
 import type { ResultFields } from "./run-schemas.ts";
@@ -10,6 +11,71 @@ import type { ResultFields } from "./run-schemas.ts";
 const exec = promisify(execFile);
 
 const DIFF_CAP = 1_048_576;
+
+export const REVIEW_DIFF_CAP = 200_000;
+type ReviewStep = "rev-parse" | "merge-base" | "diff" | "show" | "ls-files";
+
+function reviewGit(cwd: string, step: ReviewStep, args: string[], cap = REVIEW_DIFF_CAP) {
+  return new Promise<{ text: string; length: number }>((resolve, reject) => {
+    const fail = (status: string | number) => reject(new Error(`review_diff_failed: ${step} ${status}`));
+    let child;
+    try {
+      child = spawn("git", ["-C", cwd, ...GIT_SAFE, step, ...args], {
+        env: { ...gitEnv(), LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0" },
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      fail(1);
+      return;
+    }
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+      fail("timeout");
+    }, 60_000);
+    let text = "";
+    let length = 0;
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (length < cap) text += chunk.slice(0, cap - length);
+      length += chunk.length;
+    });
+    child.once("error", () => { clearTimeout(timer); fail(1); });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ text, length });
+      else fail(signal ?? code ?? 1);
+    });
+  });
+}
+
+export async function reviewDiff(cwd: string, target: ReviewTarget): Promise<string> {
+  const ref = target === "uncommitted" ? "HEAD" : target.slice(target.indexOf(":") + 1);
+  if (ref.startsWith("-")) throw new Error("review_diff_failed: ref 1");
+  const resolved = await reviewGit(cwd, "rev-parse", ["--verify", "--quiet", "--end-of-options", ref + "^{commit}"]);
+  let sha = resolved.text.trimEnd();
+  if (target.startsWith("base:")) {
+    sha = (await reviewGit(cwd, "merge-base", ["HEAD", sha])).text.trimEnd();
+  }
+  const flags = ["--no-ext-diff", "--no-textconv", "--no-color", "-M"];
+  let { text, length } = target.startsWith("commit:")
+    ? await reviewGit(cwd, "show", ["--format=medium", "--no-notes", "--no-show-signature", ...flags, sha, "--", "."])
+    : await reviewGit(cwd, "diff", [...flags, sha, "--", "."]);
+  if (target === "uncommitted") {
+    const heading = "Untracked files (content not included):\n";
+    const remaining = REVIEW_DIFF_CAP - text.length;
+    const names = await reviewGit(cwd, "ls-files", ["--others", "--exclude-standard", "-z", "--", "."],
+      Math.max(0, remaining - heading.length));
+    if (names.length) {
+      text += heading.slice(0, remaining) + names.text.replaceAll("\0", "\n");
+      length += heading.length + names.length;
+    }
+  }
+  if (length > REVIEW_DIFF_CAP) {
+    const end = text.lastIndexOf("\n") + 1;
+    return text.slice(0, end) + `agent-mcp: diff cut at 200,000 of ${length} characters`;
+  }
+  return text || `agent-mcp: the diff for ${target} is empty`;
+}
 
 /**
  * Runs argv and publishes at most DIFF_CAP bytes of its stdout to `file` (0600, via a temp file and rename).
