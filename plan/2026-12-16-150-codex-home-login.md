@@ -70,7 +70,8 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
 - Tilde (lead 5): an environment value is not a config path and is not expanded. A literal value `~/.codex`
   (quoted, e.g. `CODEX_HOME='~/.codex'`) is relative and becomes `<cwd>/~/.codex/auth.json`; the default
   `<home>/.codex/auth.json` stays. An unquoted shell assignment `CODEX_HOME=~/.codex` reaches agent-mcp as the
-  absolute `<home>/.codex`, so its entry equals the default and is deduped (17 entries).
+  absolute `<home>/.codex`: its string equals the default, so the config list keeps 17 entries, but it stays
+  in `generated_credentials` and each run still adds its resolved forms (r4).
 - Doctor model probe: also skipped when the Codex login is not ChatGPT, since that turn starts Codex with the
   same forced login (API-key and signed-out logins already skip it today as failed checks).
 - Doctor without a readable version (lead 4): for Codex, a missing or malformed version reports the existing
@@ -96,15 +97,17 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
      `!(isObject(raw) && isObject(raw.policy) && Object.hasOwn(raw.policy, "credential_paths"))`, set
      `config.generated_credentials` to `` `${v}/auth.json` `` for each `v` of `codexHomes(config, env)` (new
      export: [`env.CODEX_HOME`, ...each `policy.coder_markers[id].CODEX_HOME`], non-empty, trailing `/`
-     dropped, deduped), minus strings already in `policy.credential_paths`, and push the absolute ones onto
-     `policy.credential_paths`. No `join`, no `~` expansion. `isObject` is at line 277. With an explicit
+     dropped, deduped). Every candidate stays in `generated_credentials`, also one whose string equals a
+     default entry (r4); push the absolute ones onto `policy.credential_paths` unless that exact string is
+     already there. No `join`, no `~` expansion. `isObject` is at line 277. With an explicit
      `credential_paths` the field stays unset and the list is untouched. One-line comment: the Codex login
      follows `CODEX_HOME`, the server's and any a child gets from `coder_markers`; it is resolved per run.
    - `src/runs.ts`: just before the skills load at line 636 (after the worktree may move `cwd`, line 595),
      when `config.generated_credentials` is non-empty, replace `config` (a `let`, line 463) with a copy whose
      `policy.credential_paths` holds the default entries as they are plus, for each generated entry, its
-     resolved forms as in "Resolution" above (path and, for a symlinked file, its realpath), deduped, order
-     kept; a relative generated string is not kept. Only `generated_credentials` drives this: no string
+     resolved forms as in "Resolution" above (path and, for a symlinked file, its realpath), order kept;
+     dedupe by exact string only after all resolved forms are added, never by dropping a generated entry; a
+     relative generated string is not kept. Only `generated_credentials` drives this: no string
      matching against the list. `resolveSkills` (`src/policy.ts:406`) and the spec at line 648 then both see
      them. `lstat` is already imported (line 3); add `realpath` there and `isAbsolute`, `dirname` to the
      `node:path` import at line 4. Do not touch line 648.
@@ -116,7 +119,8 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
      - `CODEX_HOME=rel/codex` → `rel/codex/auth.json` (unresolved at load); `CODEX_HOME=/a/link/../x` → the
        string `/a/link/../x/auth.json`, not `/a/x/auth.json`.
      - Literal `CODEX_HOME` value `~/.codex` → the entry is the string `~/.codex/auth.json`, 18 entries; the
-       absolute `<home>/.codex` → 17 entries (deduped against the default).
+       absolute `<home>/.codex` → 17 entries, and `generated_credentials` still holds
+       `<home>/.codex/auth.json` (r4).
      - Explicit lists with `CODEX_HOME=/x/codex` and a coder marker set: `[]` → `[]`;
        `["/x/link/../protected"]` → exactly `["/x/link/../protected"]`.
      - The existing test (no `CODEX_HOME`) stays unchanged: 17 entries, all under home.
@@ -134,6 +138,10 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
        `R/shared/login`; server `CODEX_HOME=R/a` and a coder marker `CODEX_HOME=R/b` on an implement run →
        the spec has `R/a/auth.json`, `R/b/auth.json` (realpath'd folders) and `realpath(R/shared/login)`
        once. A dangling `auth.json` link still adds its resolved target path.
+     - Default-path home (r4): temp HOME with `<home>/.codex` a symlink to `R/real-home` and
+       `R/real-home/auth.json` a symlink to the fake file `R/shared/login`; `CODEX_HOME=<home>/.codex` →
+       the spec has `<home>/.codex/auth.json` (the default string) once, `realpath(R/real-home)/auth.json`
+       once and `realpath(R/shared/login)` once.
      - Symlink with `..` (r2): temp `R`; `R/t/sub` and `R/t/x` exist; `R/links/link` is a symlink to `R/t/sub`;
        `CODEX_HOME=R/links/link/../x` (absolute) → the spec has `` `${realpath(R/t)}/x/auth.json` `` and not
        `R/links/x/auth.json`; the original absolute string stays. Again with `R/t/x` absent → the same resolved
@@ -145,7 +153,8 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
        links to that target → also refused.
    → verify by `node --test test/config.test.ts test/runs.test.ts`, then `npm run check`.
    Red: the `/x/codex` and coder-marker config cases, the relative runs case, the symlink case and the skill
-   case fail on the current src (the skill loads today); the shared-symlink case fails on the r2 rule.
+   case fail on the current src (the skill loads today); the shared-symlink case fails on the r2 rule and the
+   default-path case on the r3 rule.
    The symlink case also fails with a `join`-based
    entry, so it guards against that regression.
    Deps: none
@@ -240,3 +249,5 @@ None yet.
 - codex r3: 2 findings
 - codex r3 F1 a symlinked auth.json was protected only by its link path => fixed (plan: link path and realpath; shared-file test)
 - codex r3 F2 admission matched generated entries by string, changing explicit lists => fixed (plan: generated_credentials from load; exact-list test)
+- codex r4: 1 finding
+- codex r4 F1 [blocker] a CODEX_HOME equal to the default home was dropped from generated_credentials, so its symlink targets went unprotected => fixed (plan: keep every candidate, dedupe after resolving; default-path symlink test)
