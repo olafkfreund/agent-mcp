@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 144
 author: olafkfreund
 ---
@@ -43,6 +43,8 @@ subscription). p620 and razer at the next bump.
 - No web search content is kept from the probe.
 
 ## Open questions
+
+None open. Owner's decisions:
 
 1. **Scope split.** If the probe confirms many gaps, proposed: fix the permission-handling ones here and move
    anything about sub-agents to #145 (native sub-agents and `allow_delegate`).
