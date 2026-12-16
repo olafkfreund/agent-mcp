@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 144
 intent: intent/2026-12-16-144-agy-acp-live-probe.md
 ---
@@ -14,7 +14,7 @@ Probe on p620, agy 1.5.31, `agy acp --cli_dir_name agent-mcp-child`, isolated wo
 | Claim | Result |
 |---|---|
 | Eager MCP tools | **Confirmed.** agy called `mcp_agent-mcp_agents_list` (kind `other`, rawInput `toolSummary`) and asked permission for it. `answerPermission` denied it as `read_only`, so an eager tool of an **allowed** server fails the run today. The lazy form `call_mcp_tool` (ServerName, ToolName) is still used too. |
-| `list_resources` / `read_resource` | **Confirmed and worse:** `list_resources` on a server **not** in `child_mcp` ran with **no** permission request. The allow-list is bypassed for resource reads. |
+| `list_resources` / `read_resource` | **Confirmed and worse:** `list_resources` on a server **not** in `child_mcp` ran with **no** permission request. A re-run recorded the server: `agent-mcp`, not on the probe's allow-list (`context7`). The allow-list is bypassed for resource reads. |
 | `mode: "default"` asks before edits | **Refuted.** An implement run in `default` wrote a file with no permission request, like `accept-edits`. |
 | Slash commands in follow-ups | **Confirmed.** A follow-up `/help` got agy's slash-command list. First prompts are safe: they always start with the role contract or the no-shell note. |
 | Sub-agents and web search run unasked | **Not observed:** in plan mode agy wrote a plan artifact instead of using them. Moved to #145 (owner's decision 1). |
@@ -22,13 +22,16 @@ Probe on p620, agy 1.5.31, `agy acp --cli_dir_name agent-mcp-child`, isolated wo
 
 ## Design (O3)
 
-1. **Eager MCP tools** (`src/backends/agy-acp.ts`, `answerPermission` and `mcpNameOf`, lines 33-39 and 82-97):
-   a call whose name is `mcp_<server>_<tool>` is treated as `call_mcp_tool` for `<server>`/`<tool>`. The
-   server is found by matching the allowed servers' names (longest first) against the prefix, since names may
-   contain `_` or `-`; tool rules apply as for the lazy form. A name that matches no allowed server is denied
-   with `server_not_allowed`. With `child_mcp: "inherit"`, the configured server names from `agy mcp list`
-   are not known at answer time, so an eager call is allowed only when the text after `mcp_` has the safe-name
-   shape (as `call_mcp_tool` with `inherit` is today).
+1. **Eager MCP tools** (reopened after the plan review: an eager name can split two ways, e.g.
+   `mcp_foo_bar_baz` is server `foo` + tool `bar_baz` or server `foo_bar` + tool `baz`, so matching only the
+   allow-list can be fooled by a disallowed server with a longer name). At run start, in parallel with
+   `initialize`, agent-mcp runs `agy mcp list` (it reads agy's global MCP config, the one the ACP child uses;
+   0.2 s on p620) and keeps the NAME column. An eager permission request `mcp_<rest>` is resolved only when
+   exactly one configured name `s` has `rest` starting with `s + "_"`; that gives server `s` and tool
+   `rest.slice(s.length + 1)`, which then go through the same server and tool-rule checks as `call_mcp_tool`
+   (`inherit` included). Zero or several matches, or a list that could not be read, deny the call with
+   `server_not_allowed` (fail closed, as today's denial). `mcpNameOf` names the resolved call
+   `<server>/<tool>` in events; an unresolved one keeps its plain name.
 2. **Resource tools that never ask**: in `receive` (`agy-acp.ts:358-378`), a `tool_call` named
    `list_resources` or `read_resource` whose `rawInput.ServerName` is not allowed is recorded as a denial
    (name `list_resources`/`read_resource`, reason `server_not_allowed`) and the run is cancelled. It can't be
@@ -46,6 +49,10 @@ Probe on p620, agy 1.5.31, `agy acp --cli_dir_name agent-mcp-child`, isolated wo
 - **Passing the allowed servers in `session/new.mcpServers`:** agy loads its global servers regardless (seen:
   agent-mcp and context7 were available with `mcpServers: []`).
 - **Removing `default` from the ACP modes:** it works; it just doesn't ask.
+- **Longest allowed-name match for eager tools** (the first draft): a disallowed server with a longer name
+  that shares the prefix would be read as an allowed server's tool.
+- **Keep denying every eager tool:** safe, but a run that uses an allowed server's tool fails whenever agy
+  picks the eager form, which it does by default.
 
 ## Risks
 
