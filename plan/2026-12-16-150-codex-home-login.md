@@ -44,16 +44,24 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
 - Which `CODEX_HOME` (lead 1): every value a child can receive, plus the server's own, deduped. `childEnv`
   (`src/policy.ts:479-496`) copies `CODEX_HOME` only from the server environment (line 489) and then, for
   implement runs, applies `config.policy.coder_markers[backend]` (line 493), which may set a different one.
-  So the added entries are `join(v, "auth.json")` for `v` in {server `CODEX_HOME`, each
-  `coder_markers[*].CODEX_HOME`}, non-empty values only. Every run protects all of them: the set is fixed at
-  config load and covers each child's actual value; a Codex login is a secret for any backend's child.
+  So the candidate homes `v` are {server `CODEX_HOME`, each `coder_markers[*].CODEX_HOME`}, non-empty values
+  only, trailing slashes dropped, deduped (one exported helper, `codexHomes(config, env)` in `src/config.ts`,
+  used at load and at admission). Every run protects all of them: the set is fixed by the config and the
+  server environment and covers each child's actual value; a Codex login is a secret for any backend's child.
 - "Default applies" is read from the merged raw config in `loadConfig` (`Object.hasOwn(raw.policy,
   "credential_paths")`): the parsed config cannot tell a default from an explicit copy of it.
-- Resolution (lead 2, 3): `loadConfig` adds the entries unresolved. Explicit and default entries are always
-  absolute after load (schema regex at `src/config.ts:9`, `~` expanded by `credentialPath`), so the added
-  relative entries are the only relative ones. `runs.ts` resolves only relative entries, against the run's
-  final `cwd`, before skills load; every other entry stays byte-identical (no `resolve()` on it, so
-  `/x/link/../protected` stays as written).
+- Entry shape (r2, lead): built the way Codex opens it, never through `join`/`resolve`, which drop `..` before
+  symlinks resolve. At load the entry is the string `` `${v}/auth.json` ``, unnormalised.
+- Resolution (lead 2, 3; r2): in `runs.ts`, before skills load, each entry equal to `` `${v}/auth.json` `` for
+  a candidate `v` is resolved: `dir` = `v` if absolute, else `` `${cwd}/${v}` `` (plain prefix, run's final
+  cwd); then the nearest existing ancestor of `dir` (found by repeated `dirname`, which does not normalise
+  `..`) is passed to `realpath`, and the remaining segments are appended as written, then `/auth.json`. A
+  relative entry is replaced by its resolved form; an absolute one stays and its resolved form is appended if
+  different. This is the realpath step the Codex deny code (`denyTarget`, `src/backends/codex.ts:130-144`)
+  already does, made once so Claude's deny list, `denials.ts:49` (lexical `resolve`) and the skill check see
+  the real file. No other entry is touched: explicit entries stay byte-identical (`/x/link/../protected`
+  stays as written). An explicit entry that happens to equal a candidate string stays too and only gains its
+  resolved twin, since additions happen only when the default applies.
 - Tilde (lead 5): an environment value is not a config path and is not expanded. A literal value `~/.codex`
   (quoted, e.g. `CODEX_HOME='~/.codex'`) is relative and becomes `<cwd>/~/.codex/auth.json`; the default
   `<home>/.codex/auth.json` stays. An unquoted shell assignment `CODEX_HOME=~/.codex` reaches agent-mcp as the
@@ -78,21 +86,25 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
 1. O1, credential path (spec decision 1):
    - `src/config.ts` `loadConfig` (lines 341-373), after the expansions at lines 362-363: when
      `!(isObject(raw) && isObject(raw.policy) && Object.hasOwn(raw.policy, "credential_paths"))`, for each
-     non-empty `v` in [`env.CODEX_HOME`, ...each `policy.coder_markers[id].CODEX_HOME`], push
-     `join(v, "auth.json")` onto `policy.credential_paths` unless already listed (dedupe). No `~` expansion.
-     `isObject` is at line 277; `join` is imported at line 3. One-line comment: the Codex login follows
-     `CODEX_HOME`, the server's and any a child gets from `coder_markers`; a relative one resolves per run.
+     `v` of `codexHomes(config, env)` (new export: [`env.CODEX_HOME`, ...each `policy.coder_markers[id]
+     .CODEX_HOME`], non-empty, trailing `/` dropped, deduped), push `` `${v}/auth.json` `` onto
+     `policy.credential_paths` unless already listed. No `join`, no `~` expansion. `isObject` is at line 277.
+     One-line comment: the Codex login follows `CODEX_HOME`, the server's and any a child gets from
+     `coder_markers`; it is resolved per run.
    - `src/runs.ts`: just before the skills load at line 636 (after the worktree may move `cwd`, line 595),
-     when `config.policy.credential_paths` has a relative entry, replace `config` (a `let`, line 463) with a
-     copy whose `policy.credential_paths` maps only relative entries to `resolve(cwd, path)`. `resolveSkills`
-     (`src/policy.ts:406`) and the spec at line 648 then both see the resolved list. Add `resolve` and
-     `isAbsolute` to the `node:path` import at line 4. Do not touch line 648 otherwise.
+     if any entry equals `` `${v}/auth.json` `` for `v` of `codexHomes(config, process.env)`, replace
+     `config` (a `let`, line 463) with a copy whose `policy.credential_paths` holds the resolved entries as in
+     "Resolution" above (relative replaced, absolute kept plus resolved twin, deduped, order kept).
+     `resolveSkills` (`src/policy.ts:406`) and the spec at line 648 then both see them. Add `realpath` to the
+     `node:fs/promises` import at line 3 and `isAbsolute`, `dirname` to the `node:path` import at line 4.
+     Do not touch line 648.
    Tests:
    - `test/config.test.ts`, next to the #88 test (lines 115-134), using `setup` (lines 13-27) with env added:
      - `CODEX_HOME=/x/codex` → `/x/codex/auth.json` and `<home>/.codex/auth.json`, 18 entries.
      - Server `CODEX_HOME=/parent` and `{ policy: { coder_markers: { codex: { CODEX_HOME: "/child" } } } }` →
        both `/parent/auth.json` and `/child/auth.json`; marker equal to the server value → listed once.
-     - `CODEX_HOME=rel/codex` → `rel/codex/auth.json` (unresolved at load).
+     - `CODEX_HOME=rel/codex` → `rel/codex/auth.json` (unresolved at load); `CODEX_HOME=/a/link/../x` → the
+       string `/a/link/../x/auth.json`, not `/a/x/auth.json`.
      - Literal `CODEX_HOME` value `~/.codex` → the entry is the string `~/.codex/auth.json`, 18 entries; the
        absolute `<home>/.codex` → 17 entries (deduped against the default).
      - Explicit lists with `CODEX_HOME=/x/codex` and a coder marker set: `[]` → `[]`;
@@ -101,14 +113,21 @@ Plan decisions, where the spec leaves a choice (revised after codex r1, lead dec
    - `test/runs.test.ts`, next to the #88 run test (lines 481-500), configs from `configSchema.parse` with the
      relative entry pushed after parsing (the schema refuses relative entries; `loadConfig` is their only
      producer):
-     - `"rel/codex/auth.json"` → the spec has `resolve(spec.cwd, "rel/codex/auth.json")`; an explicit
-       `"/x/link/../protected"` in the same list reaches the spec unchanged.
+     The candidate `v` comes from a `coder_markers.<backend>.CODEX_HOME` on an implement run, or from
+     `process.env.CODEX_HOME` set in-test and restored with `t.after`.
+     - `rel/codex` → the spec has `` `${await realpath(spec.cwd)}/rel/codex/auth.json` `` and no relative
+       entry; an explicit `"/x/link/../protected"` in the same list reaches the spec unchanged.
+     - Symlink with `..` (r2): temp `R`; `R/t/sub` and `R/t/x` exist; `R/links/link` is a symlink to `R/t/sub`;
+       `CODEX_HOME=R/links/link/../x` (absolute) → the spec has `` `${realpath(R/t)}/x/auth.json` `` and not
+       `R/links/x/auth.json`; the original string entry stays. Again with `R/t/x` absent → the same resolved
+       entry (nearest existing ancestor `R/links/link/..`, tail `x` appended).
      - Skill trust, modelled on the skill test at lines 3686-3700: the trusted skill folder holds a fake
        `auth.json` (test-made text, never a real login) under a folder the run's relative `CODEX_HOME` entry
        names, and `probe/SKILL.md` is a symlink to it → the run is refused with `skill_untrusted`.
    → verify by `node --test test/config.test.ts test/runs.test.ts`, then `npm run check`.
-   Red: the `/x/codex` and coder-marker config cases, the relative runs case and the skill case fail on the
-   current src (the skill loads today).
+   Red: the `/x/codex` and coder-marker config cases, the relative runs case, the symlink case and the skill
+   case fail on the current src (the skill loads today). The symlink case also fails with a `join`-based
+   entry, so it guards against that regression.
    Deps: none
    Traps: never read, print or create a real `auth.json`; tests use temp folders and fake text only. #152 (not
    merged) adds `resolveReadDirs` in `src/policy.ts`, called at about `src/runs.ts:517`, before this step's
@@ -191,13 +210,10 @@ None yet.
 ## Review triage
 
 - codex r1: 5 findings
-  - F1 [blocker] server and child `CODEX_HOME` can differ (`coder_markers`, `src/policy.ts:493`): accepted
-    (lead 1); entries for the server's and every marker's `CODEX_HOME`, deduped; coder-marker config test.
-  - F2 [blocker] skills load (`src/runs.ts:636`) before the relative entry is resolved: accepted (lead 2);
-    resolution moved before skills; skill-symlink refusal test.
-  - F3 [high] `resolve()` on every entry changes explicit paths with `..`: accepted (lead 3); only relative
-    (added) entries are resolved; `/x/link/../protected` tests in config and runs.
-  - F4 [high] doctor had no branch for a missing or malformed version: accepted (lead 4); no `probe()` or
-    `describe()` without a valid version; two version cases in the trace test.
-  - F5 [low] tilde cases ambiguous: accepted (lead 5); literal `~/.codex` and absolute home path tested
-    separately, resolution stated.
+- codex r1 F1 [blocker] server and child CODEX_HOME can differ through coder_markers => fixed (plan: every marker's CODEX_HOME too; test)
+- codex r1 F2 [blocker] skills loaded before the relative entry was resolved => fixed (plan: resolve before skills; test)
+- codex r1 F3 resolve() on every entry changed explicit paths with .. => fixed (plan: only the added entries; test)
+- codex r1 F4 doctor had no branch for a missing or malformed version => fixed (plan: no probe or describe; test)
+- codex r1 F5 tilde cases were ambiguous => fixed (plan: literal and absolute cases tested separately)
+- codex r2: 1 finding
+- codex r2 F1 join() dropped .. before symlinks resolved => fixed (plan: unnormalised entry, nearest existing ancestor; test)
