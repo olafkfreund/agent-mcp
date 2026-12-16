@@ -142,7 +142,7 @@ esac`;
 
 test("doctor passes a tested version and fails on an API key, a missing guard and a stale probe", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir, script } = await home(t);
-  const binary = await script("codex", fakeCodexCli("0.172.0"));
+  const binary = await script("codex", fakeCodexCli("0.178.0"));
   await mkdir(join(root, ".codex", "skills"), { recursive: true });
   const guard = await script("guard", "exit 0");
   const run = async (config: object, extra: Record<string, string> = {}, codex = binary, probe = false) => {
@@ -172,9 +172,9 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   const missing = await run({ policy: { required_guards: { codex: [{ path: join(root, "SENTINEL-absent"), kind: "file" }] } } });
   assert.deepEqual([missing.guard.status, missing.guard.message], ["fail", "guard 1 missing"]);
   assert.equal(passing.guard.message, "guard 1 present");
-  const keyLogin = await run(guarded, {}, await script("keyed", fakeCodexCli("0.172.0", "Logged in using an API key")));
+  const keyLogin = await run(guarded, {}, await script("keyed", fakeCodexCli("0.178.0", "Logged in using an API key")));
   assert.equal(keyLogin.login.status, "fail");
-  const both = fakeCodexCli("0.172.0", "Logged in using ChatGPT\nOPENAI API key configured");
+  const both = fakeCodexCli("0.178.0", "Logged in using ChatGPT\nOPENAI API key configured");
   assert.equal((await run(guarded, {}, await script("both", both))).login.status, "fail");
 
   const newer = await script("newer", fakeCodexCli("0.999.0"));
@@ -199,7 +199,7 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   assert.match((await guardCheck(newer)).message, /^stale/);
 
   const record = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).codex;
-  assert.deepEqual([record.version, record.guard, "ok" in record], ["0.172.0", { version: "0.172.0", passed: true }, false]);
+  assert.deepEqual([record.version, record.guard, "ok" in record], ["0.178.0", { version: "0.178.0", passed: true }, false]);
   assert.equal((await stat(join(stateDir, "probes.json"))).mode & 0o777, 0o600);
   assert.ok(!JSON.stringify([passing, keyed, keyLogin, missing]).includes("SENTINEL"));
 });
@@ -469,14 +469,14 @@ test("doctor checks Codex login unforced before any forced app-server launch (#1
   };
 
   // API-key login: login status runs, no app-server launch, handshake and models warn.
-  const apiKey = await runCase("codex-key", fakeCodexCli("0.172.0", "Logged in using an API key", trace));
+  const apiKey = await runCase("codex-key", fakeCodexCli("0.178.0", "Logged in using an API key", trace));
   assert.deepEqual(apiKey.lines, ["login status"]);
   assert.equal(apiKey.byCheck.login.status, "fail");
   assert.deepEqual([apiKey.byCheck.handshake.status, apiKey.byCheck.handshake.message], ["warn", "not checked: Codex has no ChatGPT login"]);
   assert.deepEqual([apiKey.byCheck.models.status, apiKey.byCheck.models.message], ["warn", "not listed: Codex has no ChatGPT login"]);
 
   // Signed out: no app-server launch.
-  const signedOut = await runCase("codex-out", fakeCodexCli("0.172.0", "Not logged in", trace));
+  const signedOut = await runCase("codex-out", fakeCodexCli("0.178.0", "Not logged in", trace));
   assert.deepEqual(signedOut.lines, ["login status"]);
   assert.equal(signedOut.byCheck.login.status, "fail");
 
@@ -498,7 +498,7 @@ test("doctor checks Codex login unforced before any forced app-server launch (#1
   assert.equal(badVer.byCheck.binary.status, "fail");
 
   // A ChatGPT line from a status command that failed is not a login: no app-server launch.
-  const failedStatus = await runCase("codex-failed", `case "$*" in --version) echo "codex-cli 0.172.0" ;;
+  const failedStatus = await runCase("codex-failed", `case "$*" in --version) echo "codex-cli 0.178.0" ;;
 "login status") printf '%s\\n' "$*" >> ${quote(trace)}; echo "Logged in using ChatGPT"; exit 1 ;;
 *) printf '%s\\n' "$*" >> ${quote(trace)} ;; esac`);
   assert.deepEqual(failedStatus.lines, ["login status"]);
@@ -507,7 +507,7 @@ test("doctor checks Codex login unforced before any forced app-server launch (#1
   // A relative CODEX_HOME is not checked and nothing is launched.
   {
     await rm(trace, { force: true });
-    const binary = await script("codex-relative", fakeCodexCli("0.172.0", "Logged in using ChatGPT", trace));
+    const binary = await script("codex-relative", fakeCodexCli("0.178.0", "Logged in using ChatGPT", trace));
     const config = configSchema.parse({ backends: { codex: { binary } } });
     const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "codex", env: { ...env, CODEX_HOME: "rel/codex" } });
     assert.equal(existsSync(trace), false);
@@ -516,7 +516,7 @@ test("doctor checks Codex login unforced before any forced app-server launch (#1
   }
 
   // ChatGPT login: login status runs first, followed by app-server launches.
-  const chatgpt = await runCase("codex-ok", fakeCodexCli("0.172.0", "Logged in using ChatGPT", trace));
+  const chatgpt = await runCase("codex-ok", fakeCodexCli("0.178.0", "Logged in using ChatGPT", trace));
   assert.equal(chatgpt.lines[0], "login status");
   assert.ok(chatgpt.lines.slice(1).some((line) => line.includes("app-server")), JSON.stringify(chatgpt.lines));
   assert.equal(chatgpt.byCheck.handshake.status, "ok");
@@ -544,7 +544,7 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
 
 test("doctor --json prints one object without identifiers and exits nonzero on a failure", { timeout: 30_000 }, async (t) => {
   const { root, env, script } = await home(t);
-  const binary = await script("codex", fakeCodexCli("0.172.0", "Logged in using an API key"));
+  const binary = await script("codex", fakeCodexCli("0.178.0", "Logged in using an API key"));
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
   await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ backends: { codex: { binary } } }));
   const result = await exec([cli, "doctor", "--backend", "codex", "--json"], { ...env, OPENAI_API_KEY: "SENTINEL-KEY" }, root);

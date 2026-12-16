@@ -522,7 +522,7 @@ test("A Codex profile selects exec and can pass a schema file", { timeout: 20_00
 
 test("Codex probe initializes and describe reads the model catalog without starting a turn", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, recorded.slice(0, threadStart));
-  assert.deepEqual(await fake.adapter.probe(), { available: true, version: "0.172.0", auth: "unknown", problems: [] });
+  assert.deepEqual(await fake.adapter.probe(), { available: true, version: "0.178.0", auth: "unknown", problems: [] });
   const description = await fake.adapter.describe();
   assert.ok(description.models.includes("gpt-6-luna"));
   assert.ok(description.efforts.includes("low"));

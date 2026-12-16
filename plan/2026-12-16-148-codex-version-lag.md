@@ -392,6 +392,10 @@ None yet.
 - 3: `npm run check` with steps 3 and 4 together → 680 pass, 0 fail (before the rebase on main)
 - 5: `node --test --test-name-pattern="#148" test/codex.test.ts` → 1 skipped (tested version is still 0.172.0, installed Codex 0.178.0; agy run 48221a15, rerun by the lead)
 - 5: the same with the gate temporarily compared to "0.178.0" (not committed) → 1 pass, 0 fail against the real binary under `unshare -rn`
+- 2 red: `node --test test/cli.test.ts` with the test versions at 0.178.0 and `codexTestedVersion` still 0.172.0 → 1 fail ("doctor passes a tested version…")
+- 2: `codex app-server generate-ts` from codex-cli 0.178.0 → 842 files; the closure of `codex.ts`'s 27 imports → 140 files in `src/backends/codex-protocol/0.178/` (0.172 had 139); no shape change needed in `codex.ts`
+- 2: `grep -rn "0\.172" src` → empty; `ls src/backends/codex-protocol` → `0.178`
+- O1: `npm run check` → 776 pass, 0 fail, 0 skipped (the step 5 real-binary test now runs against Codex 0.178.0 and passes)
 
 ## Review triage
 

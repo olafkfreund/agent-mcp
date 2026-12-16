@@ -13,36 +13,36 @@ import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunHandle, type RunSpec } from "./types.ts";
 import { toolName } from "../states.ts";
-import type { CodexErrorInfo } from "./codex-protocol/0.172/v2/CodexErrorInfo.ts";
-import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.172/ApplyPatchApprovalResponse.ts";
-import type { ExecCommandApprovalResponse } from "./codex-protocol/0.172/ExecCommandApprovalResponse.ts";
-import type { InitializeParams } from "./codex-protocol/0.172/InitializeParams.ts";
-import type { AgentMessageDeltaNotification } from "./codex-protocol/0.172/v2/AgentMessageDeltaNotification.ts";
-import type { CommandExecutionRequestApprovalResponse } from "./codex-protocol/0.172/v2/CommandExecutionRequestApprovalResponse.ts";
-import type { ErrorNotification } from "./codex-protocol/0.172/v2/ErrorNotification.ts";
-import type { FileChangeRequestApprovalResponse } from "./codex-protocol/0.172/v2/FileChangeRequestApprovalResponse.ts";
-import type { ItemCompletedNotification } from "./codex-protocol/0.172/v2/ItemCompletedNotification.ts";
-import type { ItemStartedNotification } from "./codex-protocol/0.172/v2/ItemStartedNotification.ts";
-import type { McpServerElicitationRequestResponse } from "./codex-protocol/0.172/v2/McpServerElicitationRequestResponse.ts";
-import type { ModelListResponse } from "./codex-protocol/0.172/v2/ModelListResponse.ts";
-import type { PermissionsRequestApprovalResponse } from "./codex-protocol/0.172/v2/PermissionsRequestApprovalResponse.ts";
-import type { ReviewStartParams } from "./codex-protocol/0.172/v2/ReviewStartParams.ts";
-import type { ReviewStartResponse } from "./codex-protocol/0.172/v2/ReviewStartResponse.ts";
-import type { SandboxPolicy } from "./codex-protocol/0.172/v2/SandboxPolicy.ts";
-import type { ThreadResumeParams } from "./codex-protocol/0.172/v2/ThreadResumeParams.ts";
-import type { ThreadResumeResponse } from "./codex-protocol/0.172/v2/ThreadResumeResponse.ts";
-import type { ThreadStartParams } from "./codex-protocol/0.172/v2/ThreadStartParams.ts";
-import type { ThreadStartResponse } from "./codex-protocol/0.172/v2/ThreadStartResponse.ts";
-import type { ThreadTokenUsageUpdatedNotification } from "./codex-protocol/0.172/v2/ThreadTokenUsageUpdatedNotification.ts";
-import type { TokenUsageBreakdown } from "./codex-protocol/0.172/v2/TokenUsageBreakdown.ts";
-import type { TurnCompletedNotification } from "./codex-protocol/0.172/v2/TurnCompletedNotification.ts";
-import type { TurnInterruptParams } from "./codex-protocol/0.172/v2/TurnInterruptParams.ts";
-import type { TurnStartParams } from "./codex-protocol/0.172/v2/TurnStartParams.ts";
-import type { TurnStartResponse } from "./codex-protocol/0.172/v2/TurnStartResponse.ts";
-import type { TurnSteerParams } from "./codex-protocol/0.172/v2/TurnSteerParams.ts";
+import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
+import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
+import type { ExecCommandApprovalResponse } from "./codex-protocol/0.178/ExecCommandApprovalResponse.ts";
+import type { InitializeParams } from "./codex-protocol/0.178/InitializeParams.ts";
+import type { AgentMessageDeltaNotification } from "./codex-protocol/0.178/v2/AgentMessageDeltaNotification.ts";
+import type { CommandExecutionRequestApprovalResponse } from "./codex-protocol/0.178/v2/CommandExecutionRequestApprovalResponse.ts";
+import type { ErrorNotification } from "./codex-protocol/0.178/v2/ErrorNotification.ts";
+import type { FileChangeRequestApprovalResponse } from "./codex-protocol/0.178/v2/FileChangeRequestApprovalResponse.ts";
+import type { ItemCompletedNotification } from "./codex-protocol/0.178/v2/ItemCompletedNotification.ts";
+import type { ItemStartedNotification } from "./codex-protocol/0.178/v2/ItemStartedNotification.ts";
+import type { McpServerElicitationRequestResponse } from "./codex-protocol/0.178/v2/McpServerElicitationRequestResponse.ts";
+import type { ModelListResponse } from "./codex-protocol/0.178/v2/ModelListResponse.ts";
+import type { PermissionsRequestApprovalResponse } from "./codex-protocol/0.178/v2/PermissionsRequestApprovalResponse.ts";
+import type { ReviewStartParams } from "./codex-protocol/0.178/v2/ReviewStartParams.ts";
+import type { ReviewStartResponse } from "./codex-protocol/0.178/v2/ReviewStartResponse.ts";
+import type { SandboxPolicy } from "./codex-protocol/0.178/v2/SandboxPolicy.ts";
+import type { ThreadResumeParams } from "./codex-protocol/0.178/v2/ThreadResumeParams.ts";
+import type { ThreadResumeResponse } from "./codex-protocol/0.178/v2/ThreadResumeResponse.ts";
+import type { ThreadStartParams } from "./codex-protocol/0.178/v2/ThreadStartParams.ts";
+import type { ThreadStartResponse } from "./codex-protocol/0.178/v2/ThreadStartResponse.ts";
+import type { ThreadTokenUsageUpdatedNotification } from "./codex-protocol/0.178/v2/ThreadTokenUsageUpdatedNotification.ts";
+import type { TokenUsageBreakdown } from "./codex-protocol/0.178/v2/TokenUsageBreakdown.ts";
+import type { TurnCompletedNotification } from "./codex-protocol/0.178/v2/TurnCompletedNotification.ts";
+import type { TurnInterruptParams } from "./codex-protocol/0.178/v2/TurnInterruptParams.ts";
+import type { TurnStartParams } from "./codex-protocol/0.178/v2/TurnStartParams.ts";
+import type { TurnStartResponse } from "./codex-protocol/0.178/v2/TurnStartResponse.ts";
+import type { TurnSteerParams } from "./codex-protocol/0.178/v2/TurnSteerParams.ts";
 import type { DenialKind } from "../denials.ts";
 
-export const codexTestedVersion = "0.172.0";
+export const codexTestedVersion = "0.178.0";
 // Multi-agent features on the tested Codex version (0.178, #145); update alongside codexTestedVersion.
 const multiAgentFeatures = ["multi_agent", "multi_agent_v2"] as const;
 
@@ -123,7 +123,7 @@ async function checkThreadTools(
 
 /**
  * Sign-in and quota failures, from Codex's structured error code only (#89). A signed-out app-server reports a 401 as
- * an object member, `{ httpConnectionFailed: { httpStatusCode: 401 } }` (codex-cli 0.172, live check).
+ * an object member, `{ httpConnectionFailed: { httpStatusCode: 401 } }` (live check, #89).
  */
 export function failureOf(info: CodexErrorInfo | null | undefined): Failure | undefined {
   if (info === "unauthorized") return "auth_required";
