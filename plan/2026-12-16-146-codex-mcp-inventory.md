@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 146
 spec: spec/2026-12-16-146-codex-mcp-inventory.md
 coders:
