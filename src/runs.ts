@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { MAX_DENIALS, type Denial } from "./denials.ts";
-import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { appendFile, chmod, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { z } from "zod";
 import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
@@ -47,6 +47,75 @@ export function nextDelay(previousMs: number, changed: boolean): number {
 
 function missingFile(error: NodeJS.ErrnoException): undefined {
   if (error.code !== "ENOENT") throw error;
+}
+
+async function resolveNearest(path: string): Promise<string> {
+  let cur = path.replace(/(?<=.)\/+$/, "");
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = await realpath(cur);
+      return tail.length ? `${real === "/" ? "" : real}/${tail.join("/")}` : real;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return tail.length ? `${cur === "/" ? "" : cur}/${tail.join("/")}` : cur;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return path;
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+async function resolveSymlinkTarget(path: string, hops = 0): Promise<string | undefined> {
+  if (hops > 40) return undefined;
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+  }
+  const resolved = await resolveNearest(path);
+  const info = await lstat(resolved).catch(() => undefined);
+  if (info?.isSymbolicLink()) {
+    const link = await readlink(resolved).catch(() => undefined);
+    if (link === undefined) return undefined;
+    const parent = dirname(resolved);
+    const next = isAbsolute(link) ? link : `${parent === "/" ? "" : parent}/${link}`;
+    return resolveSymlinkTarget(next, hops + 1);
+  }
+  return resolved;
+}
+
+async function resolveCodexLogin(entry: string, cwd: string): Promise<string[]> {
+  const home = entry.endsWith("/auth.json") ? (entry.slice(0, -"/auth.json".length) || "/") : dirname(entry);
+  const dir = isAbsolute(home) ? home : `${cwd === "/" ? "" : cwd}/${home}`;
+  const resolvedDir = await resolveNearest(dir);
+  const path = `${resolvedDir === "/" ? "" : resolvedDir}/auth.json`;
+  const results = isAbsolute(entry) ? [entry, path] : [path];
+  const info = await lstat(path).catch(() => undefined);
+  if (info?.isSymbolicLink()) {
+    const target = await resolveSymlinkTarget(path);
+    if (target) results.push(target);
+  }
+  return results;
+}
+
+async function withCodexLogins(config: Config, cwd: string): Promise<Config> {
+  const generated = config.generated_credentials;
+  if (!generated?.length) return config;
+  const relativeGenerated = new Set(generated.filter((entry) => !isAbsolute(entry)));
+  const resolved = (await Promise.all(generated.map((entry) => resolveCodexLogin(entry, cwd)))).flat();
+  const base = relativeGenerated.size
+    ? config.policy.credential_paths.filter((entry) => !relativeGenerated.has(entry))
+    : config.policy.credential_paths;
+  return {
+    ...config,
+    policy: {
+      ...config.policy,
+      credential_paths: [...new Set([...base, ...resolved])],
+    },
+  };
 }
 
 type Stopped = "cancelled" | "timed_out";
@@ -150,8 +219,9 @@ function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
   if (error.startsWith("review_diff_failed")) return "review_diff_failed";
   if (error.startsWith("owner_action:")) return "owner_action";
-  if (["approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted"].includes(error)) return error;
+  if (["agy_settings_changed", "approval_unanswered", "backend_unverified", "cleanup_failed", "interrupted", "mcp_inventory_unexpected"].includes(error)) return error;
   if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
+  if (error.startsWith("effective_settings_mismatch")) return "effective_settings_mismatch";
   if (error === "agent selection could not be verified" || error === "agy agent discovery failed"
     || /^unknown (agy|claude) agent: /.test(error)) return "agent_selection";
   // A transient pattern never yields a classified code: those come only from a structured field (#89).
@@ -514,6 +584,8 @@ export class RunManager {
         }
       }
       if (project_policy === "applied") await checkProtected(resolved, config);
+      const unresolved = config;
+      config = await withCodexLogins(unresolved, resolved);
       const readDirs = request.read_dirs && await resolveReadDirs(request.read_dirs, resolved, config);
       timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
       backend = request.backend ?? config.defaults.roles[role] ?? config.defaults.kinds[kind] ?? "";
@@ -597,6 +669,7 @@ export class RunManager {
         else {
           made = await createWorktree({ source: cwd, runId: run_id, kind, base: request.worktree, config, stateDir: this.stateDir });
           cwd = made.path;
+          config = await withCodexLogins(unresolved, cwd);
         }
       }
       // A new worktree is on a fresh branch with an empty index, so a dry run has nothing more to check there.
@@ -652,7 +725,8 @@ export class RunManager {
         credential_paths: [...new Set([...config.policy.credential_paths, ...config.policy.extra_credential_paths])],
         ...(readDirs?.length && { read_dirs: readDirs }),
         ...(skills && { skill_dirs: skills.dirs }),
-        ...(backend === "claude" && { lean: roleSettings.claude?.lean, allow_delegate: roleSettings.allow_delegate }),
+        ...(backend === "claude" && { lean: roleSettings.claude?.lean }),
+        allow_delegate: roleSettings.allow_delegate,
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
@@ -934,7 +1008,8 @@ export class RunManager {
         const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
         const error = outcome.error;
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
-        if (run.stop || run.meta.retried || !failure || !error || outcome.failure ||
+        if (run.stop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
+          error === "mcp_inventory_unexpected" ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;
@@ -1005,6 +1080,10 @@ export class RunManager {
     const decision = verdict(run.before, after, outcome, run.spec.kind, schema);
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.spec.prompt;
+    if (outcome.diagnostic) {
+      const diagnostic = outcome.diagnostic;
+      run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter_diagnostic", new Error(diagnostic), run.meta.run_id, prompt));
+    }
     await run.writes;
     if (!failure) await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
     const before = run.before;

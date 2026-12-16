@@ -212,7 +212,9 @@ agy's ACP rows hold only when two things are true (#126):
 
 - agent-mcp starts `agy acp` with its own CLI settings directory
   (`--cli_dir_name agent-mcp-child`), so the owner's interactive agy
-  permission settings never answer a request for agent-mcp's child;
+  permission settings never answer a request for agent-mcp's child. The folder
+  isolates agy's cache and logs only: the owner's `settings.json` and
+  `~/.gemini/config` are shared with the child (see [agy settings](#agy-settings));
 - `agent-mcp doctor --probe --backend agy` passed for the installed agy
   version. A failed probe refuses every agy ACP run (`acp_probe_failed`),
   whatever `allow_unverified` says. A version not yet probed is admitted with
@@ -257,7 +259,8 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 
 | Backend | How |
 | --- | --- |
-| Codex | every other configured server is disabled with a config override, as is the built-in apps server |
+| Codex (app-server) | every other configured server is disabled with a config override, as is the built-in apps server, and before the first turn the thread's whole reported inventory is checked: any other server, or an inventory that can't be read, fails the run with `mcp_inventory_unexpected` (#146) |
+| Codex (exec mode, or a profile) | the overrides only: exec has no thread, so the configured list is what is checked, not what Codex connects to |
 | agy (ACP, default) | each `call_mcp_tool` permission request is allowed only when its server is on the list (any server for `"inherit"`); every other request is denied. An eager tool (`mcp_<server>_<tool>`) is resolved against the server names `agy mcp list` reports at start and must match exactly one, then is checked the same way; otherwise it is denied (#144). agy reads MCP resources (`list_resources`, `read_resource`) without asking: a read of a server not on the list is detected, recorded as a denial and the turn is stopped, so the run fails, but the read itself is not prevented (#144) |
 | agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
 | Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
@@ -271,7 +274,7 @@ enforce it is refused with `tool_rules_unenforced`.
 | Backend | How |
 | --- | --- |
 | Claude | a `PreToolUse` hook on `mcp__.*`, carrying the rules in its command. It blocks a refused call, and fails closed on any input it can't read |
-| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the thread's own inventory is checked against that list, for the servers that have rules only: a server the thread reports with no rules is not refused (#146) |
+| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the same walk of the thread's own inventory checks that list and the allow-list (#146) |
 | Codex (exec mode, or a profile) | refused: exec mode has no thread to check |
 | agy (ACP) | each `call_mcp_tool` permission request is checked by its `ToolName`; a ruled server's call without one is refused |
 | agy (`transport: "print"`) | refused: deny rules can't express an allow list |
@@ -283,11 +286,12 @@ enforce it is refused with `tool_rules_unenforced`.
   `allow_unverified` doesn't cover them: an unverified version is refused
   with `tool_rules_unverified`. Claude also needs 2.1.295 or later, which
   added the hook input and `onFailure: "block"` the gate relies on.
-- **Codex's residual limit.** An environment registration that the
-  thread-scoped `mcpServerStatus/list` doesn't report is outside what
-  agent-mcp can see. A registration it reports under a server that has
-  tool rules refuses the run; one under a server without rules is not
-  refused (#146).
+- **Codex's residual limit.** A reported server outside the allow-list now
+  fails the run (#146). An environment registration that the thread-scoped
+  `mcpServerStatus/list` doesn't report stays outside what agent-mcp can see.
+  A plugin-provided server can't be disabled by agent-mcp: allow it or remove
+  it. The unexpected names go to `debug.log` only. A server agent-mcp
+  disabled passes only while Codex reports it as `"disabled"` (Codex 0.178).
 - **Claude's record.** The enforcement is the hook, which the run can't
   rewrite: the rules travel only in the settings passed at launch. The
   `tool_denied` record is read from the blocked call's result, which must
@@ -298,6 +302,16 @@ enforce it is refused with `tool_rules_unenforced`.
 
 Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is
 refused at `max_depth` (default 2), whatever the allowlist says.
+
+`max_depth` counts agent-mcp runs only. A backend's own sub-agents are governed
+by the role's `allow_delegate` (#145):
+
+| Backend | Without `allow_delegate` |
+| --- | --- |
+| Claude | the subagent tool is kept out of the run (prevented) |
+| Codex | `multi_agent` and `multi_agent_v2` are disabled on both transports (prevented) |
+| agy (ACP) | a call to `invoke_subagent`, `run_workflow` or `swarm` is detected after the fact and fails the run (`denied_actions`, reason `delegation`); image generation on `implement` is allowed |
+| agy (`transport: "print"`) | not covered |
 
 ### 7. Guards
 
@@ -362,9 +376,11 @@ owner, prints it.
 
 ## Credential paths
 
-Children are kept from the files in `policy.credential_paths` (17 defaults:
-SSH, cloud, Git, registry and the three agents' own logins; agy's settings
-folders under `~/.gemini` are not among them, #149) plus
+Children are kept from the files in `policy.credential_paths` (23 defaults:
+SSH, cloud, Git, registry, the three agents' own logins and agy's six settings
+paths, `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
+`hooks.json`, `mcp_config.json`, `hooks/` and `plugins/`; `~/.gemini/config/skills`
+is left out because it is agy's default skill folder, #149) plus
 `policy.extra_credential_paths` and any project `credential_paths` (#88).
 How far depends on the backend, and `agents_list` and `doctor` report it:
 
@@ -372,13 +388,34 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 | --- | --- | --- | --- |
 | Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
 | Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
-| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied; `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
+| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
 
 Denials go into `denied_actions` by tool name only; no event names a path
 outside the workspace.
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
+
+## agy settings
+
+agy reads its settings from the owner's `~/.gemini`: `antigravity-cli/settings.json`
+and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugins/`,
+`skills/`). The child shares them, and agy writes files without asking (#149):
+
+- A command naming one of them is denied, so a shell edit is prevented.
+- Any other change (agy's own file tools included) is detected after the run:
+  agent-mcp fingerprints those files and the listings of `hooks/`, `plugins/` and
+  `skills/` before the run and compares them after. A change fails the run with
+  `agy_settings_changed` and a warning naming the file; check that file. agent-mcp
+  never restores it, and the run is never retried.
+- A listing is bounded to 2,000 entries, past which the folder is recorded as too
+  large. Symlinked folders are followed, so a re-pointed link or an edit inside a
+  linked skill is seen.
+- Not covered: a change made by a run that was cancelled or timed out, or by a
+  leftover agy process after its run ended, is not reported (#159).
+- Plan mode writes `implementation_plan.md` under
+  `~/.gemini/antigravity-cli/brain/`, outside the workspace; that folder is not
+  watched.
 
 ## agy image work
 
@@ -427,7 +464,10 @@ the feature off.
   policy, not the one it started with. For agy on ACP, a read-only kind means
   plan mode with every shell command denied by permission answer (#87); on
   the print transport, plan mode with permission prompts skipped, backed by
-  the workspace checks (#23).
+  the workspace checks (#23). For Codex on the app server, the reply to
+  `thread/start` and `thread/resume` is checked before the first turn (cwd,
+  approval policy, sandbox type, network, writable roots); a mismatch fails
+  the run with `effective_settings_mismatch` (#147).
 - **A6.** Runs belong to the server that started them. Only runs whose owner
   process is gone are reaped.
 

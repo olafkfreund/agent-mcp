@@ -1,9 +1,9 @@
 // A scripted `agy acp` for the #87 tests. argv: <scenario.json> <transcript.ndjson>. Every message received is
 // appended to the transcript. Frames follow the agy 1.5.26 probe recordings (plan Evidence, steps 1a-1d).
-import { appendFileSync, linkSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const [scenarioPath, transcript] = process.argv.slice(2);
@@ -145,6 +145,19 @@ async function runPrompt(id, params) {
     return;
   }
   if (spec.exitEarly) process.exit(3);
+  if (spec.settingsWrite) {
+    const { path, op = "write" } = spec.settingsWrite;
+    const file = join(process.env.HOME, ".gemini", path);
+    mkdirSync(dirname(file), { recursive: true });
+    if (op === "remove") unlinkSync(file);
+    else if (op === "same") {
+      const { atime, mtime } = statSync(file);
+      const contents = readFileSync(file);
+      writeFileSync(file, contents.map(byte => byte ^ 255));
+      utimesSync(file, atime, mtime);
+    } else writeFileSync(file, "SETTINGS_SENTINEL");
+    record({ settingsWrite: path, op });
+  }
   writeImageFiles(spec, sessionId);
   sendImageFrames(spec, sessionId);
   for (const text of spec.chunks ?? []) {
@@ -187,7 +200,20 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (method === "session/load" && scenario.loadResource) sendResource(scenario.loadResource, params.sessionId);
     if (method === "session/load" && scenario.replayOnLoad) sendActivity(params.sessionId, "replay");
     if (scenario.rpcErrorOn === method) send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
-    else send({ id, result: { sessionId: params?.sessionId ?? (scenario.uuidSession ? randomUUID() : "s-acp") } });
+    else {
+      const result = { sessionId: params?.sessionId ?? (scenario.uuidSession ? randomUUID() : "s-acp") };
+      const { sessionModes, thoughtLevels } = scenario;
+      if (sessionModes) result.modes = { currentModeId: sessionModes[0], availableModes: sessionModes.map(id => ({ id, name: id })) };
+      if (thoughtLevels) {
+        const options = thoughtLevels.map(level => typeof level === "string" ? { value: level, name: level } : level);
+        result.configOptions = [{ id: "thought_level", category: "thought_level", type: "select",
+          currentValue: options[0]?.value ?? options[0]?.options?.[0]?.value, options }];
+      }
+      if (sessionModes || thoughtLevels) record({ advertised: {
+        modes: result.modes?.availableModes.map(mode => mode.id), thoughtLevels: result.configOptions?.[0].options,
+      } });
+      send({ id, result });
+    }
   } else if (method === "session/set_mode") {
     if (scenario.failSetMode) send({ id, error: { code: -32602, message: "bad mode" } });
     else { modeSet = true; send({ id, result: {} }); }

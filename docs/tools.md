@@ -365,7 +365,7 @@ fixed values and checked tokens only, never the call's input text:
   `^[a-z][a-z0-9_.+-]{0,23}$`.
 - `path?`: a workspace-relative path, only when `where` is `workspace`.
 - `reason?` (agy over ACP only): `credential_path`, `server_not_allowed`,
-  `tool_rule`, `read_only` or `no_option`.
+  `tool_rule`, `read_only`, `no_option` or `delegation`.
 
 `run_status` events show a denial's `name` only.
 
@@ -451,14 +451,15 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
 `modified_workspace`, `branch_changed`, `head_moved`, `staged_changes`,
 `empty_diff`, `schema_mismatch`, `schema_timeout`, `cancelled`, `timed_out`, `server_exited`,
-`run_store_failed`.
+`run_store_failed`, `agy_settings_changed`.
 
 **Tool calls**: `not_found`, `not_finished`, `deadline_exceeded`,
 `internal_error`.
 
 **`error` on a result** is always a code, never free text:
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
-`owner_action`, `interrupted`, `agent_selection`, `auth_required`,
+`owner_action`, `interrupted`, `agent_selection`, `effective_settings_mismatch`,
+`agy_settings_changed`, `mcp_inventory_unexpected`, `auth_required`,
 `quota_exhausted`, a configured transient pattern, or `backend_error`. The
 backend's own words are only in the event log.
 

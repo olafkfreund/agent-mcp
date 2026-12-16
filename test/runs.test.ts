@@ -10,9 +10,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
-import { configSchema } from "../src/config.ts";
+import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
-import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
+import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { readJson } from "../src/run-store.ts";
 import { roleContract } from "../src/roles.ts";
 import { launch } from "../src/backends/codex.ts";
@@ -498,6 +498,227 @@ test("a run carries the effective credential paths, project additions included a
   await statusIs(manager, idOf(await manager.start({ ...request, cwd: project }, deadline())), "succeeded");
   await statusIs(manager, idOf(await manager.start({ ...request, cwd: other }, deadline())), "succeeded");
   assert.deepEqual(seen, [["/u/.ssh", "/u/x", "/proj/only"], ["/u/.ssh", "/u/x"]]);
+});
+
+test("CODEX_HOME credential paths resolve per run, follow symlinks, and gate read_dirs, skills and worktrees (#150)", async (t) => {
+  const base = {
+    backends: { agy: { enabled: true } },
+    roles: {
+      explorer: { agy: { model: "fake-model" } },
+      reviewer: { skills: ["probe"], agy: { model: "fake-model" } },
+      worker: { agy: { model: "fake-model" } },
+    },
+  };
+  async function loadTempConfig(home: string, raw: Record<string, unknown>, env: Record<string, string> = {}) {
+    await mkdir(join(home, ".config/agent-mcp"), { recursive: true });
+    await writeFile(join(home, ".config/agent-mcp/config.json"), JSON.stringify(raw));
+    return loadConfig({ HOME: home, ...env });
+  }
+
+  await t.test("relative CODEX_HOME and literal tilde resolve against run cwd without keeping relative entries", async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    const specs: RunSpec[] = [];
+    adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+    const { root, manager, request, adapters } = await setup(t, adapter);
+    const home = join(root, "home");
+    const relConfig = await loadTempConfig(home, base, { CODEX_HOME: "rel/codex" });
+    manager.useConfig(relConfig, adapters);
+    await statusIs(manager, idOf(await manager.start(request, deadline())), "succeeded");
+    const relSpec = specs.at(-1)!;
+    assert.ok(relSpec.credential_paths?.includes(`${await realpath(relSpec.cwd)}/rel/codex/auth.json`));
+    assert.ok(!relSpec.credential_paths?.includes("rel/codex/auth.json"));
+
+    const tildeConfig = await loadTempConfig(home, base, { CODEX_HOME: "~/.codex" });
+    manager.useConfig(tildeConfig, adapters);
+    await statusIs(manager, idOf(await manager.start(request, deadline())), "succeeded");
+    const tildeSpec = specs.at(-1)!;
+    assert.ok(tildeSpec.credential_paths?.includes(`${await realpath(tildeSpec.cwd)}/~/.codex/auth.json`));
+    assert.ok(tildeSpec.credential_paths?.includes(join(home, ".codex/auth.json")));
+    assert.ok(!tildeSpec.credential_paths?.includes("~/.codex/auth.json"));
+  });
+
+  await t.test("explicit credential_paths is unchanged even when CODEX_HOME is a symlink", async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    const specs: RunSpec[] = [];
+    adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+    const { root, manager, request, adapters } = await setup(t, adapter);
+    const home = join(root, "home");
+    await mkdir(join(root, "real-home"));
+    await symlink(join(root, "real-home"), join(root, "home-link"));
+    const explicit = [join(root, "home-link/auth.json"), "/x/link/../protected"];
+    const loaded = await loadTempConfig(home, { ...base, policy: { credential_paths: explicit } }, { CODEX_HOME: join(root, "home-link") });
+    manager.useConfig(loaded, adapters);
+    await statusIs(manager, idOf(await manager.start(request, deadline())), "succeeded");
+    assert.deepEqual(specs.at(-1)!.credential_paths, explicit);
+  });
+
+  await t.test("shared file symlink across server and coder_markers plus dangling auth.json symlink", { skip: !linux }, async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    const specs: RunSpec[] = [];
+    adapter.start = async (spec, sink) => {
+      specs.push(spec);
+      if (spec.kind === "implement") await writeFile(join(spec.cwd, "changed.txt"), "work\n");
+      return start(spec, sink);
+    };
+    const { root, cwd, manager, request, adapters, trees } = await mainCheckout(t, adapter);
+    const home = join(root, "home");
+    for (const dir of ["a", "b", "shared", "dangling"]) await mkdir(join(root, dir));
+    await writeFile(join(root, "shared/login"), "fake-shared-login\n");
+    await symlink(join(root, "shared/login"), join(root, "a/auth.json"));
+    await symlink(join(root, "shared/login"), join(root, "b/auth.json"));
+    await symlink("../missing/future-login", join(root, "dangling/auth.json"));
+
+    const sharedCfg = await loadTempConfig(
+      home,
+      { ...base, worktrees: { root: trees }, policy: { coder_markers: { codex: { CODEX_HOME: join(root, "b") } } } },
+      { CODEX_HOME: join(root, "a") },
+    );
+    manager.useConfig(sharedCfg, adapters);
+    await statusIs(manager, idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline())), "succeeded");
+    const sharedPaths = specs.at(-1)!.credential_paths ?? [];
+    const realLogin = await realpath(join(root, "shared/login"));
+    assert.ok(sharedPaths.includes(`${await realpath(join(root, "a"))}/auth.json`));
+    assert.ok(sharedPaths.includes(`${await realpath(join(root, "b"))}/auth.json`));
+    assert.equal(sharedPaths.filter((p) => p === realLogin).length, 1);
+
+    const danglingCfg = await loadTempConfig(home, base, { CODEX_HOME: join(root, "dangling") });
+    manager.useConfig(danglingCfg, adapters);
+    await statusIs(manager, idOf(await manager.start({ ...request, cwd }, deadline())), "succeeded");
+    const danglingPaths = specs.at(-1)!.credential_paths ?? [];
+    assert.ok(danglingPaths.includes(`${await realpath(join(root, "dangling"))}/auth.json`));
+    assert.ok(danglingPaths.includes(`${await realpath(root)}/missing/future-login`));
+  });
+
+  await t.test("CODEX_HOME equal to default ~/.codex still resolves symlinked home and auth.json", async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    const specs: RunSpec[] = [];
+    adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+    const { root, manager, request, adapters } = await setup(t, adapter);
+    const home = join(root, "home");
+    await mkdir(home);
+    await mkdir(join(root, "real-home"));
+    await mkdir(join(root, "shared"));
+    await writeFile(join(root, "shared/login"), "fake-default-login\n");
+    await symlink(join(root, "real-home"), join(home, ".codex"));
+    await symlink(join(root, "shared/login"), join(root, "real-home/auth.json"));
+    const loaded = await loadTempConfig(home, base, { CODEX_HOME: join(home, ".codex") });
+    manager.useConfig(loaded, adapters);
+    await statusIs(manager, idOf(await manager.start(request, deadline())), "succeeded");
+    const paths = specs.at(-1)!.credential_paths ?? [];
+    const defaultEntry = join(home, ".codex/auth.json");
+    const realHomeEntry = `${await realpath(join(root, "real-home"))}/auth.json`;
+    const realLogin = await realpath(join(root, "shared/login"));
+    assert.equal(paths.filter((p) => p === defaultEntry).length, 1);
+    assert.equal(paths.filter((p) => p === realHomeEntry).length, 1);
+    assert.equal(paths.filter((p) => p === realLogin).length, 1);
+  });
+
+  await t.test("symlink with .. resolves through the symlink target whether leaf exists or not", async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    const specs: RunSpec[] = [];
+    adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+    const { root, manager, request, adapters } = await setup(t, adapter);
+    const home = join(root, "home");
+    await mkdir(join(root, "t/sub"), { recursive: true });
+    await mkdir(join(root, "t/x"), { recursive: true });
+    await mkdir(join(root, "links"), { recursive: true });
+    await symlink(join(root, "t/sub"), join(root, "links/link"));
+    const rawHome = `${root}/links/link/../x`;
+    const loaded = await loadTempConfig(home, base, { CODEX_HOME: rawHome });
+    manager.useConfig(loaded, adapters);
+    await statusIs(manager, idOf(await manager.start(request, deadline())), "succeeded");
+    const expected = `${await realpath(join(root, "t"))}/x/auth.json`;
+    const wrong = join(root, "links/x/auth.json");
+    const existingPaths = specs.at(-1)!.credential_paths ?? [];
+    assert.ok(existingPaths.includes(expected));
+    assert.ok(!existingPaths.includes(wrong));
+    assert.ok(existingPaths.includes(`${rawHome}/auth.json`));
+
+    await rm(join(root, "t/x"), { recursive: true });
+    await statusIs(manager, idOf(await manager.start(request, deadline())), "succeeded");
+    const absentPaths = specs.at(-1)!.credential_paths ?? [];
+    assert.ok(absentPaths.includes(expected));
+    assert.ok(!absentPaths.includes(wrong));
+    assert.ok(absentPaths.includes(`${rawHome}/auth.json`));
+  });
+
+  await t.test("skill symlink to relative CODEX_HOME auth.json or its symlink target is refused", async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const { root, cwd, manager, request, adapters } = await setup(t, adapter);
+    const home = join(root, "home");
+    const folder = join(root, "skills");
+    await mkdir(join(folder, "probe"), { recursive: true });
+    await mkdir(join(folder, "codex-home"), { recursive: true });
+    await writeFile(join(folder, "codex-home/auth.json"), "fake-skill-auth\n");
+    await symlink(join(folder, "codex-home/auth.json"), join(folder, "probe/SKILL.md"));
+    const loaded = await loadTempConfig(
+      home,
+      { ...base, skills: { folders: [folder] } },
+      { CODEX_HOME: "../skills/codex-home" },
+    );
+    manager.useConfig(loaded, adapters);
+    const direct = await manager.start({ ...request, kind: "review", role: "reviewer", cwd, skills: ["probe"] }, deadline());
+    assert.equal("reason" in direct && direct.reason, "skill_untrusted");
+
+    await mkdir(join(folder, "target-dir"), { recursive: true });
+    await writeFile(join(folder, "target-dir/fake-login"), "fake-target-auth\n");
+    await rm(join(folder, "codex-home/auth.json"));
+    await symlink(join(folder, "target-dir/fake-login"), join(folder, "codex-home/auth.json"));
+    await rm(join(folder, "probe/SKILL.md"));
+    await symlink(join(folder, "target-dir/fake-login"), join(folder, "probe/SKILL.md"));
+    const linked = await manager.start({ ...request, kind: "review", role: "reviewer", cwd, skills: ["probe"] }, deadline());
+    assert.equal("reason" in linked && linked.reason, "skill_untrusted");
+  });
+
+  await t.test("read_dirs overlapping a relative CODEX_HOME is refused before adapter start", async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    let starts = 0;
+    adapter.start = (spec, sink) => { starts++; return start(spec, sink); };
+    const { root, manager, request, adapters } = await setup(t, adapter);
+    const home = join(root, "home");
+    const project = join(root, "project");
+    const loginDir = join(root, "login");
+    await mkdir(project);
+    await mkdir(loginDir);
+    const withHome = await loadTempConfig(home, base, { CODEX_HOME: "../login" });
+    manager.useConfig(withHome, adapters);
+    const refused = await manager.start({ ...request, cwd: project, read_dirs: [loginDir], wait_s: 3 }, deadline());
+    assert.equal("reason" in refused && refused.reason, "invalid_request");
+    assert.equal(starts, 0);
+
+    const withoutHome = await loadTempConfig(home, base);
+    manager.useConfig(withoutHome, adapters);
+    const control = await manager.start({ ...request, cwd: project, read_dirs: [loginDir], wait_s: 3 }, deadline());
+    assert.equal(control.state, "succeeded");
+    assert.equal(starts, 1);
+  });
+
+  await t.test("worktree implement resolves relative CODEX_HOME against the new worktree cwd", { skip: !linux }, async (t) => {
+    const adapter = fakeAdapter({ args: ["--replay", replay] });
+    const start = adapter.start;
+    const specs: RunSpec[] = [];
+    adapter.start = async (spec, sink) => {
+      specs.push(spec);
+      await writeFile(join(spec.cwd, "changed.txt"), "work\n");
+      return start(spec, sink);
+    };
+    const { root, cwd, manager, request, adapters, trees } = await mainCheckout(t, adapter);
+    const home = join(root, "home");
+    const loaded = await loadTempConfig(home, { ...base, worktrees: { root: trees } }, { CODEX_HOME: "rel/codex" });
+    manager.useConfig(loaded, adapters);
+    await statusIs(manager, idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline())), "succeeded");
+    const spec = specs.at(-1)!;
+    assert.ok(spec.cwd.startsWith(trees));
+    assert.notEqual(spec.cwd, cwd);
+    assert.ok(spec.credential_paths?.includes(`${await realpath(spec.cwd)}/rel/codex/auth.json`));
+    assert.ok(!spec.credential_paths?.includes(`${await realpath(cwd)}/rel/codex/auth.json`));
+  });
 });
 
 test("read_dirs admission uses resolved folders and effective policy before starting an adapter", async t => {
@@ -994,6 +1215,7 @@ test("known adapter errors keep their code and everything else becomes backend_e
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
     ["unsupported: agy acp cannot resume", "unsupported"],
+    ["effective_settings_mismatch: sandbox.networkAccess", "effective_settings_mismatch"],
     ["x: connecting to sandbox server: user@host", "connecting to sandbox server"], ["user@host refused", "backend_error"],
   ]) {
     await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "FAILED", error } }));
@@ -3735,6 +3957,35 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   assert.equal(specs[1]!.resume_session, "session-1");
 });
 
+test("every backend gets its role's allow_delegate from config (#145)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd);
+  const codexConfig = configSchema.parse({
+    backends: { codex: { enabled: true } },
+    roles: { worker: { allow_delegate: true, codex: { model: "fake-model" } }, reviewer: { codex: { model: "fake-model" } } },
+  });
+  const adapter = fakeAdapter({ id: "codex", args: ["--replay", replay] });
+  const start = adapter.start;
+  const specs: RunSpec[] = [];
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const manager = new RunManager({
+    config: codexConfig, adapters: new Map([["codex", adapter]]), stateDir: join(root, "state"), serverId: "first", killAfterMs: 250,
+  });
+  t.after(async () => {
+    for (const run of await manager.list(deadline())) await manager.cancel(run.run_id, deadline());
+    await rm(root, { recursive: true, force: true });
+  });
+  const request = { backend: "codex", kind: "ask", prompt: "delegate", cwd, wait_s: 0 } satisfies RunRequest;
+  idOf(await manager.start({ ...request, role: "reviewer" }, deadline()));
+  await until(() => specs.length, (n) => n === 1);
+  idOf(await manager.start({ ...request, role: "worker" }, deadline()));
+  await until(() => specs.length, (n) => n === 2);
+  assert.equal(specs[0]!.allow_delegate, false);
+  assert.equal(specs[1]!.allow_delegate, true);
+  assert.equal(specs[0]!.lean, undefined);
+});
+
 test("assigned skills reach the run's instructions and record, and nothing changes without them (#110)", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const cwd = join(root, "workspace");
@@ -3893,6 +4144,43 @@ test("tool rules: an adapter's tool_rules_unenforced start failure is the public
     { t: named[1]!.t, type: "tool_denied", name: "llm-index/search" },
     { t: named[2]!.t, type: "tool_denied", name: "unknown" },
   ]);
+});
+
+test("mcp inventory: mcp_inventory_unexpected stays the public error and diagnostic reaches debug.log only (#146)", async (t) => {
+  const adapter = fakeAdapter();
+  let starts = 0;
+  adapter.start = async () => ({
+    ...(starts++, {}),
+    pid: undefined,
+    sessionId: () => undefined,
+    async send() {},
+    async cancel() {},
+    done: Promise.resolve({
+      status: "failed", exit_code: 0, signal: null, final_text: "", denied_actions: [],
+      error: "mcp_inventory_unexpected", diagnostic: "mcp_inventory_unexpected: srv-safe",
+    }),
+  });
+  // A matching transient pattern must not retry an inventory refusal.
+  const restricted = ruled({ child_mcp: ["llm-index"] });
+  const { manager, request, stateDir } = await setup(t, adapter,
+    { config: { ...restricted, policy: { ...restricted.policy, transient_errors: ["mcp_inventory"] } } });
+  const id = idOf(await manager.start({ ...request, role: "explorer" }, deadline()));
+  const status = await statusIs(manager, id, "failed");
+  assert.ok(status);
+  const result = await manager.result(id, deadline());
+  assert.ok(result);
+  assert.equal(result.error, "mcp_inventory_unexpected");
+  assert.equal(starts, 1);
+  const serialized = JSON.stringify(resultWire(status, id, result));
+  assert.ok(!serialized.includes("srv-safe"));
+  const metaText = await readFile(join(stateDir, "runs", id, "meta.json"), "utf8");
+  assert.ok(!metaText.includes("srv-safe"));
+  const events = (await manager.events(id, 0, 50))?.events ?? [];
+  assert.ok(!JSON.stringify(events).includes("srv-safe"));
+  const entries = await debugEntries(stateDir, "adapter_diagnostic");
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]?.run_id, id);
+  assert.ok(entries[0]?.error.includes("srv-safe"));
 });
 
 // ---- Cheapest-first routing (#118) ----

@@ -371,6 +371,10 @@ of writable sessions. Step 3 does not ship until the spec decides.
 ## Deviations
 
 None yet.
+- Merging main after #145 and #146: `mcpOverrides` keeps step 3's `--disable apps` next to #146's `disabled` set.
+  Two assertions narrowed to their own flag, since #145 adds `--disable multi_agent`/`multi_agent_v2`: step 3's
+  inherit-run check (no `--disable apps`) and #145's test (skips `--disable apps`). `npm run check` → 775 pass,
+  0 fail, 1 skipped (the #148 real-binary test until step 2).
 
 ## Evidence
 

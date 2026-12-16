@@ -104,8 +104,9 @@ prints each role's. See [security](security.md#5-child-mcp-allowlist).
 
 ### `allow_delegate`
 
-Allows `agent-mcp` itself in `child_mcp` and is required for `"inherit"`.
-Defaults to `false`. Switching from `true` to `false` is **safe**. Other
+Allows `agent-mcp` itself in `child_mcp` and is required for `"inherit"`. It
+also governs each backend's native sub-agents; see
+[security](security.md#6-delegation-depth) (#145). Defaults to `false`. Switching from `true` to `false` is **safe**. Other
 changes are **loosening**.
 
 ### `allowed_models`
@@ -283,18 +284,25 @@ protections is **safe**. Removing protections or deleting the setting is
 ### `credential_paths`
 
 Credential files and directories a child must not read, specified as
-absolute or `~/` paths (#88). Defaults to 17 entries: `~/.ssh`, `~/.aws`,
+absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
 `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`,
 `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
 `~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
-`~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json` and
-`~/.gemini/oauth_creds.json`. agy's own settings (`~/.gemini/config`, and
-`~/.gemini/antigravity-cli`, which also holds agent-mcp's `agent-mcp-child`
-folder) are not in the list (#149). Setting it replaces the default; `[]` turns
+`~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json`,
+`~/.gemini/oauth_creds.json`, and agy's settings:
+`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
+`~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`,
+`~/.gemini/config/hooks` and `~/.gemini/config/plugins` (#149).
+`~/.gemini/config/skills`, agy's default skill folder, is left out. With the
+default list, `auth.json` under a set `CODEX_HOME` (the server's, or one from
+`coder_markers`) is protected too; a relative `CODEX_HOME` resolves against the
+run's cwd and `~` in it is not expanded (#150). Setting it replaces the default; `[]` turns
 the feature off. How each backend enforces it is in
 [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is
-**loosening**.
+**loosening**. So is making the default list explicit while a `CODEX_HOME` is
+set, even as a copy of the defaults, since an explicit list ends the generated
+login above; use `extra_credential_paths` to extend the default instead.
 
 ### `extra_credential_paths`
 

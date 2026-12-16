@@ -3,7 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexAdapter, codexTestedVersion, launch } from "../src/backends/codex.ts";
@@ -34,13 +34,14 @@ const schema = { type: "object", properties: { answer: { type: "string" } }, req
 async function harness(
   t: TestContext,
   records: RecordLine[] = [],
-  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, fakeFlags = [], execEvents, settings = {} }: {
+  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, fakeFlags = [], execEvents, settings = {}, reply }: {
     mode?: "app-server" | "exec";
     approvalTimeoutMs?: number;
     discoveryTimeoutMs?: number;
     fakeFlags?: string[];
     execEvents?: object[];
     settings?: Record<string, unknown>;
+    reply?: (cwd: string) => Promise<Record<string, unknown>>;
   } = {},
 ) {
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
@@ -49,9 +50,26 @@ async function harness(
     await Promise.all(handles.map((handle) => handle.cancel()));
     await rm(cwd, { force: true, recursive: true });
   });
+  const replyPatch = reply ? await reply(cwd) : undefined;
   const binary = join(cwd, "codex");
   const trace = join(cwd, "fixture.ndjson");
-  const fixtureLines = execEvents ?? records;
+  const normalized = records.map((record) => {
+    if (record.dir !== "in" || typeof record.msg !== "object" || !record.msg.result || typeof record.msg.result !== "object") {
+      return record;
+    }
+    const result = record.msg.result as Record<string, unknown>;
+    if (!("thread" in result) || !("cwd" in result)) return record;
+    const next: Record<string, unknown> = { ...result, cwd, approvalPolicy: "never" };
+    delete next.sandbox;
+    if (replyPatch) {
+      for (const [key, value] of Object.entries(replyPatch)) {
+        if (value === undefined) delete next[key];
+        else next[key] = value;
+      }
+    }
+    return { ...record, msg: { ...record.msg, result: next } };
+  });
+  const fixtureLines = execEvents ?? normalized;
   await writeFile(trace, fixtureLines.map((line) => JSON.stringify(line)).join("\n") + "\n");
   const args = ["--codex", "--capture", cwd, execEvents ? "--replay" : "--jsonrpc", trace, ...fakeFlags];
   await writeFile(binary, `#!/bin/sh\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
@@ -133,8 +151,11 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.equal(calls.filter(isList).length, 2);
   const launched = calls.filter((args) => !isList(args));
   assert.ok(!launched[1].some((arg) => arg.endsWith(".enabled=false")));
-  assert.ok(!launched[1].includes("--disable"));
+  // Codex Apps stays on under inherit (#148); the multi-agent --disable flags are #145's.
+  assert.ok(!launched[1].some((arg, i) => arg === "--disable" && launched[1][i + 1] === "apps"));
   assert.ok(launched[1].includes('mcp_servers.nested.env.AGENT_MCP_DEPTH="4"'));
+  // Only the restricted run checked the thread inventory; the inherit run sent none (#146).
+  assert.equal((await fake.messages()).filter(({ method }) => method === "mcpServerStatus/list").length, 1);
 });
 
 test("Codex runs native review and refuses a review target with a schema before spawning", { timeout: 20_000 }, async (t) => {
@@ -707,7 +728,7 @@ test("Codex tool rules: the positive enabled_tools list from the discovered cata
 test("Codex tool discovery runs in the run's launch context and follows pagination (#114)", { timeout: 30_000 }, async (t) => {
   const fake = await ruled(t, {
     server: { allowed: [page([], "1"), page([row(["get", "status"])])] },
-    thread: [page([row(["status"], { name: "other" })], "1"), page([row(["status"])])],
+    thread: [page([row(["status"], { name: "nested" })], "1"), page([row(["status"])])],
   });
   // A pinned binary that marks each launch, so the discovery is seen to use spec.binary.
   const pinned = join(fake.cwd, "pinned");
@@ -759,11 +780,6 @@ test("Codex checks the thread's own MCP inventory before the first turn, on star
     ["pluginId", [page([row(["status"], { pluginId: "p" })])]],
     ["failed catalog", [page([row([], { toolsError: "gone" })])]],
     ["missing row", [page([])]],
-    ["error reply", [{ error: "unknown method" }]],
-    ["malformed page", [{ data: "x", nextCursor: null }]],
-    // An empty or repeated cursor is not the end of the catalog.
-    ["empty cursor", [page([row(["status"])], "")]],
-    ["repeated cursor", [page([row(["status"])], "0")]],
   ];
   for (const native of [false, true]) {
     for (const [label, thread] of failing) {
@@ -791,7 +807,7 @@ test("Codex checks the thread's own MCP inventory before the first turn, on star
   assert.ok(!(await resume.messages()).some(({ method }) => method === "turn/start"));
 });
 
-test("Codex exec mode cannot enforce tool rules; no rules means no discovery (#114)", { timeout: 30_000 }, async (t) => {
+test("Codex exec mode cannot enforce tool rules; no rules means no tool discovery (#114, #146)", { timeout: 30_000 }, async (t) => {
   const fake = await harness(t, [...setup, ...first]);
   const rules = { allowed: { allow: ["status"] } };
   assert.equal(fake.adapter.capabilities({ ...fake.spec, child_mcp_tools: rules }).mcp_allowlist, "enforced");
@@ -803,8 +819,146 @@ test("Codex exec mode cannot enforce tool rules; no rules means no discovery (#1
   const result = await (await fake.start()).done;
   assert.equal(result.status, "succeeded");
   assert.equal((await fake.argv()).length, 2, "mcp list and the run only");
-  assert.ok(!(await fake.messages()).some(({ method }) => method === "mcpServerStatus/list"));
+  const asks = (await fake.messages()).filter(({ method }) => method === "mcpServerStatus/list");
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0].params?.threadId, result.session_id);
+  assert.equal(Object.hasOwn(asks[0].params ?? {}, "serverName"), false);
   assert.ok(!fake.events.some((event) => event.type === "tool_rules"));
+});
+
+test("Codex fails restricted start, resume and native review on an unexpected MCP server before the turn (#146)",
+  { timeout: 60_000 }, async (t) => {
+    const resumed = [...setup, ...second].map((record) => record.dir === "out" && typeof record.msg === "object"
+      && record.msg.method === "thread/start" ? { ...record, msg: { ...record.msg, method: "thread/resume" } } : record);
+    const thread = [
+      page([row([])], "1"),
+      page([row([], { name: "blocked" }), row([], { name: "bad name!" })]),
+    ];
+    const cases: [string, RecordLine[], Partial<RunSpec>][] = [
+      ["start", [...setup, ...first], {}],
+      ["resume", resumed, { resume_session: "01a22c96-5d43-7732-b8f8-e96864819707" }],
+      ["native review", [...setup, ...recorded.slice(review)], { kind: "review", review_target: "uncommitted", role: "reviewer" }],
+    ];
+    for (const [label, records, overrides] of cases) {
+      const fake = await ruled(t, { thread }, records);
+      const result = await (await fake.start(overrides)).done;
+      assert.equal(result.status, "failed", label);
+      assert.equal(result.error, "mcp_inventory_unexpected", label);
+      assert.ok(result.diagnostic?.includes("blocked"), label);
+      assert.ok(!result.diagnostic?.includes("bad name!"), label);
+      assert.ok(!result.error.includes("blocked") && !result.error.includes("bad name!"), label);
+      const eventText = JSON.stringify(fake.events);
+      assert.ok(!eventText.includes("blocked") && !eventText.includes("bad name!"), label);
+      const methods = (await fake.messages()).map(({ method }) => method);
+      assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"), label);
+    }
+  });
+
+test("Codex fails restricted runs with mcp_inventory_unexpected when the thread inventory is unreadable (#146)",
+  { timeout: 60_000 }, async (t) => {
+    const discovered = { allowed: [page([row(["get", "status"])])] };
+    const cases: [string, unknown[], { maxThreadAsks?: number }?][] = [
+      ["error reply", [{ error: "unknown method" }]],
+      ["malformed page", [{ data: "x", nextCursor: null }]],
+      ["malformed row", [page([{ ...row([]), tools: ["a"] }])]],
+      ["repeated cursor", [page([row(["status"])], "0")]],
+      ["empty cursor", [page([row(["status"])], ""), page([row(["status"])])], { maxThreadAsks: 1 }],
+      ["timeout", ["hang"]],
+      ["child exit", ["exit"]],
+    ];
+    for (const withRules of [false, true]) {
+      for (const [label, thread, extra] of cases) {
+        const tag = `${label} (${withRules ? "ruled" : "unruled"})`;
+        const fake = await ruled(t, { ...(withRules && { server: discovered }), thread });
+        const result = await (await fake.start(withRules ? { child_mcp_tools: { allowed: { allow: ["status"] } } } : {})).done;
+        assert.equal(result.status, "failed", tag);
+        assert.equal(result.error, "mcp_inventory_unexpected", tag);
+        const messages = await fake.messages();
+        const methods = messages.map(({ method }) => method);
+        assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"), tag);
+        if (extra?.maxThreadAsks !== undefined) {
+          const threadAsks = messages.filter(({ method, params }) => method === "mcpServerStatus/list" && Boolean(params?.threadId));
+          assert.equal(threadAsks.length, extra.maxThreadAsks, tag);
+        }
+      }
+    }
+  });
+
+test("Codex inherit runs with tool rules keep the tool-rule check without allow-list or deadline (#146)",
+  { timeout: 60_000 }, async (t) => {
+    const discovered = { allowed: [page([row(["get", "status"])])] };
+    const spec: Partial<RunSpec> = { child_mcp: "inherit", child_mcp_tools: { allowed: { allow: ["status"] } } };
+
+    const badTool = await ruled(t, { server: discovered, thread: [page([row(["status", "search"])])] });
+    const badResult = await (await badTool.start(spec)).done;
+    assert.equal(badResult.status, "failed");
+    assert.match(badResult.error ?? "", /^tool_rules_unenforced/);
+    assert.ok(!(await badTool.messages()).some(({ method }) => method === "turn/start"));
+
+    const extraServer = await ruled(t, {
+      server: discovered,
+      thread: [page([row(["status"]), row([], { name: "blocked" })])],
+    });
+    assert.equal((await (await extraServer.start(spec)).done).status, "succeeded");
+
+    const slow = await ruled(t, {
+      server: discovered,
+      thread: [{ ...page([row(["status"])]), delayMs: 1_500 }],
+    });
+    assert.equal((await (await slow.start(spec)).done).status, "succeeded");
+    assert.ok((await slow.messages()).some(({ method }) => method === "turn/start"));
+  });
+
+test("Codex MCP inventory allow-list and disabled stdio server exemption (#146)", { timeout: 60_000 }, async (t) => {
+  // Empty allow-list rejects any reported server.
+  const emptyList = await ruled(t, { thread: [page([row([])])] });
+  const emptyResult = await (await emptyList.start({ child_mcp: [] })).done;
+  assert.equal(emptyResult.status, "failed");
+  assert.equal(emptyResult.error, "mcp_inventory_unexpected");
+  assert.ok(!(await emptyList.messages()).some(({ method }) => method === "turn/start"));
+
+  // Explicitly allowed codex_apps succeeds.
+  const withApps = await ruled(t, { thread: [page([row([]), row([], { name: "codex_apps" })])] });
+  assert.equal((await (await withApps.start({ child_mcp: ["allowed", "codex_apps"] })).done).status, "succeeded");
+
+  // codex_apps is class A (absent when disabled), never exempt even with runtimeStatus "disabled".
+  const disabledApps = await ruled(t, { thread: [page([row([]), row([], { name: "codex_apps", runtimeStatus: "disabled" })])] });
+  const disabledAppsResult = await (await disabledApps.start({ child_mcp: ["allowed"] })).done;
+  assert.equal(disabledAppsResult.status, "failed");
+  assert.equal(disabledAppsResult.error, "mcp_inventory_unexpected");
+
+  // A stdio server agent-mcp disabled ("blocked") with runtimeStatus "disabled" is exempt.
+  const disabledStdio = await ruled(t, { thread: [page([row([]), row([], { name: "blocked", runtimeStatus: "disabled" })])] });
+  assert.equal((await (await disabledStdio.start()).done).status, "succeeded");
+
+  // The same "disabled" runtimeStatus on a server not disabled by agent-mcp ("ghost") fails.
+  const ghost = await ruled(t, { thread: [page([row([]), row([], { name: "ghost", runtimeStatus: "disabled" })])] });
+  const ghostResult = await (await ghost.start()).done;
+  assert.equal(ghostResult.status, "failed");
+  assert.equal(ghostResult.error, "mcp_inventory_unexpected");
+  assert.ok(!(await ghost.messages()).some(({ method }) => method === "turn/start"));
+
+  // "disabled" was confirmed live for stdio and streamable_http only: a disabled HTTP server is exempt, and a
+  // disabled server of any other (or no) transport is not, even reporting "disabled".
+  for (const [transport, expected] of [[{ type: "streamable_http", url: "http://127.0.0.1:1/mcp" }, "succeeded"],
+    [{ type: "sse", url: "http://127.0.0.1:1/sse" }, "failed"], [{ command: "server" }, "failed"]] as const) {
+    const list = JSON.stringify([{ name: "allowed", transport: { type: "stdio", command: "server" } }, { name: "remote", transport }]);
+    const fake = await ruled(t, { thread: [page([row([]), row([], { name: "remote", runtimeStatus: "disabled" })])] },
+      undefined, { fakeFlags: ["--mcp-list", list] });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, expected, JSON.stringify(transport));
+    if (expected === "failed") {
+      assert.equal(result.error, "mcp_inventory_unexpected");
+      assert.ok(!(await fake.messages()).some(({ method }) => method === "turn/start"));
+    }
+  }
+
+  // A disabled stdio server reporting "connected" fails.
+  const connected = await ruled(t, { thread: [page([row([]), row([], { name: "blocked", runtimeStatus: "connected" })])] });
+  const connectedResult = await (await connected.start()).done;
+  assert.equal(connectedResult.status, "failed");
+  assert.equal(connectedResult.error, "mcp_inventory_unexpected");
+  assert.ok(!(await connected.messages()).some(({ method }) => method === "turn/start"));
 });
 
 test("Codex records each declined approval by method and kind, and never its params (#123)", { timeout: 20_000 }, async (t) => {
@@ -1133,4 +1287,220 @@ test("Codex real binary parses adapter argv in an isolated environment (#148)", 
     threadReply?.result !== undefined || threadReply?.error?.message?.includes("Not logged in") || resE.stderr.includes(notLoggedIn),
     `(e) app-server: expected thread/start reply or not-logged-in error, got stdout: ${resE.stdout}, stderr: ${resE.stderr}`,
   );
+});
+
+test("Codex disables multi-agent features on both transports unless allow_delegate is true (#145)", { timeout: 20_000 }, async (t) => {
+  const expected = ["multi_agent", "multi_agent_v2"];
+  for (const mode of ["app-server", "exec"] as const) {
+    const fake = await harness(t, mode === "exec" ? undefined : [...setup, ...first],
+      { mode, execEvents: mode === "exec" ? execEvents : undefined });
+    for (const allowDelegate of [undefined, false, true] as const) {
+      const overrides: Partial<RunSpec> = allowDelegate === undefined ? {} : { allow_delegate: allowDelegate };
+      const label = `${mode} allow_delegate=${String(allowDelegate)}`;
+      assert.equal((await (await fake.start(overrides)).done).status, "succeeded", label);
+      const calls = await fake.argv();
+      const discovery = calls.filter((args) => args.includes("list")).at(-1)!;
+      assert.ok(!discovery.includes("--disable"), `${label}: mcp list takes no overrides`);
+      const argv = calls.filter((args) => !args.includes("list")).at(-1)!;
+      const subcommand = argv.indexOf(mode);
+      assert.ok(subcommand > 0, `${label}: missing ${mode}`);
+      const disabled: string[] = [];
+      for (let i = 0; i < argv.length; i++) {
+        // `--disable apps` is #148's Codex Apps switch, not a multi-agent feature.
+        if (argv[i] !== "--disable" || argv[i + 1] === "apps") continue;
+        assert.ok(i + 1 < subcommand, `${label}: --disable must appear before ${mode}`);
+        disabled.push(argv[i + 1]);
+      }
+      assert.deepEqual(disabled, allowDelegate === true ? [] : expected, label);
+    }
+  }
+});
+
+test("Codex proceeds when effective settings match or are absent, and rejects a mismatched profile sandbox (#147)",
+  { timeout: 60_000 }, async (t) => {
+    const readOnlyReply = async () => ({ sandbox: { type: "readOnly", networkAccess: false } });
+    const workspaceReply = (type: "workspaceWrite" | "readOnly") => async (cwd: string) => {
+      await mkdir(join(cwd, "sub"));
+      return {
+        sandbox: {
+          type, writableRoots: [join(cwd, "sub"), join(cwd, "sub", "missing")],
+          networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+        },
+      };
+    };
+
+    const okCases: [string, Partial<RunSpec>, (cwd: string) => Promise<Record<string, unknown>>][] = [
+      ["read-only ask", {}, readOnlyReply],
+      ["read-only ask with credential profile", { credential_paths: credentials }, readOnlyReply],
+      ["workspace-write implement with credential profile",
+        { kind: "implement", sandbox: "workspace-write", credential_paths: credentials }, workspaceReply("workspaceWrite")],
+      ["symlinked cwd", {}, async (cwd) => {
+        await symlink(cwd, join(cwd, "self"));
+        return { cwd: join(cwd, "self"), sandbox: { type: "readOnly", networkAccess: false } };
+      }],
+      ["all checked fields absent", {}, async () => ({ cwd: undefined, approvalPolicy: undefined, sandbox: undefined })],
+    ];
+    for (const [label, spec, reply] of okCases) {
+      await t.test(label, async (st) => {
+        const fake = await harness(st, [...setup, ...first], { reply });
+        const result = await (await fake.start(spec)).done;
+        assert.equal(result.status, "succeeded", label);
+        assert.ok((await fake.messages()).some(({ method }) => method === "turn/start"), label);
+      });
+    }
+
+    await t.test("workspace-write profile rejects readOnly reply", async (st) => {
+      const fake = await harness(st, [...setup, ...first], { reply: workspaceReply("readOnly") });
+      const result = await (await fake.start({ kind: "implement", sandbox: "workspace-write", credential_paths: credentials })).done;
+      assert.equal(result.status, "failed");
+      assert.match(result.error ?? "", /^effective_settings_mismatch: sandbox$/);
+      const methods = (await fake.messages()).map(({ method }) => method);
+      assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
+    });
+  });
+
+test("Codex fails before the first turn on mismatched or malformed effective settings (#147)", { timeout: 60_000 }, async (t) => {
+  const workspaceSpec: Partial<RunSpec> = { kind: "implement", sandbox: "workspace-write" };
+  const workspaceSandbox = (writableRoots: unknown) => ({
+    sandbox: { type: "workspaceWrite", writableRoots, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+  });
+  const cases: [string, string, Partial<RunSpec>, (cwd: string, st: TestContext) => Promise<Record<string, unknown>>][] = [
+    ["networkAccess true on readOnly", "sandbox.networkAccess", {},
+      async () => ({ sandbox: { type: "readOnly", networkAccess: true } })],
+    ["approvalPolicy on-request", "approvalPolicy", {},
+      async () => ({ approvalPolicy: "on-request", sandbox: { type: "readOnly", networkAccess: false } })],
+    ["approvalPolicy malformed", "approvalPolicy", {},
+      async () => ({ approvalPolicy: 7, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["cwd another directory", "cwd", {}, async (_cwd, st) => {
+      const other = await mkdtemp(join(tmpdir(), "agent-mcp-codex-other-"));
+      st.after(() => rm(other, { recursive: true, force: true }));
+      return { cwd: other, sandbox: { type: "readOnly", networkAccess: false } };
+    }],
+    ["cwd relative path", "cwd", {},
+      async (cwd) => ({ cwd: relative(process.cwd(), cwd), sandbox: { type: "readOnly", networkAccess: false } })],
+    ["workspaceWrite asked, readOnly replied", "sandbox", workspaceSpec,
+      async () => ({ sandbox: { type: "readOnly", networkAccess: false } })],
+    ["externalSandbox", "sandbox", {},
+      async () => ({ sandbox: { type: "externalSandbox", networkAccess: "restricted" } })],
+    ["sandbox missing type", "sandbox", {},
+      async () => ({ sandbox: { networkAccess: false } })],
+    ["writableRoots tmpdir", "sandbox.writableRoots", workspaceSpec,
+      async () => workspaceSandbox([tmpdir()])],
+    ["writableRoots relative", "sandbox.writableRoots", workspaceSpec,
+      async () => workspaceSandbox(["sub"])],
+    ["writableRoots with a .. part", "sandbox.writableRoots", workspaceSpec,
+      async (cwd) => workspaceSandbox([join(cwd, "sub") + "/.."])],
+    ["cwd with a .. part", "cwd", {},
+      async (cwd) => ({ cwd: `${cwd}/sub/..`, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["thread id malformed", "thread", {},
+      async () => ({ thread: { id: 7 }, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["writableRoots missing descendant under symlink outside cwd", "sandbox.writableRoots", workspaceSpec, async (cwd, st) => {
+      const outside = await mkdtemp(join(tmpdir(), "agent-mcp-codex-outside-"));
+      st.after(() => rm(outside, { recursive: true, force: true }));
+      await symlink(outside, join(cwd, "out"));
+      return workspaceSandbox([join(cwd, "out", "missing")]);
+    }],
+    ["writableRoots link whose target's .. leaves cwd", "sandbox.writableRoots", workspaceSpec, async (cwd, st) => {
+      const outside = await mkdtemp(join(tmpdir(), "agent-mcp-codex-outside-"));
+      st.after(() => rm(outside, { recursive: true, force: true }));
+      await mkdir(join(outside, "deep", "dir"), { recursive: true });
+      await symlink(join(outside, "deep", "dir"), join(cwd, "jump"));
+      // Node's realpath folds `jump/..` to cwd; the OS follows `jump` first and lands in outside/deep.
+      await symlink("jump/..", join(cwd, "esc"));
+      return workspaceSandbox([join(cwd, "esc")]);
+    }],
+    ["writableRoots dangling link with a trailing slash", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink(join(tmpdir(), "agent-mcp-codex-absent", "target"), join(cwd, "dangling"));
+      return workspaceSandbox([`${join(cwd, "dangling")}/`]);
+    }],
+    ["writableRoots a dangling link reached through //", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink(join(tmpdir(), "agent-mcp-codex-absent", "target"), join(cwd, "dangling"));
+      return workspaceSandbox([`${join(cwd, "dangling")}//missing`]);
+    }],
+    ["writableRoots a file named with a trailing slash", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await writeFile(join(cwd, "plain"), "");
+      return workspaceSandbox([`${join(cwd, "plain")}/`]);
+    }],
+    ["cwd with a trailing slash", "cwd", {},
+      async (cwd) => ({ cwd: `${cwd}/`, sandbox: { type: "readOnly", networkAccess: false } })],
+    ["writableRoots a FIFO in cwd", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      execFileSync("mkfifo", [join(cwd, "fifo")]);
+      return workspaceSandbox([join(cwd, "fifo")]);
+    }],
+    ["writableRoots unresolvable symlink loop", "sandbox.writableRoots", workspaceSpec, async (cwd) => {
+      await symlink("loop", join(cwd, "loop"));
+      return workspaceSandbox([join(cwd, "loop", "x")]);
+    }],
+  ];
+
+  for (const [label, field, spec, makeReply] of cases) {
+    await t.test(label, async (st) => {
+      const fake = await harness(st, [...setup, ...first], { reply: (cwd) => makeReply(cwd, st) });
+      const result = await (await fake.start(spec)).done;
+      assert.equal(result.status, "failed", label);
+      assert.match(result.error ?? "", new RegExp(`^effective_settings_mismatch: ${field.replaceAll(".", "\\.")}$`), label);
+      const methods = (await fake.messages()).map(({ method }) => method);
+      assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"), label);
+    });
+  }
+});
+
+test("Codex checks effective settings on thread/resume before the first turn (#147)", { timeout: 60_000 }, async (t) => {
+  const session = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const lines = [...setup, ...first].map((record) => (
+    record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start"
+      ? { ...record, msg: { ...record.msg, method: "thread/resume" } }
+      : record
+  ));
+
+  await t.test("matching resume succeeds", async (st) => {
+    const fake = await harness(st, lines, { reply: async () => ({ sandbox: { type: "readOnly", networkAccess: false } }) });
+    const result = await (await fake.start({ resume_session: session })).done;
+    assert.equal(result.status, "succeeded");
+    assert.ok((await fake.messages()).some(({ method }) => method === "turn/start"));
+  });
+
+  await t.test("resume answered with another thread fails before turn", async (st) => {
+    const fake = await harness(st, lines, { reply: async () => ({ thread: { id: "01a22c96-0000-7000-8000-000000000000" } }) });
+    const result = await (await fake.start({ resume_session: session })).done;
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /^effective_settings_mismatch: thread$/);
+    const methods = (await fake.messages()).map(({ method }) => method);
+    assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
+    assert.deepEqual(fake.events.filter((event) => event.type === "status").map(({ status }) => status), ["init"]);
+  });
+
+  await t.test("mismatched resume fails before turn", async (st) => {
+    const fake = await harness(st, lines, { reply: async () => ({ sandbox: { type: "readOnly", networkAccess: true } }) });
+    const result = await (await fake.start({ resume_session: session })).done;
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /^effective_settings_mismatch: sandbox\.networkAccess$/);
+    const methods = (await fake.messages()).map(({ method }) => method);
+    assert.ok(!methods.includes("turn/start") && !methods.includes("review/start"));
+  });
+});
+
+test("Codex records safe effective model and provider in an init status event (#147)", { timeout: 30_000 }, async (t) => {
+  await t.test("safe model and provider", async (st) => {
+    const fake = await harness(st, [...setup, ...first], { reply: async () => ({ sandbox: { type: "readOnly", networkAccess: false } }) });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, "succeeded");
+    const statuses = fake.events.filter((event) => event.type === "status")
+      // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+      .map(({ t: _, type: _type, ...event }) => event);
+    assert.deepEqual(statuses, [{ status: "init", model: "gpt-6-luna", provider: "openai" }]);
+  });
+
+  await t.test("unsafe model is omitted", async (st) => {
+    const fake = await harness(st, [...setup, ...first], {
+      reply: async () => ({ model: "bad model\n", sandbox: { type: "readOnly", networkAccess: false } }),
+    });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, "succeeded");
+    const statuses = fake.events.filter((event) => event.type === "status")
+      // oxlint-disable-next-line no-unused-vars -- drops the timestamp before comparing
+      .map(({ t: _, type: _type, ...event }) => event);
+    assert.deepEqual(statuses, [{ status: "init", provider: "openai" }]);
+    assert.equal(Object.hasOwn(statuses[0], "model"), false);
+  });
 });

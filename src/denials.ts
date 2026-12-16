@@ -9,7 +9,7 @@ import { namesCredential } from "./backends/agy-acp.ts";
 export const KINDS = ["command", "path", "url", "mcp", "patch", "permissions", "elicitation", "other"] as const;
 export const WHERES = ["workspace", "credential", "secret", "home", "tmp", "other"] as const;
 /** Only where agent-mcp itself made the decision: agy over ACP. */
-export const REASONS = ["credential_path", "server_not_allowed", "tool_rule", "read_only", "no_option"] as const;
+export const REASONS = ["credential_path", "server_not_allowed", "tool_rule", "read_only", "no_option", "delegation"] as const;
 export type DenialKind = (typeof KINDS)[number];
 export type DenialWhere = (typeof WHERES)[number];
 export type DenialReason = (typeof REASONS)[number];

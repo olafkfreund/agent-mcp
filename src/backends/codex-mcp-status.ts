@@ -1,5 +1,5 @@
-// mcpServerStatus/list, hand-written for #114: the generated 0.172 closure does not have it (Codex 0.177 does).
-// Only the fields the tool-rule checks read are typed; parseStatusPage validates them at runtime.
+// mcpServerStatus/list, hand-written for #114 and #146: the generated 0.172 closure does not have it (Codex 0.177/0.178 does).
+// Only the fields the inventory and tool-rule checks read are typed; parseStatusPage validates them at runtime.
 
 export type StatusParams = {
   cursor?: string | null;
@@ -14,6 +14,7 @@ export type StatusRow = {
   toolsError: string | null;
   environmentId: string | null;
   pluginId: string | null;
+  runtimeStatus: unknown;
 };
 
 const nullableString = (value: unknown) => value === null || typeof value === "string";
@@ -33,6 +34,7 @@ export function parseStatusPage(value: unknown): { rows: StatusRow[]; next: stri
     return {
       name: row.name, tools: Object.keys(row.tools), toolsError: row.toolsError as string | null,
       environmentId: (row.environmentId ?? null) as string | null, pluginId: row.pluginId as string | null,
+      runtimeStatus: row.runtimeStatus,
     };
   });
   return { rows, next: value.nextCursor as string | null };

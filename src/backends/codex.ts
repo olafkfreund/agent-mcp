@@ -1,8 +1,8 @@
-import { readlinkSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import { herdrWarn, herdrWrap } from "../herdr.ts";
 import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunHandle, type RunSpec } from "./types.ts";
+import { toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.172/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.172/ApplyPatchApprovalResponse.ts";
 import type { ExecCommandApprovalResponse } from "./codex-protocol/0.172/ExecCommandApprovalResponse.ts";
@@ -27,6 +28,7 @@ import type { ModelListResponse } from "./codex-protocol/0.172/v2/ModelListRespo
 import type { PermissionsRequestApprovalResponse } from "./codex-protocol/0.172/v2/PermissionsRequestApprovalResponse.ts";
 import type { ReviewStartParams } from "./codex-protocol/0.172/v2/ReviewStartParams.ts";
 import type { ReviewStartResponse } from "./codex-protocol/0.172/v2/ReviewStartResponse.ts";
+import type { SandboxPolicy } from "./codex-protocol/0.172/v2/SandboxPolicy.ts";
 import type { ThreadResumeParams } from "./codex-protocol/0.172/v2/ThreadResumeParams.ts";
 import type { ThreadResumeResponse } from "./codex-protocol/0.172/v2/ThreadResumeResponse.ts";
 import type { ThreadStartParams } from "./codex-protocol/0.172/v2/ThreadStartParams.ts";
@@ -41,6 +43,8 @@ import type { TurnSteerParams } from "./codex-protocol/0.172/v2/TurnSteerParams.
 import type { DenialKind } from "../denials.ts";
 
 export const codexTestedVersion = "0.172.0";
+// Multi-agent features on the tested Codex version (0.178, #145); update alongside codexTestedVersion.
+const multiAgentFeatures = ["multi_agent", "multi_agent_v2"] as const;
 
 const exec = promisify(execFile);
 const login = ["-c", "forced_login_method=chatgpt"];
@@ -48,7 +52,10 @@ const input = (text: string): TurnStartParams["input"] => [{ type: "text", text,
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** Every row of mcpServerStatus/list, following nextCursor (#114). */
-async function statusRows(request: <T>(method: string, params: object) => Promise<T>, params: StatusParams) {
+async function statusRows(
+  request: <T>(method: string, params: object) => Promise<T>, params: StatusParams,
+  { strict = false }: { strict?: boolean } = {},
+) {
   const rows: StatusRow[] = [];
   const seen = new Set<string>();
   let cursor: string | null = null;
@@ -57,22 +64,50 @@ async function statusRows(request: <T>(method: string, params: object) => Promis
     const page = parseStatusPage(await request("mcpServerStatus/list", { ...params, ...(cursor !== null && { cursor }) }));
     rows.push(...page.rows);
     cursor = page.next;
+    if (strict && cursor === "") throw new Error("mcpServerStatus/list returned an empty cursor");
     if (cursor !== null && seen.has(cursor)) throw new Error("mcpServerStatus/list repeated a cursor");
     if (cursor !== null) seen.add(cursor);
   } while (cursor !== null);
   return rows;
 }
 
+const disabledStatus = JSON.stringify("disabled");
+
 /**
- * The thread's own MCP inventory must match the enabled_tools written for each ruled server (#114): no environment
- * or plugin registration, no failed catalog, no tool outside the list, and a row unless the list is empty.
+ * Checks the thread's own MCP inventory before the first turn (#114, #146): on a restricted run every row must be in
+ * `allowed` (or be a stdio or streamable_http server agent-mcp disabled whose runtimeStatus is `"disabled"`), and
+ * every ruled server must match the enabled_tools written for it with no environment or plugin registration and no
+ * failed catalog.
  */
 async function checkThreadTools(
-  request: <T>(method: string, params: object) => Promise<T>, threadId: string, enabled: Map<string, string[]>,
-) {
-  const rows = await statusRows(request, { threadId, detail: "toolsAndAuthOnly" }).catch(() => {
-    throw new Error("tool_rules_unenforced: Codex thread tool check failed");
-  });
+  request: <T>(method: string, params: object) => Promise<T>, threadId: string,
+  allowed: string[] | undefined, enabled: Map<string, string[]>, disabled: Set<string>, timeoutMs: number,
+): Promise<string[]> {
+  let rows: StatusRow[];
+  if (allowed !== undefined) {
+    const timeout = new AbortController();
+    try {
+      rows = await Promise.race([
+        statusRows(request, { threadId, detail: "toolsAndAuthOnly" }, { strict: true }),
+        sleep(timeoutMs, undefined, { signal: timeout.signal, ref: false }).then(() => {
+          throw new Error("mcp_inventory_unexpected");
+        }),
+      ]);
+    } catch {
+      throw new Error("mcp_inventory_unexpected");
+    } finally {
+      timeout.abort();
+    }
+    const allowSet = new Set(allowed);
+    const unexpected = rows
+      .filter((row) => !allowSet.has(row.name) && !(disabled.has(row.name) && JSON.stringify(row.runtimeStatus) === disabledStatus))
+      .map((row) => row.name);
+    if (unexpected.length) return unexpected;
+  } else {
+    rows = await statusRows(request, { threadId, detail: "toolsAndAuthOnly" }).catch(() => {
+      throw new Error("tool_rules_unenforced: Codex thread tool check failed");
+    });
+  }
   for (const [server, tools] of enabled) {
     const mine = rows.filter((row) => row.name === server);
     if (!mine.length && tools.length) throw new Error(`tool_rules_unenforced: ${server} is missing from the thread`);
@@ -83,6 +118,7 @@ async function checkThreadTools(
       }
     }
   }
+  return [];
 }
 
 /**
@@ -158,6 +194,86 @@ function permissionsFor(spec: RunSpec) {
   if (!targets.length || sandbox === "danger-full-access") return { sandbox };
   const filesystem = Object.fromEntries(targets.map((path) => [path, "deny" as const]));
   return { sandbox, profile: { extends: sandbox === "read-only" ? ":read-only" : ":workspace", filesystem } };
+}
+
+const expectedSandbox: Record<NonNullable<ThreadStartParams["sandbox"]>, SandboxPolicy["type"]> = {
+  "read-only": "readOnly",
+  "workspace-write": "workspaceWrite",
+  "danger-full-access": "dangerFullAccess",
+};
+
+// Codex reports canonical paths. A `.` or `..` part is malformed, since Node's realpath folds `..` before links,
+// and so is an empty part (`//`, a trailing `/`), which would make lstat follow a final link.
+const dotted = (path: string) => path !== "/" && path.split("/").slice(1).some((part) => part === "" || part === "." || part === "..");
+
+/** Where the OS resolves a path (realpath(3), so a link target's `..` follows the link); a missing tail is
+ * appended to its nearest existing ancestor. Undefined when it cannot be resolved, a dangling link included, or
+ * when it is neither a file nor a directory. */
+function nativeTarget(path: string): string | undefined {
+  const tail: string[] = [];
+  // `path` is canonical (see `dotted`), so every ancestor is too and lstat sees a final link itself.
+  for (let current = path; ;) {
+    try {
+      const real = realpathSync.native(current);
+      const stat = statSync(real);
+      if (!(stat.isFile() || stat.isDirectory())) return undefined;
+      return join(real, ...tail);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+    }
+    try {
+      lstatSync(current);
+      return undefined;
+    } catch {}
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    tail.unshift(basename(current));
+    current = parent;
+  }
+}
+
+/** First mismatched or malformed effective setting from a Codex thread/start or thread/resume reply (#147). */
+function settingsMismatch(
+  reply: Partial<Pick<ThreadStartResponse, "cwd" | "approvalPolicy" | "sandbox">>,
+  spec: RunSpec,
+  sandbox: NonNullable<ThreadStartParams["sandbox"]>,
+) {
+  const cwd: unknown = reply.cwd;
+  if (cwd !== undefined) {
+    if (typeof cwd !== "string" || !isAbsolute(cwd) || dotted(cwd)) return "cwd";
+    // The cwd must exist: no missing-tail resolution here.
+    try {
+      if (realpathSync.native(cwd) !== realpathSync.native(spec.cwd)) return "cwd";
+    } catch {
+      return "cwd";
+    }
+  }
+  const approval: unknown = reply.approvalPolicy;
+  if (approval !== undefined && approval !== "never") return "approvalPolicy";
+  const policy: unknown = reply.sandbox;
+  if (policy !== undefined) {
+    if (!policy || typeof policy !== "object" || Array.isArray(policy)) return "sandbox";
+    const { type, networkAccess, writableRoots } = policy as {
+      type?: unknown; networkAccess?: unknown; writableRoots?: unknown;
+    };
+    const expected = expectedSandbox[sandbox];
+    if (type !== expected) return "sandbox";
+    if ((expected === "readOnly" || expected === "workspaceWrite") && networkAccess !== false) {
+      return "sandbox.networkAccess";
+    }
+    if (expected === "workspaceWrite") {
+      if (!Array.isArray(writableRoots)) return "sandbox.writableRoots";
+      const base = nativeTarget(spec.cwd);
+      if (base === undefined) return "sandbox.writableRoots";
+      const prefix = base.endsWith(sep) ? base : base + sep;
+      for (const root of writableRoots as unknown[]) {
+        if (typeof root !== "string" || !isAbsolute(root) || dotted(root)) return "sandbox.writableRoots";
+        const real = nativeTarget(root);
+        if (real === undefined || (real !== base && !real.startsWith(prefix))) return "sandbox.writableRoots";
+      }
+    }
+  }
+  return undefined;
 }
 
 function reviewTarget(spec: RunSpec): ReviewStartParams["target"] {
@@ -335,7 +451,7 @@ const declineKinds = new Map<string, DenialKind>([
 
 async function startAppServer(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
-  herdr: Launch["herdr"], enabled = new Map<string, string[]>(),
+  herdr: Launch["herdr"], enabled = new Map<string, string[]>(), timeoutMs = 15_000, disabled = new Set<string>(),
 ): Promise<RunHandle> {
   const { sandbox, profile } = permissionsFor(spec);
   let sessionId: string | undefined;
@@ -345,6 +461,7 @@ async function startAppServer(
   let interruptSent = false;
   let terminal = false;
   let shuttingDown = false;
+  let inventoryCheck = false;
   const queued: string[] = [];
   const approvalTimers = new Set<NodeJS.Timeout>();
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
@@ -549,10 +666,34 @@ async function startAppServer(
     };
     const resume: ThreadResumeParams | undefined = spec.resume_session
       ? { ...params, threadId: spec.resume_session, excludeTurns: true } : undefined;
-    const { thread } = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
+    const reply = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
       : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
+    const { thread } = reply;
+    const safeName = (value: unknown) => typeof value === "string" && toolName.test(value) ? value : undefined;
+    const model = safeName(reply.model);
+    const provider = safeName(reply.modelProvider);
+    sink({ t: Date.now(), type: "status", status: "init", ...(model && { model }), ...(provider && { provider }) });
+    const id: unknown = thread?.id;
+    if (typeof id !== "string" || !id || (resume && id !== resume.threadId)) throw new Error("effective_settings_mismatch: thread");
     sessionId = thread.id;
-    if (enabled.size) await checkThreadTools(rpc.request, thread.id, enabled);
+    const field = settingsMismatch(reply, spec, sandbox);
+    if (field) throw new Error(`effective_settings_mismatch: ${field}`);
+    if (spec.child_mcp !== "inherit" || enabled.size) {
+      const allowed = spec.child_mcp === "inherit" ? undefined : spec.child_mcp;
+      if (allowed !== undefined) inventoryCheck = true;
+      let unexpected: string[];
+      try {
+        unexpected = await checkThreadTools(rpc.request, thread.id, allowed, enabled, disabled, timeoutMs);
+      } finally {
+        inventoryCheck = false;
+      }
+      if (terminal) return;
+      if (unexpected.length) {
+        outcome.diagnostic = `mcp_inventory_unexpected: ${unexpected.filter((name) => toolName.test(name)).join(", ")}`;
+        finish("failed", "mcp_inventory_unexpected");
+        return;
+      }
+    }
     if (terminal) return;
     // A review with a schema runs as an ordinary read-only turn: review/start takes no output schema.
     startTurn(spec.prompt, native);
@@ -560,7 +701,8 @@ async function startAppServer(
 
   const done = rpc.closed.then((exit): BackendOutcome => {
     if (!terminal) {
-      if (approvalTimers.size) finish("failed", "approval_unanswered");
+      if (inventoryCheck) finish("failed", "mcp_inventory_unexpected");
+      else if (approvalTimers.size) finish("failed", "approval_unanswered");
       else if (cancelled) finish("cancelled");
       else finish("failed", "Codex app-server exited before the turn completed");
     }
@@ -706,7 +848,7 @@ async function startExec(
   };
 }
 
-type McpServer = { name: string; transport: { command?: string; args?: string[] } };
+type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[] } };
 
 export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Adapter {
   const settings = config.backends.codex;
@@ -731,9 +873,14 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     // Codex Apps is built in and absent from "mcp list".
     const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
       ? ["--disable", "apps"] : [];
+    const disabled = new Set<string>();
     for (const { name, transport } of await servers) {
       const path = `mcp_servers.${name}`;
-      if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) overrides.push("-c", `${path}.enabled=false`);
+      if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) {
+        overrides.push("-c", `${path}.enabled=false`);
+        // "disabled" was confirmed live for stdio and streamable_http servers only (#146); others are never exempt.
+        if (name !== "codex_apps" && (transport.type === "stdio" || transport.type === "streamable_http")) disabled.add(name);
+      }
       if (basename(transport.command ?? "") === "agent-mcp" || transport.args?.some((arg) => arg.includes("agent-mcp"))) {
         overrides.push("-c", `${path}.env.AGENT_MCP_DEPTH=${JSON.stringify(spec.env.AGENT_MCP_DEPTH ?? String(spec.depth))}`);
       }
@@ -761,7 +908,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       enabled.set(server, tools);
       overrides.push("-c", `mcp_servers.${server}.enabled_tools=${JSON.stringify(tools)}`);
     }
-    return { overrides, enabled };
+    return { overrides, enabled, disabled };
   }
 
   const probeEnv = () => childEnv(process.env, "codex", config, 0);
@@ -843,12 +990,16 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       if (useExec(spec) && spec.kind === "review" && spec.resume_session && !spec.output_schema) {
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
-      const { overrides, enabled } = await mcpOverrides(spec);
+      const { overrides, enabled, disabled } = await mcpOverrides(spec);
+      if (spec.allow_delegate !== true) {
+        for (const feature of multiAgentFeatures) overrides.push("--disable", feature);
+      }
       for (const [name, tools] of enabled) sink({ t: Date.now(), type: "tool_rules", name, tools });
       const herdr = { config, label: "codex" };
       const path = spec.binary ?? binary();
       return useExec(spec) ? startExec(path, overrides, spec, sink, herdr)
-        : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr, enabled);
+        : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr, enabled,
+          options.discoveryTimeoutMs ?? 15_000, disabled);
     },
   };
 }

@@ -1,10 +1,11 @@
 // agy over the Agent Client Protocol (#87): `agy acp` speaks JSON-RPC 2.0 on stdio, and agent-mcp answers every
 // permission request agy sends. Probed on agy 1.5.26: shell commands and MCP tool calls ask; workspace edits don't.
+import { createHash } from "node:crypto";
 import { constants as F, type BigIntStats } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { lstat, mkdir, open, readdir, readFile, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { activeStateDir } from "../active.ts";
 import { git, stripSecrets, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
@@ -32,6 +33,10 @@ type Option = { optionId?: unknown; kind?: unknown };
 export type PermissionAnswer = { outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } };
 
 const safeName = /^[\w.-]{1,64}$/;
+const DELEGATION = ["invoke_subagent", "run_workflow", "swarm"];
+const isImageCall = (kind: RunSpec["kind"], call: ToolCall) =>
+  kind === "implement" && call.name === "invoke_subagent" && call.rawInput?.TypeName === "image-generator";
+
 function serverAllowed(server: unknown, childMcp: RunSpec["child_mcp"]): server is string {
   return typeof server === "string" && safeName.test(server) && (childMcp === "inherit" || childMcp.includes(server));
 }
@@ -108,13 +113,129 @@ export function namesCredential(line: string, paths: string[], home: string): bo
   });
 }
 
+export function agySettingsPaths(home: string): string[] {
+  const config = join(home, ".gemini/config");
+  return [join(home, ".gemini/antigravity-cli/settings.json"), join(config, "config.json"), join(config, "hooks.json"),
+    join(config, "mcp_config.json"), join(config, "hooks"), join(config, "plugins")];
+}
+
+const settingsFileLimit = 16 * 1024 * 1024;
+const settingsTreeLimit = 2000;
+const fileType = (info: BigIntStats) => (info.mode & BigInt(F.S_IFMT)).toString(8);
+
+function fingerprintError(err: unknown): string {
+  const code = errorCode(err);
+  if (!code) throw new Error("agy settings fingerprint failed");
+  return code === "ENOENT" || code === "ENOTDIR" ? "absent" : `error:${code}`;
+}
+
+async function fingerprintFile(path: string): Promise<string> {
+  const target = await stat(path, { bigint: true });
+  if (!target.isFile()) return `type:${fileType(target)}`;
+  if (target.size > settingsFileLimit) return "over";
+  // Check the opened target too: a replacement FIFO must never block a run.
+  const file = await open(path, F.O_RDONLY | F.O_NONBLOCK);
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile()) return `type:${fileType(info)}`;
+    if (info.size > settingsFileLimit) return "over";
+    const hash = createHash("sha256");
+    const buffer = Buffer.alloc(64 * 1024);
+    let size = 0;
+    for (;;) {
+      const { bytesRead } = await file.read(buffer);
+      if (!bytesRead) break;
+      size += bytesRead;
+      if (size > settingsFileLimit) return "over";
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return `${info.size}:${info.mtimeNs}:${hash.digest("hex")}`;
+  } finally {
+    await file.close();
+  }
+}
+
+async function fingerprintTree(path: string): Promise<string> {
+  const root = await realpath(path);
+  // A folder replaced by a file must not read as absent, which opendir's ENOTDIR would give.
+  const rootInfo = await stat(root, { bigint: true });
+  if (!rootInfo.isDirectory()) return `type:${fileType(rootInfo)}`;
+  const visited = new Set<string>();
+  const rows: string[] = [];
+  let count = 0;
+  async function walk(dir: string, relative: string) {
+    if (visited.has(dir)) {
+      rows.push(JSON.stringify([relative, "cycle"]));
+      return;
+    }
+    visited.add(dir);
+    const names: string[] = [];
+    for await (const entry of await opendir(dir)) {
+      if (++count > settingsTreeLimit) return;
+      names.push(entry.name);
+    }
+    // Stable visit order assigns each shared directory's descendants to the same alias.
+    for (const name of names.sort()) {
+      const entry = join(dir, name);
+      const rel = join(relative, name);
+      try {
+        const info = await lstat(entry, { bigint: true });
+        const fields = [rel, fileType(info), String(info.size), String(info.mtimeNs)];
+        let target = info;
+        if (info.isSymbolicLink()) {
+          fields.push(await readlink(entry));
+          try {
+            target = await stat(entry, { bigint: true });
+            if (target.isFile()) fields.push(String(target.size), String(target.mtimeNs));
+          } catch (err) {
+            fields.push(fingerprintError(err));
+          }
+        }
+        rows.push(JSON.stringify(fields));
+        if (target.isDirectory()) await walk(await realpath(entry), rel);
+        if (count > settingsTreeLimit) return;
+      } catch (err) {
+        rows.push(JSON.stringify([rel, fingerprintError(err)]));
+      }
+    }
+  }
+  await walk(root, "");
+  return count > settingsTreeLimit ? "over" : JSON.stringify([root, ...rows.sort()]);
+}
+
+export async function settingsFingerprint(home: string): Promise<Map<string, string>> {
+  const paths = [...agySettingsPaths(home), join(home, ".gemini/config/skills")];
+  const values = new Map<string, string>();
+  for (const path of paths) {
+    const name = basename(path);
+    const tree = !name.endsWith(".json");
+    const label = tree ? name + "/" : name;
+    try {
+      values.set(label, tree ? await fingerprintTree(path) : await fingerprintFile(path));
+    } catch (err) {
+      values.set(label, fingerprintError(err));
+    }
+  }
+  return values;
+}
+
+export function settingsChanges(before: Map<string, string>, after: Map<string, string>): string[] {
+  return [...before].filter(([label, value]) => value === "over" || value !== after.get(label)).map(([label]) => label);
+}
+
+function namesAgySetting(line: unknown, settingsHome?: string): boolean {
+  // namesCredential matches `~` forms by `home + "/"`, so a trailing slash on HOME must go first.
+  const home = settingsHome?.replace(/(?<=.)\/+$/, "");
+  return typeof line === "string" && !!home && namesCredential(line, agySettingsPaths(home), home);
+}
+
 /** An ACP denial as fixed values (#123): the command's program only for this run's own live request. */
 function acpDenial(name: string, reason: DenialReason | undefined, liveCall: ToolCall | undefined, spec: RunSpec): Denial {
   const kind = name === "run_command" ? "command"
     : name === "call_mcp_tool" || name.startsWith("mcp_") || name === "list_resources" || name === "read_resource" ? "mcp" : "other";
   const line = kind === "command" ? liveCall?.rawInput?.CommandLine : undefined;
   const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: homedir() };
-  const where = commandWhere(line, ctx);
+  const where = namesAgySetting(line, spec.env.HOME ?? homedir()) ? "credential" : commandWhere(line, ctx);
   const program = programOf(line);
   return { name, kind, ...(where && { where }), ...(program && { program }), ...(reason && { reason }) };
 }
@@ -127,6 +248,8 @@ export function answerPermission(
   home = homedir(),
   rules?: ToolRules,
   servers: string[] = [],
+  settingsHome?: string,
+  allowDelegate = false,
 ): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string; reason?: DenialReason } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
@@ -150,9 +273,12 @@ export function answerPermission(
     } else {
       reason = "server_not_allowed";
     }
+  } else if (DELEGATION.includes(name)) {
+    allowed = allowDelegate && kind === "implement";
+    if (!allowDelegate) reason = "delegation";
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     const line = call.rawInput?.CommandLine;
-    allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home);
+    allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home) && !namesAgySetting(line, settingsHome ?? home);
     if (typeof line === "string" && !allowed) reason = "credential_path";
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];
@@ -398,7 +524,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       // A request from agy. Its text never reaches events: only the decision and the tool name.
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
-        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined, spec.child_mcp_tools, servers);
+        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined,
+          spec.child_mcp_tools, servers, spec.env.HOME, spec.allow_delegate);
         if (live) {
           const permCall = message.params?.toolCall as ToolCall | undefined;
           const permId = typeof permCall?.toolCallId === "string" ? permCall.toolCallId.slice(0, 128) : undefined;
@@ -439,12 +566,20 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       sink({ t, type: "message_delta", text: update.content.text });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const call = update as ToolCall;
-      if (live && update.sessionUpdate === "tool_call" && (call.name === "list_resources" || call.name === "read_resource")
-        && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
-        policyStopped = true;
-        denied.push(call.name);
-        sink({ t, type: "permission_denied", ...acpDenial(call.name, "server_not_allowed", call, spec) });
-        stopTurn();
+      if (live && update.sessionUpdate === "tool_call") {
+        const name = nameOf(call);
+        let reason: DenialReason | undefined;
+        if ((name === "list_resources" || name === "read_resource") && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
+          reason = "server_not_allowed";
+        } else if (spec.allow_delegate !== true && DELEGATION.includes(name) && !isImageCall(spec.kind, call)) {
+          reason = "delegation";
+        }
+        if (reason) {
+          policyStopped = true;
+          denied.push(name);
+          sink({ t, type: "permission_denied", ...acpDenial(name, reason, call, spec) });
+          stopTurn();
+        }
       }
       const id = typeof call.toolCallId === "string" ? call.toolCallId.slice(0, 128) : undefined;
       if (!id) return;
@@ -454,7 +589,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (implement && live && typeof call.toolCallId === "string") {
         if (update.sessionUpdate === "tool_call") {
           imageStarts.delete(call.toolCallId);
-          if (name === "invoke_subagent" && call.rawInput?.TypeName === "image-generator") imageStarts.add(call.toolCallId);
+          if (isImageCall(spec.kind, call)) imageStarts.add(call.toolCallId);
         }
         if (call.status === "completed" && imageStarts.has(call.toolCallId)) imageCompleted = true;
         if (call.status === "failed" || call.status === "completed") imageStarts.delete(call.toolCallId);
@@ -535,12 +670,28 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     if (spec.resume_session && caps?.loadSession !== true && caps?.load_session !== true) {
       throw new Error("unsupported: agy acp cannot resume");
     }
-    const session = await request<{ sessionId?: unknown }>(spec.resume_session ? "session/load" : "session/new",
+    const session = await request<{ sessionId?: unknown; modes?: { availableModes?: unknown }; configOptions?: unknown }>(
+      spec.resume_session ? "session/load" : "session/new",
       { ...(spec.resume_session && { sessionId: spec.resume_session }), cwd: spec.cwd, mcpServers: [],
         ...(spec.read_dirs?.length && { additionalDirectories: spec.read_dirs }) });
     if (!spec.resume_session) {
       if (typeof session?.sessionId !== "string") throw new Error("agy acp request failed: session/new");
       sessionId = session.sessionId;
+    }
+    const availableModes = session?.modes?.availableModes;
+    if (Array.isArray(availableModes) && !availableModes.some(entry => entry?.id === mode)) {
+      throw new Error("unsupported: agy acp does not offer the requested mode");
+    }
+    if (spec.effort && Array.isArray(session?.configOptions)) {
+      const thoughtLevel = session.configOptions.find(entry => entry?.id === "thought_level");
+      if (thoughtLevel) {
+        const advertised: unknown = thoughtLevel.options;
+        const options = Array.isArray(advertised)
+          ? advertised.flatMap(entry => Array.isArray(entry?.options) ? entry.options : [entry]) : [];
+        if (!options.some(option => option?.value === spec.effort)) {
+          throw new Error("unsupported: agy acp does not offer the requested effort");
+        }
+      }
     }
     sink({ t: Date.now(), type: "status", status: "init" });
     await request("session/set_mode", { sessionId, modeId: mode });
