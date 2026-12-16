@@ -283,14 +283,16 @@ protections is **safe**. Removing protections or deleting the setting is
 ### `credential_paths`
 
 Credential files and directories a child must not read, specified as
-absolute or `~/` paths (#88). Defaults to 17 entries: `~/.ssh`, `~/.aws`,
+absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
 `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`,
 `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
 `~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
-`~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json` and
-`~/.gemini/oauth_creds.json`. agy's own settings (`~/.gemini/config`, and
-`~/.gemini/antigravity-cli`, which also holds agent-mcp's `agent-mcp-child`
-folder) are not in the list (#149). Setting it replaces the default; `[]` turns
+`~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json`,
+`~/.gemini/oauth_creds.json`, and agy's settings:
+`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
+`~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`,
+`~/.gemini/config/hooks` and `~/.gemini/config/plugins` (#149).
+`~/.gemini/config/skills`, agy's default skill folder, is left out. Setting it replaces the default; `[]` turns
 the feature off. How each backend enforces it is in
 [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is

@@ -339,6 +339,8 @@ Revert the squash commit. No state, config or agy file is written by this change
 - 4: `node --test test/config.test.ts test/claude.test.ts` → 47 pass, 0 fail
 - 4 red: `node --test test/config.test.ts` on the step-3 src → 2 fail (17 defaults, not 23)
 - 4: `npm run check` → 706 pass, 2 fail: `batch members use ordinary slots…` and `a failing chained review logs review_chain…`, both 5 s timing tests, while p620's load average was 390 (another session's clang build); the batch test fails the same way on the #147 branch and without step 4's src, so CI decides
+- 5: `sed -n '/^## Unreleased/,/^## /p' CHANGELOG.md | grep -c "#149"` → 3
+- 5: `grep -c agy_settings_changed docs/tools.md docs/security.md` → 2 and 1
 
 ## Review triage
 - codex r1: 4 findings

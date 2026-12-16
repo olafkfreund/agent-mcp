@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Security: agy implement runs deny commands naming agy's settings files, and
+  those six paths are default credential paths for every backend (#149).
+- Security: a run that changes agy's settings fails with `agy_settings_changed`
+  and a warning naming the file (#149).
+- Security: agy ACP runs check the requested mode and effort against the lists
+  agy offers and refuse one it does not (#149).
 - Added: `read_dirs` lets an agy ask or review read named folders outside `cwd`; credential, protected, root and
   home folders are refused, and implement runs refuse it (#152).
 - Fixed: a Codex native review's `final_text` is the review itself, even when
