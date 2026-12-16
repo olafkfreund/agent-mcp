@@ -290,3 +290,4 @@ Revert the squash commit.
 - codex-diff r4: 2 findings
 - codex-diff r4 F1 an ancestor from `dirname` could still end in `/` (from `//`), so lstat followed a dangling link => fixed (empty parts and a trailing `/` are malformed; test)
 - codex-diff r4 F2 stripping a trailing `/` let `file/` resolve as the file => fixed (no stripping: a trailing `/` is malformed; test)
+- codex-diff r5: 0 findings
