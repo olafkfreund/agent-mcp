@@ -43,6 +43,6 @@ intent: intent/2026-12-16-150-codex-home-login.md
 - O1: `test/config.test.ts` or `test/runs.test.ts`: with `CODEX_HOME=/x/codex` the run's credential paths
   contain `/x/codex/auth.json` and `~/.codex/auth.json`; relative `CODEX_HOME` resolves against cwd;
   `credential_paths: []` stays empty.
-- O2: `test/doctor.test.ts` with a fake `codex`: `login status` says API key → no app-server launched, doctor
+- O2: `test/cli.test.ts` (where doctor is tested) with a fake `codex`: `login status` says API key → no app-server launched, doctor
   reports it; ChatGPT → probe runs as today.
 - O3: `npm run check`; `agent-mcp doctor` on p620 shows the same rows as before.
