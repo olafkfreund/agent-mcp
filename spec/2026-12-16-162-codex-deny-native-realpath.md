@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 162
 intent: intent/2026-12-16-162-codex-deny-native-realpath.md
 ---
