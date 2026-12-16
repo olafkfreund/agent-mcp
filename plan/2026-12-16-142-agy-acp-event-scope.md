@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 142
 spec: spec/2026-12-16-142-agy-acp-event-scope.md
 coders:
