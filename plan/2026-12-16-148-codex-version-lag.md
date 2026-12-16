@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 148
 spec: spec/2026-12-16-148-codex-version-lag.md
 coders:
