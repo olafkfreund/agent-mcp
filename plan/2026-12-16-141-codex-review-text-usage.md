@@ -1,17 +1,22 @@
 ---
-status: approved
+status: draft
 issue: 141
 spec: spec/2026-12-16-141-codex-review-text-usage.md
 coders:
   1: agy     # another provider named: owner wants a Codex/agy team per finding; Codex reviews its own protocol
+  3: agy     # another provider named: same team split as step 1
 tiers:
   1: "standard — local new logic in one handler, with fixture-replay regression tests"
   2: "light — changelog only"
+  3: "standard — run-record field and adapter baseline, three files, with replay and manager tests"
 reviewers:
   - codex    # plan review (team policy)
   - codex    # diff review: agy implemented step 1; Codex knows its app-server events
 files:
   - src/backends/codex.ts
+  - src/backends/types.ts       # step 3: thread_usage and usage_baseline
+  - src/runs.ts                 # step 3: record and look up the thread total
+  - test/runs.test.ts
   - test/codex.test.ts
   - test/fixtures/codex/*.ndjson   # derived replay fixtures only if the step needs them
   - CHANGELOG.md
@@ -24,15 +29,17 @@ dependencies: []
 Approved decisions (spec): on the app-server transport, an `item/completed` whose item is `exitedReviewMode`
 sets `final_text` to `item.review`, emits it as a `message` event, and a later `agentMessage` in the run no
 longer replaces it. Usage: `thread/tokenUsage/updated` carries `total` and `last`; a new thread reports
-`total` as today; a resumed thread takes `baseline = total − last` at the run's first update and reports
-`total − baseline` per field; a negative field or a missing first update leaves usage unset. Exec is unchanged.
+`total` as today. A resumed thread (spec reopened after the diff review) takes as baseline the thread total
+recorded by the newest earlier agent-mcp run on the same session; with no such record usage is unset; each
+update reports `total − baseline` per field and a negative field leaves that update unset. Exec is unchanged.
+Steps 1 and 2 are done (`837e03c`, `45e30b5`); step 3 replaces step 1's `total − last` baseline.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 a native review's final_text is the review item's text | codex.test.ts replay, red first | pre-merge |
-| O2 a resumed run's usage counts only its own tokens | codex.test.ts replay of the 27,103 → 92,496 updates | pre-merge |
+| O2 a resumed run's usage counts only its own tokens | codex.test.ts replays with a recorded baseline, and runs.test.ts lookup | pre-merge |
 | O3 non-review, new and exec runs report as today | existing codex.test.ts tests unchanged | pre-merge |
 | O4 npm run check passes | `npm run check` | pre-merge |
 
@@ -73,6 +80,36 @@ longer replaces it. Usage: `thread/tokenUsage/updated` carries `total` and `last
    Traps: none
    Skills: none
 
+3. Recorded baseline (spec decision 2, reopened):
+   - `src/backends/types.ts`: `BackendOutcome` gains `thread_usage?: Usage` (the thread's running total at the
+     run's last usage update); `RunSpec` gains `usage_baseline?: Usage`.
+   - `src/backends/codex.ts:352-470`: drop the `total − last` derivation. Baseline = zeros for a new thread;
+     for a resumed thread `spec.usage_baseline` when set, else `usageUnknown = true` from the start. Each
+     accepted update stores `total` (input, output, total) in `outcome.thread_usage`, also when usage is unknown
+     or negative. Report `total − baseline` per field as now.
+   - `src/runs.ts`: `Meta` gains `thread_usage?: Usage`, written next to `session_id` at finish (line ~1032,
+     never in `toResult` or summaries). Before the spec is built (line ~643), when `request.resume_session` is
+     set and the backend is `codex`, read `this.records()` and take the newest (`created_at`) record with the
+     same backend and `session_id` whose `thread_usage` is set; pass it as `spec.usage_baseline`. A read error
+     leaves it unset (usage unknown), never fails the run.
+   Tests:
+   - `test/codex.test.ts`: replace the r1 `total − last` usage tests. Resumed `setup + second` replay with
+     `usage_baseline` = the setup's final total (27,103 total, its input/output split from the fixture) →
+     65,308 / 85 / 65,393; resumed without `usage_baseline` → no usage event and `usage` undefined; resumed with
+     the baseline and an interrupt that repeats the previous totals with no new call (the
+     `steer-interrupt.ndjson:35,53` shape) → 0 / 0 / 0, not the previous call; a new thread → unchanged;
+     `thread_usage` equals the last update's total in each case.
+   - `test/runs.test.ts`: with a fake codex adapter that captures its spec and returns `thread_usage`, a second
+     run resuming the first's `session_id` gets `usage_baseline` equal to the first's `thread_usage`; a resume
+     of an unknown session gets none; a run on another backend with the same id is ignored.
+   → verify by `node --test test/codex.test.ts test/runs.test.ts`, then `npm run check`; red: the interrupt
+   test fails on the step-1 code.
+   Deps: 1
+   Traps: `records()` reads every run's meta; keep it to resumed Codex runs only. Meta is written atomically
+   via the existing write path; do not add a second write. `thread_usage` must not reach `run_result`
+   (results are a `Pick` at `runs.ts:1465`). Exec paths (`useExec`) unchanged. oxlint `--deny-warnings`.
+   Skills: none
+
 ## Post-merge
 
 1. Deploy with the other wave-1 fixes (p620, razer).
@@ -89,7 +126,9 @@ Revert the squash commit.
 
 ## Deviations
 
-None yet.
+- Diff review r1 found that `total − last` at the first update counts the previous run's last call when a
+  resumed run's first update repeats old totals (an interrupt before any call). The spec was reopened and
+  re-approved (`9ada2bb`); step 3 is the fix. This plan change needs re-approval.
 
 ## Evidence
 
@@ -104,3 +143,5 @@ None yet.
 - codex-plan r1 F3 precedence test passes on main (identical texts) => fixed (plan r2: distinct text)
 - codex-plan r1 F4 unknown-usage branch untested => fixed (plan r2: missing last, negative field)
 - codex-plan r1 F5 changelog grep accepts any mention => fixed (plan r2: two lines under Unreleased)
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 [blocker] a replayed prior call counted as resumed-run usage => fixed (spec reopened; plan step 3)
