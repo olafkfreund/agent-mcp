@@ -361,6 +361,9 @@ None yet.
 - 3: src/worktrees.ts
 - 4: `npm run check` → exit 0; 861 tests, 861 pass, 0 fail
 - 4: src/commands.ts
+- 5: `node --test test/package.test.ts` → 8 pass, 0 fail
+- 5: `node src/cli.ts --help` → shows `prune --confirm <token>` (token valid 10 minutes) and `clean --confirm <token>`
+- 5: docs/tools.md
 ## Review triage
 - codex-plan r1: 9 findings
 - codex-plan r1 F1 [blocker] the patch loses changes that are staged but reverted in the working tree (read-tree HEAD + add -A ignores the real index); dirty submodules are not covered => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
