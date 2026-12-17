@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Security: secret patterns (private keys, common API tokens, JWTs, `Bearer` values, `api_key=`-style assignments)
+  are masked in `events.ndjson` and in a result's denials; a match in the answer is flagged, not changed (#174).
 - Added: resumed prompts start with a repository note when available, except for Codex reviews with `review_target` (#176).
 - Security: agy settings changes made by a cancelled or timed-out run, by a process agy left behind in its group,
   or by agy's agent or MCP server discovery during a failed start, are reported as `agy_settings_changed` (#159).

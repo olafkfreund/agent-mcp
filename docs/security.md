@@ -551,7 +551,14 @@ Assigned skills are instructions, not code, and only come from trusted folders (
 - **The debug log** holds exception messages, which can name accounts or
   paths. It is private to your user and read only through the CLI.
 - **Event logs** hold transcript and backend error text, which may include
-  anything the child saw. They are private to your user.
+  anything the child saw. They are private to your user. Before an event is
+  written, agent-mcp replaces text that looks like a secret with
+  `[redacted:<kind>]`: private keys, GitHub, Anthropic, OpenAI, Google, AWS
+  and Slack tokens, JWTs, `Bearer` values, and values assigned to keys such as
+  `api_key`, `token`, `secret` or `password`. The child's answer is kept as
+  written; a match there adds the warning `secret_pattern_in_answer: <kinds>`
+  to the log. Patterns can miss a secret in another shape, and logs written
+  before this change are not rewritten (#174).
 - **Crashes.** If the server is killed outright, children keep running until
   the next server start reaps them (Linux only).
 - **Same-user trust.** Anything running as your user can edit the config, the

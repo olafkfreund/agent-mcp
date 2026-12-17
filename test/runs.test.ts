@@ -4618,12 +4618,12 @@ test("no input sentinel reaches events.ndjson, meta.json or run_result (#123)", 
   }
 });
 
-async function recordToolEvents(t: TestContext, events: RunEvent[]) {
+async function recordToolEvents(t: TestContext, events: RunEvent[], outcome: Partial<BackendOutcome> = {}) {
   const adapter = fakeAdapter();
   adapter.start = async (_spec, sink) => {
     events.forEach((event) => sink(event));
     return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
-      done: Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: [] })
+      done: Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: [], ...outcome })
     };
   };
   const { manager, request, stateDir } = await setup(t, adapter);
@@ -4631,6 +4631,7 @@ async function recordToolEvents(t: TestContext, events: RunEvent[]) {
   const dir = join(stateDir, "runs", id);
   const raw = await readFile(join(dir, "events.ndjson"), "utf8");
   return {
+    dir, raw,
     log: raw.trimEnd().split("\n").map((line) => JSON.parse(line) as Wire),
     meta: await readJson<Meta>(join(dir, "meta.json")),
     result: await manager.result(id, deadline()),
@@ -4693,4 +4694,52 @@ test("run_status still filters tool names in older logs (#133)", async (t) => {
   const status = await manage().status("older", { ...deadline(), after_event: 0 });
   assert.deepEqual(status?.events, [{ t: 1, type: "tool_call", name: "Bash" }, { t: 2, type: "tool_call" }]);
   assert.equal(status?.progress?.last_tool, "Bash");
+});
+
+test("event values and the result's denial path are masked (#174)", async (t) => {
+  const github = "gh" + "p_" + "a".repeat(36);
+  const openai = "sk-" + "b".repeat(20);
+  const privateKey = ["-----BEGIN " + "PRIVATE KEY-----", "private body", "-----END " + "PRIVATE KEY-----"].join("\n");
+  const { log, result } = await recordToolEvents(t, [
+    { t: 1, type: "tool_result", name: "Read", ok: true, output: privateKey },
+    { t: 2, type: "message", text: github },
+    { t: 3, type: "tool_call", name: "Write", input: { values: [openai] } },
+    { t: 4, type: "permission_denied", name: "Write", kind: "path", path: "files/" + github },
+  ]);
+  const denial = { name: "Write", kind: "path", path: "files/[redacted:github]" };
+  assert.deepEqual(log, [
+    { t: 1, type: "tool_result", name: "Read", ok: true, output: "[redacted:private_key]" },
+    { t: 2, type: "message", text: "[redacted:github]" },
+    { t: 3, type: "tool_call", name: "Write", input: { values: ["[redacted:openai]"] } },
+    { t: 4, type: "permission_denied", ...denial },
+  ]);
+  assert.deepEqual(result?.denials, [denial]);
+});
+
+test("the original answer and final.md survive one sorted warning (#174)", async (t) => {
+  const aws = "AK" + "IA" + "A".repeat(16);
+  const answer = ["sk-" + "b".repeat(20), aws, aws].join(" ");
+  const { log, result, dir } = await recordToolEvents(t, [{ t: 1, type: "message", text: "done" }], { final_text: answer });
+  assert.equal(result?.final_text, answer);
+  assert.equal(await readFile(join(dir, "final.md"), "utf8"), answer);
+  assert.deepEqual(log.filter((event) => event.type === "warning").map((event) => event.text),
+    ["secret_pattern_in_answer: aws,openai"]);
+});
+
+test("a classified failure discards its answer without flagging it (#174)", async (t) => {
+  const { log, result, dir } = await recordToolEvents(t, [{ t: 1, type: "message", text: "done" }], {
+    final_text: "sk-" + "a".repeat(20), status: "failed", failure: "auth_required", exit_code: 1,
+  });
+  assert.equal(result?.final_text, "");
+  assert.equal(existsSync(join(dir, "final.md")), false);
+  assert.equal(log.some((event) => event.type === "warning"), false);
+});
+
+test("ordinary event bytes match the original NDJSON serialization (#174)", async (t) => {
+  const events: RunEvent[] = [
+    { t: 1, type: "message", text: "one\ntwo" },
+    { t: 2, type: "tool_call", name: "Read", input: { path: ["a", false, null] } },
+  ];
+  const expected = events.map((event) => JSON.stringify(event) + "\n").join("");
+  assert.equal((await recordToolEvents(t, events)).raw, expected);
 });
