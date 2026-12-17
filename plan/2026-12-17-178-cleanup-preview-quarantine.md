@@ -365,6 +365,12 @@ None yet.
 - 5: `node src/cli.ts --help` → shows `prune --confirm <token>` (token valid 10 minutes) and `clean --confirm <token>`
 - 5: docs/tools.md
 - 1: `npm run check` → exit 0; 862 tests, 862 pass, 0 fail (after the codex-diff r1 fixes)
+- O1: `node --test test/cli.test.ts` → the runs prune and worktree clean preview tests pass: a preview removes nothing, prints a token, and writes none when empty (in the 862-test `npm run check`)
+- O2: `node --test test/cleanup.test.ts test/runs.test.ts test/worktrees.test.ts` → token reuse, expiry, wrong kind, symlink and FIFO refusals, and every listed-item change refusal pass (in the 862-test `npm run check`)
+- O3: `node --test test/runs.test.ts test/worktrees.test.ts` → rollback on the 3rd of 4, vanished item, no-replace put back, replaced records and partial-failure tests pass (in the 862-test `npm run check`)
+- O4: `node --test test/worktrees.test.ts` → a dirty worktree is never listed, and one made dirty after the check is refused by git (in the 862-test `npm run check`)
+- O5: `node --test test/runs.test.ts test/worktrees.test.ts` → live lock, outside lock and run-state change tests pass (in the 862-test `npm run check`)
+- O6: `node --test test/package.test.ts` → 8 pass, 0 fail; docs/tools.md, docs/security.md and `node src/cli.ts --help` read for the token lifetime, the breaking change and the leftover race
 ## Review triage
 - codex-plan r1: 9 findings
 - codex-plan r1 F1 [blocker] the patch loses changes that are staged but reverted in the working tree (read-tree HEAD + add -A ignores the real index); dirty submodules are not covered => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
