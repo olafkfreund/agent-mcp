@@ -15,11 +15,19 @@ import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
 import { backendAdapters } from "./server.ts";
 import { BACKENDS, FINAL_STATES, KINDS, UNFINISHED, validId } from "./states.ts";
-import { cleanWorktrees } from "./worktrees.ts";
+import { cleanConfirmed, cleanWorktrees } from "./worktrees.ts";
+import { saveCleanupToken, useCleanupToken, type CleanupKind } from "./cleanup.ts";
 
 export class UsageError extends Error {}
 
 const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
+
+/** Writes the confirm token for a non-empty preview and prints how to use it (#178). */
+async function printToken(kind: CleanupKind, items: Record<string, unknown>[], command: string): Promise<void> {
+  if (!items.length) return;
+  const id = await saveCleanupToken(stateDir(), kind, items);
+  process.stdout.write(`token ${id} (valid 10 minutes)\nagent-mcp ${command} --confirm ${id}\n`);
+}
 const deadline = () => ({ deadlineAt: Date.now() + 50_000 });
 
 function parse<T extends NonNullable<ParseArgsConfig["options"]>>(args: string[], options: T, positionals = 0) {
@@ -378,13 +386,41 @@ async function runsCommand(args: string[]): Promise<number> {
     }
   }
   if (action === "prune") {
-    const { values } = parse(rest, { "dry-run": { type: "boolean" } });
-    const dryRun = values["dry-run"] === true;
-    // No reconcile, and for a dry run no store creation: a dry run must not change anything.
-    const { manager } = manage({ reconcileOnStart: false, createStore: !dryRun });
+    const { values } = parse(rest, { "dry-run": { type: "boolean" }, confirm: { type: "string" } });
+    const confirm = values.confirm;
+    if (confirm !== undefined && values["dry-run"]) throw new UsageError("--confirm and --dry-run can't be used together");
+    // No reconcile, and for a preview no store creation: a preview changes nothing but its token file (#178).
+    const { manager } = manage({ reconcileOnStart: false, createStore: confirm !== undefined });
     try {
-      const { runs, batches, previews } = await manager.prune({ dryRun });
-      process.stdout.write(`${dryRun ? "would prune" : "pruned"} ${runs} runs, ${batches} batches, ${previews} previews\n`);
+      if (confirm === undefined) {
+        const items = await manager.previewPrune();
+        const count = { run: 0, batch: 0, preview: 0 };
+        for (const item of items) {
+          count[item.kind]++;
+          const finished = item.kind === "run" ? ` (finished ${new Date(item.finished_at).toISOString()})` : "";
+          process.stdout.write(`would prune ${item.kind} ${item.id}${finished}\n`);
+        }
+        process.stdout.write(`would prune ${count.run} runs, ${count.batch} batches, ${count.preview} previews\n`);
+        await printToken("runs-prune", items, "runs prune");
+        return 0;
+      }
+      const used = await useCleanupToken(stateDir(), confirm, "runs-prune");
+      if ("reason" in used) {
+        process.stderr.write(`agent-mcp runs prune: ${used.reason}; nothing was removed\n`);
+        return 1;
+      }
+      const result = await manager.pruneConfirmed(used.token);
+      const left = result.left.map(({ id, path }) => `${id}: left at ${printable(path)}\n`).join("");
+      if (result.reason !== undefined) {
+        process.stderr.write(`agent-mcp runs prune: ${result.reason}\n${left}`);
+        return 1;
+      }
+      const pruned = result.runs + result.batches + result.previews;
+      if (left) {
+        process.stderr.write(`agent-mcp runs prune: pruned ${pruned} of ${result.total}\n${left}`);
+        return 1;
+      }
+      process.stdout.write(`pruned ${result.runs} runs, ${result.batches} batches, ${result.previews} previews\n`);
       return 0;
     } catch {
       process.stderr.write("agent-mcp runs prune: could not read the run store\n");
@@ -528,22 +564,48 @@ async function configCommand([action, ...args]: string[]): Promise<number> {
 async function worktreeCommand(args: string[]): Promise<number> {
   const [action, ...rest] = args;
   if (action !== "clean") throw new UsageError("worktree takes clean");
-  const { values } = parse(rest, { "dry-run": { type: "boolean" } });
-  const dryRun = values["dry-run"] === true;
-  let entries;
+  const { values } = parse(rest, { "dry-run": { type: "boolean" }, confirm: { type: "string" } });
+  const confirm = values.confirm;
+  if (confirm !== undefined && values["dry-run"]) throw new UsageError("--confirm and --dry-run can't be used together");
+  const config = loadConfig();
   try {
-    entries = await cleanWorktrees({ stateDir: stateDir(), config: loadConfig(), dryRun });
+    if (confirm === undefined) {
+      const { entries, items } = await cleanWorktrees({ stateDir: stateDir(), config });
+      for (const { path, outcome, why } of entries) {
+        process.stdout.write(`${outcome} ${printable(path)}${why ? ` (${why})` : ""}\n`);
+      }
+      process.stdout.write(`would remove ${items.filter((item) => item.kind === "remove").length} worktrees\n`);
+      await printToken("worktree-clean", items, "worktree clean");
+      return 0;
+    }
+    const used = await useCleanupToken(stateDir(), confirm, "worktree-clean");
+    if ("reason" in used) {
+      process.stderr.write(`agent-mcp worktree clean: ${used.reason}; nothing was removed\n`);
+      return 1;
+    }
+    const total = used.token.items.filter((item) => item.kind === "remove").length;
+    const result = await cleanConfirmed({ token: used.token.items, stateDir: stateDir(), config });
+    const left = result.leftClaims.map((path) => `left at ${printable(path)}\n`).join("");
+    if (result.refused !== undefined) {
+      process.stderr.write(`agent-mcp worktree clean: ${result.refused}; nothing was removed\n${left}`);
+      return 1;
+    }
+    for (const { path, branchKept } of result.removed) {
+      process.stdout.write(`removed ${printable(path)}${branchKept ? " (branch kept)" : ""}\n`);
+    }
+    for (const path of result.dropped) process.stdout.write(`dropped ${printable(path)}\n`);
+    if (result.failures.length || left) {
+      const failed = result.failures.map(({ path, reason }) => `${printable(path)}: ${reason}\n`).join("");
+      process.stderr.write(`agent-mcp worktree clean: removed ${result.removed.length} of ${total}\n${failed}${left}`);
+      return 1;
+    }
+    process.stdout.write(`removed ${result.removed.length} worktrees\n`);
+    return 0;
   } catch (error) {
     if (error instanceof ConfigError) throw error;
     process.stderr.write("agent-mcp worktree clean: could not read the worktree records\n");
     return 1;
   }
-  for (const { path, outcome, why } of entries) {
-    process.stdout.write(`${outcome} ${printable(path)}${why ? ` (${why})` : ""}\n`);
-  }
-  const removed = entries.filter(({ outcome }) => outcome === (dryRun ? "would remove" : "removed")).length;
-  process.stdout.write(`${dryRun ? "would remove" : "removed"} ${removed} worktrees\n`);
-  return 0;
 }
 
 /** `agent-mcp project check [dir]`: why a repository's .agent-mcp.json refuses runs, for the owner's terminal (#38). */

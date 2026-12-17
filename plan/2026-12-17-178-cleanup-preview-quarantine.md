@@ -359,6 +359,8 @@ None yet.
 - 3: `node --test test/worktrees.test.ts` → 31 pass, 0 fail
 - 3 red: `node --test test/worktrees.test.ts` → 0 pass, 1 fail (SyntaxError: '../src/worktrees.ts' does not provide an export named 'cleanConfirmed', at 3fcf043)
 - 3: src/worktrees.ts
+- 4: `npm run check` → exit 0; 861 tests, 861 pass, 0 fail
+- 4: src/commands.ts
 ## Review triage
 - codex-plan r1: 9 findings
 - codex-plan r1 F1 [blocker] the patch loses changes that are staged but reverted in the working tree (read-tree HEAD + add -A ignores the real index); dirty submodules are not covered => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
