@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 159
 intent: intent/2026-12-17-159-agy-settings-after-stop.md
 ---
@@ -54,6 +54,29 @@ The returned error is applied by the run's state:
 
 A stopped run reaches `finish()` with `emptyOutcome(run.stop)`; `finish()` sets the error on that outcome, so
 nothing else of the adapter's discarded outcome comes back.
+
+### Confirming the group is gone (O4)
+
+`stopGroup()` (`src/process-group.ts:31`) signals the members it found in one scan of `/proc` and returns
+without saying whether the group is gone. A member forked after that scan, or one that outlives the KILL wait,
+can still write after the after-stop check. So:
+
+- `stopGroup()` returns `Promise<boolean>`: `true` only when a fresh scan after the stop finds no live member
+  of the group. If the fresh scan finds new members, it stops them once more (one extra round, bounded by the
+  same grace) and scans again. It returns `false` when it cannot tell: no leader start time, not Linux, or
+  members still alive. Existing callers ignore the value or already treat a reject as unverified, so they keep
+  working.
+- Before `afterStop()`, `RunManager` uses that value. When it is `false`, the run's event log gets a
+  `cleanup_unverified` warning (the code the normal path already uses, `src/runs.ts:1025`), once per run, and
+  the check still runs. A write after the check is then not covered; that is documented.
+
+### Commands run while starting (O4b)
+
+agy's `start()` takes `before` and then calls `startTransport()`, which can run agy (agent discovery, MCP server
+discovery) and then throw before a handle exists (`src/backends/agy.ts:78-88`). `start()` wraps
+`startTransport()`: on a throw it runs the same check; if a label changed it emits the warning and throws
+`Error("agy_settings_changed")`, which `RunManager` turns into a failed run with that error and never retries
+(`src/runs.ts:1001-1012`). Otherwise it rethrows the original error.
 
 ### Not covered
 

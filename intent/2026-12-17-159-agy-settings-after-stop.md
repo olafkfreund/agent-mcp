@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 159
 author: olafkfreund
 ---
@@ -29,8 +29,12 @@ A run that quietly changed agy's settings is the thing #149 exists to catch.
 - **O2.** The same holds for a timed-out agy run.
 - **O3.** A change written by a process of the run's process group after the agy transport finished, but before
   agent-mcp stopped the group, is reported on that run.
-- **O4.** The after-fingerprint is taken only once agent-mcp has stopped the run's process group, so nothing in
-  that group can still write after it.
+- **O4.** The after-fingerprint is taken only once agent-mcp has stopped the run's process group and has
+  confirmed no member is left. When that cannot be confirmed (no recorded leader start time, not Linux, or a
+  member outlives the kill wait), the run's event log says `cleanup_unverified`, and a write after the check
+  is not covered.
+- **O4b.** A settings change made by an agy command agent-mcp runs while starting a run (agent or MCP server
+  discovery) is reported even when that start fails.
 - **O5.** agy runs that change nothing, and every non-agy run, are unchanged; `npm run check` passes.
 - **O6.** Live on p620 after the deploy: a cancelled agy run against a scratch HOME whose settings it changed
   reports `agy_settings_changed`.
@@ -56,3 +60,5 @@ None. Settled by the owner:
 1. A stopped run with a settings change keeps its `cancelled` / `timed_out` state and carries
    `agy_settings_changed` as its error and verdict reason, so a caller sees both (option a).
 2. A process that leaves the process group on purpose is out of scope (accepted gap).
+3. Amended after the plan review: O4 holds only when the group stop is confirmed (otherwise
+   `cleanup_unverified`), and O4b covers agy commands run while starting a run.
