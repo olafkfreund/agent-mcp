@@ -122,7 +122,11 @@ Approved decisions carried over from the spec:
    - `src/backends/agy-acp.ts:663-666` (`flow`): start discovery before the flow,
      `const discovery = configuredServers(binary, spec.cwd, env); discovery.catch(() => {});`, use it in the
      `Promise.all`, and in `done` (`src/backends/agy-acp.ts:712`) `await discovery.catch(() => {})` right after
-     `await flow`, so the outcome (and agy's `done` check) comes after discovery has ended.
+     `await flow`, so the outcome (and agy's `done` check) comes after discovery has ended. `startAcp` returns
+     the handle with an extra `discovery: Promise<unknown>` (agy-internal, not on `RunHandle`), and agy's
+     `afterStop()` awaits `handle.discovery?.catch(() => {})` before `check()`: a stopped run can reach
+     `afterStop()` without `done` having run (the stop side of the race, `src/runs.ts:997-1000`).
+     Discovery is bounded by `execFile`'s 10 s timeout (`src/backends/agy-acp.ts:77`).
    - Fake, `test/fixtures/agy/fake-acp.mjs`: `scenario.mcpListWrite: { path, ms }`: in the `mcp list` branch
      (line 18), wait `ms`, write `$HOME/.gemini/<path>`, then answer as today; and `scenario.rpcErrorOn ===
      "initialize"` answers `initialize` with the RPC error (the branch at line ~195).
@@ -142,6 +146,10 @@ Approved decisions carried over from the spec:
        runs), `rpcErrorOn: "initialize"`, `mcpListWrite: { path: "config/hooks.json", ms: 300 }`: `done` is
        `failed` with `agy_settings_changed` and one `agy_settings_changed: hooks.json` warning. Red before: the
        outcome is the handshake failure and no warning.
+     - `test/agy-acp.test.ts`, `#159 stopped during discovery` (RunManager, via `imageManager` with a short
+       `killAfterMs`): `mcpListWrite: { path: "config/hooks.json", ms: 800 }`, `kind: "ask"`; cancel at once
+       (`wait_s: 0`). Result `cancelled`, `error` and `verdict.reason` `agy_settings_changed`, one warning. Red
+       before (no wait for discovery in `afterStop`).
    → verify by `node --test --test-name-pattern="#159|settings" test/agy.test.ts test/agy-acp.test.ts`
      (red before: `afterStop` is not a function; the failed start rejects with the discovery error).
    Deps: none
@@ -159,8 +167,9 @@ Approved decisions carried over from the spec:
      rejection. Type `Promise<boolean> | undefined`.
    - One helper inside `execute()`, next to `record`: `unconfirmed()` records
      `{ type: "error", text: "cleanup_unverified" }` once per run (a flag on the closure).
-   - `src/runs.ts:1011-1016` (retry path): replace `if (run.handle) await stopGroup(...)` with
-     `const confirmed = run.handle ? await stopGroup(...).catch(() => false) : true;` then, if
+   - `src/runs.ts:1011-1016` (retry path): for a handle without `afterStop`, keep today's
+     `await stopGroup(...)` exactly (a rejection still propagates and no second attempt starts). For an agy
+     handle, `const confirmed = await stopGroup(..., true).catch(() => false);` then, if
      `run.handle?.afterStop`: `if (!confirmed || !run.meta.pgid) unconfirmed();`
      `const stopError = await run.handle.afterStop().catch(() => "cleanup_failed");` and if set,
      `outcome = { ...outcome, status: "failed", error: stopError }` and `break`. All before
@@ -219,6 +228,9 @@ Approved decisions carried over from the spec:
        `pid: undefined` (so no group is recorded or stopped) and the `finished` callback writes
        `.gemini/config/hooks.json` after `done`. A handle without `afterStop` (wrap deletes it) under (a) gets no
        `cleanup_unverified` beyond today's and no `confirm` (O5).
+     - `#159 non-agy retry stop rejects`: a handle without `afterStop` (wrap deletes it), a transient error as
+       in `#159 retry`, and the injected `stopGroup` rejecting: no second launch (one `session/prompt`), as
+       today.
      - `#159 retry`: `policy.transient_errors: ["agy acp request failed: session/prompt"]` (the fixed text the
        adapter emits for a failed RPC), turn `{ promptError: true }`. Control without `termWrite`: the first
        adapter outcome's `error` is that text, two launches (two `session/prompt` records) and `retried: true`,
@@ -314,3 +326,6 @@ None yet.
 - codex-plan r3 F6 the stricter stop changes every caller, against O5 => fixed (spec and step 1: `confirm` flag, agy only)
 - codex-plan r3 F7 the leftover writer's lifetime and the finished callback contract => fixed (step 3: stdio ignore and unref; finished gets the outcome and records that it ran)
 - codex-plan r3 F8 the spec's Verification omits O4b and disagrees on O6 => fixed (spec Verification rewritten)
+- codex-plan r4: 2 findings
+- codex-plan r4 F1 a stopped ACP run can reach afterStop before MCP discovery writes => fixed (spec amended; step 2: afterStop awaits the handle's discovery promise; `#159 stopped during discovery` test)
+- codex-plan r4 F2 normalizing the retry stop's rejection for every backend lets a non-agy run retry with its group alive => fixed (step 3: non-agy retry path unchanged; `#159 non-agy retry stop rejects` test)

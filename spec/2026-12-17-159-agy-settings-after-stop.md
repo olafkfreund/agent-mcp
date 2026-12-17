@@ -87,8 +87,11 @@ discovery) and then throw before a handle exists (`src/backends/agy.ts:78-88`). 
 The ACP transport starts `agy mcp list` (`configuredServers`, `src/backends/agy-acp.ts:75`) together with
 `initialize` (`src/backends/agy-acp.ts:664-666`). If `initialize` fails first, the transport can finish while
 discovery still runs, so a discovery write could land after the `done` check and outside the process group.
-`startAcp` keeps the discovery promise and `done` awaits its settlement before it builds the outcome, so both
-checks run after discovery has ended.
+`startAcp` keeps the discovery promise; `done` awaits its settlement before it builds the outcome, and the
+handle exposes it so agy's `afterStop()` awaits it too before fingerprinting. A cancelled or timed-out run can
+reach `afterStop()` without waiting for `done` (the stop side of the race at `src/runs.ts:997-1000`), so the
+second wait is what covers it. Discovery is bounded: `execFile` with a 10 s timeout and SIGKILL
+(`src/backends/agy-acp.ts:77`).
 
 ### Not covered
 
