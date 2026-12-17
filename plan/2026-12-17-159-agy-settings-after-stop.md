@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 159
 spec: spec/2026-12-17-159-agy-settings-after-stop.md
 tiers:
