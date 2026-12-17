@@ -40,7 +40,7 @@ its `tests.yml` runs gitleaks).
   spaces, `-` and `_`, turn spaces into `-`, and add `-1`, `-2` to repeats. Headings are `#` lines
   outside fenced code. Explicit `<a id="...">`/`name=` anchors also count. Links to `http(s):` stay unchecked.
 - Same-page `#x` links are checked against their own page.
-- The four missing pages join the `docs` list. They pass the machine-name assertion today
+- The four missing pages join the `docs` list (exact list in O2). They pass the machine-name assertion today
   (`grep` on 2026-12-17 found nothing).
 - gitleaks runs in the existing `nix` job style: `nix run --inputs-from . nixpkgs#gitleaks -- git --redact`,
   with `fetch-depth: 0` on checkout so the whole history is scanned. That keeps versions pinned by
@@ -52,8 +52,8 @@ its `tests.yml` runs gitleaks).
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 A broken doc anchor fails the check | red run: one anchor broken on purpose fails the test; restored, it passes | pre-merge |
-| O2 All 15 pages are covered | the `docs` list names every `*.md` under the repo root and `docs/` (not `plan/`, `intent/`, `spec/`) | pre-merge |
-| O3 CI scans the history for secrets | the new `secrets` job passes on the PR; the same command run locally exits 0 | pre-merge |
+| O2 All 15 pages are covered | the `docs` list equals README.md, CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, every `docs/*.md` (one level) and `docs/notes/spikes.md`: 15 pages. `docs/images/prompts.md` and the dated probe reports under `docs/notes/` stay out | pre-merge |
+| O3 CI scans the history for secrets | a disposable repo whose first commit adds a synthetic token and whose second commit deletes it: the pinned command exits 1 with one finding; plus the `secrets` job passing on the PR | pre-merge |
 
 ## Steps
 
@@ -69,9 +69,12 @@ its `tests.yml` runs gitleaks).
 2. `.github/workflows/ci.yml`: add a `secrets` job: checkout (same pinned SHA, `fetch-depth: 0`),
    `cachix/install-nix-action` (same pinned SHA), then
    `nix run --inputs-from . nixpkgs#gitleaks -- git --no-banner --redact .` → verify by running that
-   command locally (exit 0) and by the job passing on the PR.
+   command locally (exit 0), by the same command in a disposable repo with a synthetic token committed and
+   then deleted (exit 1, one finding: proves history, not just the tree, is scanned), and by the job
+   passing on the PR.
    Deps: none
-   Traps: a shallow checkout scans one commit only.
+   Traps: a shallow checkout scans one commit only; the synthetic token lives only in the throwaway repo
+   under the scratch folder, never in this repository.
    Skills: none
 
 ## Tests
@@ -91,3 +94,6 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 2 findings
+- codex-plan r1 F1 [blocker] O3's checks would pass if the job scanned only the current tree => fixed (a disposable repo with a synthetic token added then deleted must make the pinned command exit 1)
+- codex-plan r1 F2 O2's page set was ambiguous: three more nested Markdown files exist => fixed (O2 names the exact 15 pages and the ones left out)
