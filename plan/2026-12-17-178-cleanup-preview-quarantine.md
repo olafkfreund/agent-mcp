@@ -199,3 +199,13 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 9 findings
+- codex-plan r1 F1 [blocker] the patch loses changes that are staged but reverted in the working tree (read-tree HEAD + add -A ignores the real index); dirty submodules are not covered => open: reopen the spec
+- codex-plan r1 F2 [blocker] the lock does not stop an editor or git writing after the patch is checked; --force then deletes unsaved work => open: reopen the spec
+- codex-plan r1 F3 [blocker] ctime age does not prove a claim is abandoned; a paused confirm can lose a claim, a failed rollback looks like a committed delete, and rollback can overwrite a replacement file => open: reopen the spec
+- codex-plan r1 F4 the server's pruneFiles unlinks the original path without claiming or rechecking it, so it can delete a replacement file => open: reopen the spec
+- codex-plan r1 F5 git() (src/policy.ts:241-250) decodes output as text, trims the final newline and has a buffer limit; git add -A writes untracked contents into the repository's object store at preview => open: reopen the spec
+- codex-plan r1 F6 worktree `would drop` records have no binding or confirm path => open: reopen the spec
+- codex-plan r1 F7 rollback and lock tests miss the 3rd claim, an external lock owner, a failed 2nd patch write and a partial delete's message => open: revise the plan
+- codex-plan r1 F8 single use needs the descriptor kept open with O_NOFOLLOW before the unlink; test a symlinked file and a refused confirm consuming its token => open: revise the plan
+- codex-plan r1 F9 test/cli.test.ts:1672 is missed; there is no npm test script (use node --test test/package.test.ts); a link check alone does not prove O6 => open: revise the plan
