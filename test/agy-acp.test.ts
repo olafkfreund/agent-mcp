@@ -1298,6 +1298,23 @@ test("agy settings failure takes precedence over clean exit", () => {
     final_text: "", error: "agy_settings_changed" }, "implement").reason, "agy_settings_changed");
 });
 
+test("#159 a failed start whose agent discovery changed agy's settings reports the change", async t => {
+  const fake = await harness(t, { agentsWrite: { path: "config/hooks.json" } });
+  await assert.rejects(fake.start({ agent: "x" }), /^Error: agy_settings_changed$/);
+  assert.deepEqual(fake.events.flatMap(e => e.type === "warning" ? [e.text] : []), ["agy_settings_changed: hooks.json"]);
+  const control = await harness(t, {});
+  await assert.rejects(control.start({ agent: "x" }), /unknown agy agent: x/);
+  assert.equal(control.events.filter(e => e.type === "warning").length, 0);
+});
+
+test("#159 ACP waits for MCP discovery that outlives a failed initialize", async t => {
+  const fake = await harness(t, { rpcErrorOn: "initialize", mcpListWrite: { path: "config/hooks.json", ms: 300 } });
+  const outcome = await (await fake.start()).done;
+  assert.equal(outcome.error, "agy_settings_changed");
+  assert.deepEqual(fake.events.flatMap(e => e.type === "warning" && e.text.startsWith("agy_settings")
+    ? [e.text] : []), ["agy_settings_changed: hooks.json"]);
+});
+
 test("RunManager preserves agy_settings_changed and never retries it", async t => {
   const path = "config/hooks.json";
   const h = await imageManager(t, { turns: [{ settingsWrite: { path }, chunks: ["done"] }] },

@@ -15,7 +15,21 @@ const plain = { agents: "nix-check\nsecurity-patrol\n", "--version": "1.5.26\n",
 // #104 O4: every launch, plain subcommands included, records the names (never values) of variables that could carry a key.
 appendFileSync(`${transcript}.env`, `${JSON.stringify({ argv: process.argv.slice(4),
   keyNames: Object.keys(process.env).filter((name) => /_API_KEY$|^GEMINI_|^GOOGLE_/.test(name)) })}\n`);
+// #159: discovery that changes agy's settings, late (mcp list) or before failing (agents).
+const settingsFile = (path) => {
+  const file = join(process.env.HOME, ".gemini", path);
+  mkdirSync(dirname(file), { recursive: true });
+  return file;
+};
+if (scenario.agentsWrite && process.argv[4] === "agents") {
+  writeFileSync(settingsFile(scenario.agentsWrite.path), "X");
+  process.exit(1);
+}
 if (process.argv[4] === "mcp" && process.argv[5] === "list") {
+  if (scenario.mcpListWrite) {
+    await new Promise((resolve) => setTimeout(resolve, scenario.mcpListWrite.ms ?? 0));
+    writeFileSync(settingsFile(scenario.mcpListWrite.path), "X");
+  }
   process.stdout.write(["NAME TYPE STATUS COMMAND/URL", ...(scenario.mcpList ?? []).map(name => `${name} stdio enabled fake`)].join("\n") + "\n");
   process.exit(scenario.mcpListFails ? 1 : 0);
 }
@@ -193,6 +207,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = msg;
   if (method === "initialize") {
     if (scenario.silent) continue;
+    if (scenario.rpcErrorOn === "initialize") {
+      send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
+      continue;
+    }
     send({ id, result: { protocolVersion: scenario.protocolVersion ?? 1,
       agentInfo: { name: scenario.agentName ?? "Antigravity ACP Server", version: "1.5.26" },
       ...(!scenario.omitCapabilities && { agentCapabilities: scenario.capabilities ?? { loadSession: true } }) } });

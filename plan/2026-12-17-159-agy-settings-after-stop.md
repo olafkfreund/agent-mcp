@@ -302,6 +302,9 @@ None yet.
 - 1 red: `node --test test/process-group.test.ts` on the old src → 4 fail (stopGroup returns undefined, not true/false)
 - 1: `node --test test/process-group.test.ts` → pass 4, fail 0
 - 1: test/process-group.test.ts
+- 2 red: `node --test --test-name-pattern="#159" test/agy.test.ts test/agy-acp.test.ts` on the old src → 3 fail (#159 once, failed start, ACP discovery)
+- 2: `node --test --test-name-pattern="#159|settings" test/agy.test.ts test/agy-acp.test.ts` → pass 20, fail 0
+- O4b: `node --test --test-name-pattern="#159 a failed start|#159 ACP waits" test/agy-acp.test.ts` → pass 2
 
 ## Review triage
 

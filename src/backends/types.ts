@@ -41,6 +41,8 @@ export interface RunHandle {
   cancel(): Promise<void>;
   /** Always resolves, also for failed and cancelled runs. */
   readonly done: Promise<BackendOutcome>;
+  /** Run by RunManager once the process group is stopped; an error code to record, or undefined (#159). */
+  afterStop?(): Promise<string | undefined>;
 }
 
 /** A validated, policy-capped request. The adapter maps it and never widens it. */
