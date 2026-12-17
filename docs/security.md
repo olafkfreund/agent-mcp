@@ -185,9 +185,10 @@ owner-only directory. Treat each answer as advice that needs verification.
   worktree moved with plain `git` between the last check and the removal is
   not caught.
 - `runs prune` moves an item aside, checks it again, and only then deletes it.
-  A pass that finds a claim (`.pruning-*`) that a crashed or concurrent
-  pruner left behind deletes it without checking it again. This race is in
-  every pass and is tracked in #183.
+  A pass that finds a run folder claim (`.pruning-<id>-<uuid>`) that a crashed
+  or concurrent pruner left behind deletes it without checking it again. This
+  race is in every pass and is tracked in #183. File claims
+  (`.pruning-*.json`) are never deleted by a pass: recover them by hand.
 
 ### 2. Environment
 

@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import {
   CLEANUP_TOKEN_MS, cleanupTokenSchema, putBackDir, putBackFile, saveCleanupToken, useCleanupToken,
 } from "../src/cleanup.ts";
@@ -82,6 +84,15 @@ test("malformed ids, symlinked tokens and a symlinked folder are refused", { ski
   assert.deepEqual(await useCleanupToken(linked, outside, "runs-prune"), unknown);
   assert.ok(existsSync(join(elsewhere, `${outside}.json`)));
   await assert.rejects(saveCleanupToken(linked, "runs-prune", items));
+});
+
+test("a FIFO at a token path is refused without blocking", { skip: !linux }, async (t) => {
+  const state = await store(t);
+  const id = await saveCleanupToken(state, "runs-prune", items);
+  const file = join(state, "cleanup-previews", `${id}.json`);
+  await rm(file);
+  await promisify(execFile)("mkfifo", [file]);
+  assert.deepEqual(await useCleanupToken(state, id, "runs-prune"), { reason: "token unknown, used or expired" });
 });
 
 test("the token file is 0600 in a 0700 folder, and holds only the schema's fields", { skip: !linux }, async (t) => {

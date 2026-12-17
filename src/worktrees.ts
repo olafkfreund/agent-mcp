@@ -290,6 +290,8 @@ export type CleanConfirmResult = {
   dropped: string[];
   failures: { path: string; reason: string }[];
   leftClaims: string[];
+  /** Lock files this confirm took and could not remove: release them by hand once nothing runs there. */
+  leftLocks: string[];
 };
 
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -328,6 +330,9 @@ async function readRecord(dir: string, name: string): Promise<{ record: Worktree
 }
 
 const succeeds = (cwd: string, args: string[]) => git(cwd, args).then(() => true, () => false);
+// Cleanup probes never fetch missing objects from a promisor remote: a preview must not change the repository.
+const probe = (cwd: string, args: string[]) => git(cwd, args, undefined, OFFLINE);
+const probeSucceeds = (cwd: string, args: string[]) => probe(cwd, args).then(() => true, () => false);
 
 /**
  * Verifies that `record.path` is still the exact worktree described by `record`: same git dir, common dir, branch,
@@ -341,15 +346,15 @@ async function checkWorktreeIdentity(
   try {
     const info = await lstat(path);
     if (!info.isDirectory()) return { ok: false, reason: "no longer matches its record" };
-    const gitDir = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+    const gitDir = await probe(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     if (expected?.gitDir !== undefined && gitDir !== expected.gitDir) {
       return { ok: false, reason: "no longer matches its record" };
     }
     const [common, current, marker, head] = await Promise.all([
-      git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((value) => realpath(value)),
-      git(path, ["branch", "--show-current"]),
+      probe(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((value) => realpath(value)),
+      probe(path, ["branch", "--show-current"]),
       readFile(join(gitDir, MARKER), "utf8").catch(() => undefined),
-      git(path, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+      probe(path, ["rev-parse", "--verify", "--quiet", "HEAD"]),
     ]);
     if (common !== common_dir || current !== branch || gitDir === common || marker !== record.marker) {
       return { ok: false, reason: "no longer matches its record" };
@@ -364,17 +369,17 @@ async function checkWorktreeIdentity(
 }
 
 async function isWorktreeClean(path: string): Promise<boolean> {
-  return (await git(path, ["status", "--porcelain", "--untracked-files=all"])) === "";
+  return (await probe(path, ["status", "--porcelain", "--untracked-files=all"])) === "";
 }
 
 async function removalReason(
   record: WorktreeRecord, config: Config, now: number,
 ): Promise<{ reason: "merged" | "abandoned" } | { kept: string }> {
   const head = `refs/heads/${record.branch}`;
-  const commits = Number(await git(record.path, ["rev-list", "--count", `${record.base_commit}..${head}`]));
+  const commits = Number(await probe(record.path, ["rev-list", "--count", `${record.base_commit}..${head}`]));
   const merged = commits > 0 && record.base_ref !== undefined
-    && await succeeds(record.path, ["rev-parse", "--verify", "--quiet", record.base_ref])
-    && await succeeds(record.path, ["merge-base", "--is-ancestor", head, record.base_ref]);
+    && await probeSucceeds(record.path, ["rev-parse", "--verify", "--quiet", record.base_ref])
+    && await probeSucceeds(record.path, ["merge-base", "--is-ancestor", head, record.base_ref]);
   const days = config.worktrees.retain_days;
   const abandoned = commits === 0 && days > 0 && now - record.created_at > days * 86_400_000;
   if (!merged && !abandoned) {
@@ -385,7 +390,7 @@ async function removalReason(
 
 async function dropEligible(path: string, commonDir: string): Promise<boolean> {
   if (await exists(path)) return false;
-  const listed = await git(commonDir, ["worktree", "list", "--porcelain", "-z"])
+  const listed = await probe(commonDir, ["worktree", "list", "--porcelain", "-z"])
     .then((list) => list.split("\0").includes(`worktree ${path}`), () => !existsSync(commonDir) ? false : undefined);
   return listed === false;
 }
@@ -430,7 +435,7 @@ async function previewOne(
   }
   let gitDir: string;
   try {
-    gitDir = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+    gitDir = await probe(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
   } catch {
     return kept("no longer matches its record");
   }
@@ -475,7 +480,7 @@ export async function cleanConfirmed(
 ): Promise<CleanConfirmResult> {
   const parsed = z.array(worktreeCleanItemSchema).safeParse(token);
   if (!parsed.success) {
-    return { refused: "invalid cleanup token items", removed: [], dropped: [], failures: [], leftClaims: [] };
+    return { refused: "invalid cleanup token items", removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
   }
   const items = parsed.data;
   const removals = items.filter((item): item is z.infer<typeof removeItemSchema> => item.kind === "remove");
@@ -493,13 +498,15 @@ export async function cleanConfirmed(
     gitDir?: string;
   }[] = [];
   const leftClaims: string[] = [];
+  const leftLocks: string[] = [];
   const removed: { path: string; branchKept: boolean }[] = [];
   const dropped: string[] = [];
   const failures: { path: string; reason: string }[] = [];
 
   const releaseLocks = async () => {
     for (const lockPath of heldLocks.values()) {
-      await rm(lockPath, { force: true }).catch(() => {});
+      // force: an already-absent lock is fine; any other failure leaves the lock, and is reported.
+      await rm(lockPath, { force: true }).catch(() => leftLocks.push(lockPath));
     }
     heldLocks.clear();
   };
@@ -514,7 +521,7 @@ export async function cleanConfirmed(
   const refuse = async (reason: string): Promise<CleanConfirmResult> => {
     await rollbackClaims();
     await releaseLocks();
-    return { refused: reason, removed: [], dropped: [], failures: [], leftClaims };
+    return { refused: reason, removed: [], dropped: [], failures: [], leftClaims, leftLocks };
   };
 
   try {
@@ -524,7 +531,7 @@ export async function cleanConfirmed(
       if (!(await exists(item.path))) return await refuse(`${item.path}: worktree is gone`);
       let gitDir: string;
       try {
-        gitDir = await git(item.path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+        gitDir = await probe(item.path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
       } catch {
         return await refuse(`${item.path}: no longer matches its record`);
       }
@@ -636,7 +643,8 @@ export async function cleanConfirmed(
       dropped.push(claim.item.path);
     }
 
-    return { removed, dropped, failures, leftClaims };
+    // leftLocks is filled by releaseLocks in the finally below; the caller reads it after that runs.
+    return { removed, dropped, failures, leftClaims, leftLocks };
   } finally {
     await releaseLocks();
   }

@@ -1313,6 +1313,10 @@ test("runs prune previews with a token, removes only on --confirm, and never tou
   assert.equal((await prune()).stdout, "would prune 0 runs, 0 batches, 0 previews\n");
   assert.ok(!existsSync(join(stateDir, "runs")), "a preview must not create the store");
   assert.ok(!existsSync(join(stateDir, "cleanup-previews")), "an empty preview writes no token");
+  const unknown = await prune("--confirm", randomUUID());
+  assert.deepEqual([unknown.code, unknown.stderr],
+    [1, "agent-mcp runs prune: token unknown, used or expired; nothing was removed\n"]);
+  assert.ok(!existsSync(join(stateDir, "runs")), "a confirm must not create the store");
   const old = Date.now() - 60 * 86_400_000;
   const plant = async (id: string, meta: object) => {
     await mkdir(join(stateDir, "runs", id), { recursive: true });

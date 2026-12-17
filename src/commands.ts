@@ -389,8 +389,9 @@ async function runsCommand(args: string[]): Promise<number> {
     const { values } = parse(rest, { "dry-run": { type: "boolean" }, confirm: { type: "string" } });
     const confirm = values.confirm;
     if (confirm !== undefined && values["dry-run"]) throw new UsageError("--confirm and --dry-run can't be used together");
-    // No reconcile, and for a preview no store creation: a preview changes nothing but its token file (#178).
-    const { manager } = manage({ reconcileOnStart: false, createStore: confirm !== undefined });
+    // No reconcile and no store creation: a preview changes nothing but its token file, and a confirm only
+    // removes items that already exist (#178).
+    const { manager } = manage({ reconcileOnStart: false, createStore: false });
     try {
       if (confirm === undefined) {
         const items = await manager.previewPrune();
@@ -585,9 +586,9 @@ async function worktreeCommand(args: string[]): Promise<number> {
     }
     const total = used.token.items.filter((item) => item.kind === "remove").length;
     const result = await cleanConfirmed({ token: used.token.items, stateDir: stateDir(), config });
-    const left = result.leftClaims.map((path) => `left at ${printable(path)}\n`).join("");
+    const left = [...result.leftClaims, ...result.leftLocks].map((path) => `left at ${printable(path)}\n`).join("");
     if (result.refused !== undefined) {
-      process.stderr.write(`agent-mcp worktree clean: ${result.refused}; nothing was removed\n${left}`);
+      process.stderr.write(`agent-mcp worktree clean: ${printable(result.refused)}; nothing was removed\n${left}`);
       return 1;
     }
     for (const { path, branchKept } of result.removed) {

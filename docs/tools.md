@@ -680,12 +680,16 @@ agent-mcp worktree clean --confirm <token>
   <m> batches, <k> previews` and the token. With `--confirm <token>` it moves
   each listed item aside in its own folder (`.pruning-<id>-<uuid>`), checks it
   again, and only then deletes. If any check fails, it puts every item back and
-  removes nothing. It never moves an item back over something new at its path:
-  it leaves the item at the path it prints (`<id>: left at <path>`). A failed
-  delete exits 1 with `pruned <n> of <total>`. A running server also prunes at
-  start and once a day, with no token, and removes expired tokens. A confirm
-  that crashes after moving items aside leaves them for the next pass, which
-  deletes them without checking them again (#183).
+  removes nothing. It never moves a file back over something new at its path,
+  or a run folder over a non-empty folder (an empty one is replaced). Such an
+  item stays at the path it prints (`<id>: left at <path>`). A failed delete
+  exits 1 with `pruned <n> of <total>`. A running server also prunes at start
+  and once a day, with no token, and removes expired tokens. If a confirm
+  crashes after moving items aside:
+  - a run folder left as `.pruning-<id>-<uuid>` is deleted by the next pass
+    without being checked again (#183);
+  - a batch or config preview left as `.pruning-<id>-<uuid>.json` stays where
+    it is, and may be the only copy. Inspect it and rename it back by hand.
 
 - `agent-mcp runs show <id>` prints one run as a JSON line, without the answer
   or structured output. Both `runs list` and `runs show` include saved labels

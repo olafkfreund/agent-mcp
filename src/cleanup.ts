@@ -56,7 +56,7 @@ export async function useCleanupToken(
   }
   let handle;
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     return { reason: UNKNOWN };
   }
