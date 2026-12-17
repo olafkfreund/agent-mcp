@@ -225,13 +225,34 @@ export function agyAdapter(config: Config): Adapter {
     const home = spec.env.HOME;
     if (!home || !isAbsolute(home)) throw new Error("unsupported: agy needs an absolute HOME");
     const before = await settingsFingerprint(home);
-    const handle = await startTransport(spec, sink);
-    const done = handle.done.then(async (outcome): Promise<BackendOutcome> => {
+    const reported = new Set<string>();
+    // Each label is reported once, whichever check sees it first (#159).
+    const check = async () => {
       const changes = await settingsFingerprint(home).then(after => settingsChanges(before, after)).catch(() => ["fingerprint"]);
-      for (const label of changes) sink({ t: Date.now(), type: "warning", text: `agy_settings_changed: ${label}` });
-      return changes.length ? { ...outcome, status: "failed", error: "agy_settings_changed" } : outcome;
-    });
-    return { ...handle, done };
+      for (const label of changes) {
+        if (reported.has(label)) continue;
+        reported.add(label);
+        sink({ t: Date.now(), type: "warning", text: `agy_settings_changed: ${label}` });
+      }
+      return reported.size > 0;
+    };
+    let handle: Awaited<ReturnType<typeof startTransport>>;
+    try {
+      handle = await startTransport(spec, sink);
+    } catch (error) {
+      // Agent or MCP server discovery ran agy before the start failed (#159).
+      if (await check()) throw new Error("agy_settings_changed");
+      throw error;
+    }
+    const done = handle.done.then(async (outcome): Promise<BackendOutcome> =>
+      await check() ? { ...outcome, status: "failed", error: "agy_settings_changed" } : outcome);
+    const discovery = "discovery" in handle ? handle.discovery : undefined;
+    // RunManager calls this once it has stopped the process group, on every path (#159).
+    const afterStop = async () => {
+      await discovery;
+      return await check() ? "agy_settings_changed" : undefined;
+    };
+    return { ...handle, done, afterStop };
   }
 
   const probeOptions = () => ({ env: childEnv(process.env, "agy", config, 0) });

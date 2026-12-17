@@ -288,6 +288,25 @@ test("agy print detects a settings change during the turn", async t => {
   assert.equal(outcome.error, "agy_settings_changed");
 });
 
+test("#159 agy reports each settings change once, from done or afterStop", async t => {
+  const fake = await harness(t);
+  const config = join(fake.cwd, ".gemini/config");
+  await mkdir(config, { recursive: true });
+  const handle = await fake.start({}, () => {
+    if (fake.events.length === 1) writeFileSync(join(config, "hooks.json"), "SETTINGS_SENTINEL");
+  });
+  assert.equal((await handle.done).error, "agy_settings_changed");
+  assert.equal(await handle.afterStop!(), "agy_settings_changed");
+  const warnings = () => fake.events.filter(e => e.type === "warning" && e.text.startsWith("agy_settings_changed: "));
+  assert.equal(warnings().length, 1);
+
+  const clean = await harness(t);
+  const quiet = await clean.start();
+  assert.equal((await quiet.done).error, undefined);
+  assert.equal(await quiet.afterStop!(), undefined);
+  assert.equal(clean.events.filter(e => e.type === "warning" && e.text.startsWith("agy_settings_changed")).length, 0);
+});
+
 for (const home of [undefined, "relative"]) {
   test(`agy refuses HOME=${home} before launch`, async t => {
     const fake = await harness(t);

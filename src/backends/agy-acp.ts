@@ -450,7 +450,7 @@ async function copyImages(spec: RunSpec, sessionId: string, since: number, cwd: 
       withDirectory(spec.cwd, tree => copyCandidates(session, tree, since, warn), cwd)), expected);
 }
 
-export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, binary: string): Promise<RunHandle> {
+export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, binary: string): Promise<RunHandle & { discovery: Promise<unknown> }> {
   const implement = spec.kind === "implement";
   const mode = implement ? spec.mode ?? "accept-edits" : "plan";
   if (implement && !ACP_IMPLEMENT_MODES.includes(mode)) throw new UnsupportedError(`mode ${mode} is not supported by agy acp`);
@@ -660,10 +660,12 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     }
   }
 
+  // `agy mcp list` is its own process: a failed initialize must not end the run while it can still write (#159).
+  const discovery = configuredServers(binary, spec.cwd, env);
   const flow = (async () => {
     const [init, names] = await Promise.all([
       request<{ agentCapabilities?: { loadSession?: unknown; load_session?: unknown } }>("initialize", INITIALIZE_PARAMS),
-      configuredServers(binary, spec.cwd, env)]);
+      discovery]);
     servers = names;
     if (!handshakeOf(init)) throw new Error("agy acp handshake failed");
     const caps = init.agentCapabilities;
@@ -711,6 +713,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
 
   const done = child.closed.then(async (exit): Promise<BackendOutcome> => {
     await flow;
+    await discovery;
     clearTimeout(cancelTimer);
     for (const [, waiter] of pending) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
     pending.clear();
@@ -743,7 +746,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   });
 
   return {
-    pid: child.pid, sessionId: () => sessionId, done,
+    pid: child.pid, sessionId: () => sessionId, done, discovery,
     async send(message: string, how: "steer" | "follow_up") {
       if (how === "steer") throw new UnsupportedError("steer is not supported by agy");
       if (closing || cancelled || policyStopped || !child.stdin.writable) throw new Error("run is not accepting input");

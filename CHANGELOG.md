@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Security: agy settings changes made by a cancelled or timed-out run, by a process agy left behind in its group,
+  or by agy's agent or MCP server discovery during a failed start, are reported as `agy_settings_changed` (#159).
 - Security: Codex credential deny targets follow symlinks the way the OS does, so a link whose target holds `..`
   after another link is denied at its real location (#162).
 - Fixed: a finished agy or Claude turn is no longer failed when the child, stopped by agent-mcp's SIGTERM after

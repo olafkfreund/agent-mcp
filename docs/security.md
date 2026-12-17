@@ -411,8 +411,16 @@ and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugin
 - A listing is bounded to 2,000 entries, past which the folder is recorded as too
   large. Symlinked folders are followed, so a re-pointed link or an edit inside a
   linked skill is seen.
-- Not covered: a change made by a run that was cancelled or timed out, or by a
-  leftover agy process after its run ended, is not reported (#159).
+- The comparison runs again after agent-mcp has stopped the run's process group,
+  and on a start that fails after agy's agent or MCP server discovery ran. So a
+  cancelled or timed-out run, a process agy left in its group, and that
+  discovery are covered. A cancelled or timed-out run keeps its state, with
+  `error` and reason `agy_settings_changed` (#159).
+- If agent-mcp cannot confirm that no process of the group is left, the run's log
+  says `cleanup_unverified` and a later write is not seen. Not covered: a process
+  that left the group, a run still going when the server exits, and agy commands
+  run before the run's first fingerprint (probes, an implement run's version and
+  handshake rechecks) (#159).
 - Plan mode writes `implementation_plan.md` under
   `~/.gemini/antigravity-cli/brain/`, outside the workspace; that folder is not
   watched.

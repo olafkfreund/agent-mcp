@@ -1,6 +1,6 @@
 // A scripted `agy acp` for the #87 tests. argv: <scenario.json> <transcript.ndjson>. Every message received is
 // appended to the transcript. Frames follow the agy 1.5.26 probe recordings (plan Evidence, steps 1a-1d).
-import { appendFileSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -15,7 +15,21 @@ const plain = { agents: "nix-check\nsecurity-patrol\n", "--version": "1.5.26\n",
 // #104 O4: every launch, plain subcommands included, records the names (never values) of variables that could carry a key.
 appendFileSync(`${transcript}.env`, `${JSON.stringify({ argv: process.argv.slice(4),
   keyNames: Object.keys(process.env).filter((name) => /_API_KEY$|^GEMINI_|^GOOGLE_/.test(name)) })}\n`);
+// #159: discovery that changes agy's settings, late (mcp list) or before failing (agents).
+const settingsFile = (path) => {
+  const file = join(process.env.HOME, ".gemini", path);
+  mkdirSync(dirname(file), { recursive: true });
+  return file;
+};
+if (scenario.agentsWrite && process.argv[4] === "agents") {
+  writeFileSync(settingsFile(scenario.agentsWrite.path), "X");
+  process.exit(1);
+}
 if (process.argv[4] === "mcp" && process.argv[5] === "list") {
+  if (scenario.mcpListWrite) {
+    await new Promise((resolve) => setTimeout(resolve, scenario.mcpListWrite.ms ?? 0));
+    writeFileSync(settingsFile(scenario.mcpListWrite.path), "X");
+  }
   process.stdout.write(["NAME TYPE STATUS COMMAND/URL", ...(scenario.mcpList ?? []).map(name => `${name} stdio enabled fake`)].join("\n") + "\n");
   process.exit(scenario.mcpListFails ? 1 : 0);
 }
@@ -32,6 +46,7 @@ if (scenario.lingerChild && process.argv[4] === "acp") (await import("node:child
 record({ argv: process.argv.slice(4), pid: process.pid });
 
 let modeSet = false;
+let termWriteStarted = false;
 let turn = 0;
 let nextId = 1000;
 const waiting = new Map();
@@ -131,6 +146,34 @@ async function runPrompt(id, params) {
     if (spec.duplicateResult) send({ method: "session/update", params: { sessionId, update } });
   }
   if (spec.resource) sendResource(spec.resource, sessionId);
+  if (spec.settingsWrite) {
+    const { path, op = "write" } = spec.settingsWrite;
+    const file = join(process.env.HOME, ".gemini", path);
+    mkdirSync(dirname(file), { recursive: true });
+    if (op === "remove") unlinkSync(file);
+    else if (op === "same") {
+      const { atime, mtime } = statSync(file);
+      const contents = readFileSync(file);
+      writeFileSync(file, contents.map(byte => byte ^ 255));
+      utimesSync(file, atime, mtime);
+    } else writeFileSync(file, "SETTINGS_SENTINEL");
+    record({ settingsWrite: path, op });
+  }
+  // #159: a writer left in the group that changes the settings only when the group gets SIGTERM, after `done`.
+  if (scenario.termWrite && !termWriteStarted) {
+    termWriteStarted = true;
+    const file = settingsFile(scenario.termWrite.path);
+    const ready = join(process.env.HOME, ".termwrite-ready");
+    const writer = (await import("node:child_process")).spawn("sh",
+      ["-c", 'trap \'printf X > "$1"; exit 0\' TERM; : > "$2"; sleep 30 & wait', "sh", file, ready], { stdio: "ignore" });
+    writer.unref();
+    record({ termWritePid: writer.pid });
+    for (const end = Date.now() + 2_000; !existsSync(ready) && Date.now() < end;) await new Promise((r) => setTimeout(r, 10));
+  }
+  if (spec.promptError) {
+    send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
+    return;
+  }
   if (spec.stall) {
     await new Promise((resolve) => { wakePrompt = resolve; });
     if (spec.permissionAfterCancel) {
@@ -145,19 +188,6 @@ async function runPrompt(id, params) {
     return;
   }
   if (spec.exitEarly) process.exit(3);
-  if (spec.settingsWrite) {
-    const { path, op = "write" } = spec.settingsWrite;
-    const file = join(process.env.HOME, ".gemini", path);
-    mkdirSync(dirname(file), { recursive: true });
-    if (op === "remove") unlinkSync(file);
-    else if (op === "same") {
-      const { atime, mtime } = statSync(file);
-      const contents = readFileSync(file);
-      writeFileSync(file, contents.map(byte => byte ^ 255));
-      utimesSync(file, atime, mtime);
-    } else writeFileSync(file, "SETTINGS_SENTINEL");
-    record({ settingsWrite: path, op });
-  }
   writeImageFiles(spec, sessionId);
   sendImageFrames(spec, sessionId);
   for (const text of spec.chunks ?? []) {
@@ -193,6 +223,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = msg;
   if (method === "initialize") {
     if (scenario.silent) continue;
+    if (scenario.rpcErrorOn === "initialize") {
+      send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
+      continue;
+    }
     send({ id, result: { protocolVersion: scenario.protocolVersion ?? 1,
       agentInfo: { name: scenario.agentName ?? "Antigravity ACP Server", version: "1.5.26" },
       ...(!scenario.omitCapabilities && { agentCapabilities: scenario.capabilities ?? { loadSession: true } }) } });
