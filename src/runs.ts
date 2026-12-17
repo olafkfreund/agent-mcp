@@ -1034,6 +1034,8 @@ export class RunManager {
             outcome = { ...outcome, status: "failed", error: stopError };
             break;
           }
+          // A stop requested during this cleanup keeps the handle, so the final check still runs (#159 review).
+          if (run.stop) break;
         } else if (stopped) await this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;
         await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });

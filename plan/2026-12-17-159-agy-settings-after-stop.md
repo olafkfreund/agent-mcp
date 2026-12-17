@@ -315,6 +315,8 @@ None yet.
 - 4: `grep -n "#159" docs/security.md CHANGELOG.md` → CHANGELOG.md:6, docs/security.md:418, 423
 - 4: `npm run check` → pass 807, fail 0, skipped 0
 - O5: `npm run check` → pass 807, fail 0, skipped 0
+- 3: after codex-diff r1: `npm run check` → pass 809, fail 0, skipped 0
+- 3 red: `#159 stopGroup with confirm never signals a group whose leader did not match, even after that leader exits` and `#159 a cancel during an agy retry's cleanup ...` on the code before the r1 fixes → both fail (the second: error `agy acp request failed: session/prompt`, not `agy_settings_changed`)
 
 ## Review triage
 
@@ -346,3 +348,7 @@ None yet.
 - codex-plan r4: 2 findings
 - codex-plan r4 F1 a stopped ACP run can reach afterStop before MCP discovery writes => fixed (spec amended; step 2: afterStop awaits the handle's discovery promise; `#159 stopped during discovery` test)
 - codex-plan r4 F2 normalizing the retry stop's rejection for every backend lets a non-agy run retry with its group alive => fixed (step 3: non-agy retry path unchanged; `#159 non-agy retry stop rejects` test)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 a leader seen with the wrong start time was forgotten, so after it exits the second scan could signal another group => fixed (process-group: a foreign leader returns false at once; new process-group test)
+- codex-diff r1 F2 a cancel during an agy retry's cleanup cleared the handle, skipping the final check => fixed (runs: break before clearing the handle when run.stop is set; `#159 a cancel during an agy retry's cleanup` test)
+- codex-diff r1 F3 the non-agy retry test could pass without reaching the injected stop => fixed (the test waits for the injected rejection before counting launches)

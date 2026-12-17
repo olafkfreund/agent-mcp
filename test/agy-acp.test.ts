@@ -1471,14 +1471,53 @@ test("#159 a late settings change stops a transient retry", { timeout: 40_000 },
 });
 
 test("#159 a non-agy retry whose group stop rejects does not start a second attempt", { timeout: 30_000 }, async t => {
+  let rejected = 0;
   const h = await imageManager(t, { turns: [{ promptError: true }] }, {
     policy: { transient_errors: ["agy acp request failed: session/prompt"] },
-    manager: { stopGroup: async () => { throw new Error("stop failed"); } },
+    manager: { stopGroup: async () => { rejected++; throw new Error("stop failed"); } },
     wrap: ({ afterStop: _afterStop, ...handle }) => handle,
   });
   await start159(h);
-  await until159(async () => (await h.fake.transcript()).some(e => e.method === "session/prompt"));
+  await until159(() => rejected > 0);
+  // Long enough for a second attempt to launch and prompt, had the rejection not ended the retry.
   await new Promise(resolve => setTimeout(resolve, 1_500));
+  // The retry's stop rejected (a later cleanup stop may follow, as today), and no second attempt launched.
+  assert.ok(rejected >= 1);
+  assert.equal((await h.fake.transcript()).filter(e => e.method === "session/prompt").length, 1);
+});
+
+test("#159 a cancel during an agy retry's cleanup keeps the handle for the final check and does not retry", { timeout: 30_000 }, async t => {
+  let calls = 0;
+  let checks = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const hooks = () => join(h.fake.cwd, ".gemini/config/hooks.json");
+  const h = await imageManager(t, { turns: [{ promptError: true }] }, {
+    policy: { transient_errors: ["agy acp request failed: session/prompt"] },
+    manager: { stopGroup: async (...args) => {
+      const call = ++calls;
+      if (call === 1) await gate;
+      if (call === 2) {
+        // The cancel's stop: writes after the retry's own check has run, so only a final check can see it.
+        await until159(() => checks > 0);
+        await mkdir(dirname(hooks()), { recursive: true });
+        await writeFile(hooks(), "X");
+      }
+      return stopGroup(...args);
+    } },
+    wrap: (handle) => ({ ...handle, afterStop: async () => { checks++; return handle.afterStop!(); } }),
+  });
+  const id = await start159(h);
+  await until159(() => calls > 0);
+  const cancelling = h.manager.cancel(id, { deadlineAt: Date.now() + 15_000 });
+  await until159(() => calls > 1);
+  release();
+  await cancelling;
+  const result = await result159(h, id);
+  assert.equal(result.verdict?.status, "cancelled");
+  assert.equal(result.error, "agy_settings_changed");
+  assert.equal(checks, 2);
+  assert.equal((await h.manager.list())[0].retried, undefined);
   assert.equal((await h.fake.transcript()).filter(e => e.method === "session/prompt").length, 1);
 });
 

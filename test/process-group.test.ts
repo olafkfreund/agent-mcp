@@ -65,6 +65,21 @@ test("#159 stopGroup with confirm cannot confirm without the leader's start time
     assert.ok(!gone(group.pid), "a mismatched start time signals nothing");
   });
 
+test("#159 stopGroup with confirm never signals a group whose leader did not match, even after that leader exits",
+  { skip: !linux, timeout: 20_000 }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-pg-"));
+    const childFile = join(dir, "child");
+    const leader = spawn("sh", ["-c", `sleep 30 & echo $! > "$1"; sleep 0.3`, "sh", childFile], { detached: true, stdio: "ignore" });
+    t.after(async () => {
+      try { process.kill(-leader.pid!, "SIGKILL"); } catch { /* gone */ }
+      await rm(dir, { recursive: true, force: true });
+    });
+    await until(() => existsSync(childFile) && readFileSync(childFile, "utf8").trim() !== "");
+    assert.equal(await stopGroup(leader.pid, "0", 1_000, true), false);
+    await sleep(500);
+    assert.ok(!gone(Number(readFileSync(childFile, "utf8"))), "a member of a group that is not ours is left alone");
+  });
+
 test("#159 stopGroup with confirm reports an already-gone group as gone", { skip: !linux, timeout: 20_000 }, async () => {
   const child = spawn("true", [], { detached: true, stdio: "ignore" });
   const start = await new Promise<string>((resolve) => {
