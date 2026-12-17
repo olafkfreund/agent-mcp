@@ -39,8 +39,10 @@ test("overlapping and touching spans combine sorted kinds over the original text
 });
 
 test("events preserve keys, type strings, clean event identity, and deep and wide values", () => {
-  const clean = { t: 1, type: "message", input: { type: github, [github]: [null, false, 42] } };
+  const clean = { t: 1, type: "message", input: { [github]: [null, false, 42] } };
   assert.equal(maskEvent(clean), clean);
+  // Only the event's own `type` is exempt; a nested `type` value is masked (agy-diff r1 F1).
+  assert.deepEqual(maskEvent({ type: "tool_call", input: { type: github } }), { type: "tool_call", input: { type: "[redacted:github]" } });
   const input = github;
   const expected = "[redacted:github]";
   const nest = (leaf: string) => {

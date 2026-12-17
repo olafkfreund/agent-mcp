@@ -155,6 +155,8 @@ None yet.
 - O2: `overlapping and touching spans combine sorted kinds over the original text` and `unterminated private keys mask up to 16 KiB from BEGIN` → pass
 - O3: `the original answer and final.md survive one sorted warning (#174)` and `a classified failure discards its answer without flagging it (#174)` → pass
 - O4: `ordinary event bytes match the original NDJSON serialization (#174)` and the four 5 MiB timing tests → pass
+- 1 red: after agy-diff r1, `node --test test/secrets.test.ts` with the nested-`type` assertion and the old src/secrets.ts → pass 7, fail 1
+- 1: after agy-diff r1, `node --test test/secrets.test.ts` → pass 8, fail 0; `npm run check` → pass 827, fail 0
 
 ## Review triage
 
@@ -163,3 +165,6 @@ None yet.
 - codex-plan r1 F2 [blocker] the depth and count limits had no safe overflow => fixed (spec reopened: no limits, a full walk like JSON.stringify's; deep and wide tests)
 - codex-plan r1 F3 [blocker] the answer warning called record() from finish(), out of scope, and ignored the stop state => fixed (the check moves into execute() before finish(), using the outcome as finish() will see it)
 - codex-plan r1 F4 overlapping patterns could leave part of a value visible; the performance check missed the hard inputs => fixed (spec reopened: spans merged and replaced whole; no nested quantifiers; 5 MB hard-input timings)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 [blocker] maskEvent skipped every key named `type` at any depth, so a secret in a nested `input.type` reached the log => fixed (only the event's own top-level `type` is exempt; test asserts a nested `type` is masked)
+- agy-diff r1 F2 no test for a stopped run whose outcome carries a classified failure => rejected: the condition reuses finish()'s own stop-state rule (`run.stop ?? outcome.status`), which both the reviewer and the manager checked by reading; the classified-failure case is tested

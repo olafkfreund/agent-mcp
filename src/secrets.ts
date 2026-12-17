@@ -66,7 +66,7 @@ export function maskEvent<T extends object>(event: T): T {
   while (pending.length) {
     const container = pending.pop() as Record<string, unknown>;
     for (const [key, value] of Object.entries(container)) {
-      if (typeof value === "string" && key !== "type") {
+      if (typeof value === "string" && !(container === copy && key === "type")) {
         const masked = maskSecrets(value);
         if (masked.kinds.length) {
           container[key] = masked.text;
