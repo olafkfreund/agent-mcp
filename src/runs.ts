@@ -26,6 +26,7 @@ import { ACP_PROBE_KEY, gateState, probeFor, readProbesOrEmpty, type BackendProb
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 import { within } from "./deadline.ts";
+import { maskEvent, maskSecrets } from "./secrets.ts";
 import { captureDiff, changedFiles } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, compare, progress, routeReport } from "./report.ts";
@@ -996,6 +997,7 @@ export class RunManager {
           || event.type === "permission_denied") {
           event = { ...event, name: safeToolName(event.name) };
         }
+        event = maskEvent(event);
         if (event.type === "tool_call") run.toolCalls++;
         run.pending.push(JSON.stringify(event) + "\n");
         if (event.type === "permission_denied") {
@@ -1101,6 +1103,10 @@ export class RunManager {
         if (stopError && outcome.error !== stopError) {
           outcome = { ...outcome, ...(!run.stop && { status: "failed" as const }), error: stopError };
         }
+      }
+      if (outcome.final_text && !((run.stop ?? outcome.status) === "failed" && outcome.failure)) {
+        const { kinds } = maskSecrets(outcome.final_text);
+        if (kinds.length) record({ t: this.now(), type: "warning", text: "secret_pattern_in_answer: " + kinds.join(",") });
       }
       await this.finish(run, outcome);
     } finally {

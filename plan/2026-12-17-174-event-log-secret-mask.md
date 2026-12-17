@@ -141,6 +141,21 @@ None yet.
 
 ## Evidence
 
+- 1: src/secrets.ts
+- 1: test/secrets.test.ts
+- 1 red: `node --test test/secrets.test.ts` before src/secrets.ts existed → ERR_MODULE_NOT_FOUND (implementer's red run; the module is new, so there is no older code to rerun)
+- 1: `node --test test/secrets.test.ts` → pass 8, fail 0 (5 MiB jwt 66 ms, private_key 182 ms, openai 26 ms, aws 39 ms)
+- 2: src/runs.ts
+- 2 red: `node --test --test-name-pattern "#174" test/runs.test.ts` with the src/runs.ts change removed → pass 2, fail 2
+- 2: `node --test --test-name-pattern "#174" test/runs.test.ts` → pass 4, fail 0
+- 2: `nix run --inputs-from . nixpkgs#gitleaks -- dir --no-banner --redact src test` → exit 0 (no literal token in the tests)
+- 3: docs/security.md
+- 3: `npm run check` → pass 827, fail 0, skipped 0
+- O1: `event values and the result's denial path are masked (#174)` and `each secret kind masks its value and respects word starts` → pass
+- O2: `overlapping and touching spans combine sorted kinds over the original text` and `unterminated private keys mask up to 16 KiB from BEGIN` → pass
+- O3: `the original answer and final.md survive one sorted warning (#174)` and `a classified failure discards its answer without flagging it (#174)` → pass
+- O4: `ordinary event bytes match the original NDJSON serialization (#174)` and the four 5 MiB timing tests → pass
+
 ## Review triage
 
 - codex-plan r1: 4 findings
