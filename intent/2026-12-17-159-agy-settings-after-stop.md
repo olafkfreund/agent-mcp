@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 159
 author: olafkfreund
 ---
@@ -51,8 +51,8 @@ A run that quietly changed agy's settings is the thing #149 exists to catch.
 
 ## Open questions
 
-1. What state should a stopped run with a settings change end in?
-   - **a (recommended):** keep `cancelled` / `timed_out` (that is what happened) and add `agy_settings_changed`
-     as the run's error and verdict reason, so a caller sees both.
-   - b: turn it into `failed` / `agy_settings_changed`, like a normal run with a change.
-2. Accept the out-of-group gap above (a process that escaped the group), as #149 accepted its gaps?
+None. Settled by the owner:
+
+1. A stopped run with a settings change keeps its `cancelled` / `timed_out` state and carries
+   `agy_settings_changed` as its error and verdict reason, so a caller sees both (option a).
+2. A process that leaves the process group on purpose is out of scope (accepted gap).
