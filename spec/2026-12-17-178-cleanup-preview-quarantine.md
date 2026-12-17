@@ -1,13 +1,14 @@
 ---
-status: approved
+status: draft
 issue: 178
 intent: intent/2026-12-17-178-cleanup-preview-quarantine.md
 ---
 
 # Spec: preview, confirm and quarantine for runs prune and worktree clean
 
-Revision 3, for the narrowed intent the owner approved on 2026-12-17 (`188e673`), after two Codex plan reviews.
-Out of scope:
+Revision 4. Revision 3 was written for the narrowed intent the owner approved on 2026-12-17 (`188e673`),
+after two Codex plan reviews. Revision 4 fixes Codex plan review round 3: F1, F2, F4 and F6 in the plan's
+Review triage. Out of scope:
 
 - removing dirty worktrees, and the patches that would need (#182);
 - claim ownership between prune passes, which is a race in today's code (#183).
@@ -41,7 +42,7 @@ A new module, `src/cleanup.ts`, holds the token store. It follows the config pre
 | run | run id; directory `dev` and `ino`; `finished_at`, or `created_at` when it is absent | the directory is gone or has another inode, the run is not final, the time differs from the bound one, or it is no longer before the cutoff |
 | batch | batch id; sha256 of the file bytes | the bytes differ, or the batch fails the current expiry rule |
 | config preview | preview id; sha256 of the file bytes | the bytes differ |
-| worktree to remove | record `run_id`, path, `HEAD` commit, reason (`merged` or `abandoned`) | any of these differ, the record or the worktree is gone, the lock is held, the worktree is no longer clean, or the reason no longer holds |
+| worktree to remove | record `run_id`, path, sha256 of the record bytes, `HEAD` commit, reason (`merged` or `abandoned`) | any of these differ, the record or the worktree is gone, the lock is held, the worktree is no longer clean, or the reason no longer holds |
 | record to drop | record `run_id`, path, sha256 of the record bytes | the bytes differ, the path exists again, or git still lists the worktree |
 
 The cutoff is worked out again at confirm time from `policy.retain_days`. Only listed items are ever removed.
@@ -69,19 +70,21 @@ agent-mcp runs prune --confirm <uuid>
 
    Then check each claim again against its binding: the inode for a run, the bytes for a file.
 
-   If a rename fails other than with ENOENT, or a recheck fails, put back every claim this confirm made, the
-   failing one included. Then exit 1, either with `nothing was removed`, or with
+   If a rename fails for any reason, ENOENT included (a listed item that vanished after the check), or a
+   recheck fails, put back every claim this confirm made, the failing one included. Then exit 1, either with `nothing was removed`, or with
    `<id>: left at <claim path>` for each claim that could not be put back.
 3. **Delete** each claim, and call `clearActive` for runs as today. Print
    `pruned <n> runs, <m> batches, <k> previews`.
-   - If a delete fails, exit 1 with `pruned <n> of <total>; <id>: left at <claim path>`.
+   - A failed delete does not stop the others: every claim was listed and checked. If any failed, exit 1
+     with `pruned <n> of <total>`, and `<id>: left at <claim path>` for each one that failed.
 
 **Putting a claim back.**
 
 - A file goes back with `link(claim, path)` and then `unlink(claim)`. If `link` fails with EEXIST, the claim
   stays and is reported.
 - A run folder goes back with `rename(claim, path)`. That fails on a non-empty folder at the path, and the
-  claim is reported the same way. An empty folder at the path is replaced, and nothing in it is lost.
+  claim is reported the same way. An empty folder at the path is replaced. This is the only replacement a
+  confirm can make. The folder is in agent-mcp's own 0700 state store, and nothing in it is lost.
 
 **Other rules.**
 
@@ -98,7 +101,11 @@ agent-mcp runs prune --confirm <uuid>
 **The preview.** `agent-mcp worktree clean` and `worktree clean --dry-run` print today's lines
 (`would remove <path>`, `kept <path> (<why>)`, `would drop <path>`), then `would remove <n> worktrees`,
 then the token and its confirm command. The keep rules do not change: a worktree with uncommitted or
-untracked work is still kept.
+untracked work is still kept. One rule is read differently (F6). Today a dry run takes no lock, so any lock
+file, even a stale one, reads as `in use` (`src/worktrees.ts:316-318`). A preview-first command would then
+never list a worktree with a stale lock. The preview now uses the read-only `lockHeld(gitDir)`
+(`src/policy.ts:69`), which tells a live lock from a stale one without changing anything. The confirm's
+`acquireLock` reaps the stale lock as it does today.
 
 **The confirm.** `agent-mcp worktree clean --confirm <token>` runs three phases:
 
@@ -108,18 +115,22 @@ untracked work is still kept.
    - Under the locks, run `cleanOne`'s identity check (`src/worktrees.ts:327-339`), and check `HEAD`, that
      the worktree is clean (`git status --porcelain --untracked-files=all` is empty), and that the reason
      still holds.
-   - Move each record to drop aside, to `.pruning-<run_id>-<uuid>.json` in the records folder. Check its
-     bytes and its rule again.
+   - Move every listed record aside, to `.pruning-<run_id>-<uuid>.json` in the records folder: the record of
+     each worktree to remove (F2), and each record to drop. Check its bytes, and for a record to drop its
+     rule, again.
    - If anything fails, release the locks this confirm took, put the records back with no replace, remove
      nothing, and exit 1, naming the item and the reason.
 2. **Remove.** For each worktree, run what `cleanOne` runs today:
    - `git worktree remove -- <path>` with no `--force`, so git still refuses a tree that became dirty after
      the check;
-   - then `git branch -d` and removing the record file.
-3. **Drop** each record that was moved aside. Print `removed <path>` and `dropped <path>` lines, and
-   `removed <n> worktrees`.
-   - If a removal fails, exit 1 with `removed <n> of <total>; <path>: <reason>`. Release the locks this
-     confirm still holds, and leave the records of the worktrees it did not remove where they are.
+   - then `git branch -d`, and deleting that worktree's claimed record;
+   - if `git worktree remove` fails, put that worktree's record back with no replace, and go on with the
+     next worktree (F4).
+3. **Drop** each record to drop that was moved aside. Print `removed <path>` and `dropped <path>` lines,
+   and `removed <n> worktrees`.
+   - If any removal failed, exit 1 with `removed <n> of <total>`, and `<path>: <reason>` for each worktree
+     that failed. A record that could not be put back is reported with its claim path.
+   - Every lock this confirm still holds is released before it exits, whatever happened.
 
 ### Files
 
@@ -182,13 +193,21 @@ untracked work is still kept.
 - **O3.**
   - A recheck fails on the 3rd of 4 runs: all three claims are back at their paths with the same inode, and
     the message says `nothing was removed`.
+  - The 3rd of 4 sources is removed after the check (ENOENT on rename): the first two claims go back, the
+    4th is untouched, and nothing is removed (F1).
+  - A run delete fails while a later batch claim exists: the batch is still deleted, and the run's claim path
+    is reported (F4).
+  - The 2nd of 3 worktree removals fails, with a stale record also listed: the 1st and 3rd are removed,
+    the 2nd keeps its record, the stale record is dropped, and every lock is released (F4).
+  - The record of a worktree to remove, replaced after the check, is never deleted (F2).
   - A file put back over a replacement keeps the replacement, and the claim's path is reported.
   - A record replaced after the check is never deleted.
   - A delete made to fail after phase 2 reports `pruned <n> of <total>` with the claim path.
 - **O4.** A dirty worktree is never listed, and is never removed by a confirm, even when it becomes dirty
   between the check and the removal.
 - **O5.**
-  - A running run and a locked worktree are never listed.
+  - A running run and a worktree with a live lock are never listed. A worktree with a stale lock is
+    listed, and the confirm removes it (F6).
   - A run that starts running between preview and confirm makes the confirm refuse.
   - A lock held from outside on the 2nd worktree makes the confirm refuse. The confirm releases its own
     lock on the 1st and leaves the outside lock in place.
