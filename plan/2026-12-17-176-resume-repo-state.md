@@ -119,3 +119,4 @@ None yet.
 - codex-plan r1 F3 `??` counted as both unstaged and untracked; untracked folders collapsed => fixed (`??` untracked only, `--untracked-files=all`, two files in one new folder in the check)
 - codex-plan r1 F4 a resumed Codex review_target run drops the prompt, so the note never arrives => fixed (stated as an exception in O1 and the docs; the test checks prompt_ignored is kept)
 - codex-plan r1 F5 the dry-run check could not fail => fixed (injected repoNote call count is 0, and capabilities(spec) sees no note)
+- agy-diff r1: 0 findings
