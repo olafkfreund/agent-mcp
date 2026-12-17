@@ -99,8 +99,39 @@ test("the plugin's SessionStart hook and commands are registered exactly (#37)",
 
 const docs = [
   "README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
-  ...["install", "tools", "config", "guided-setup", "security", "adapters"].map((name) => `docs/${name}.md`),
+  ...["install", "tools", "config", "guided-setup", "security", "adapters", "onboarding", "showcase", "workflow", "project-policy"].map((name) => `docs/${name}.md`),
 ];
+
+function anchors(text: string): Set<string> {
+  const result = new Set<string>();
+  const seen = new Map<string, number>();
+  let fence: string | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    const fenceMatch = line.match(/^\s*(```+|~~~+)/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!fence) fence = marker[0].repeat(marker.length);
+      else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    for (const [, id] of line.matchAll(/<a\b[^>]*\b(?:id|name)=["']([^"']+)["']/gi)) {
+      result.add(id);
+    }
+    const heading = line.match(/^#{1,6}\s+(.+?)\s*#*\s*$/);
+    if (!heading) continue;
+    const slug = heading[1]
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/<[^>]+>/g, "")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N} _-]/gu, "")
+      .replace(/ /g, "-");
+    const count = seen.get(slug) ?? 0;
+    seen.set(slug, count + 1);
+    result.add(count === 0 ? slug : `${slug}-${count}`);
+  }
+  return result;
+}
 
 test("the install output in the docs is what install prints", { timeout: 30_000 }, async (t) => {
   const home = await mkdtemp(join(tmpdir(), "agent-mcp-docs-"));
@@ -116,11 +147,29 @@ test("the install output in the docs is what install prints", { timeout: 30_000 
 });
 
 test("relative links in the docs resolve, and nothing names the owner's machines", async () => {
+  const anchorCache = new Map<string, Set<string>>();
+  const getAnchors = async (absPath: string) => {
+    let set = anchorCache.get(absPath);
+    if (!set) {
+      set = anchors(await readFile(absPath, "utf8"));
+      anchorCache.set(absPath, set);
+    }
+    return set;
+  };
   for (const doc of docs) {
     const content = await text(doc);
+    anchorCache.set(join(root, doc), anchors(content));
     for (const [, target] of content.matchAll(/\]\(([^)\s]+)\)/g)) {
-      if (/^(https?:|#)/.test(target)) continue;
-      await access(join(root, dirname(doc), target.split("#")[0])).catch(() => assert.fail(`${doc}: ${target}`));
+      if (/^https?:/.test(target)) continue;
+      const hash = target.indexOf("#");
+      const filePart = hash === -1 ? target : target.slice(0, hash);
+      const fragment = hash === -1 ? "" : target.slice(hash + 1);
+      const resolved = filePart ? join(root, dirname(doc), filePart) : join(root, doc);
+      if (filePart) await access(resolved).catch(() => assert.fail(`${doc}: ${target}`));
+      if (fragment) {
+        const targetAnchors = await getAnchors(resolved);
+        assert.ok(targetAnchors.has(fragment), `${doc}: ${target} (missing #${fragment})`);
+      }
     }
     if (doc === "docs/notes/spikes.md") continue;
     assert.doesNotMatch(content, /\bp(510|620)\b|\/home\/|\/run\/agenix|[\w.+-]+@[\w-]+\.[a-z]{2,}/i, doc);

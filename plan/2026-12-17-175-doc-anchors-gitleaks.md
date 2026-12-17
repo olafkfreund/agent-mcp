@@ -93,6 +93,16 @@ None yet.
 
 ## Evidence
 
+- 1: test/package.test.ts
+- 1 red: `node --test --test-name-pattern "relative links" test/package.test.ts` with docs/tools.md's `](#routing)` changed to `](#no-such-heading)` → fail 1: `docs/tools.md: #no-such-heading (missing #no-such-heading)`
+- 1: `node --test --test-name-pattern "relative links" test/package.test.ts` → pass 1, fail 0 (no real broken anchor found in the 15 pages)
+- 1: `npm run check` → pass 809, fail 0, skipped 0
+- 2: .github/workflows/ci.yml
+- 2: `nix run --inputs-from . nixpkgs#gitleaks -- git --no-banner --redact .` → exit 0
+- O1: the red run above → fail 1 naming the broken anchor
+- O2: `docs` list in test/package.test.ts → README.md, CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, docs/notes/spikes.md and the 10 docs/*.md pages (15)
+- O3: `gitleaks git --redact <throwaway repo: commit 1 adds a random ghp_ token, commit 2 deletes it>` → exit 1, leaks found: 1
+
 ## Review triage
 
 - codex-plan r1: 2 findings
