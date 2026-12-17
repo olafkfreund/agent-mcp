@@ -336,3 +336,13 @@ None yet.
 - codex-plan r1 F7 rollback and lock tests miss the 3rd claim, an external lock owner, a failed 2nd patch write and a partial delete's message => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r1 F8 single use needs the descriptor kept open with O_NOFOLLOW before the unlink; test a symlinked file and a refused confirm consuming its token => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r1 F9 test/cli.test.ts:1672 is missed; there is no npm test script (use node --test test/package.test.ts); a link check alone does not prove O6 => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r2: 9 findings
+- codex-plan r2 F1 [blocker] a second server, or a crash, can delete a server claim before it is checked; checking expiry twice can accept a different file that also qualifies => open: owner decides scope
+- codex-plan r2 F2 [blocker] the index copy loses the index timestamp (src/policy.ts:362-368 keeps it), so a same-size edit can be missed; line-ending normalization can make different bytes produce the same patch => open: owner decides scope
+- codex-plan r2 F3 [blocker] after the move, a process with its cwd inside the worktree can create a file; HEAD and identity are checked only before the move => open: owner decides scope
+- codex-plan r2 F4 a record-only confirm drops by path after the check, so it can delete a replacement record => open: owner decides scope
+- codex-plan r2 F5 .inflight recovery needs ownership rules (a live confirm with no claims yet, only ESRCH proves death, a malformed marker); rename can replace an empty folder; a crash between link and unlink leaves two names => open: owner decides scope
+- codex-plan r2 F6 a failure after the move strands moved worktrees, records and locks; a later clean can drop the record of a moved worktree; Rollback calls leftover claims inert though prune deletes them => open: owner decides scope
+- codex-plan r2 F7 git apply refuses an empty patch, so an untracked-only, unstaged-only or staged-only worktree cannot be restored with the documented commands (needs --allow-empty) => open: owner decides scope
+- codex-plan r2 F8 O1 byte-equal state contradicts the new token; O2 lacks a changed timestamp on a listed run; step 3 lacks the failed second move test; a read-only parent blocks the rename, not the delete => open: owner decides scope
+- codex-plan r2 F9 GIT_SAFE disables hooks and fsmonitor only, not filters, and preview should use OFFLINE; test/worktrees.test.ts:196-216 helper expects an array and needs migrating in step 3 => open: owner decides scope
