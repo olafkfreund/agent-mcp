@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 174
 intent: intent/2026-12-17-174-event-log-secret-mask.md
 ---
@@ -13,14 +13,24 @@ intent: intent/2026-12-17-174-event-log-secret-mask.md
 - New `src/secrets.ts` exports `maskSecrets(text: string): { text: string; kinds: string[] }`. It returns the
   same string object, and no kinds, when nothing matches.
 - `record()` in `src/runs.ts:948` (the only writer of `events.ndjson`) passes each event through a new
-  `maskEvent(event)` before `JSON.stringify`. `maskEvent` walks the event's string values (top-level `text`
-  and `output`, and every string inside `input`, depth-limited to 8 and 1,000 values) and replaces each with
-  its masked text. Keys, numbers, `type`, `t` and tool names are never changed, so the event's shape stays
-  the same (O4).
+  `maskEvent(event)` before `JSON.stringify` and before a `permission_denied` event is copied into the
+  result's denials. `maskEvent` walks every string value in the event, at any depth and with no count
+  limit, except the `type` field: `text`, `output`, `input`, a denial's `path`, tool names and IDs, a status
+  `model` or `provider`, and any field a later event type adds. A walk with no limit is safe: events are
+  JSON values, and `JSON.stringify` walks the same tree right after. Object keys, numbers and `t` are never
+  changed, and an event with no match comes back as the same object, so the event's shape stays the same
+  (O4).
 - A masked value is replaced in place by `[redacted:<kind>]`, which is how the event records that it was
   masked and which kind (O2). The value never appears.
 
-**Patterns** (each anchored so it does not start inside a longer word; every quantifier bounded):
+**Patterns.**
+
+- Each pattern is anchored so it does not start inside a longer word.
+- Every quantifier is bounded, and no quantifier is nested inside another.
+- All patterns are matched over the original string, and their spans are collected.
+- Overlapping or touching spans merge into one, and the whole merged span is replaced, so no part of a
+  secret is left visible. Example: a GitHub token followed by `.suffix` inside an `assignment` value.
+- A merged span names every kind it covers, sorted and joined by `+`, as in `[redacted:assignment+github]`.
 
 | Kind | Matches |
 |---|---|
@@ -37,7 +47,11 @@ intent: intent/2026-12-17-174-event-log-secret-mask.md
 
 **The child's answer is flagged, not masked** (owner decision 2026-12-17).
 
-- When a run finishes, `final_text` is checked with the same patterns.
+- In `execute()`, just before it calls `finish()`, `final_text` is checked with the same patterns.
+  `record()` is only in scope there, and it drops events once `finish()` has begun.
+- The check uses the outcome as `finish()` will see it: a stop request turns the status into the stop
+  state, and only a still-failed outcome with a classified `failure` has its answer cleared. Such an
+  answer is not flagged.
 - If any kind matches, one event is recorded: `{ type: "warning", text: "secret_pattern_in_answer: <kinds>" }`,
   kinds only, sorted, comma-separated.
 - `final_text`, `final.md`, the diff and review text are left as they are (O3).
@@ -47,7 +61,9 @@ intent: intent/2026-12-17-174-event-log-secret-mask.md
 `runs prune` ages old logs out (30 days by default).
 
 **Performance.** Every pattern is linear (bounded repeats, no nested quantifiers). A string with no match is
-returned untouched, so the common path costs one scan per pattern over each string value.
+returned untouched, so the common path costs one scan per pattern over each string value. The check
+covers the hard inputs, not only ordinary text: repeated near-miss JWT segments, many `-----BEGIN` lines
+with no END, and long `sk-` and `AKIA` runs, each 5 MB, in under 500 ms.
 
 ## Alternatives rejected
 
@@ -79,6 +95,10 @@ returned untouched, so the common path costs one scan per pattern over each stri
 - **O1:**
   - `test/secrets.test.ts` checks each kind in the table, using fake values built at run time. It also
     checks that the near misses are not masked: too short, inside a longer word, and `getToken(request)`.
+    It checks an overlap (a GitHub token plus `.suffix` in an assignment) masked as one span, and a value
+    nested 20 levels deep and in the 5,000th array element.
+  - A `test/runs.test.ts` case where a token-shaped file name reaches a `permission_denied` event's `path`:
+    masked in `events.ndjson` and in the result's denials.
   - A `test/runs.test.ts` case runs a fake adapter that emits a `tool_result`, a `message` and a `tool_call`
     whose `input` holds such values. In `events.ndjson`, `[redacted:<kind>]` appears and no value does.
 - **O2:** the same run test finds the `[redacted:<kind>]` markers. A private key block is replaced whole.
@@ -87,5 +107,5 @@ returned untouched, so the common path costs one scan per pattern over each stri
 - **O4:**
   - With no secret patterns, the events a fake adapter emits are written byte for byte as before. The test
     compares them with the same events before the change.
-  - A 5 MB string with no match is masked in under 500 ms.
+  - Each 5 MB hard input above is masked in under 500 ms.
   - The existing run and event tests pass unchanged (`npm run check`).
