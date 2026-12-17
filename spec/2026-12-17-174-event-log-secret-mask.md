@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 174
 intent: intent/2026-12-17-174-event-log-secret-mask.md
 ---
