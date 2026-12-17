@@ -264,6 +264,7 @@ export class RunManager {
   private readonly now: () => number;
   private readonly serverId: string;
   private readonly killAfterMs: number;
+  private readonly stopGroup: typeof stopGroup;
   private readonly schemaLimitMs: number;
   private readonly appendEvents: (path: string, text: string) => Promise<void>;
   private readonly readMeta: (id: string) => Promise<Meta | undefined>;
@@ -293,6 +294,8 @@ export class RunManager {
     now?: () => number;
     serverId?: string;
     killAfterMs?: number;
+    /** Tests only: the process-group stop (#159). */
+    stopGroup?: typeof stopGroup;
     /** Tests only: the output_schema check's time limit (#82). */
     schemaLimitMs?: number;
     appendEvents?: (path: string, text: string) => Promise<void>;
@@ -313,6 +316,7 @@ export class RunManager {
     this.now = options.now ?? Date.now;
     this.serverId = options.serverId ?? randomUUID();
     this.killAfterMs = options.killAfterMs ?? 10_000;
+    this.stopGroup = options.stopGroup ?? stopGroup;
     this.schemaLimitMs = options.schemaLimitMs ?? SCHEMA_LIMIT_MS;
     this.appendEvents = options.appendEvents ?? appendFile;
     this.readMeta = options.readMeta ?? ((id) => this.meta(id));
@@ -934,6 +938,13 @@ export class RunManager {
     try {
       await this.persist(run, { state: "running", started_at: this.now(), waiting_on: undefined });
       let outcome = emptyOutcome("failed");
+      let unverified = false;
+      // Once per run: the group stop could not be shown to have ended every process.
+      const unconfirmed = () => {
+        if (unverified) return;
+        unverified = true;
+        record({ t: this.now(), type: "error", text: "cleanup_unverified" });
+      };
       const record = (event: RunEvent) => {
         if (run.finishing) return;
         if (event.type === "tool_rules") {
@@ -1012,7 +1023,18 @@ export class RunManager {
         if (run.stop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
           error === "mcp_inventory_unexpected" ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
-        if (run.handle) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
+        const stopped = run.handle;
+        if (stopped?.afterStop) {
+          // Checked before the next attempt's start fingerprints the settings again (#159).
+          const confirmed = await this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs, true)
+            .catch(() => false);
+          if (!confirmed || !run.meta.pgid) unconfirmed();
+          const stopError = await stopped.afterStop().catch(() => "cleanup_failed");
+          if (stopError) {
+            outcome = { ...outcome, status: "failed", error: stopError };
+            break;
+          }
+        } else if (stopped) await this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
         run.handle = undefined;
         await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });
       }
@@ -1020,10 +1042,20 @@ export class RunManager {
       if (!run.stop) run.settled = true;
       // Processes the run left behind are stopped before the final snapshot (#59). Best effort: only a group whose
       // leader's start time was recorded can be told apart from a reused pgid.
+      const checked = run.handle?.afterStop ? run.handle : undefined;
       if (!run.stop && run.meta.pgid) {
         const stopped = process.platform === "linux" && run.meta.pgid_start_time
-          ? await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 2_000).then(() => true, () => false) : false;
-        if (!stopped) record({ t: this.now(), type: "error", text: "cleanup_unverified" });
+          ? await this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, 2_000, Boolean(checked))
+            .then((confirmed) => !checked || confirmed, () => false) : false;
+        if (!stopped) unconfirmed();
+      }
+      // Here, not in finish(): record() drops events once the run is finishing (#159).
+      if (checked?.afterStop) {
+        if ((run.stop && !(await run.stopping)) || !run.meta.pgid) unconfirmed();
+        const stopError = await checked.afterStop().catch(() => "cleanup_failed");
+        if (stopError && outcome.error !== stopError) {
+          outcome = { ...outcome, ...(!run.stop && { status: "failed" as const }), error: stopError };
+        }
       }
       await this.finish(run, outcome);
     } finally {
@@ -1058,8 +1090,10 @@ export class RunManager {
     const handle = run.handle!;
     // Graceful cancel first (bounded: the handle may wait on exit itself), then TERM/KILL the group.
     const graceful = Promise.resolve().then(() => handle.cancel()).catch(() => {});
-    run.stopping = this.within(graceful, this.now() + this.killAfterMs, () => undefined)
-      .then(() => stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs));
+    const stop = this.within(graceful, this.now() + this.killAfterMs, () => undefined)
+      .then(() => this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs, handle.afterStop !== undefined));
+    // An agy run is still checked after a failed stop (#159); other backends keep today's rejection.
+    run.stopping = handle.afterStop ? stop.catch(() => false) : stop;
     void run.stopping.catch(() => {});
     run.resolveStopStarted();
   }

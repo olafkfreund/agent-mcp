@@ -748,7 +748,9 @@ export function verdict(
   const workspace_unverified = before.workspace_unverified || after.workspace_unverified;
   const failed = (reason: string) => ({ status: "failed" as const, reason, workspace_unverified });
   if (outcome.status === "cancelled" || outcome.status === "timed_out") {
-    return { status: outcome.status, reason: outcome.status, workspace_unverified };
+    // The run keeps its stopped state; a settings change agy made before the stop is its reason (#159).
+    return { status: outcome.status, reason: outcome.error === "agy_settings_changed" ? outcome.error : outcome.status,
+      workspace_unverified };
   }
   if (outcome.error?.startsWith("unsupported:")) return failed("unsupported");
   if (outcome.error === "backend_unverified") return failed("backend_unverified");

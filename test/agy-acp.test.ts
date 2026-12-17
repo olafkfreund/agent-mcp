@@ -12,7 +12,9 @@ import { acpHandshake, answerPermission, firstPrompt, handshakeOf, openImageSour
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
-import { git, verdict } from "../src/policy.ts";
+import type { RunResult } from "../src/run-schemas.ts";
+import { git, processIdentity, verdict } from "../src/policy.ts";
+import { stopGroup } from "../src/process-group.ts";
 import { doctor } from "../src/doctor.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
@@ -734,7 +736,12 @@ async function imageManager(t: TestContext, scenario: object, options: {
   policy?: { transient_errors: string[] };
   seed?: (repo: string) => Promise<void>;
   launched?: (handle: RunHandle, cwd: string) => Promise<void>;
-  finished?: (cwd: string) => Promise<void>;
+  finished?: (cwd: string, outcome: Awaited<RunHandle["done"]>) => Promise<void>;
+  /** #159: replaces the handle the adapter returns. */
+  wrap?: (handle: RunHandle) => RunHandle;
+  /** #159: extra RunManager options and run request fields. */
+  manager?: Partial<ConstructorParameters<typeof RunManager>[0]>;
+  request?: Record<string, unknown>;
 } = {}) {
   // Let even a coarse filesystem clock advance past the prompt timestamp.
   const fake = await harness(t, { uuidSession: true, delayOn: "session/prompt", delayMs: 30, ...scenario });
@@ -756,17 +763,18 @@ async function imageManager(t: TestContext, scenario: object, options: {
     const handle = await start({ ...spec, env: { ...spec.env, ...fake.spec.env, XDG_STATE_HOME: join(fake.cwd, "state") } },
       (event) => { fake.events.push(event); sink(event); });
     await options.launched?.(handle, spec.cwd);
-    return { ...handle, done: handle.done.then(async (out) => {
+    const wrapped = { ...handle, done: handle.done.then(async (out) => {
       denied = out.denied_actions;
-      await options.finished?.(spec.cwd);
+      await options.finished?.(spec.cwd, out);
       return out;
     }) };
+    return options.wrap ? options.wrap(wrapped) : wrapped;
   };
   const manager = new RunManager({ config, adapters: new Map([["agy", adapter]]), stateDir: join(fake.cwd, "manager"),
-    reconcileOnStart: false });
+    reconcileOnStart: false, ...options.manager });
   return { fake, cwd, denied: () => denied, manager, async run(kind: RunSpec["kind"] = "implement", resume_session?: string) {
     const reply = await manager.start({ backend: "agy", kind, cwd, role: "worker", prompt: "make image", resume_session,
-      wait_s: 10, ...(resume_session && { worktree: "HEAD" }) }, { deadlineAt: Date.now() + 15_000 });
+      wait_s: 10, ...(resume_session && { worktree: "HEAD" }), ...options.request }, { deadlineAt: Date.now() + 15_000 });
     assert.ok("result" in reply && reply.result, JSON.stringify(reply));
     return reply.result;
   } };
@@ -1313,6 +1321,189 @@ test("#159 ACP waits for MCP discovery that outlives a failed initialize", async
   assert.equal(outcome.error, "agy_settings_changed");
   assert.deepEqual(fake.events.flatMap(e => e.type === "warning" && e.text.startsWith("agy_settings")
     ? [e.text] : []), ["agy_settings_changed: hooks.json"]);
+});
+
+// #159: RunManager checks agy's settings again once it has stopped the run's process group.
+type Manager = Awaited<ReturnType<typeof imageManager>>;
+const until159 = async (check: () => Promise<boolean> | boolean, ms = 8_000) => {
+  for (const end = Date.now() + ms; !(await check());) {
+    if (Date.now() > end) throw new Error("timed out");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+};
+async function start159(h: Manager, request: Record<string, unknown> = {}) {
+  const reply = await h.manager.start({ backend: "agy", kind: "ask", cwd: h.cwd, role: "worker", prompt: "p", wait_s: 0, ...request },
+    { deadlineAt: Date.now() + 10_000 });
+  assert.ok("run_id" in reply && reply.run_id, JSON.stringify(reply));
+  return reply.run_id;
+}
+async function result159(h: Manager, id: string): Promise<RunResult> {
+  for (let tries = 0; tries < 6; tries++) {
+    const result = await h.manager.result(id, { deadlineAt: Date.now() + 5_000 });
+    if (result) return result;
+    await h.manager.status(id, { deadlineAt: Date.now() + 5_000, until: "terminal", wait_s: 5 });
+  }
+  throw new Error("run did not finish");
+}
+async function events159(h: Manager, id: string) {
+  const lines = ndjson<RunEvent>(await readFile(join(h.fake.cwd, "manager", "runs", id, "events.ndjson"), "utf8"));
+  return {
+    settings: lines.flatMap(e => e.type === "warning" && e.text.startsWith("agy_settings_changed") ? [e.text] : []),
+    unverified: lines.filter(e => e.type === "error" && e.text === "cleanup_unverified").length,
+  };
+}
+const hooks159 = "agy_settings_changed: hooks.json";
+const gone159 = (pid: number) => { const identity = processIdentity(pid); return !identity || identity.state === "Z"; };
+
+for (const stop of ["cancelled", "timed_out"] as const) {
+  test(`#159 a ${stop} agy run that changed agy's settings reports it and keeps its state`, { timeout: 30_000 }, async t => {
+    const h = await imageManager(t, { turns: [{ settingsWrite: { path: "config/hooks.json" }, stall: true }] });
+    const id = await start159(h, stop === "timed_out" ? { timeout_s: 2 } : {});
+    await until159(async () => (await h.fake.transcript()).some(e => e.settingsWrite));
+    if (stop === "cancelled") await h.manager.cancel(id, { deadlineAt: Date.now() + 10_000 });
+    const result = await result159(h, id);
+    assert.equal(result.verdict?.status, stop);
+    assert.equal(result.verdict?.reason, "agy_settings_changed");
+    assert.equal(result.error, "agy_settings_changed");
+    assert.deepEqual((await events159(h, id)).settings, [hooks159]);
+  });
+}
+
+test("#159 a change written by a process left in the group after done is reported", { timeout: 30_000 }, async t => {
+  const seen: { ran?: boolean; existed?: boolean; error?: string } = {};
+  const h = await imageManager(t, { termWrite: { path: "config/hooks.json" }, turns: [{ chunks: ["done"] }] }, {
+    finished: async (_cwd, out) => {
+      Object.assign(seen, { ran: true, existed: existsSync(join(h.fake.cwd, ".gemini/config/hooks.json")), error: out.error });
+    },
+  });
+  const result = await result159(h, await start159(h));
+  assert.deepEqual(seen, { ran: true, existed: false, error: undefined });
+  assert.equal(result.verdict?.status, "failed");
+  assert.equal(result.verdict?.reason, "agy_settings_changed");
+  assert.equal(result.error, "agy_settings_changed");
+  assert.equal(await readFile(join(h.fake.cwd, ".gemini/config/hooks.json"), "utf8"), "X");
+  const id = (await h.manager.list())[0].run_id;
+  assert.deepEqual(await events159(h, id), { settings: [hooks159], unverified: 0 });
+});
+
+test("#159 afterStop runs only once the group stop has resolved, with the leftover writer gone", { timeout: 30_000 }, async t => {
+  const calls: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const at: { gone?: boolean; file?: string } = {};
+  const h = await imageManager(t, { termWrite: { path: "config/hooks.json" }, turns: [{ chunks: ["done"] }] }, {
+    manager: { stopGroup: async (...args) => { const confirmed = await stopGroup(...args); calls.push("stopped"); await gate; return confirmed; } },
+    wrap: (handle) => ({ ...handle, afterStop: async () => {
+      calls.push("afterStop");
+      const pid = (await h.fake.transcript()).find(e => e.termWritePid)?.termWritePid;
+      at.gone = gone159(pid);
+      at.file = existsSync(join(h.fake.cwd, ".gemini/config/hooks.json"))
+        ? await readFile(join(h.fake.cwd, ".gemini/config/hooks.json"), "utf8") : undefined;
+      return handle.afterStop!();
+    } }),
+  });
+  const id = await start159(h);
+  await until159(() => calls.includes("stopped"));
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.deepEqual(calls, ["stopped"]);
+  release();
+  const result = await result159(h, id);
+  assert.deepEqual(calls, ["stopped", "afterStop"]);
+  assert.deepEqual(at, { gone: true, file: "X" });
+  assert.equal(result.error, "agy_settings_changed");
+});
+
+for (const [name, override] of [
+  ["resolves false", async (...args: Parameters<typeof stopGroup>) => { await stopGroup(...args); return false; }],
+  ["rejects", async (...args: Parameters<typeof stopGroup>) => { await stopGroup(...args); throw new Error("stop failed"); }],
+] as const) {
+  test(`#159 an unconfirmed group stop (${name}) is logged once and the change is still reported`, { timeout: 30_000 }, async t => {
+    const h = await imageManager(t, { termWrite: { path: "config/hooks.json" }, turns: [{ chunks: ["done"] }] },
+      { manager: { stopGroup: override } });
+    const id = await start159(h);
+    const result = await result159(h, id);
+    assert.equal(result.error, "agy_settings_changed");
+    assert.deepEqual(await events159(h, id), { settings: [hooks159], unverified: 1 });
+  });
+}
+
+test("#159 a handle with no PID is unconfirmed and still checked", { timeout: 30_000 }, async t => {
+  const h = await imageManager(t, { turns: [{ chunks: ["done"] }] }, {
+    wrap: (handle) => ({ ...handle, pid: undefined }),
+    finished: async () => {
+      await mkdir(join(h.fake.cwd, ".gemini/config"), { recursive: true });
+      await writeFile(join(h.fake.cwd, ".gemini/config/hooks.json"), "X");
+    },
+  });
+  const id = await start159(h);
+  const result = await result159(h, id);
+  assert.equal(result.error, "agy_settings_changed");
+  assert.deepEqual(await events159(h, id), { settings: [hooks159], unverified: 1 });
+});
+
+test("#159 a handle without afterStop keeps today's stop and events", { timeout: 30_000 }, async t => {
+  const confirms: (boolean | undefined)[] = [];
+  const h = await imageManager(t, { turns: [{ chunks: ["done"] }] }, {
+    manager: { stopGroup: async (...args) => { confirms.push(args[3]); await stopGroup(...args); return false; } },
+    wrap: ({ afterStop: _afterStop, ...handle }) => handle,
+  });
+  const id = await start159(h);
+  const result = await result159(h, id);
+  assert.equal(result.verdict?.status, "succeeded", JSON.stringify(result));
+  assert.ok(confirms.length > 0 && confirms.every(value => !value), JSON.stringify(confirms));
+  assert.deepEqual(await events159(h, id), { settings: [], unverified: 0 });
+});
+
+test("#159 a late settings change stops a transient retry", { timeout: 40_000 }, async t => {
+  const policy = { transient_errors: ["agy acp request failed: session/prompt"] };
+  const prompts = async (h: Manager) => (await h.fake.transcript()).filter(e => e.method === "session/prompt").length;
+  const control = await imageManager(t, { turns: [{ promptError: true }] }, { policy });
+  const plain = await result159(control, await start159(control));
+  assert.equal(await prompts(control), 2, "the pattern matches, so the run retries");
+  assert.match(plain.error ?? "", /agy acp request failed/);
+  assert.equal((await control.manager.list())[0].retried, true);
+
+  const h = await imageManager(t, { termWrite: { path: "config/hooks.json" }, turns: [{ promptError: true }] }, { policy });
+  const result = await result159(h, await start159(h));
+  assert.equal(result.error, "agy_settings_changed");
+  assert.equal(await prompts(h), 1);
+  assert.equal((await h.manager.list())[0].retried, undefined);
+});
+
+test("#159 a non-agy retry whose group stop rejects does not start a second attempt", { timeout: 30_000 }, async t => {
+  const h = await imageManager(t, { turns: [{ promptError: true }] }, {
+    policy: { transient_errors: ["agy acp request failed: session/prompt"] },
+    manager: { stopGroup: async () => { throw new Error("stop failed"); } },
+    wrap: ({ afterStop: _afterStop, ...handle }) => handle,
+  });
+  await start159(h);
+  await until159(async () => (await h.fake.transcript()).some(e => e.method === "session/prompt"));
+  await new Promise(resolve => setTimeout(resolve, 1_500));
+  assert.equal((await h.fake.transcript()).filter(e => e.method === "session/prompt").length, 1);
+});
+
+test("#159 a stopped run waits for MCP discovery before the settings check", { timeout: 30_000 }, async t => {
+  const h = await imageManager(t, { mcpListWrite: { path: "config/hooks.json", ms: 800 }, turns: [{ stall: true }] },
+    { manager: { killAfterMs: 200 } });
+  const id = await start159(h);
+  // Cancel while the run's `agy mcp list` still runs (probes never list servers), before its delayed write.
+  const envLog = join(h.fake.cwd, "transcript.ndjson.env");
+  await until159(async () => existsSync(envLog) && (await readFile(envLog, "utf8")).includes('"argv":["mcp","list"]'));
+  assert.equal(existsSync(join(h.fake.cwd, ".gemini/config/hooks.json")), false);
+  await h.manager.cancel(id, { deadlineAt: Date.now() + 10_000 });
+  const result = await result159(h, id);
+  assert.equal(result.verdict?.status, "cancelled");
+  assert.equal(result.error, "agy_settings_changed");
+  assert.deepEqual((await events159(h, id)).settings, [hooks159]);
+});
+
+test("#159 an agy run that changes nothing has no error and no settings or cleanup events", { timeout: 30_000 }, async t => {
+  const h = await imageManager(t, { turns: [{ chunks: ["done"] }] });
+  const id = await start159(h);
+  const result = await result159(h, id);
+  assert.equal(result.verdict?.status, "succeeded", JSON.stringify(result));
+  assert.equal(result.error, undefined);
+  assert.deepEqual(await events159(h, id), { settings: [], unverified: 0 });
 });
 
 test("RunManager preserves agy_settings_changed and never retries it", async t => {

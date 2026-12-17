@@ -305,6 +305,13 @@ None yet.
 - 2 red: `node --test --test-name-pattern="#159" test/agy.test.ts test/agy-acp.test.ts` on the old src → 3 fail (#159 once, failed start, ACP discovery)
 - 2: `node --test --test-name-pattern="#159|settings" test/agy.test.ts test/agy-acp.test.ts` → pass 20, fail 0
 - O4b: `node --test --test-name-pattern="#159 a failed start|#159 ACP waits" test/agy-acp.test.ts` → pass 2
+- 3 red: `node --test --test-name-pattern="#159" test/agy-acp.test.ts` with steps 1-2 only → 11 of the 12 step 3 tests fail (the no-change test passes; the non-agy retry test needs the injected stop the old manager ignores)
+- 3: `node --test --test-name-pattern="#159" test/agy-acp.test.ts` → pass 14, fail 0
+- O1: `#159 a cancelled agy run that changed agy's settings reports it and keeps its state` → pass
+- O2: `#159 a timed_out agy run that changed agy's settings reports it and keeps its state` → pass
+- O3: `#159 a change written by a process left in the group after done is reported` → pass
+- O4: `#159 afterStop runs only once the group stop has resolved, with the leftover writer gone`, `#159 an unconfirmed group stop (resolves false|rejects)`, `#159 a handle with no PID is unconfirmed and still checked` → pass
+- O5: `#159 an agy run that changes nothing`, `#159 a handle without afterStop keeps today's stop and events`, existing #149 tests → pass
 
 ## Review triage
 
