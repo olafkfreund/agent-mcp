@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added: resumed prompts start with a repository note when available, except for Codex reviews with `review_target` (#176).
 - Security: agy settings changes made by a cancelled or timed-out run, by a process agy left behind in its group,
   or by agy's agent or MCP server discovery during a failed start, are reported as `agy_settings_changed` (#159).
 - Security: Codex credential deny targets follow symlinks the way the OS does, so a link whose target holds `..`
