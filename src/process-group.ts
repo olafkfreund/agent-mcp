@@ -2,10 +2,10 @@ import { readdir } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { processIdentity } from "./policy.ts";
 
-// If TERM takes out the leader, verify surviving members before sending KILL.
+// If TERM takes out the leader, verify surviving members before sending KILL. null: another process leads this ID.
 async function groupMembers(pgid: number, leader: string) {
   const identity = processIdentity(pgid);
-  if (identity && (identity.start_time !== leader || identity.pgid !== pgid || identity.session !== pgid)) return [];
+  if (identity && (identity.start_time !== leader || identity.pgid !== pgid || identity.session !== pgid)) return null;
   const members: { pid: number; start_time: string }[] = [];
   for (const entry of await readdir("/proc")) {
     if (!/^\d+$/.test(entry)) continue;
@@ -41,12 +41,14 @@ export async function stopGroup(pgid: number | undefined, startTime: string | un
   const foreign = leader !== undefined && (leader.start_time !== startTime || leader.pgid !== pgid || leader.session !== pgid);
   // Before any scan: that leader may exit before the scan reads it, leaving its group's members looking like ours.
   if (confirm && foreign) return false;
-  await round(pgid, linux ? await groupMembers(pgid, startTime!) : undefined, grace);
+  const members = linux ? await groupMembers(pgid, startTime!) : undefined;
+  // A mismatch seen by either scan ends a confirmed stop: that leader's later exit must not make its group look ours.
+  if (confirm && members === null) return false;
+  await round(pgid, members === null ? [] : members, grace);
   if (!confirm || !linux) return false;
   if (await gone(pgid, grace)) return true;
   const late = await groupMembers(pgid, startTime!);
-  // The leader's start time no longer matches: another group has this ID, so nothing here can be confirmed.
-  if (!late.length && processIdentity(pgid)) return false;
+  if (late === null) return false;
   await round(pgid, late, grace);
   return gone(pgid, grace);
 }

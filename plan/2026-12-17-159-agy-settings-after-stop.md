@@ -319,6 +319,7 @@ None yet.
 - 3 red: `#159 stopGroup with confirm never signals a group whose leader did not match, even after that leader exits` and `#159 a cancel during an agy retry's cleanup ...` on the code before the r1 fixes → both fail (the second: error `agy acp request failed: session/prompt`, not `agy_settings_changed`)
 - 3: after codex-diff r2: `npm run check` → pass 809, fail 0, skipped 0
 - 3 red: `#159 a cancel during an agy retry's cleanup ...` with the `if (run.stop) break` guard removed → fails (error `agy acp request failed: session/prompt`, not `agy_settings_changed`)
+- 1: after codex-diff r3: `npm run check` → pass 809, fail 0, skipped 0
 
 ## Review triage
 
@@ -358,3 +359,5 @@ None yet.
 - codex-diff r2 F1 a foreign leader was acted on only after the first scan and round, so a leader exiting in between still let the scan signal its group => fixed (process-group: `confirm && foreign` returns before any scan; the exit-in-between ordering has no deterministic test, the code path is one early return)
 - codex-diff r2 F2 the cancel-during-retry test could pass without the run.stop guard: its write could land before the retry check read the file => fixed (the writer waits for the first afterStop to resolve and the test asserts it saw nothing; fails with the guard removed)
 - codex-diff r2 F3 the non-agy retry test could count a final-cleanup stop as the retry stop => fixed (a distinct killAfterMs marks the retry's stop; the test asserts the first stop used it)
+- codex-diff r3: 1 finding
+- codex-diff r3 F1 a scan that itself saw a foreign leader returned the same empty list as an empty group, so a PGID reused between the identity read and the scan could still be signalled later => fixed (groupMembers returns null on a mismatch; a confirmed stop ends on null from either scan; the reuse race has no deterministic test)
