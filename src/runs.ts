@@ -39,11 +39,30 @@ import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./r
 import {
   ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, validId, validWaiting,
 } from "./states.ts";
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { cleanupTokenExpired, putBackDir, putBackFile, type CleanupToken } from "./cleanup.ts";
 
 export { captureDiff } from "./diff.ts";
 export { batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema } from "./run-schemas.ts";
 type Role = NonNullable<z.output<typeof runRequestSchema>["role"]>;
 export type { Meta, RunRequest, RunState, WaitingOn } from "./run-schemas.ts";
+
+type PruneItem =
+  | { kind: "run"; id: string; dev: number; ino: number; finished_at: number }
+  | { kind: "batch" | "preview"; id: string; sha256: string };
+
+type PruneResult = {
+  runs: number;
+  batches: number;
+  previews: number;
+  total: number;
+  reason?: string;
+  left: { id: string; path: string }[];
+};
+
+const pruneFolders = { run: "runs", batch: "batches", preview: "config-previews" } as const;
 
 export function nextDelay(previousMs: number, changed: boolean): number {
   return changed ? 25 : Math.min(previousMs * 2, 250);
@@ -1761,6 +1780,173 @@ export class RunManager {
     });
   }
 
+  /** Reads the bindings for eligible items without creating or reconciling the store. */
+  async previewPrune(): Promise<PruneItem[]> {
+    const items: PruneItem[] = [];
+    const days = this.setup.config.policy.retain_days;
+    const cutoff = this.now() - days * 86_400_000;
+    const { previewSchema } = await import("./configure.ts");
+    for (const kind of ["run", "batch", "preview"] as const) {
+      if (!days && kind !== "preview") continue;
+      const dir = join(this.stateDir, pruneFolders[kind]);
+      if (!(await lstat(dir).catch(missingFile))?.isDirectory()) continue;
+      const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => missingFile(error) ?? []);
+      for (const name of names.sort((a, b) => a.localeCompare(b))) {
+        if (kind !== "run" && !name.endsWith(".json")) continue;
+        const id = kind === "run" ? name : name.slice(0, -".json".length);
+        if (!validId.test(id)) continue;
+        const path = join(dir, name);
+        if (kind === "run") {
+          const run = await this.expired(path, id, cutoff);
+          if (run) items.push({ kind, id, ...run });
+          continue;
+        }
+        const bytes = await this.pruneFileBytes(path).catch(() => undefined);
+        if (!bytes) continue;
+        let record: unknown;
+        try {
+          record = JSON.parse(bytes.toString("utf8"));
+        } catch {
+          continue;
+        }
+        if (kind === "batch") {
+          if (!(await this.batchExpired(record, id, cutoff).catch(() => false))) continue;
+        } else {
+          const preview = previewSchema.safeParse(record);
+          if (!preview.success || this.now() - Date.parse(preview.data.created_at) <= 3_600_000) continue;
+        }
+        items.push({ kind, id, sha256: createHash("sha256").update(bytes).digest("hex") });
+      }
+    }
+    return items;
+  }
+
+  /** Checks the consumed token, claims its items, then deletes only after every claim passes its recheck. */
+  async pruneConfirmed(
+    token: CleanupToken,
+    hooks?: { afterClaim?: (id: string, path: string) => void | Promise<void> },
+  ): Promise<PruneResult> {
+    const result: PruneResult = { runs: 0, batches: 0, previews: 0, total: token.items.length, left: [] };
+    if (token.kind !== "runs-prune") return { ...result, reason: `token is for ${token.kind}; nothing was removed` };
+    const uuid = randomUUID();
+    const planned: { id: string; kind: PruneItem["kind"]; path: string; claim: string; item: CleanupToken["items"][number] }[] = [];
+    const claimedRuns = new Map<string, string>();
+    for (const item of token.items) {
+      const { id, kind } = item;
+      if (typeof id !== "string" || !validId.test(id) || (kind !== "run" && kind !== "batch" && kind !== "preview")) {
+        return { ...result, reason: "invalid prune item; nothing was removed" };
+      }
+      const dir = join(this.stateDir, pruneFolders[kind]);
+      const ext = kind === "run" ? "" : ".json";
+      const path = join(dir, id + ext);
+      const reason = await this.checkPruneItem(item, kind, id, path, claimedRuns);
+      if (reason) return { ...result, reason: `${id}: ${reason}; nothing was removed` };
+      planned.push({ id, kind, path, claim: join(dir, `.pruning-${id}-${uuid}${ext}`), item });
+    }
+
+    const claimed: typeof planned = [];
+    for (const entry of planned) {
+      const { id, kind, path, claim, item } = entry;
+      let reason: string | undefined;
+      try {
+        await rename(path, claim);
+        claimed.push(entry);
+        if (kind === "run") claimedRuns.set(id, claim);
+      } catch (error) {
+        reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "item vanished before it could be claimed" : "could not claim item";
+      }
+      if (!reason) {
+        try {
+          await hooks?.afterClaim?.(id, claim);
+          reason = await this.checkPruneItem(item, kind, id, claim, claimedRuns);
+        } catch {
+          reason = "could not recheck claim";
+        }
+      }
+      if (!reason) continue;
+      for (const previous of claimed.reverse()) {
+        const putBack = previous.kind === "run" ? putBackDir : putBackFile;
+        const restored = await putBack(previous.claim, previous.path);
+        if ("left" in restored) result.left.push({ id: previous.id, path: restored.left });
+      }
+      result.reason = `${id}: ${reason}${result.left.length ? "" : "; nothing was removed"}`;
+      return result;
+    }
+
+    for (const { id, kind, claim } of claimed) {
+      try {
+        if (kind === "run") {
+          await rm(claim, { recursive: true });
+          await clearActive(this.stateDir, id).catch(() => {});
+          result.runs++;
+        } else {
+          await unlink(claim);
+          result[kind === "batch" ? "batches" : "previews"]++;
+        }
+      } catch {
+        result.left.push({ id, path: claim });
+      }
+    }
+    return result;
+  }
+
+  private async checkPruneItem(
+    item: CleanupToken["items"][number], kind: PruneItem["kind"], id: string, path: string,
+    claimedRuns: ReadonlyMap<string, string>,
+  ): Promise<string | undefined> {
+    const days = this.setup.config.policy.retain_days;
+    const cutoff = this.now() - days * 86_400_000;
+    try {
+      if (!(await lstat(dirname(path))).isDirectory()) return "invalid store directory";
+      if (kind === "run") {
+        const run = days ? await this.expired(path, id, cutoff) : undefined;
+        if (!run) return "run is missing or no longer eligible";
+        if (run.dev !== item.dev || run.ino !== item.ino) return "run directory changed";
+        if (run.finished_at !== item.finished_at) return "run timestamp changed";
+      } else {
+        const bytes = await this.pruneFileBytes(path);
+        if (!bytes) return "item is not a regular file";
+        if (createHash("sha256").update(bytes).digest("hex") !== item.sha256) return "file contents changed";
+        if (kind === "batch" && (!days || !(await this.batchExpired(JSON.parse(bytes.toString("utf8")), id, cutoff, claimedRuns)))) {
+          return "batch is no longer eligible";
+        }
+      }
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "item is missing" : "could not check item";
+    }
+  }
+
+  private async pruneFileBytes(path: string): Promise<Buffer | undefined> {
+    if (!(await lstat(path)).isFile()) return;
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if ((await file.stat()).isFile()) return await file.readFile();
+    } finally {
+      await file.close();
+    }
+  }
+
+  private async batchExpired(
+    record: unknown, id: string, cutoff: number, claimedRuns?: ReadonlyMap<string, string>,
+  ): Promise<boolean> {
+    if (typeof record !== "object" || record === null) return false;
+    const { batch_id, created_at, members } = record as Partial<BatchRecord>;
+    if (batch_id !== id || typeof created_at !== "number" || created_at >= cutoff || !Array.isArray(members)) return false;
+    for (const member of members) {
+      if (member?.run_id === undefined) continue;
+      if (typeof member.run_id !== "string" || !validId.test(member.run_id)) return false;
+      const meta = await this.meta(member.run_id);
+      if (meta && !FINAL_STATES.has(meta.state)) return false;
+      // The original path no longer holds this member after its run has been claimed.
+      const claim = claimedRuns?.get(member.run_id);
+      if (claim) {
+        const claimedMeta = await readJson<Meta>(join(claim, "meta.json"));
+        if (!claimedMeta || !FINAL_STATES.has(claimedMeta.state)) return false;
+      }
+    }
+    return true;
+  }
+
   /**
    * Removes finished runs and batches older than policy.retain_days, and config previews past their one hour, and
    * returns how many of each this call removed (#33, #59).
@@ -1778,21 +1964,13 @@ export class RunManager {
       return preview.success && this.now() - Date.parse(preview.data.created_at) > 3_600_000;
     });
     const days = this.setup.config.policy.retain_days;
-    if (!days) return { runs: 0, batches: 0, previews };
     const cutoff = this.now() - days * 86_400_000;
-    const runs = await this.pruneRuns(cutoff, at, options.dryRun);
+    const runs = days ? await this.pruneRuns(cutoff, at, options.dryRun) : 0;
     // After the runs: a batch goes once it is old and none of its members is still unfinished.
-    const batches = await this.pruneFiles("batches", at, options.dryRun, async (record, id) => {
-      if (record.batch_id !== id || typeof record.created_at !== "number" || record.created_at >= cutoff
-        || !Array.isArray(record.members)) return false;
-      for (const member of record.members as { run_id?: unknown }[]) {
-        if (member?.run_id === undefined) continue;
-        if (typeof member.run_id !== "string" || !validId.test(member.run_id)) return false;
-        const meta = await this.meta(member.run_id);
-        if (meta && !FINAL_STATES.has(meta.state)) return false;
-      }
-      return true;
-    });
+    const batches = days
+      ? await this.pruneFiles("batches", at, options.dryRun, (record, id) => this.batchExpired(record, id, cutoff))
+      : 0;
+    await this.pruneFiles("cleanup-previews", at, options.dryRun, async (record) => cleanupTokenExpired(record, this.now()));
     return { runs, batches, previews };
   }
 
@@ -1870,7 +2048,7 @@ export class RunManager {
   }
 
   /** The directory's identity when it holds an expired, finished run with this id; undefined otherwise. */
-  private async expired(dir: string, id: string, cutoff: number): Promise<{ dev: number; ino: number } | undefined> {
+  private async expired(dir: string, id: string, cutoff: number): Promise<{ dev: number; ino: number; finished_at: number } | undefined> {
     try {
       const info = await lstat(dir);
       if (!info.isDirectory() || !(await lstat(join(dir, "meta.json"))).isFile()) return;
@@ -1879,7 +2057,7 @@ export class RunManager {
       // Fall back to created_at only when finished_at is absent, not when it is null or malformed.
       const time = meta.finished_at === undefined ? meta.created_at : meta.finished_at;
       if (typeof time !== "number" || !Number.isFinite(time) || time >= cutoff) return;
-      return { dev: info.dev, ino: info.ino };
+      return { dev: info.dev, ino: info.ino, finished_at: time };
     } catch {
       return;
     }
