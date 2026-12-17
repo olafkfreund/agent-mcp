@@ -1,10 +1,12 @@
 import { constants, existsSync } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
+import { putBackFile } from "./cleanup.ts";
 import { worktreeRoot, type Config } from "./config.ts";
-import { acquireLock, checkProtected, git, OFFLINE, PolicyError } from "./policy.ts";
+import { acquireLock, checkProtected, git, lockHeld, OFFLINE, PolicyError } from "./policy.ts";
 import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
@@ -254,12 +256,47 @@ export type CleanEntry = {
   why?: string;
 };
 
-async function readRecord(dir: string, name: string): Promise<WorktreeRecord | undefined> {
-  const id = name.slice(0, -".json".length);
-  if (!name.endsWith(".json") || !validId.test(id)) return;
+const removeItemSchema = z.strictObject({
+  kind: z.literal("remove"),
+  run_id: z.string().refine((id) => validId.test(id)),
+  path: z.string().min(1),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  head: z.string().regex(/^[0-9a-f]{40,64}$/),
+  reason: z.enum(["merged", "abandoned"]),
+});
+
+const dropItemSchema = z.strictObject({
+  kind: z.literal("drop"),
+  run_id: z.string().refine((id) => validId.test(id)),
+  path: z.string().min(1),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+export const worktreeCleanItemSchema = z.discriminatedUnion("kind", [removeItemSchema, dropItemSchema]);
+export type WorktreeCleanItem = z.infer<typeof worktreeCleanItemSchema>;
+
+export type CleanPreviewResult = {
+  entries: CleanEntry[];
+  items: WorktreeCleanItem[];
+};
+
+export type CleanConfirmHooks = {
+  afterCheck?: () => Promise<void> | void;
+};
+
+export type CleanConfirmResult = {
+  refused?: string;
+  removed: { path: string; branchKept: boolean }[];
+  dropped: string[];
+  failures: { path: string; reason: string }[];
+  leftClaims: string[];
+};
+
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+function parseRecordBytes(id: string, bytes: Buffer): WorktreeRecord | undefined {
   try {
-    if (!(await lstat(join(dir, name))).isFile()) return;
-    const record = JSON.parse(await readFile(join(dir, name), "utf8")) as WorktreeRecord;
+    const record = JSON.parse(bytes.toString("utf8")) as WorktreeRecord;
     const text = (value: unknown) => typeof value === "string" && value.length > 0 && !value.includes("\0");
     if (record?.run_id !== id || ![record.path, record.common_dir].every((path) => text(path) && isAbsolute(path))
       || !text(record.branch) || !record.branch.startsWith("agent/") || !/^[0-9a-f]{40,64}$/.test(record.base_commit)
@@ -272,39 +309,124 @@ async function readRecord(dir: string, name: string): Promise<WorktreeRecord | u
   }
 }
 
+async function readRecordFile(file: string, id: string): Promise<{ record: WorktreeRecord; sha256: string } | undefined> {
+  try {
+    if (!(await lstat(file)).isFile()) return;
+    const bytes = await readFile(file);
+    const record = parseRecordBytes(id, bytes);
+    if (!record) return;
+    return { record, sha256: sha256(bytes) };
+  } catch {
+    return;
+  }
+}
+
+async function readRecord(dir: string, name: string): Promise<{ record: WorktreeRecord; sha256: string } | undefined> {
+  const id = name.slice(0, -".json".length);
+  if (!name.endsWith(".json") || !validId.test(id)) return;
+  return readRecordFile(join(dir, name), id);
+}
+
 const succeeds = (cwd: string, args: string[]) => git(cwd, args).then(() => true, () => false);
 
 /**
- * Removes worktrees agent-mcp created once they are merged into their base, or old with no commits (#34).
- * Never one with uncommitted or untracked work, in use by a run, or that no longer matches its record.
+ * Verifies that `record.path` is still the exact worktree described by `record`: same git dir, common dir, branch,
+ * creation marker, and optional expected gitDir / HEAD.
+ */
+async function checkWorktreeIdentity(
+  record: WorktreeRecord,
+  expected?: { gitDir?: string; head?: string },
+): Promise<{ ok: true; gitDir: string; head: string } | { ok: false; reason: string }> {
+  const { path, branch, common_dir } = record;
+  try {
+    const info = await lstat(path);
+    if (!info.isDirectory()) return { ok: false, reason: "no longer matches its record" };
+    const gitDir = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+    if (expected?.gitDir !== undefined && gitDir !== expected.gitDir) {
+      return { ok: false, reason: "no longer matches its record" };
+    }
+    const [common, current, marker, head] = await Promise.all([
+      git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((value) => realpath(value)),
+      git(path, ["branch", "--show-current"]),
+      readFile(join(gitDir, MARKER), "utf8").catch(() => undefined),
+      git(path, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+    ]);
+    if (common !== common_dir || current !== branch || gitDir === common || marker !== record.marker) {
+      return { ok: false, reason: "no longer matches its record" };
+    }
+    if (expected?.head !== undefined && head !== expected.head) {
+      return { ok: false, reason: "HEAD changed" };
+    }
+    return { ok: true, gitDir, head };
+  } catch {
+    return { ok: false, reason: "no longer matches its record" };
+  }
+}
+
+async function isWorktreeClean(path: string): Promise<boolean> {
+  return (await git(path, ["status", "--porcelain", "--untracked-files=all"])) === "";
+}
+
+async function removalReason(
+  record: WorktreeRecord, config: Config, now: number,
+): Promise<{ reason: "merged" | "abandoned" } | { kept: string }> {
+  const head = `refs/heads/${record.branch}`;
+  const commits = Number(await git(record.path, ["rev-list", "--count", `${record.base_commit}..${head}`]));
+  const merged = commits > 0 && record.base_ref !== undefined
+    && await succeeds(record.path, ["rev-parse", "--verify", "--quiet", record.base_ref])
+    && await succeeds(record.path, ["merge-base", "--is-ancestor", head, record.base_ref]);
+  const days = config.worktrees.retain_days;
+  const abandoned = commits === 0 && days > 0 && now - record.created_at > days * 86_400_000;
+  if (!merged && !abandoned) {
+    return { kept: commits > 0 ? "unmerged commits" : "recent" };
+  }
+  return { reason: merged ? "merged" : "abandoned" };
+}
+
+async function dropEligible(path: string, commonDir: string): Promise<boolean> {
+  if (await exists(path)) return false;
+  const listed = await git(commonDir, ["worktree", "list", "--porcelain", "-z"])
+    .then((list) => list.split("\0").includes(`worktree ${path}`), () => !existsSync(commonDir) ? false : undefined);
+  return listed === false;
+}
+
+/**
+ * Previews worktree cleanup without modifying worktrees or records (#34, #178).
+ * Returns display entries and bound items for `--confirm`.
  */
 export async function cleanWorktrees(
-  { stateDir, config, dryRun = false, now = Date.now() }: { stateDir: string; config: Config; dryRun?: boolean; now?: number },
-): Promise<CleanEntry[]> {
+  { stateDir, config, now = Date.now() }: { stateDir: string; config: Config; now?: number },
+): Promise<CleanPreviewResult> {
   const dir = recordsDir(stateDir);
   const names = await readdir(dir).catch((error) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
     throw new Error("the worktree records could not be read");
   });
-  const records = (await Promise.all(names.map((name) => readRecord(dir, name))))
-    .filter((record): record is WorktreeRecord => record !== undefined)
-    .sort((a, b) => a.created_at - b.created_at);
+  const loaded = (await Promise.all(names.map((name) => readRecord(dir, name))))
+    .filter((item): item is { record: WorktreeRecord; sha256: string } => item !== undefined)
+    .sort((a, b) => a.record.created_at - b.record.created_at);
   const entries: CleanEntry[] = [];
-  for (const record of records) entries.push(await cleanOne(record, join(dir, `${record.run_id}.json`), config, dryRun, now));
-  return entries;
+  const items: WorktreeCleanItem[] = [];
+  for (const { record, sha256: hash } of loaded) {
+    const preview = await previewOne(record, hash, config, now);
+    entries.push(preview.entry);
+    if (preview.item) items.push(preview.item);
+  }
+  return { entries, items };
 }
 
-async function cleanOne(record: WorktreeRecord, file: string, config: Config, dryRun: boolean, now: number): Promise<CleanEntry> {
-  const { path, branch, common_dir, base_commit, base_ref } = record;
-  const kept = (why: string): CleanEntry => ({ path, outcome: "kept", why });
+async function previewOne(
+  record: WorktreeRecord, hash: string, config: Config, now: number,
+): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
+  const { path, common_dir } = record;
+  const kept = (why: string): { entry: CleanEntry } => ({ entry: { path, outcome: "kept", why } });
   if (!(await exists(path))) {
     // Gone: drop the record once git no longer lists the worktree, or the repository itself is gone. The branch stays.
-    const listed = await git(common_dir, ["worktree", "list", "--porcelain", "-z"])
-      .then((list) => list.split("\0").includes(`worktree ${path}`), () => !existsSync(common_dir) ? false : undefined);
-    if (listed !== false) return kept("missing, still known to git");
-    if (dryRun) return { path, outcome: "would drop" };
-    await rm(file, { force: true });
-    return { path, outcome: "dropped" };
+    if (!(await dropEligible(path, common_dir))) return kept("missing, still known to git");
+    return {
+      entry: { path, outcome: "would drop" },
+      item: { kind: "drop", run_id: record.run_id, path, sha256: hash },
+    };
   }
   let gitDir: string;
   try {
@@ -312,55 +434,210 @@ async function cleanOne(record: WorktreeRecord, file: string, config: Config, dr
   } catch {
     return kept("no longer matches its record");
   }
-  let lock: string | undefined;
-  if (dryRun) {
-    // shortcut: a dry run takes no lock, so any lock file (even a stale one) reads as in use.
-    if (await exists(join(gitDir, "agent-mcp.lock"))) return kept("in use");
-  } else {
-    try {
-      lock = await acquireLock(gitDir);
-    } catch {
-      return kept("in use");
-    }
-  }
-  const release = async () => { if (lock) await rm(lock, { force: true }); };
+  let held: boolean;
   try {
-    // Identity under the lock: same repository, branch and creation marker, so a worktree re-added at this path
-    // or switched to another branch is never removed.
-    const [info, common, current, marker] = await Promise.all([
-      lstat(path),
-      git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((value) => realpath(value)),
-      git(path, ["branch", "--show-current"]),
-      readFile(join(gitDir, MARKER), "utf8").catch(() => undefined),
-    ]);
-    if (!info.isDirectory() || common !== common_dir || current !== branch || gitDir === common || marker !== record.marker) {
-      await release();
-      return kept("no longer matches its record");
-    }
-    if (await git(path, ["status", "--porcelain", "--untracked-files=all"]) !== "") {
-      await release();
-      return kept("uncommitted changes");
-    }
-    const head = `refs/heads/${branch}`;
-    const commits = Number(await git(path, ["rev-list", "--count", `${base_commit}..${head}`]));
-    const merged = commits > 0 && base_ref !== undefined
-      && await succeeds(path, ["rev-parse", "--verify", "--quiet", base_ref])
-      && await succeeds(path, ["merge-base", "--is-ancestor", head, base_ref]);
-    const days = config.worktrees.retain_days;
-    const abandoned = commits === 0 && days > 0 && now - record.created_at > days * 86_400_000;
-    if (!merged && !abandoned) {
-      await release();
-      return kept(commits > 0 ? "unmerged commits" : "recent");
-    }
-    if (dryRun) return { path, outcome: "would remove" };
-    // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
-    await git(common_dir, ["worktree", "remove", "--", path]);
-    lock = undefined; // removed with the worktree's git dir
-    const branchGone = await succeeds(common_dir, ["branch", "-d", "--", branch]);
-    await rm(file, { force: true });
-    return { path, outcome: "removed", ...(!branchGone && { why: "branch kept" }) };
+    held = lockHeld(gitDir);
   } catch {
-    await release();
+    held = true;
+  }
+  if (held) return kept("in use");
+  try {
+    const idCheck = await checkWorktreeIdentity(record, { gitDir });
+    if (!idCheck.ok) return kept(idCheck.reason);
+    if (!(await isWorktreeClean(path))) return kept("uncommitted changes");
+    const reason = await removalReason(record, config, now);
+    if ("kept" in reason) return kept(reason.kept);
+    return {
+      entry: { path, outcome: "would remove" },
+      item: {
+        kind: "remove",
+        run_id: record.run_id,
+        path,
+        sha256: hash,
+        head: idCheck.head,
+        reason: reason.reason,
+      },
+    };
+  } catch {
     return kept("git error");
+  }
+}
+
+/**
+ * Confirms and executes worktree cleanup for bound items from a preview token (#178).
+ * Phase 1 takes locks in path order, re-checks bindings, and claims records; any failure rolls back.
+ * Phase 2 removes worktrees (without `--force` or `-D`) and deletes their claimed records.
+ * Phase 3 deletes claimed stale records. Every held lock is released before returning.
+ */
+export async function cleanConfirmed(
+  { token, stateDir, config, now = Date.now(), hooks }:
+  { token: unknown[]; stateDir: string; config: Config; now?: number; hooks?: CleanConfirmHooks },
+): Promise<CleanConfirmResult> {
+  const parsed = z.array(worktreeCleanItemSchema).safeParse(token);
+  if (!parsed.success) {
+    return { refused: "invalid cleanup token items", removed: [], dropped: [], failures: [], leftClaims: [] };
+  }
+  const items = parsed.data;
+  const removals = items.filter((item): item is z.infer<typeof removeItemSchema> => item.kind === "remove");
+  const drops = items.filter((item): item is z.infer<typeof dropItemSchema> => item.kind === "drop");
+
+  const dir = recordsDir(stateDir);
+  const heldLocks = new Map<string, string>();
+  const gitDirByRunId = new Map<string, string>();
+  const recordsByRunId = new Map<string, WorktreeRecord>();
+  const claims: {
+    recordPath: string;
+    claimPath: string;
+    item: WorktreeCleanItem;
+    record?: WorktreeRecord;
+    gitDir?: string;
+  }[] = [];
+  const leftClaims: string[] = [];
+  const removed: { path: string; branchKept: boolean }[] = [];
+  const dropped: string[] = [];
+  const failures: { path: string; reason: string }[] = [];
+
+  const releaseLocks = async () => {
+    for (const lockPath of heldLocks.values()) {
+      await rm(lockPath, { force: true }).catch(() => {});
+    }
+    heldLocks.clear();
+  };
+
+  const rollbackClaims = async () => {
+    for (const claim of claims) {
+      const put = await putBackFile(claim.claimPath, claim.recordPath);
+      if ("left" in put) leftClaims.push(put.left);
+    }
+  };
+
+  const refuse = async (reason: string): Promise<CleanConfirmResult> => {
+    await rollbackClaims();
+    await releaseLocks();
+    return { refused: reason, removed: [], dropped: [], failures: [], leftClaims };
+  };
+
+  try {
+    // Phase 1: acquire locks in path order.
+    const sortedRemovals = [...removals].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    for (const item of sortedRemovals) {
+      if (!(await exists(item.path))) return await refuse(`${item.path}: worktree is gone`);
+      let gitDir: string;
+      try {
+        gitDir = await git(item.path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+      } catch {
+        return await refuse(`${item.path}: no longer matches its record`);
+      }
+      try {
+        const lockPath = await acquireLock(gitDir);
+        heldLocks.set(item.run_id, lockPath);
+        gitDirByRunId.set(item.run_id, gitDir);
+      } catch {
+        return await refuse(`${item.path}: in use`);
+      }
+    }
+
+    // Under locks, check every removal item against its binding.
+    for (const item of removals) {
+      const loaded = await readRecordFile(join(dir, `${item.run_id}.json`), item.run_id);
+      if (!loaded || loaded.sha256 !== item.sha256 || loaded.record.path !== item.path) {
+        return await refuse(`${item.path}: record changed or missing`);
+      }
+      const idCheck = await checkWorktreeIdentity(loaded.record, { gitDir: gitDirByRunId.get(item.run_id), head: item.head });
+      if (!idCheck.ok) return await refuse(`${item.path}: ${idCheck.reason}`);
+      try {
+        if (!(await isWorktreeClean(item.path))) return await refuse(`${item.path}: uncommitted changes`);
+        const reason = await removalReason(loaded.record, config, now);
+        if ("kept" in reason || reason.reason !== item.reason) return await refuse(`${item.path}: reason no longer holds`);
+      } catch {
+        return await refuse(`${item.path}: git error`);
+      }
+      recordsByRunId.set(item.run_id, loaded.record);
+    }
+
+    // Check every drop item against its binding.
+    for (const item of drops) {
+      const loaded = await readRecordFile(join(dir, `${item.run_id}.json`), item.run_id);
+      if (!loaded || loaded.sha256 !== item.sha256 || loaded.record.path !== item.path) {
+        return await refuse(`${item.path}: record changed or missing`);
+      }
+      if (!(await dropEligible(item.path, loaded.record.common_dir))) {
+        return await refuse(`${item.path}: no longer eligible to drop`);
+      }
+      recordsByRunId.set(item.run_id, loaded.record);
+    }
+
+    // Claim every listed record and recheck its bytes (and drop rule).
+    const claimUuid = randomUUID();
+    for (const item of [...removals, ...drops]) {
+      const recordPath = join(dir, `${item.run_id}.json`);
+      const claimPath = join(dir, `.pruning-${item.run_id}-${claimUuid}.json`);
+      try {
+        await rename(recordPath, claimPath);
+      } catch {
+        return await refuse(`${item.path}: record missing or could not be claimed`);
+      }
+      claims.push({
+        recordPath,
+        claimPath,
+        item,
+        record: recordsByRunId.get(item.run_id),
+        gitDir: gitDirByRunId.get(item.run_id),
+      });
+      const recheck = await readRecordFile(claimPath, item.run_id);
+      if (!recheck || recheck.sha256 !== item.sha256) {
+        return await refuse(`${item.path}: record changed`);
+      }
+      if (item.kind === "drop" && !(await dropEligible(item.path, recheck.record.common_dir))) {
+        return await refuse(`${item.path}: no longer eligible to drop`);
+      }
+    }
+
+    if (hooks?.afterCheck) await hooks.afterCheck();
+
+    // Phase 2: remove each worktree, re-verifying identity right before removal.
+    for (const claim of claims) {
+      if (claim.item.kind !== "remove") continue;
+      const record = claim.record!;
+      const idCheck = await checkWorktreeIdentity(record, { gitDir: claim.gitDir, head: claim.item.head });
+      if (!idCheck.ok) {
+        const put = await putBackFile(claim.claimPath, claim.recordPath);
+        if ("left" in put) leftClaims.push(put.left);
+        failures.push({ path: claim.item.path, reason: idCheck.reason });
+        continue;
+      }
+      try {
+        // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
+        await git(record.common_dir, ["worktree", "remove", "--", claim.item.path]);
+      } catch {
+        const put = await putBackFile(claim.claimPath, claim.recordPath);
+        if ("left" in put) leftClaims.push(put.left);
+        failures.push({ path: claim.item.path, reason: "git worktree remove failed" });
+        continue;
+      }
+      heldLocks.delete(claim.item.run_id); // removed with the worktree's git dir
+      const branchGone = await succeeds(record.common_dir, ["branch", "-d", "--", record.branch]);
+      try {
+        await unlink(claim.claimPath);
+      } catch {
+        leftClaims.push(claim.claimPath);
+      }
+      removed.push({ path: claim.item.path, branchKept: !branchGone });
+    }
+
+    // Phase 3: drop claimed records for stale entries.
+    for (const claim of claims) {
+      if (claim.item.kind !== "drop") continue;
+      try {
+        await unlink(claim.claimPath);
+      } catch {
+        leftClaims.push(claim.claimPath);
+      }
+      dropped.push(claim.item.path);
+    }
+
+    return { removed, dropped, failures, leftClaims };
+  } finally {
+    await releaseLocks();
   }
 }
