@@ -299,6 +299,10 @@ None yet.
 
 ## Evidence
 
+- 1 red: `node --test test/process-group.test.ts` on the old src → 4 fail (stopGroup returns undefined, not true/false)
+- 1: `node --test test/process-group.test.ts` → pass 4, fail 0
+- 1: test/process-group.test.ts
+
 ## Review triage
 
 - codex-plan r1: 7 findings

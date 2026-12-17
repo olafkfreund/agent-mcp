@@ -173,7 +173,8 @@ type Run = {
   release?: () => Promise<void>;
   handle?: RunHandle;
   stop?: Stopped;
-  stopping?: Promise<void>;
+  /** Resolves to whether the group stop was confirmed (always false unless the handle has afterStop, #159). */
+  stopping?: Promise<boolean>;
   stopStarted: Promise<void>;
   resolveStopStarted: () => void;
   finishing?: boolean;

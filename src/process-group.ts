@@ -28,12 +28,26 @@ function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
   }
 }
 
-export async function stopGroup(pgid: number | undefined, startTime: string | undefined, grace: number): Promise<void> {
-  if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 1) return;
+/**
+ * TERM, then KILL, the group's members. With `confirm` (#159), resolves true only once no process of the group is
+ * left, zombies included: a scan of /proc can miss a member forked during the stop. Otherwise resolves false.
+ */
+export async function stopGroup(pgid: number | undefined, startTime: string | undefined, grace: number, confirm = false): Promise<boolean> {
+  if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 1) return false;
   const linux = process.platform === "linux";
-  if (linux && !startTime) return;
-  const members = linux ? await groupMembers(pgid, startTime!) : [];
-  const sameGroup = () => linux ? members.some(({ pid, start_time }) => {
+  if (linux && !startTime) return false;
+  await round(pgid, linux ? await groupMembers(pgid, startTime!) : undefined, grace);
+  if (!confirm || !linux) return false;
+  if (await gone(pgid, grace)) return true;
+  const late = await groupMembers(pgid, startTime!);
+  // The leader's start time no longer matches: another group has this ID, so nothing here can be confirmed.
+  if (!late.length && processIdentity(pgid)) return false;
+  await round(pgid, late, grace);
+  return gone(pgid, grace);
+}
+
+async function round(pgid: number, members: { pid: number; start_time: string }[] | undefined, grace: number) {
+  const sameGroup = () => members ? members.some(({ pid, start_time }) => {
     const identity = processIdentity(pid);
     return identity?.start_time === start_time && identity.pgid === pgid && identity.session === pgid
       && identity.state !== "Z";
@@ -48,4 +62,14 @@ export async function stopGroup(pgid: number | undefined, startTime: string | un
   // Bounded: a member stuck in uninterruptible sleep must not hold the worktree lock forever.
   const giveUpAt = Date.now() + grace;
   while (sameGroup() && Date.now() < giveUpAt) await sleep(25, undefined, { ref: false });
+}
+
+/** Polls until kill(-pgid, 0) fails with ESRCH, for at least 200 ms. */
+async function gone(pgid: number, grace: number): Promise<boolean> {
+  const until = Date.now() + Math.max(grace, 200);
+  while (signalGroup(pgid, 0)) {
+    if (Date.now() >= until) return false;
+    await sleep(25, undefined, { ref: false });
+  }
+  return true;
 }
