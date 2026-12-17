@@ -30,42 +30,58 @@ claudexx sends this state with every transfer (`codexp.py` `project_state`), fro
 ## Proposed outcome
 
 - **O1.** A resumed run's prompt starts with a labelled note: current branch (or "detached"), short HEAD, and
-  counts of staged, unstaged and untracked files in the run's working folder.
-- **O2.** A new run (no `resume_session`), a dry run and a folder that is not a git work tree get no note,
-  and a git failure never fails the run.
+  counts of staged, unstaged and untracked files in the run's working folder. Exception: a Codex review with
+  `review_target` ignores the prompt (it already reports `prompt_ignored`), so its child never sees the note.
+- **O2.** A new run (no `resume_session`), a dry run and a folder that is not a git work tree get no note. A
+  git failure or a stalled git never fails or holds up the run: past a 2-second budget the run starts
+  without a note.
+- **O3.** Prompt redaction is unchanged: the text redacted from errors, structured output and the debug log
+  is still the caller's own prompt, so an adapter that echoes only that prompt is still redacted.
 
 ## Design
 
-- In `RunManager`, where the spec is built (`src/runs.ts:720-730`): when `request.resume_session` is set and
-  this is not a dry run, call a new `repoNote(cwd)` and prepend its text to the prompt with a blank line.
-- `repoNote` uses the existing `git()` helper from `src/policy.ts:241` (it already strips secrets from the
-  environment): `rev-parse --abbrev-ref HEAD`, `rev-parse --short HEAD`, `status --porcelain=v1 -z`. Counts:
-  staged = index column not space or `?`; unstaged = work-tree column not space; untracked = `??`.
+- `RunManager` gets an injectable `repoNote?: (cwd: string) => Promise<string | undefined>` option (like
+  `stopGroup`), defaulting to a new `repoNote` in `src/runs.ts`. Where the spec is built
+  (`src/runs.ts:720-730`): when `request.resume_session` is set and this is not a dry run, race the note
+  against a 2-second budget (`Promise.race` with a timer that resolves `undefined`, unref'd) and, if there is
+  a note, prepend it to the prompt with a blank line. Any rejection is caught and means no note.
+- The default `repoNote` runs `git` through `execFile` with the existing `gitEnv()` (`src/git-env.ts`), a
+  2-second `timeout` and `killSignal: "SIGKILL"`, so a stalled git is killed, not left behind. Commands:
+  `rev-parse --abbrev-ref HEAD`, `rev-parse --short HEAD`, `status --porcelain=v1 -z --untracked-files=all`.
+- Counts from porcelain: `??` is untracked only; otherwise staged when the index column is not a space,
+  unstaged when the work-tree column is not a space (one entry can be both). A rename's second `-z` field is
+  skipped.
 - Text, exactly:
   `[agent-mcp] Repository now (it may have changed since this session last ran): branch <b>, HEAD <h>, <s> staged, <u> unstaged, <n> untracked.`
-- Any git error, or a folder outside a work tree, returns no note. No file names are included (they can
-  carry secrets or be long); counts only.
+- `--abbrev-ref` printing `HEAD` means detached; no HEAD (no commit yet) or a folder outside a work tree
+  means no note. No file names are included; counts only.
 - The note goes in the prompt, not `instructions`, because a resumed backend may not re-read instructions.
-  The prompt redaction in errors (`redactPrompt`, line 242) covers it like any prompt text.
+- Redaction keeps the caller's prompt: the run keeps the original prompt (before the note) and passes that to
+  `redactPrompt` (`src/runs.ts:242`, used at lines 1119 and 1139) and to the debug log (`src/debuglog.ts:25`),
+  not `run.spec.prompt`.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 A resumed run's prompt starts with the repository note | a `test/runs.test.ts` case: a fake adapter records the spec's prompt for a resumed run in a repo with 1 staged, 1 unstaged, 1 untracked file on branch `main` | pre-merge |
-| O2 No note without resume, on a dry run or outside git; a git error never fails the run | test cases for a new run, a dry run and a non-git folder (the run still succeeds) | pre-merge |
+| O1 A resumed run's prompt starts with the repository note | a `test/runs.test.ts` case: a fake adapter records the spec's prompt for a resumed run in a repo on `main` with 1 staged, 1 unstaged and 2 untracked files under one new folder → `1 staged, 1 unstaged, 2 untracked`; and a resumed Codex `review_target` run still reports `prompt_ignored` | pre-merge |
+| O2 No note without resume, on a dry run or outside git; a failed or stalled git never blocks | cases: a new run (no note); a dry run where an injected `repoNote` counts calls (0) and `adapter.capabilities(spec)` sees no note; a non-git folder (run succeeds, no note); an injected `repoNote` that never resolves (the run reaches the adapter without a note, within the budget plus slack) | pre-merge |
+| O3 Prompt redaction still uses the caller's prompt | the existing redaction tests (`test/runs.test.ts:2577`, `:3498`) extended with a resumed run whose adapter echoes only the caller's prompt, including one under the short-prompt threshold: redacted as before | pre-merge |
 
 ## Steps
 
-1. `src/runs.ts`: add `repoNote(cwd)` and prepend it for resumed runs as designed; `test/runs.test.ts`: the
-   O1 and O2 cases with a fake adapter → verify with
-   `node --test --test-name-pattern "#176" test/runs.test.ts`, a red run before the change, and `npm run check`.
+1. `src/runs.ts`: the `repoNote` option and default, the budgeted race, the prepend, and redaction from the
+   caller's prompt; `test/runs.test.ts`: the O1, O2 and O3 cases → verify with
+   `node --test --test-name-pattern "#176" test/runs.test.ts`, a red run before the change, and
+   `npm run check`.
    Deps: none
-   Traps: `rev-parse --abbrev-ref HEAD` prints `HEAD` when detached (write "detached"); a new repo with no
-   commit has no HEAD (no note, no failure); porcelain `-z` renames take two fields.
+   Traps: `--abbrev-ref HEAD` prints `HEAD` when detached; a repo with no commit has no HEAD; `-z` renames
+   take two fields; a timer must be cleared or unref'd so tests don't hang; tests make their temp repos with
+   `git init` and a local `user.name`/`user.email`.
    Skills: none
-2. `docs/tools.md` (the `resume_session` row) and `CHANGELOG.md` Unreleased: one line each saying a resumed
-   run's prompt starts with the repository note → verify with `npm run check` (link test).
+2. `docs/tools.md` (the `resume_session` row, line 119) and `CHANGELOG.md` Unreleased: one line each saying a
+   resumed run's prompt starts with the repository note, except a Codex `review_target` review →
+   verify with `npm run check` (link test).
    Deps: 1
    Traps: none
    Skills: none
@@ -86,3 +102,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 5 findings
+- codex-plan r1 F1 [blocker] prepending the note to run.spec.prompt would break prompt redaction, which matches the exact prompt => fixed (redaction keeps the caller's prompt; O3 and extended redaction tests)
+- codex-plan r1 F2 [blocker] a stalled git could hold up admission after a worktree is made => fixed (2-second budgeted race, git killed on timeout, injectable repoNote, a never-resolving probe test)
+- codex-plan r1 F3 `??` counted as both unstaged and untracked; untracked folders collapsed => fixed (`??` untracked only, `--untracked-files=all`, two files in one new folder in the check)
+- codex-plan r1 F4 a resumed Codex review_target run drops the prompt, so the note never arrives => fixed (stated as an exception in O1 and the docs; the test checks prompt_ignored is kept)
+- codex-plan r1 F5 the dry-run check could not fail => fixed (injected repoNote call count is 0, and capabilities(spec) sees no note)
