@@ -37,7 +37,7 @@ dependencies: []
 
 # Plan: preview, confirm and quarantine for runs prune and worktree clean
 
-This plan carries over every decision of the approved spec, revision 4
+This plan carries over every decision of the approved spec, revision 5
 (`spec/2026-12-17-178-cleanup-preview-quarantine.md`). Out of scope: dirty-worktree removal (#182) and
 claim ownership between prune passes (#183).
 
@@ -127,14 +127,22 @@ is listed for removal, and only a live lock reads as `in use`.
      its rule too.
    - Any failure releases the locks this confirm took, puts the records back with no replace, and exits 1.
 2. **Remove.** For each worktree:
-   - run `git worktree remove -- <path>` (no `--force`), then `git branch -d`, then delete that worktree's
-     claimed record;
-   - if `git worktree remove` fails, put its record back with no replace, and go on to the next one.
+   - Run the identity check again just before removal: git dir, common dir, branch, marker and `HEAD`. A
+     different worktree moved into the path fails it. That counts as a failed removal: the worktree is
+     kept, and its record goes back.
+   - Run `git worktree remove -- <path>` (no `--force`), then `git branch -d`, then delete that worktree's
+     claimed record.
+   - If `git worktree remove` fails, put the record back with no replace, and go on to the next one.
+   - If git removed the worktree but its claimed record can't be deleted, the worktree still counts as
+     removed. Report the claim path, exit 1 at the end, and go on. The same applies to a record to drop.
 3. **Drop.** Delete the claimed records of the records to drop. Print `removed`, `dropped` and
    `removed <n> worktrees`.
    - If any removal failed, exit 1 with `removed <n> of <total>`, and `<path>: <reason>` for each failure.
    - A record that could not be put back is reported with its claim path.
    - Every lock this confirm still holds is released before it exits.
+
+**Known gap (spec).** A worktree moved with plain `git` between the last identity check and
+`git worktree remove` is not caught. The docs say so.
 
 **Breaking change.** Plain `runs prune` and `worktree clean` now only preview, and exit 0.
 
@@ -256,6 +264,12 @@ is listed for removal, and only a live lock reads as `in use`.
      removed, the 2nd keeps its record, the stale record is dropped, and every lock is released.
    - **Stale lock:** a worktree with a stale lock is listed by the preview and removed by the confirm. One
      with a live lock is `kept (in use)`.
+   - **Swapped worktree:** in the hook between the check and the removal, move the listed worktree away
+     with `git worktree move`. Then move another clean worktree from the same repository into its path.
+     Both worktrees survive, and the output reports the failed removal.
+   - **Record unlink fails:** a worktree's record unlink fails after git removed the worktree (make the
+     records folder 0555 in the hook; skipped as root). The worktree counts as removed, the claim path is
+     reported, later items still run, every lock is released, and the exit is 1.
    - **Made dirty:** a worktree made dirty after the check (an injected hook between check and remove) is
      refused by git. The output says `removed <n> of <total>`, the file is still there, and the locks are
      released.
@@ -289,7 +303,8 @@ is listed for removal, and only a live lock reads as `in use`.
 5. **Docs.** `CHANGELOG.md` puts the breaking change first. The other files:
    - `docs/tools.md` (598-655);
    - `docs/config.md` (352-357, 424);
-   - `docs/security.md` (174): the tokens, and the leftover race (#183);
+   - `docs/security.md` (174): the tokens, the leftover race (#183), and the plain-`git` gap before
+     removal;
    - `docs/onboarding.md` (483-494);
    - `skills/agent-mcp-delegate/SKILL.md:52`.
 
