@@ -1,12 +1,12 @@
 ---
-status: approved
+status: draft
 issue: 178
 intent: intent/2026-12-17-178-cleanup-preview-quarantine.md
 ---
 
 # Spec: preview, confirm and quarantine for runs prune and worktree clean
 
-Revision 4. Revision 3 was written for the narrowed intent the owner approved on 2026-12-17 (`188e673`),
+Revision 5 fixes Codex plan review round 4, F1 and F3. Revision 4. Revision 3 was written for the narrowed intent the owner approved on 2026-12-17 (`188e673`),
 after two Codex plan reviews. Revision 4 fixes Codex plan review round 3: F1, F2, F4 and F6 in the plan's
 Review triage. Out of scope:
 
@@ -91,6 +91,9 @@ agent-mcp runs prune --confirm <uuid>
 - `--confirm` together with `--dry-run` is a usage error.
 - **The server's prune** (at start, then daily, `src/server.ts:945-952`) does not change. It needs no token,
   and keeps its per-item claim, check and delete.
+- **What stays open.** The lock is agent-mcp's own. A worktree moved with plain `git` between the last
+  identity check and `git worktree remove` is not caught. That window is one process call long, and only
+  the owner's own `git` commands can act in it. The docs say so.
 - **The leftover rule is unchanged.** A `.pruning-*` folder is deleted by the next pass
   (`src/runs.ts:1835-1838`). A confirm that crashes after phase 2 has its claims deleted by the next pass.
   Every claim it made was listed in the preview, but one it had not yet checked again could hold a
@@ -121,11 +124,18 @@ never list a worktree with a stale lock. The preview now uses the read-only `loc
    - If anything fails, release the locks this confirm took, put the records back with no replace, remove
      nothing, and exit 1, naming the item and the reason.
 2. **Remove.** For each worktree, run what `cleanOne` runs today:
+   - run the identity check once more, right before removing: git dir, common dir, branch, marker and
+     `HEAD` (round 4 F1). Every linked worktree has its own admin dir and marker. So a different worktree
+     moved into the listed path fails this check, and is treated as a failed removal: it is kept, and its
+     record goes back;
    - `git worktree remove -- <path>` with no `--force`, so git still refuses a tree that became dirty after
      the check;
    - then `git branch -d`, and deleting that worktree's claimed record;
    - if `git worktree remove` fails, put that worktree's record back with no replace, and go on with the
-     next worktree (F4).
+     next worktree (F4);
+   - if git removed the worktree but its claimed record can't be deleted, the worktree still counts as
+     removed. The claim path is reported, the confirm exits 1, and it goes on with the next item (round 4
+     F3). The same goes for a record to drop in phase 3.
 3. **Drop** each record to drop that was moved aside. Print `removed <path>` and `dropped <path>` lines,
    and `removed <n> worktrees`.
    - If any removal failed, exit 1 with `removed <n> of <total>`, and `<path>: <reason>` for each worktree
@@ -200,6 +210,10 @@ never list a worktree with a stale lock. The preview now uses the read-only `loc
   - The 2nd of 3 worktree removals fails, with a stale record also listed: the 1st and 3rd are removed,
     the 2nd keeps its record, the stale record is dropped, and every lock is released (F4).
   - The record of a worktree to remove, replaced after the check, is never deleted (F2).
+  - A different clean worktree moved into a listed path after the first check survives, and so does the
+    moved one (round 4 F1).
+  - A record unlink fails after git removed its worktree: the worktree counts as removed, the claim path is
+    reported, later items still run, and every lock is released (round 4 F3).
   - A file put back over a replacement keeps the replacement, and the claim's path is reported.
   - A record replaced after the check is never deleted.
   - A delete made to fail after phase 2 reports `pruned <n> of <total>` with the claim path.

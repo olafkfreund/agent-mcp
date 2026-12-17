@@ -308,18 +308,23 @@ is listed for removal, and only a live lock reads as `in use`.
 ## Tests
 
 - `npm run check`: lint, both type checks and every test must pass.
-- By hand: `XDG_STATE_HOME=<tmp> agent-mcp runs prune`, then `--confirm <token>`, then the same token again.
-  Expected: the preview, then `pruned …`, then `token unknown, used or expired`.
+- By hand, with one temporary state dir for all three calls:
+  1. Seed it: run one `agent-mcp run_start` dry run, or copy one finished run folder from a test fixture.
+     Then set `policy.retain_days` to 1 and age the run's `finished_at` by 2 days.
+  2. `XDG_STATE_HOME=<tmp> agent-mcp runs prune`, then `--confirm <token>`, then the same token again.
+
+  Expected: the preview lists the run, then `pruned 1 runs, …`, then `token unknown, used or expired`.
 
 ## Rollback
 
 Revert the merge commit and redeploy the previous nixos_config bump. The previous version never reads or
 removes what this one leaves behind:
 
-- files in `<state>/cleanup-previews/`, which are inert tokens;
-- `.pruning-*.json` file claims in the batches, config-previews and worktree records folders.
-
-Delete them by hand. The previous version's prune does still delete leftover `.pruning-*` run folders.
+- Files in `<state>/cleanup-previews/` are inert tokens. Delete them by hand.
+- `.pruning-*.json` file claims in the batches, config-previews and worktree records folders are left by a
+  failed confirm, and may be the only copy of a file. Keep them. Inspect each one and move it back by hand
+  if its original name is free. Never delete them unread.
+- The previous version's prune still deletes leftover `.pruning-*` run folders.
 
 ## Deviations
 
@@ -357,3 +362,8 @@ None yet.
 - codex-plan r3 F6 the helper migration breaks the stale-lock test: a dry run reads any lock as in use, so a preview-first clean never lists a stale-locked worktree; cleanConfirmed has no test clock => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r3 F7 step 1 implements the single-use deletion gate and the rollback primitives, so it is heavy, with a failing-before check => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r3 F8 Rollback says the previous version's prune removes token files and file claims; it does not => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r4: 4 findings
+- codex-plan r4 F1 a different clean worktree moved into a listed path after the identity check is removed, since git worktree remove addresses the path => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r4 F2 Rollback tells the owner to delete .pruning-*.json claims, which a failed confirm may leave as the only copy of a record => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r4 F3 a failed record unlink after git removed the worktree, or of a stale record, has no specified outcome => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r4 F4 the manual token-reuse check runs on an empty store, where a preview writes no token => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
