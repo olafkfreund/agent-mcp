@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 174
 spec: spec/2026-12-17-174-event-log-secret-mask.md
 coders:
