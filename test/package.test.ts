@@ -99,8 +99,54 @@ test("the plugin's SessionStart hook and commands are registered exactly (#37)",
 
 const docs = [
   "README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
-  ...["install", "tools", "config", "guided-setup", "security", "adapters"].map((name) => `docs/${name}.md`),
+  ...["install", "tools", "config", "guided-setup", "security", "adapters", "onboarding", "showcase", "workflow", "project-policy"].map((name) => `docs/${name}.md`),
 ];
+
+/** The lines GitHub renders as Markdown: fenced code blocks (GFM rules) are left out. */
+function prose(text: string): string[] {
+  const lines: string[] = [];
+  let fence: { char: string; length: number } | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (fence) {
+      // Only a bare marker of the same kind, at least as long, closes a fence; `~~~js` inside one does not.
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = undefined;
+      continue;
+    }
+    const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (open) fence = { char: open[1][0], length: open[1].length };
+    else lines.push(line);
+  }
+  return lines;
+}
+
+/** GitHub's heading anchors: rendered text, lower-cased, punctuation dropped, spaces to `-`, repeats numbered. */
+function anchors(text: string): Set<string> {
+  const result = new Set<string>();
+  for (const line of prose(text)) {
+    for (const [, id] of line.matchAll(/<a\b[^>]*\b(?:id|name)=["']([^"']+)["']/gi)) result.add(id);
+    const heading = line.match(/^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
+    if (!heading) continue;
+    // Code spans keep their text as written; elsewhere emphasis markers are not part of the rendered text.
+    const rendered = heading[1].split(/(`[^`]*`)/).map((part) => part.startsWith("`") ? part.slice(1, -1)
+      : part.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/<[^>]+>/g, "").replace(/\*+/g, "")
+        .replace(/(^|[^\p{L}\p{N}_])_+|_+(?=[^\p{L}\p{N}_]|$)/gu, "$1")).join("");
+    const slug = rendered.toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, "").replace(/ /g, "-");
+    let id = slug;
+    for (let n = 1; result.has(id); n++) id = `${slug}-${n}`;
+    result.add(id);
+  }
+  return result;
+}
+
+test("doc anchors follow GitHub's rules for fences, repeats, emphasis and code spans (#175)", () => {
+  const fenced = ["~~~", "~~~js", "# Inside", "~~~", "# Outside"].join("\n");
+  assert.deepEqual([...anchors(fenced)], ["outside"]);
+  assert.deepEqual(prose("```md\n[x](#gone)\n```\nafter"), ["after"]);
+  assert.deepEqual([...anchors("# Foo\n# Foo-1\n# Foo")], ["foo", "foo-1", "foo-2"]);
+  assert.ok(anchors("## __Setup__ and *more*").has("setup-and-more"));
+  assert.ok(anchors("### `child_mcp_tools` rules").has("child_mcp_tools-rules"));
+});
 
 test("the install output in the docs is what install prints", { timeout: 30_000 }, async (t) => {
   const home = await mkdtemp(join(tmpdir(), "agent-mcp-docs-"));
@@ -116,11 +162,29 @@ test("the install output in the docs is what install prints", { timeout: 30_000 
 });
 
 test("relative links in the docs resolve, and nothing names the owner's machines", async () => {
+  const anchorCache = new Map<string, Set<string>>();
+  const getAnchors = async (absPath: string) => {
+    let set = anchorCache.get(absPath);
+    if (!set) {
+      set = anchors(await readFile(absPath, "utf8"));
+      anchorCache.set(absPath, set);
+    }
+    return set;
+  };
   for (const doc of docs) {
     const content = await text(doc);
-    for (const [, target] of content.matchAll(/\]\(([^)\s]+)\)/g)) {
-      if (/^(https?:|#)/.test(target)) continue;
-      await access(join(root, dirname(doc), target.split("#")[0])).catch(() => assert.fail(`${doc}: ${target}`));
+    anchorCache.set(join(root, doc), anchors(content));
+    for (const [, target] of prose(content).join("\n").matchAll(/\]\(([^)\s]+)\)/g)) {
+      if (/^https?:/.test(target)) continue;
+      const hash = target.indexOf("#");
+      const filePart = decodeURIComponent((hash === -1 ? target : target.slice(0, hash)).split("?")[0]);
+      const fragment = hash === -1 ? "" : decodeURIComponent(target.slice(hash + 1));
+      const resolved = filePart ? join(root, dirname(doc), filePart) : join(root, doc);
+      if (filePart) await access(resolved).catch(() => assert.fail(`${doc}: ${target}`));
+      if (fragment) {
+        const targetAnchors = await getAnchors(resolved);
+        assert.ok(targetAnchors.has(fragment), `${doc}: ${target} (missing #${fragment})`);
+      }
     }
     if (doc === "docs/notes/spikes.md") continue;
     assert.doesNotMatch(content, /\bp(510|620)\b|\/home\/|\/run\/agenix|[\w.+-]+@[\w-]+\.[a-z]{2,}/i, doc);

@@ -1,8 +1,10 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { MAX_DENIALS, type Denial } from "./denials.ts";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import type { z } from "zod";
 import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
 import { UnsupportedError } from "./backends/types.ts";
@@ -19,6 +21,7 @@ import { appendLabel, readAll, readLabels } from "./route-memory.ts";
 import { floorOf, next, pick, rungOf, type RouteAttempt, type RouteOutcome, type RoutingBackend } from "./routing.ts";
 import { skillFolders } from "./config.ts";
 import { debugLog } from "./debuglog.ts";
+import { gitEnv } from "./git-env.ts";
 import { ACP_PROBE_KEY, gateState, probeFor, readProbesOrEmpty, type BackendProbe } from "./probes.ts";
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
@@ -161,6 +164,7 @@ type Run = {
   /** How many waiting_on writes advise() has queued (#66). */
   advised?: number;
   spec: RunSpec;
+  originalPrompt: string;
   before: Snapshot;
   /** Paths agent-mcp put into a created worktree; left out of both snapshots (#34). */
   exclude: string[];
@@ -249,6 +253,37 @@ function redactPrompt(value: unknown, prompt: string): unknown {
   return value;
 }
 
+const exec = promisify(execFile);
+const REPO_NOTE_MS = 2_000;
+
+async function repoNote(cwd: string): Promise<string | undefined> {
+  const env = { ...gitEnv(), GIT_OPTIONAL_LOCKS: "0" };
+  const git = (...args: string[]) => exec("git", [...GIT_SAFE, ...args], {
+    cwd, env, timeout: REPO_NOTE_MS, killSignal: "SIGKILL",
+  });
+  const [{ stdout: branch }, { stdout: head }, { stdout: status }] = await Promise.all([
+    git("rev-parse", "--abbrev-ref", "HEAD"),
+    git("rev-parse", "--short", "HEAD"),
+    git("status", "--porcelain=v1", "-z", "--untracked-files=all"),
+  ]);
+  let staged = 0;
+  let unstaged = 0;
+  let untracked = 0;
+  const fields = status.split("\0");
+  for (let i = 0; i < fields.length - 1; i++) {
+    const [index, workTree] = fields[i]!;
+    if (index === "?" && workTree === "?") {
+      untracked++;
+      continue;
+    }
+    if (index !== " ") staged++;
+    if (workTree !== " ") unstaged++;
+    if (index === "R" || workTree === "R" || index === "C" || workTree === "C") i++;
+  }
+  const name = branch.trim();
+  return `[agent-mcp] Repository now (it may have changed since this session last ran): branch ${name === "HEAD" ? "detached" : name}, HEAD ${head.trim()}, ${staged} staged, ${unstaged} unstaged, ${untracked} untracked.`;
+}
+
 const acpWarned = new Set<string>();
 /** Once per backend and version: the run is admitted as before, but nothing shows the isolated launch denies (#126). */
 function acpWarn(backend: string, version: string): void {
@@ -265,6 +300,7 @@ export class RunManager {
   private readonly serverId: string;
   private readonly killAfterMs: number;
   private readonly stopGroup: typeof stopGroup;
+  private readonly repoNote: typeof repoNote;
   private readonly schemaLimitMs: number;
   private readonly appendEvents: (path: string, text: string) => Promise<void>;
   private readonly readMeta: (id: string) => Promise<Meta | undefined>;
@@ -296,6 +332,7 @@ export class RunManager {
     killAfterMs?: number;
     /** Tests only: the process-group stop (#159). */
     stopGroup?: typeof stopGroup;
+    repoNote?: typeof repoNote;
     /** Tests only: the output_schema check's time limit (#82). */
     schemaLimitMs?: number;
     appendEvents?: (path: string, text: string) => Promise<void>;
@@ -317,6 +354,7 @@ export class RunManager {
     this.serverId = options.serverId ?? randomUUID();
     this.killAfterMs = options.killAfterMs ?? 10_000;
     this.stopGroup = options.stopGroup ?? stopGroup;
+    this.repoNote = options.repoNote ?? repoNote;
     this.schemaLimitMs = options.schemaLimitMs ?? SCHEMA_LIMIT_MS;
     this.appendEvents = options.appendEvents ?? appendFile;
     this.readMeta = options.readMeta ?? ((id) => this.meta(id));
@@ -719,9 +757,14 @@ export class RunManager {
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
       const caps = capFor(kind, backend, settings, request);
+      const note = request.resume_session && !dry
+        ? await within(Promise.resolve().then(() => this.repoNote(cwd)).catch(() => undefined), Date.now() + REPO_NOTE_MS, () => undefined)
+        : undefined;
+      const originalPrompt = prompt ?? "";
       const spec: RunSpec = {
         // A dry run has no prompt; its spec only feeds the checks below and never reaches an adapter's start.
-        kind, prompt: prompt ?? "", cwd, role, instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...caps, agent: request.agent ?? settings.agent,
+        kind, prompt: note ? `${note}\n\n${originalPrompt}` : originalPrompt, cwd, role,
+        instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         ...(this.acpProbe && { acp_probe: true as const }),
@@ -776,7 +819,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, before, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, denials: [], policy, project,
+        meta, adapter, spec, originalPrompt, before, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, denials: [], policy, project,
         writes: Promise.resolve(), pending: [], pendingDenials: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -903,7 +946,7 @@ export class RunManager {
         }
         this.running--;
         this.drain();
-      }).catch((error) => debugLog(this.stateDir, "run_execution", error, run.meta.run_id, run.spec.prompt));
+      }).catch((error) => debugLog(this.stateDir, "run_execution", error, run.meta.run_id, run.originalPrompt));
     }
     // Each run still queued records why, written only on a change (#66). A run that fits waits for a slot.
     for (const run of this.queue) {
@@ -922,7 +965,7 @@ export class RunManager {
     const n = run.advised = (run.advised ?? 0) + 1;
     run.writes = run.writes.then(() => atomicMeta(run.spec.runDir, meta).catch((error) => {
       if (run.advised === n && run.meta.waiting_on === waiting) run.meta.waiting_on = undefined;
-      return debugLog(this.stateDir, "meta_write", error, run.meta.run_id, run.spec.prompt);
+      return debugLog(this.stateDir, "meta_write", error, run.meta.run_id, run.originalPrompt);
     }));
   }
 
@@ -975,7 +1018,7 @@ export class RunManager {
             // Once per run: a full disk must not flood the debug log.
             if (run.eventLost) return;
             run.eventLost = true;
-            return debugLog(this.stateDir, "event_append", error, run.meta.run_id, run.spec.prompt);
+            return debugLog(this.stateDir, "event_append", error, run.meta.run_id, run.originalPrompt);
           }
         });
         void run.writes.catch(() => {});
@@ -1012,7 +1055,7 @@ export class RunManager {
           ]));
         } catch (error) {
           // Chained into the run's writes, which finish awaits: a slow log must not run into the run's timeout.
-          run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", error, run.meta.run_id, run.spec.prompt));
+          run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", error, run.meta.run_id, run.originalPrompt));
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
             ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
@@ -1063,7 +1106,7 @@ export class RunManager {
     } finally {
       clearTimeout(timer);
       // Not awaited: the review needs a slot of its own, and this run would hold one while it waits (#35).
-      if (run.reviewing) void this.followReview(run).catch((error) => debugLog(this.stateDir, "follow_review", error, run.meta.run_id, run.spec.prompt));
+      if (run.reviewing) void this.followReview(run).catch((error) => debugLog(this.stateDir, "follow_review", error, run.meta.run_id, run.originalPrompt));
       else await this.dispose(run);
     }
   }
@@ -1116,7 +1159,7 @@ export class RunManager {
     if (failure) outcome = { ...outcome, final_text: "", structured_output: undefined };
     const decision = verdict(run.before, after, outcome, run.spec.kind, schema);
     const session = outcome.session_id ?? run.handle?.sessionId();
-    const prompt = run.spec.prompt;
+    const prompt = run.originalPrompt;
     if (outcome.diagnostic) {
       const diagnostic = outcome.diagnostic;
       run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter_diagnostic", new Error(diagnostic), run.meta.run_id, prompt));
@@ -1173,7 +1216,7 @@ export class RunManager {
     try {
       if (!run.reviewStop) {
         const diff = await readFile(join(run.spec.runDir, "diff.patch"), "utf8");
-        const prompt = reviewPrompt(run.spec.prompt, run.meta.result?.changed_files ?? [], diff);
+        const prompt = reviewPrompt(run.originalPrompt, run.meta.result?.changed_files ?? [], diff);
         const at = this.now() + 45_000;
         const request = runRequestSchema.parse({
           backend, kind: "review", role: "reviewer", prompt, cwd: run.spec.cwd, wait_s: 0, tier: run.meta.tier,
@@ -1206,7 +1249,7 @@ export class RunManager {
         }
       }
     } catch (error) {
-      await debugLog(this.stateDir, "review_chain", error, run.meta.run_id, run.spec.prompt);
+      await debugLog(this.stateDir, "review_chain", error, run.meta.run_id, run.originalPrompt);
       if (child) {
         this.requestStop(child, "cancelled");
         await child.done;
