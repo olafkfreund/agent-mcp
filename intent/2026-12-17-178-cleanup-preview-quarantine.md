@@ -65,18 +65,13 @@ step fails.
 
 ## Open questions
 
-The owner must decide these. My recommendation comes first in each.
+None. Settled by the owner on 2026-12-17 (intent approved with the recommendations):
 
-1. **The server's automatic prune.** (a) It keeps deleting runs past `retain_days` without a token, because
-   that retention is the owner's own config, but it goes through quarantine and restore too. (b) It stops
-   deleting and only reports what is due, so every prune needs the owner.
-2. **Breaking change on the CLI.** (a) Plain `runs prune` and `worktree clean` become the preview, and a
-   new `--confirm <token>` deletes. `--dry-run` stays as an alias for the preview. (b) Keep the delete-at-once
-   default and add the token as an opt-in.
-3. **Quarantine lifetime.** (a) Quarantine only guards a single command: an item is deleted at the end of
-   the command that moved it, or moved back if that command fails. No trash bin, no restore command. (b) Keep
-   quarantined items for N days with a `restore` command, at the cost of disk space and a new command.
-4. **Removing a dirty worktree (O4).** (a) Add it, behind an explicit flag on the preview (for example
-   `--include-dirty`), so the token covers it and the patch is saved first. (b) Leave it out, and keep the
-   manual `git worktree remove --force` for that case.
-5. **Token lifetime.** (a) 10 minutes. (b) An hour, like config previews.
+1. The server's automatic prune keeps deleting runs past `retain_days` without a token, through the same
+   quarantine and restore.
+2. Plain `runs prune` and `worktree clean` become the preview; `--confirm <token>` deletes; `--dry-run`
+   stays as an alias for the preview.
+3. Quarantine guards a single command only: no trash bin, no restore command.
+4. A dirty worktree can be removed, behind an explicit flag on the preview (`--include-dirty`), with its patch
+   saved first.
+5. A token is valid for 10 minutes.
