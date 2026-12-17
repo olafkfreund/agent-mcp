@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 175
 coders:
   1: agy    # another provider named: the owner asked for Codex and agy as coders
@@ -94,6 +94,7 @@ None yet.
 ## Evidence
 
 ## Review triage
+
 - codex-plan r1: 2 findings
 - codex-plan r1 F1 [blocker] O3's checks would pass if the job scanned only the current tree => fixed (a disposable repo with a synthetic token added then deleted must make the pinned command exit 1)
 - codex-plan r1 F2 O2's page set was ambiguous: three more nested Markdown files exist => fixed (O2 names the exact 15 pages and the ones left out)
