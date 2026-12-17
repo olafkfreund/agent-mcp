@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 178
 spec: spec/2026-12-17-178-cleanup-preview-quarantine.md
 coders:
