@@ -312,6 +312,9 @@ None yet.
 - O3: `#159 a change written by a process left in the group after done is reported` → pass
 - O4: `#159 afterStop runs only once the group stop has resolved, with the leftover writer gone`, `#159 an unconfirmed group stop (resolves false|rejects)`, `#159 a handle with no PID is unconfirmed and still checked` → pass
 - O5: `#159 an agy run that changes nothing`, `#159 a handle without afterStop keeps today's stop and events`, existing #149 tests → pass
+- 4: `grep -n "#159" docs/security.md CHANGELOG.md` → CHANGELOG.md:6, docs/security.md:418, 423
+- 4: `npm run check` → pass 807, fail 0, skipped 0
+- O5: `npm run check` → pass 807, fail 0, skipped 0
 
 ## Review triage
 
