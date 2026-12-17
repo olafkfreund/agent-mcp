@@ -309,8 +309,10 @@ is listed for removal, and only a live lock reads as `in use`.
 
 - `npm run check`: lint, both type checks and every test must pass.
 - By hand, with one temporary state dir for all three calls:
-  1. Seed it: run one `agent-mcp run_start` dry run, or copy one finished run folder from a test fixture.
-     Then set `policy.retain_days` to 1 and age the run's `finished_at` by 2 days.
+  1. Seed it the way `plant()` does in `test/runs.test.ts:1494`: write
+     `<tmp>/agent-mcp/runs/manual-1/meta.json` as
+     `{"run_id":"manual-1","state":"succeeded","created_at":<ms 40 days ago>,"finished_at":<ms 40 days ago>}`.
+     The default `retain_days` of 30 makes it eligible.
   2. `XDG_STATE_HOME=<tmp> agent-mcp runs prune`, then `--confirm <token>`, then the same token again.
 
   Expected: the preview lists the run, then `pruned 1 runs, …`, then `token unknown, used or expired`.
