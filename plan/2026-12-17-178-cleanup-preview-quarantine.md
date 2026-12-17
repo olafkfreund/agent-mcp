@@ -364,6 +364,7 @@ None yet.
 - 5: `node --test test/package.test.ts` → 8 pass, 0 fail
 - 5: `node src/cli.ts --help` → shows `prune --confirm <token>` (token valid 10 minutes) and `clean --confirm <token>`
 - 5: docs/tools.md
+- 1: `npm run check` → exit 0; 862 tests, 862 pass, 0 fail (after the codex-diff r1 fixes)
 ## Review triage
 - codex-plan r1: 9 findings
 - codex-plan r1 F1 [blocker] the patch loses changes that are staged but reverted in the working tree (read-tree HEAD + add -A ignores the real index); dirty submodules are not covered => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
@@ -399,3 +400,11 @@ None yet.
 - codex-plan r4 F2 Rollback tells the owner to delete .pruning-*.json claims, which a failed confirm may leave as the only copy of a record => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r4 F3 a failed record unlink after git removed the worktree, or of a stale record, has no specified outcome => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r4 F4 the manual token-reuse check runs on an empty store, where a preview writes no token => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-diff r1: 6 findings
+- codex-diff r1 F1 runs prune --confirm created and chmodded the run store before checking the token (src/commands.ts:393) => fixed (6acf4e0)
+- codex-diff r1 F2 a lock that cleanConfirmed could not release was dropped silently (src/worktrees.ts:501-504) => fixed (6acf4e0)
+- codex-diff r1 F3 useCleanupToken blocked on a FIFO at a token path (src/cleanup.ts:59) => fixed (6acf4e0)
+- codex-diff r1 F4 worktree preview probes could lazily fetch objects in a partial clone (no OFFLINE) => fixed (6acf4e0)
+- codex-diff r1 F5 the worktree clean refusal printed a path without escaping control characters (src/commands.ts:590) => fixed (6acf4e0)
+- codex-diff r1 F6 docs said the next pass deletes every leftover claim and that put back never replaces; file claims stay, and an empty run folder is replaced => fixed (6acf4e0)
+- agy-diff r1: not obtained (run f25206db failed: reason agy_settings_changed, error agy_settings_changed)
