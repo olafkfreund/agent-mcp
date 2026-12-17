@@ -6,7 +6,7 @@ coders:
   2: codex  # independent once step 1 is done (passes its own runs tests); another provider named: the owner wants Codex as a coder
   3: agy    # independent once step 1 is done (passes its own worktree tests); another provider named: the owner wants agy as a coder
 tiers:
-  1: "standard — a new token store module, about 150 lines, with its own unit tests"
+  1: "heavy — the single-use token gates deletion, and the put-back primitives guard rollback"
   2: "heavy — deletion and concurrency: the confirm claims runs with the same names the server's prune uses"
   3: "heavy — deletion: removes worktrees and drops records under locks taken across many worktrees"
   4: "standard — flags, output and usage errors in two files, with CLI tests"
@@ -37,7 +37,7 @@ dependencies: []
 
 # Plan: preview, confirm and quarantine for runs prune and worktree clean
 
-This plan carries over every decision of the approved spec, revision 3
+This plan carries over every decision of the approved spec, revision 4
 (`spec/2026-12-17-178-cleanup-preview-quarantine.md`). Out of scope: dirty-worktree removal (#182) and
 claim ownership between prune passes (#183).
 
@@ -64,8 +64,9 @@ claim ownership between prune passes (#183).
 | Item | Bound to |
 |---|---|
 | run | id, `dev`, `ino`, and `finished_at` (or `created_at` when that is absent) |
-| batch, config preview | id, and the sha256 of its bytes |
-| worktree to remove | record `run_id`, path, `HEAD`, reason (`merged` or `abandoned`) |
+| batch | id, and the sha256 of its bytes; at check and recheck it must also pass the current expiry rule (old, and no member run unfinished, `src/runs.ts:1785-1795`) |
+| config preview | id, and the sha256 of its bytes |
+| worktree to remove | record `run_id`, path, sha256 of the record bytes, `HEAD`, reason (`merged` or `abandoned`) |
 | record to drop | record `run_id`, path, and the sha256 of its bytes |
 
 The run cutoff is worked out again at confirm time. Only listed items are ever removed.
@@ -88,19 +89,19 @@ The run cutoff is worked out again at confirm time. Only listed items are ever r
    - a run folder becomes `.pruning-<id>-<uuid>`;
    - a batch or config preview file becomes `.pruning-<id>-<uuid>.json`.
 
-   Then check each claim again against its binding. A rename that fails with anything other than ENOENT,
+   Then check each claim again against its binding. A rename that fails for any reason, ENOENT included,
    or a failed recheck, puts back every claim made so far, the failing one included. The confirm then exits
    1 with `nothing was removed`, or with `<id>: left at <claim path>` for each claim that could not go back.
 3. **Delete.** Delete each claim, then call `clearActive` for runs. Print
-   `pruned <n> runs, <m> batches, <k> previews`. A failed delete exits 1 with
-   `pruned <n> of <total>; <id>: left at <claim path>`.
+   `pruned <n> runs, <m> batches, <k> previews`. A failed delete does not stop the others. If any failed,
+   exit 1 with `pruned <n> of <total>`, and `<id>: left at <claim path>` for each one that failed.
 
 **Putting a claim back.**
 
 - A file goes back with `link(claim, path)`, then `unlink(claim)`. If `link` fails with EEXIST, the claim
   stays and is reported.
 - A run folder goes back with `rename(claim, path)`. If a non-empty folder is in the way, the claim stays
-  and is reported the same way.
+  and is reported the same way. An empty folder in the way is replaced. That is the one exception.
 
 **Unchanged.** The server's `prune()`, `pruneRuns` and the leftover rule (`src/runs.ts:1835-1838`) stay as
 they are.
@@ -110,7 +111,9 @@ they are.
 ### worktree clean
 
 **Preview.** `worktree clean` and `worktree clean --dry-run` print today's lines, then the token. The keep
-rules are unchanged.
+rules are unchanged, except for one: the preview reads the lock with the read-only `lockHeld(gitDir)`
+(`src/policy.ts:69`), not with the existence of the lock file (`src/worktrees.ts:316-318`). So a stale lock
+is listed for removal, and only a live lock reads as `in use`.
 
 **Confirm.** `--confirm <token>` runs three phases:
 
@@ -119,14 +122,19 @@ rules are unchanged.
      makes the confirm refuse, and the confirm never removes that lock.
    - Under the locks, run the identity check, and check `HEAD`, that the worktree is clean
      (`git status --porcelain --untracked-files=all` is empty), and that the reason still holds.
-   - Rename each record to drop to `.pruning-<run_id>-<uuid>.json` in the records folder, then check its
-     bytes and rule again.
+   - Rename every listed record to `.pruning-<run_id>-<uuid>.json` in the records folder: the record of
+     each worktree to remove, and each record to drop. Then check its bytes again, and for a record to drop,
+     its rule too.
    - Any failure releases the locks this confirm took, puts the records back with no replace, and exits 1.
-2. **Remove.** For each worktree, run `git worktree remove -- <path>` (no `--force`), then
-   `git branch -d`, then remove its record file.
-3. **Drop.** Delete the claimed records, and print `removed`, `dropped` and `removed <n> worktrees`. A
-   failed removal exits 1 with `removed <n> of <total>; <path>: <reason>`, releases the locks it still
-   holds, and leaves the records of worktrees it did not remove.
+2. **Remove.** For each worktree:
+   - run `git worktree remove -- <path>` (no `--force`), then `git branch -d`, then delete that worktree's
+     claimed record;
+   - if `git worktree remove` fails, put its record back with no replace, and go on to the next one.
+3. **Drop.** Delete the claimed records of the records to drop. Print `removed`, `dropped` and
+   `removed <n> worktrees`.
+   - If any removal failed, exit 1 with `removed <n> of <total>`, and `<path>: <reason>` for each failure.
+   - A record that could not be put back is reported with its claim path.
+   - Every lock this confirm still holds is released before it exits.
 
 **Breaking change.** Plain `runs prune` and `worktree clean` now only preview, and exit 0.
 
@@ -165,6 +173,9 @@ rules are unchanged.
    - `putBackFile` onto an existing file keeps both and returns `left`;
    - `putBackDir` onto a non-empty folder does the same.
 
+   Red check (heavy): before the code exists, the concurrent-use test and the `putBackFile` collision test
+   fail. Record the failing run as the `1 red:` evidence line.
+
    → verify by `node --test test/cleanup.test.ts` and `npm run lint`
    Deps: none
    Traps:
@@ -193,10 +204,15 @@ rules are unchanged.
      names the item.
    - **Rollback:** the recheck fails on the 3rd of 4 runs. All three claims are back at their paths with
      the same inode, and the output says `nothing was removed`.
+   - **Vanished item:** the 3rd of 4 run folders is removed after the check, so its rename fails with
+     ENOENT. The first two claims go back, the 4th is untouched, and nothing is removed.
+   - **Batch rule:** a listed batch whose member run becomes unfinished after the preview (bytes
+     unchanged) makes the confirm refuse, while another eligible run stays and nothing is deleted.
    - **No replace:** a batch file put back over a replacement keeps the replacement, and the claim path is
      reported.
    - **Partial delete:** a delete is made to fail after phase 2 (a 0555 subfolder inside one run, skipped
-     as root). It reports `pruned <n> of <total>` and the claim path.
+     as root), with a later batch claim present. The batch is still deleted, and the output reports
+     `pruned <n> of <total>` and the run's claim path.
    - **Expiry:** a token older than 10 minutes is removed by `prune()`, and a fresh one is kept.
    - **Regression:** the existing tests at 1536 and 1619 still pass.
 
@@ -215,9 +231,16 @@ rules are unchanged.
    - `cleanWorktrees` (281-295) returns `{ entries, items }`, where `items` holds the bindings for each
      `would remove` and `would drop`.
    - Move `cleanOne`'s identity check (327-339) into a helper.
-   - Add `cleanConfirmed(token, stateDir, config)`, which runs check, remove and drop.
-   - Update the test helper `cleaning()` (`test/worktrees.test.ts:193-209`) and every caller to the new
-     return shape. Its `clean()` becomes a preview, then `cleanConfirmed` with the token.
+   - The preview reads locks with `lockHeld(gitDir)` (`src/policy.ts:69`), in place of the lock-file check
+     at 316-318.
+   - Add `cleanConfirmed({ token, stateDir, config, now, hooks? })`. `now` is the same test clock that
+     `cleanWorktrees` takes, so the age rule gives the same answer in both phases. `hooks` is test-only.
+   - Update the test helper `cleaning()` (`test/worktrees.test.ts:193-209`):
+     - `clean(options)` runs the preview with `options.days`. When `dryRun` is not set, it confirms the
+       token (if one was written) with the same `now`.
+     - It returns the preview's entries, with each `would remove` or `would drop` replaced by the confirm's
+       outcome, so `outcome()` and every `kept` assertion keep working.
+     - The stale-lock case at 258-260 still expects `removed`.
 
    Tests, next to 211-400:
    - **Preview:** the worktrees and the records folder are byte-equal.
@@ -227,7 +250,12 @@ rules are unchanged.
      Each removes nothing.
    - **Outside lock:** a lock held from outside on the 2nd worktree. The confirm takes the 1st lock,
      refuses, releases its own lock, and leaves the outside lock file in place.
-   - **Replaced record:** a record replaced after the check is not deleted.
+   - **Replaced record:** a record replaced after the check is not deleted. This applies both to a record to
+     drop and to the record of a worktree to remove.
+   - **Partial failure:** the 2nd of 3 removals fails, with a stale record also listed. The 1st and 3rd are
+     removed, the 2nd keeps its record, the stale record is dropped, and every lock is released.
+   - **Stale lock:** a worktree with a stale lock is listed by the preview and removed by the confirm. One
+     with a live lock is `kept (in use)`.
    - **Made dirty:** a worktree made dirty after the check (an injected hook between check and remove) is
      refused by git. The output says `removed <n> of <total>`, the file is still there, and the locks are
      released.
@@ -285,8 +313,13 @@ rules are unchanged.
 
 ## Rollback
 
-Revert the merge commit and redeploy the previous nixos_config bump. Token files left behind are inert, and
-the next prune pass removes them. Leftover `.pruning-*` claims are deleted by the next pass, as today.
+Revert the merge commit and redeploy the previous nixos_config bump. The previous version never reads or
+removes what this one leaves behind:
+
+- files in `<state>/cleanup-previews/`, which are inert tokens;
+- `.pruning-*.json` file claims in the batches, config-previews and worktree records folders.
+
+Delete them by hand. The previous version's prune does still delete leftover `.pruning-*` run folders.
 
 ## Deviations
 
@@ -318,9 +351,9 @@ None yet.
 - codex-plan r3: 8 findings
 - codex-plan r3 F1 [blocker] a listed item that vanishes after the check (ENOENT on rename) does not roll the confirm back => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r3 F2 [blocker] the record of a worktree to remove is deleted by path after removal, so a replacement record can be deleted => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
-- codex-plan r3 F3 the plan's batch binding omits the current expiry rule (member runs unfinished), which the spec requires => open: plan revision after spec approval
+- codex-plan r3 F3 the plan's batch binding omits the current expiry rule (member runs unfinished), which the spec requires => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r3 F4 a failure during delete or removal leaves later claims and records unaccounted for => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r3 F5 directory put back with rename replaces an empty folder, so no-replace is not general => rejected: spec revision 3 and 4 state this exception explicitly; the folder is in agent-mcp's own 0700 state store and holds nothing
-- codex-plan r3 F6 the helper migration breaks the stale-lock test: a dry run reads any lock as in use, so a preview-first clean never lists a stale-locked worktree; cleanConfirmed has no test clock => open: fixed in spec revision 4 (lockHeld in the preview); plan revision after spec approval for the clock
-- codex-plan r3 F7 step 1 implements the single-use deletion gate and the rollback primitives, so it is heavy, with a failing-before check => open: plan revision after spec approval
-- codex-plan r3 F8 Rollback says the previous version's prune removes token files and file claims; it does not => open: plan revision after spec approval
+- codex-plan r3 F6 the helper migration breaks the stale-lock test: a dry run reads any lock as in use, so a preview-first clean never lists a stale-locked worktree; cleanConfirmed has no test clock => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r3 F7 step 1 implements the single-use deletion gate and the rollback primitives, so it is heavy, with a failing-before check => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r3 F8 Rollback says the previous version's prune removes token files and file claims; it does not => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
