@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 178
 author: olafkfreund
 ---
@@ -35,15 +35,14 @@ step fails.
   remove and print a token for that exact list.
 - **O2.** With that token they remove exactly the listed items. If anything on the list has changed, gone,
   or (for prune) become newer since the preview, or the token has expired, they remove nothing and say why.
-- **O3.** Each run, batch and preview is first moved aside in the state store, then deleted, and moved
-  back if a step fails. A worktree's uncommitted work is saved as a patch and its branch is kept before git
-  removes it.
-- **O4.** A worktree with uncommitted or untracked work can be removed through this flow only when the
-  owner asks for it explicitly. Its changes are first saved as a patch file in the state store, and the
-  patch's path is printed. Its branch is kept.
+- **O3.** Each run, batch, preview and dropped record is first moved aside (renamed) and checked again.
+  Nothing is deleted unless every listed item passes. If one fails, every item moved aside is put back.
+  Worktrees are checked under their locks and removed only once all of them pass.
+- **O4.** A worktree with uncommitted or untracked work is never removed, as today: git's own refusal
+  stays. Removing one through agent-mcp is #182.
 - **O5.** Runs that are still running, and worktrees in use by a run, are never removed, as today.
 - **O6.** The docs (`docs/tools.md`, `docs/config.md`, `docs/security.md`) and `--help` describe the new
-  flow, the token's lifetime and where quarantine and patches live.
+  flow and the token's lifetime.
 
 ## Affected users and systems
 
@@ -60,19 +59,19 @@ step fails.
   `pruneRuns`, the worktree lock, the identity check and the marker in `cleanOne`, and the symlink refusals.
 - Quarantine stays on the same filesystem as the item, so the move is a rename and never a copy.
 - The token must not be guessable and must not be reusable once it has been used.
-- A saved patch may contain secrets from the worktree: it is written with mode 0600 under the state store,
-  like the event logs, and the docs say so.
+- Out of scope: claim ownership between prune passes (#183, a race in today's code) and removing dirty
+  worktrees (#182).
 - No new runtime dependency.
 
 ## Open questions
 
 None. Settled by the owner on 2026-12-17 (intent approved with the recommendations):
 
-1. The server's automatic prune keeps deleting runs past `retain_days` without a token, through the same
-   quarantine and restore.
+1. The server's automatic prune keeps deleting runs past `retain_days` without a token, through its
+   existing claim, check and put-back.
 2. Plain `runs prune` and `worktree clean` become the preview; `--confirm <token>` deletes; `--dry-run`
    stays as an alias for the preview.
 3. Quarantine guards a single command only: no trash bin, no restore command.
-4. A dirty worktree can be removed, behind an explicit flag on the preview (`--include-dirty`), with its patch
-   saved first.
+4. Revised by the owner on 2026-12-17, after two Codex plan reviews: a dirty worktree is not removed in
+   #178. Removing it with patches is #182, and claim ownership between prune passes is #183.
 5. A token is valid for 10 minutes.
