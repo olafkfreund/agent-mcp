@@ -349,6 +349,10 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/cleanup.test.ts` → 8 pass, 0 fail
+- 1: `npx oxlint --type-aware --deny-warnings src/cleanup.ts test/cleanup.test.ts` → exit 0
+- 1 red: `node --test test/cleanup.test.ts` → test failed (before src/cleanup.ts existed: the module was not found)
+- 1: src/cleanup.ts
 ## Review triage
 - codex-plan r1: 9 findings
 - codex-plan r1 F1 [blocker] the patch loses changes that are staged but reverted in the working tree (read-tree HEAD + add -A ignores the real index); dirty submodules are not covered => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
