@@ -1,0 +1,93 @@
+---
+status: draft
+issue: 175
+coders:
+  1: agy    # another provider named: the owner asked for Codex and agy as coders
+  2: agy    # another provider named; same small CI step, same session
+tiers:
+  1: "standard — new slug logic in one test file, about 40 lines, checked by the test and a red run"
+  2: "light — one CI job, no code, checked by the same command run locally"
+reviewers:
+  - codex-diff  # diff review: agy implements, so Codex reviews
+files:
+  - plan/2026-12-17-175-doc-anchors-gitleaks.md
+  - test/package.test.ts
+  - .github/workflows/ci.yml
+dependencies:
+  - .github/workflows/ci.yml  # runs gitleaks from the flake's pinned nixpkgs; no new action
+---
+
+# Plan: check doc heading anchors and scan git history for secrets
+
+## Why
+
+`test/package.test.ts:116` checks that each relative doc link resolves, but it drops the `#anchor`
+(`target.split("#")[0]`) and skips same-page `#...` links, so a link to a renamed heading passes. The test
+also covers only 11 of the 15 Markdown pages: `docs/onboarding.md`, `docs/showcase.md`, `docs/workflow.md`
+and `docs/project-policy.md` are missing from the list at line 100. CI (`.github/workflows/ci.yml`) has no
+secret scan. Both gaps came from a review of alanperius/claudexx (`tools/check_doc_links.py` checks anchors,
+its `tests.yml` runs gitleaks).
+
+## Proposed outcome
+
+- **O1.** A doc link whose `#anchor` names no heading in its target page fails `npm run check`.
+- **O2.** All 15 Markdown pages are covered by the link test.
+- **O3.** CI fails when the git history holds a secret that gitleaks detects.
+
+## Design
+
+- Anchors use GitHub's rule: lower-case the heading text, drop characters other than letters, digits,
+  spaces, `-` and `_`, turn spaces into `-`, and add `-1`, `-2` to repeats. Headings are `#` lines
+  outside fenced code. Explicit `<a id="...">`/`name=` anchors also count. Links to `http(s):` stay unchecked.
+- Same-page `#x` links are checked against their own page.
+- The four missing pages join the `docs` list. They pass the machine-name assertion today
+  (`grep` on 2026-12-17 found nothing).
+- gitleaks runs in the existing `nix` job style: `nix run --inputs-from . nixpkgs#gitleaks -- git --redact`,
+  with `fetch-depth: 0` on checkout so the whole history is scanned. That keeps versions pinned by
+  `flake.lock` and adds no third-party action. A local run on 2026-12-17 scanned 1,005 commits with
+  gitleaks 8.30.1: no leaks found.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 A broken doc anchor fails the check | red run: one anchor broken on purpose fails the test; restored, it passes | pre-merge |
+| O2 All 15 pages are covered | the `docs` list names every `*.md` under the repo root and `docs/` (not `plan/`, `intent/`, `spec/`) | pre-merge |
+| O3 CI scans the history for secrets | the new `secrets` job passes on the PR; the same command run locally exits 0 | pre-merge |
+
+## Steps
+
+1. `test/package.test.ts:100-126`: add the four pages to `docs`; add a small `anchors(text)` helper
+   (GitHub slug rules above); in the link loop, check the `#fragment` of each relative or same-page link
+   against the target's anchors → verify with `node --test --test-name-pattern "relative links" test/package.test.ts`,
+   a red run (break one real anchor in a scratch copy, or point a test link at `#no-such-heading`), and
+   `npm run check`. Fix any real broken anchor the check finds in the docs, and list it in Evidence.
+   Deps: none
+   Traps: headings inside fenced code are not anchors; `&` and backticks vanish from slugs; a worktree
+   needs `npm ci` before tests.
+   Skills: none
+2. `.github/workflows/ci.yml`: add a `secrets` job: checkout (same pinned SHA, `fetch-depth: 0`),
+   `cachix/install-nix-action` (same pinned SHA), then
+   `nix run --inputs-from . nixpkgs#gitleaks -- git --no-banner --redact .` → verify by running that
+   command locally (exit 0) and by the job passing on the PR.
+   Deps: none
+   Traps: a shallow checkout scans one commit only.
+   Skills: none
+
+## Tests
+
+- `npm run check` passes.
+- Red run for step 1, recorded in Evidence.
+- The `secrets` job passes on the PR.
+
+## Rollback
+
+Revert the commit; both checks are additive.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
