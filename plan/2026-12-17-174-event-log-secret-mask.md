@@ -51,27 +51,38 @@ Carries over every decision of the approved spec (`spec/2026-12-17-174-event-log
 
 Each pattern must not start inside a longer word.
 
+Matching rules, from the reopened spec:
+
+- All patterns run over the original string.
+- Overlapping or touching spans merge, and the whole merged span is replaced.
+- A merged span is named `[redacted:<kind>+<kind>]`, with the kinds sorted.
+- `maskEvent` walks every string in the event except `type`, at any depth and with no count limit.
+
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 Secret patterns in any event text are stored as `[redacted:<kind>]` | `test/secrets.test.ts` (every kind, plus near misses); a `test/runs.test.ts` "#174" run whose fake adapter emits a `tool_result`, a `message` and a `tool_call` whose `input` holds fake values: none of the values is in `events.ndjson` | pre-merge |
+| O1 Secret patterns in any event text are stored as `[redacted:<kind>]` | `test/secrets.test.ts` (every kind, near misses, overlaps, deep and wide values); a denial-path case checking the log and the result's denials; a `test/runs.test.ts` "#174" run whose fake adapter emits a `tool_result`, a `message` and a `tool_call` whose `input` holds fake values: none of the values is in `events.ndjson` | pre-merge |
 | O2 The event shows that masking happened and which kind | the same run test finds each `[redacted:<kind>]` marker; a private key block is replaced whole | pre-merge |
 | O3 `final_text`, the diff and review text are not changed silently | a "#174" run whose `final_text` holds a fake token: the token is still in the result and `final.md`, and exactly one `secret_pattern_in_answer: <kind>` warning is in the log; `docs/security.md` says so | pre-merge |
-| O4 A normal run has the same events as today, byte for byte | a "#174" run test: events with no secret pattern are written unchanged, compared with the same events written with masking turned off; a 5 MB string with no match masks in under 500 ms; `npm run check` | pre-merge |
+| O4 A normal run has the same events as today, byte for byte | a "#174" run test: events with no secret pattern are written unchanged, compared with the same events written with masking turned off; each 5 MB hard input masks in under 500 ms; `npm run check` | pre-merge |
 
 ## Steps
 
 1. `src/secrets.ts` (new): `maskSecrets(text)` returning `{ text, kinds }`, the same string object and `[]`
-   when nothing matches. Also `maskEvent(event)`, which walks string values: top-level `text` and `output`,
-   and every string inside `input`, depth-limited to 8 and 1,000 values. Keys, numbers, `type`, `t` and
-   `name` stay unchanged, and the event comes back unchanged when nothing matched. `test/secrets.test.ts`
-   (new) covers:
+   when nothing matches. All patterns run over the original string; their spans are collected, merged when
+   they overlap or touch, and each merged span is replaced whole by `[redacted:<kinds joined by +>]`.
+   Also `maskEvent(event)`, which walks every string value at any depth, with no count limit, except the
+   `type` field. Object keys, numbers and `t` stay unchanged, and the event comes back as the same object
+   when nothing matched. `test/secrets.test.ts` (new) covers:
    - every kind;
    - near misses: too short, inside a longer word, `token = getToken(request)`;
    - `sk-ant-` masked as `anthropic`, not `openai`;
    - a private key with no END line;
-   - the 5 MB timing.
+   - an overlap: a GitHub token plus `.suffix` in an assignment, masked as one span;
+   - a value 20 levels deep and in the 5,000th array element;
+   - timing: 5 MB each of repeated near-miss JWT segments, `-----BEGIN` lines with no END, long `sk-` runs
+     and `AKIA` runs, each under 500 ms.
 
    Verify with `node --test test/secrets.test.ts`, and a red run with the file missing (an import error).
    Deps: none.
@@ -79,23 +90,26 @@ Each pattern must not start inside a longer word.
    - Build every fake token by joining pieces at run time, e.g. `"gh" + "p_" + "a".repeat(36)`. Never write
      one literally.
    - Use the `g` flag with `replace`, and lookbehind for the word-start rule.
-   - Every quantifier is bounded.
+   - Every quantifier is bounded, and none is nested in another.
    Skills: none.
 2. `src/runs.ts:948` `record()`: pass the event through `maskEvent` right after the tool-name
-   normalisation, before `JSON.stringify` (line 957).
-   `src/runs.ts:1111` `finish`: before `run.finishing = true`, check `outcome.final_text` with `maskSecrets`.
-   When it matches and the outcome is not a classified failure (`outcome.status === "failed" &&
-   outcome.failure`, whose text is cleared later), call `record({ t: this.now(), type: "warning", text:
+   normalisation, before `JSON.stringify` (line 957) and before a `permission_denied` event is copied into
+   `run.pendingDenials`, so the result's denials hold the masked copy.
+   In `execute()`, just before `await this.finish(run, outcome)` (line 1062), check `outcome.final_text`
+   with `maskSecrets`. `record` is in scope there, and `finish()` drops events once it begins. Use the
+   outcome as `finish()` will see it: with `run.stop` set the status becomes the stop state, and only a
+   still-`failed` outcome with a classified `failure` has its answer cleared; such an answer is not
+   flagged. When it matches, call `record({ t: this.now(), type: "warning", text:
    "secret_pattern_in_answer: " + kinds.sort().join(",") })`.
-   `test/runs.test.ts` gets the O1–O4 "#174" cases above.
+   `test/runs.test.ts` gets the O1–O4 "#174" cases above, plus a token-shaped file name in a
+   `permission_denied` path, masked in both `events.ndjson` and the result's denials.
    Verify with `node --test --test-name-pattern "#174" test/runs.test.ts`, a red run first (tests written,
    before the `src/runs.ts` change), then `npm run check`.
    Deps: 1.
    Traps:
-   - `record()` returns early once `run.finishing` is set (line 949), so the warning must be recorded
-     before line 1111.
-   - The `permission_denied` branch reads the event after masking, so its denial is masked too. That is
-     wanted; do not reorder.
+   - `record()` returns early once `run.finishing` is set (line 949); the other `finish()` caller
+     (line 1084) never has an answer from the child, so it needs no flag.
+   - Mask before the `permission_denied` branch copies the denial.
    - Do not mask `final_text`.
    Skills: none.
 3. `docs/security.md:553` (the **Event logs** bullet under "What is not protected"): say which secret
@@ -128,3 +142,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 4 findings
+- codex-plan r1 F1 [blocker] only text, output and input were masked: a token-shaped file name in a permission_denied path, tool IDs and status model/provider reached the log and the result's denials => fixed (spec reopened: every string except `type`; mask before denials are copied; denial-path test)
+- codex-plan r1 F2 [blocker] the depth and count limits had no safe overflow => fixed (spec reopened: no limits, a full walk like JSON.stringify's; deep and wide tests)
+- codex-plan r1 F3 [blocker] the answer warning called record() from finish(), out of scope, and ignored the stop state => fixed (the check moves into execute() before finish(), using the outcome as finish() will see it)
+- codex-plan r1 F4 overlapping patterns could leave part of a value visible; the performance check missed the hard inputs => fixed (spec reopened: spans merged and replaced whole; no nested quantifiers; 5 MB hard-input timings)
