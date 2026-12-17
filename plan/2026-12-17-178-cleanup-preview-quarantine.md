@@ -315,3 +315,12 @@ None yet.
 - codex-plan r2 F7 git apply refuses an empty patch, so an untracked-only, unstaged-only or staged-only worktree cannot be restored with the documented commands (needs --allow-empty) => rejected: spec revision 3 has no patches (#182)
 - codex-plan r2 F8 O1 byte-equal state contradicts the new token; O2 lacks a changed timestamp on a listed run; step 3 lacks the failed second move test; a read-only parent blocks the rename, not the delete => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
 - codex-plan r2 F9 GIT_SAFE disables hooks and fsmonitor only, not filters, and preview should use OFFLINE; test/worktrees.test.ts:196-216 helper expects an array and needs migrating in step 3 => fixed (plan/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r3: 8 findings
+- codex-plan r3 F1 [blocker] a listed item that vanishes after the check (ENOENT on rename) does not roll the confirm back => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r3 F2 [blocker] the record of a worktree to remove is deleted by path after removal, so a replacement record can be deleted => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r3 F3 the plan's batch binding omits the current expiry rule (member runs unfinished), which the spec requires => open: plan revision after spec approval
+- codex-plan r3 F4 a failure during delete or removal leaves later claims and records unaccounted for => fixed (spec/2026-12-17-178-cleanup-preview-quarantine.md)
+- codex-plan r3 F5 directory put back with rename replaces an empty folder, so no-replace is not general => rejected: spec revision 3 and 4 state this exception explicitly; the folder is in agent-mcp's own 0700 state store and holds nothing
+- codex-plan r3 F6 the helper migration breaks the stale-lock test: a dry run reads any lock as in use, so a preview-first clean never lists a stale-locked worktree; cleanConfirmed has no test clock => open: fixed in spec revision 4 (lockHeld in the preview); plan revision after spec approval for the clock
+- codex-plan r3 F7 step 1 implements the single-use deletion gate and the rollback primitives, so it is heavy, with a failing-before check => open: plan revision after spec approval
+- codex-plan r3 F8 Rollback says the previous version's prune removes token files and file claims; it does not => open: plan revision after spec approval
