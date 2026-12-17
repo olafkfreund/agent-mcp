@@ -39,8 +39,10 @@ export async function stopGroup(pgid: number | undefined, startTime: string | un
   const leader = linux ? processIdentity(pgid) : undefined;
   // Another process owns this ID: its group is not ours, now or after that leader exits (#159 review).
   const foreign = leader !== undefined && (leader.start_time !== startTime || leader.pgid !== pgid || leader.session !== pgid);
+  // Before any scan: that leader may exit before the scan reads it, leaving its group's members looking like ours.
+  if (confirm && foreign) return false;
   await round(pgid, linux ? await groupMembers(pgid, startTime!) : undefined, grace);
-  if (!confirm || !linux || foreign) return false;
+  if (!confirm || !linux) return false;
   if (await gone(pgid, grace)) return true;
   const late = await groupMembers(pgid, startTime!);
   // The leader's start time no longer matches: another group has this ID, so nothing here can be confirmed.

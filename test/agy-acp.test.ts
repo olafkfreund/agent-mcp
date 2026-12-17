@@ -1471,24 +1471,26 @@ test("#159 a late settings change stops a transient retry", { timeout: 40_000 },
 });
 
 test("#159 a non-agy retry whose group stop rejects does not start a second attempt", { timeout: 30_000 }, async t => {
-  let rejected = 0;
+  const graces: number[] = [];
   const h = await imageManager(t, { turns: [{ promptError: true }] }, {
     policy: { transient_errors: ["agy acp request failed: session/prompt"] },
-    manager: { stopGroup: async () => { rejected++; throw new Error("stop failed"); } },
+    // A distinct grace marks the retry's stop: the final cleanup stop uses 2 s.
+    manager: { killAfterMs: 1_234, stopGroup: async (_pgid, _start, grace) => { graces.push(grace); throw new Error("stop failed"); } },
     wrap: ({ afterStop: _afterStop, ...handle }) => handle,
   });
   await start159(h);
-  await until159(() => rejected > 0);
+  await until159(() => graces.length > 0);
   // Long enough for a second attempt to launch and prompt, had the rejection not ended the retry.
   await new Promise(resolve => setTimeout(resolve, 1_500));
-  // The retry's stop rejected (a later cleanup stop may follow, as today), and no second attempt launched.
-  assert.ok(rejected >= 1);
+  // The first stop was the retry's, it rejected (a later cleanup stop may follow, as today), and no second attempt ran.
+  assert.equal(graces[0], 1_234);
   assert.equal((await h.fake.transcript()).filter(e => e.method === "session/prompt").length, 1);
 });
 
 test("#159 a cancel during an agy retry's cleanup keeps the handle for the final check and does not retry", { timeout: 30_000 }, async t => {
   let calls = 0;
   let checks = 0;
+  let firstCheck: string | undefined = "not run";
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const hooks = () => join(h.fake.cwd, ".gemini/config/hooks.json");
@@ -1505,7 +1507,12 @@ test("#159 a cancel during an agy retry's cleanup keeps the handle for the final
       }
       return stopGroup(...args);
     } },
-    wrap: (handle) => ({ ...handle, afterStop: async () => { checks++; return handle.afterStop!(); } }),
+    // Counted once the check has finished, so the write can only be seen by a later check.
+    wrap: (handle) => ({ ...handle, afterStop: async () => {
+      const error = await handle.afterStop!();
+      if (++checks === 1) firstCheck = error;
+      return error;
+    } }),
   });
   const id = await start159(h);
   await until159(() => calls > 0);
@@ -1517,6 +1524,7 @@ test("#159 a cancel during an agy retry's cleanup keeps the handle for the final
   assert.equal(result.verdict?.status, "cancelled");
   assert.equal(result.error, "agy_settings_changed");
   assert.equal(checks, 2);
+  assert.equal(firstCheck, undefined, "the retry's own check saw nothing");
   assert.equal((await h.manager.list())[0].retried, undefined);
   assert.equal((await h.fake.transcript()).filter(e => e.method === "session/prompt").length, 1);
 });
