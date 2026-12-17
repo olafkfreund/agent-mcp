@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 174
 author: olafkfreund
 ---
@@ -45,6 +45,8 @@ storing a conversation (`plugins/claudexx/codexp_cli/history.py`, reviewed 2026-
 
 ## Open questions
 
-1. Should `final_text` (the child's answer) also be masked, or only flagged? I lean to flag only: masking a
-   reviewer's answer can hide what it found, and the caller sees that answer anyway.
-2. Should existing logs be rewritten? I lean to no: only new events are masked; `runs prune` ages out old ones.
+None. Settled by the owner on 2026-12-17 ("use your recommendations"):
+
+1. `final_text` (the child's answer) is not masked; a match there is flagged in the event log by kind only,
+   because masking a reviewer's answer can hide what it found and the caller sees that answer anyway.
+2. Existing logs are not rewritten: only new events are masked, and `runs prune` ages out old ones.
