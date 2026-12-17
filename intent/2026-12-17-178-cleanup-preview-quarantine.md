@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 178
 author: olafkfreund
 ---
@@ -35,8 +35,9 @@ step fails.
   remove and print a token for that exact list.
 - **O2.** With that token they remove exactly the listed items. If anything on the list has changed, gone,
   or (for prune) become newer since the preview, or the token has expired, they remove nothing and say why.
-- **O3.** Each item is first moved into a quarantine folder in the same state store, then deleted. If a
-  step fails, the item is moved back to where it was, and the command reports it.
+- **O3.** Each run, batch and preview is first moved aside in the state store, then deleted, and moved
+  back if a step fails. A worktree's uncommitted work is saved as a patch and its branch is kept before git
+  removes it.
 - **O4.** A worktree with uncommitted or untracked work can be removed through this flow only when the
   owner asks for it explicitly. Its changes are first saved as a patch file in the state store, and the
   patch's path is printed. Its branch is kept.
