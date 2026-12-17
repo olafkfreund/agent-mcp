@@ -320,6 +320,7 @@ None yet.
 - 3: after codex-diff r2: `npm run check` → pass 809, fail 0, skipped 0
 - 3 red: `#159 a cancel during an agy retry's cleanup ...` with the `if (run.stop) break` guard removed → fails (error `agy acp request failed: session/prompt`, not `agy_settings_changed`)
 - 1: after codex-diff r3: `npm run check` → pass 809, fail 0, skipped 0
+- 1: after codex-diff r4: `npm run check` → pass 809, fail 0, skipped 0
 
 ## Review triage
 
@@ -361,3 +362,5 @@ None yet.
 - codex-diff r2 F3 the non-agy retry test could count a final-cleanup stop as the retry stop => fixed (a distinct killAfterMs marks the retry's stop; the test asserts the first stop used it)
 - codex-diff r3: 1 finding
 - codex-diff r3 F1 a scan that itself saw a foreign leader returned the same empty list as an empty group, so a PGID reused between the identity read and the scan could still be signalled later => fixed (groupMembers returns null on a mismatch; a confirmed stop ends on null from either scan; the reuse race has no deterministic test)
+- codex-diff r4: 1 finding
+- codex-diff r4 F1 the /proc walk read the leader again and could trust a reused ID's new leader (the same loop is on main) => fixed (the walk returns null when it sees the leader with another start time; PID reuse has no deterministic test)

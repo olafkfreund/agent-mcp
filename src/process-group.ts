@@ -11,6 +11,8 @@ async function groupMembers(pgid: number, leader: string) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
     const member = processIdentity(pid);
+    // The leader read again during the walk: a reused ID shows up here, not only in the check above.
+    if (pid === pgid && member && member.start_time !== leader) return null;
     if (member?.pgid === pgid && member.session === pgid && member.state !== "Z" && member.start_time) {
       members.push({ pid, start_time: member.start_time });
     }
