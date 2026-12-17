@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 176
 coders:
   1: codex  # another provider named: the owner asked for Codex and agy as coders
@@ -102,6 +102,7 @@ None yet.
 ## Evidence
 
 ## Review triage
+
 - codex-plan r1: 5 findings
 - codex-plan r1 F1 [blocker] prepending the note to run.spec.prompt would break prompt redaction, which matches the exact prompt => fixed (redaction keeps the caller's prompt; O3 and extended redaction tests)
 - codex-plan r1 F2 [blocker] a stalled git could hold up admission after a worktree is made => fixed (2-second budgeted race, git killed on timeout, injectable repoNote, a never-resolving probe test)
