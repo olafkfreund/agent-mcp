@@ -101,6 +101,16 @@ None yet.
 
 ## Evidence
 
+- 1: src/runs.ts
+- 1 red: `node --test --test-name-pattern "#176" test/runs.test.ts` with the src/runs.ts change removed → pass 3, fail 4 (the note, the stalled probe and both redaction cases fail; the three no-note guards pass on the old code by design)
+- 1: `node --test --test-name-pattern "#176" test/runs.test.ts` → pass 7, fail 0
+- 1: `npm run check` → pass 814, fail 0, skipped 0
+- 2: docs/tools.md
+- 2: `npm run check` → pass 814, fail 0, skipped 0
+- O1: `only a resumed run receives the branch, HEAD and changed-file counts (#176)` and `a resumed Codex review with a target still reports prompt_ignored (#176)` → pass
+- O2: `a resumed dry run skips the repository probe ... (#176)`, `a resumed run outside git succeeds without a repository note (#176)`, `a stalled repository probe gives way to the adapter within its budget (#176)` → pass
+- O3: `the caller's prompt is redacted from structured output only at 32 code points or more (#59, #176)` and `the caller's long prompt inside an exception is redacted from the debug log (#67, #176)` → pass
+
 ## Review triage
 
 - codex-plan r1: 5 findings

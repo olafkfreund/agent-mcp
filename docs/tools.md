@@ -116,7 +116,7 @@ Listing entries that aren't plain names are dropped.
 | `mode` | no | can only lower the role's permissions |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
-| `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140) |
+| `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). |
 | `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
 | `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |

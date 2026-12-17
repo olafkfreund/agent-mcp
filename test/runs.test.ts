@@ -38,7 +38,7 @@ const live = (pid: number) => {
 };
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
-  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe"
+  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -89,6 +89,79 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   ], { env });
   return stdout.trim();
 }
+
+test("only a resumed run receives the branch, HEAD and changed-file counts (#176)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = t.mock.method(adapter, "start");
+  const { cwd, manager, request } = await setup(t, adapter);
+  await git(cwd, "init", "-b", "main");
+  await writeFile(join(cwd, "unstaged"), "original");
+  await git(cwd, "add", "unstaged");
+  await git(cwd, "commit", "-m", "initial");
+  const head = await git(cwd, "rev-parse", "--short", "HEAD");
+  await writeFile(join(cwd, "unstaged"), "modified");
+  await writeFile(join(cwd, "staged"), "new");
+  await git(cwd, "add", "staged");
+  await mkdir(join(cwd, "new"));
+  await writeFile(join(cwd, "new", "one"), "");
+  await writeFile(join(cwd, "new", "two"), "");
+
+  assert.equal((await manager.start({ ...request, wait_s: 3 }, deadline())).state, "succeeded");
+  assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
+  assert.equal((await manager.start({ ...request, resume_session: "session-1", wait_s: 3 }, deadline())).state, "succeeded");
+  assert.equal(start.mock.calls[1]?.arguments[0].prompt,
+    `[agent-mcp] Repository now (it may have changed since this session last ran): branch main, HEAD ${head}, 1 staged, 1 unstaged, 2 untracked.\n\n${request.prompt}`);
+});
+
+test("a resumed Codex review with a target still reports prompt_ignored (#176)", async (t) => {
+  const adapter = fakeAdapter({ id: "codex", args: ["--replay", replay], capabilities: { native_review: true } });
+  const { cwd, manager, request } = await setup(t, adapter);
+  manager.useConfig(configSchema.parse({
+    backends: { codex: { enabled: true } },
+    roles: { reviewer: { codex: { model: "fake-model" } } },
+  }), new Map([["codex", adapter]]));
+  await git(cwd, "init", "-b", "main");
+  await git(cwd, "commit", "--allow-empty", "-m", "initial");
+  const started = await manager.start({
+    ...request, backend: "codex", kind: "review", review_target: "uncommitted", resume_session: "session-1", wait_s: 3,
+  }, deadline());
+  assert.ok("result" in started && started.result, JSON.stringify(started));
+  assert.equal(started.result.prompt_ignored, true);
+});
+
+test("a resumed dry run skips the repository probe and its capabilities spec has no note (#176)", async (t) => {
+  const adapter = fakeAdapter();
+  const capabilities = t.mock.method(adapter, "capabilities");
+  const repoNote = t.mock.fn(async () => "repository note");
+  const { manager, request } = await setup(t, adapter, { repoNote });
+  const started = await manager.start({ ...request, prompt: undefined, resume_session: "session-1", dry_run: true }, deadline());
+  assert.ok("admitted" in started && started.admitted, JSON.stringify(started));
+  assert.equal(repoNote.mock.callCount(), 0);
+  assert.deepEqual(capabilities.mock.calls.map(({ arguments: [spec] }) => spec?.prompt), [""]);
+});
+
+test("a resumed run outside git succeeds without a repository note (#176)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = t.mock.method(adapter, "start");
+  const { manager, request } = await setup(t, adapter);
+  assert.equal((await manager.start({ ...request, resume_session: "session-1", wait_s: 3 }, deadline())).state, "succeeded");
+  assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
+});
+
+test("a stalled repository probe gives way to the adapter within its budget (#176)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = t.mock.method(adapter, "start");
+  const repoNote = t.mock.fn((_cwd: string) => new Promise<string | undefined>(() => {}));
+  const { cwd, manager, request } = await setup(t, adapter, { repoNote });
+  const keepAlive = setTimeout(() => {}, 4_000);
+  t.after(() => clearTimeout(keepAlive));
+  const limit = deadline(3_500);
+  const started = await manager.start({ ...request, resume_session: "session-1", wait_s: 3 }, limit);
+  assert.equal(started.state, "succeeded", JSON.stringify(started));
+  assert.equal(Date.now() < limit.deadlineAt, true);
+  assert.deepEqual(repoNote.mock.calls.map((call) => call.arguments), [[cwd]]);
+  assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
+});
 
 test("timeout kills the process group even when a grandchild ignores TERM", { skip: !linux }, async (t) => {
   const args = ["--sleep", "60000"];
@@ -2574,9 +2647,11 @@ async function linkedWorktree(root: string, cwd: string): Promise<string> {
   return linked;
 }
 
-test("the prompt is redacted from structured output only at 32 code points or more (#59)", async (t) => {
+test("the caller's prompt is redacted from structured output only at 32 code points or more (#59, #176)", async (t) => {
   const args: string[] = [];
-  const { root, manager, request } = await setup(t, fakeAdapter({ args }));
+  const adapter = fakeAdapter({ args });
+  const start = t.mock.method(adapter, "start");
+  const { root, manager, request } = await setup(t, adapter, { repoNote: async () => "repository note" });
   const fixture = join(root, "structured.ndjson");
   args.push("--replay", fixture);
   // One astral character: 31 code points are 32 UTF-16 units, so a .length check would redact the first.
@@ -2584,10 +2659,13 @@ test("the prompt is redacted from structured output only at 32 code points or mo
     await writeFile(fixture, JSON.stringify({ event: "result", result: {
       status: "SUCCESS", response: "ok", structured_output: { [prompt]: { nested: [prompt, `x ${prompt} y`] } },
     } }));
-    const started = await manager.start({ ...request, prompt, wait_s: 3 }, deadline());
-    assert.ok("result" in started && started.result, JSON.stringify(started));
     const shown = redacted ? "[redacted]" : prompt;
-    assert.deepEqual(started.result.structured_output, { [shown]: { nested: [shown, `x ${shown} y`] } });
+    for (const resume_session of [undefined, "session-1"]) {
+      const started = await manager.start({ ...request, prompt, resume_session, wait_s: 3 }, deadline());
+      assert.ok("result" in started && started.result, JSON.stringify(started));
+      assert.deepEqual(started.result.structured_output, { [shown]: { nested: [shown, `x ${shown} y`] } });
+      assert.equal(start.mock.calls.at(-1)?.arguments[0].prompt, resume_session ? `repository note\n\n${prompt}` : prompt);
+    }
   }
 });
 
@@ -3495,15 +3573,25 @@ test("a refusal record that can't be written is logged as refusal_record (#67)",
   assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
 });
 
-test("a long prompt inside an exception is redacted from the debug log (#67 review)", async (t) => {
-  const prompt = "SENTINEL-PROMPT-" + "x".repeat(40);
+test("the caller's long prompt inside an exception is redacted from the debug log (#67, #176)", async (t) => {
   const adapter = fakeAdapter();
-  adapter.start = async (spec) => { throw new Error(`could not send: ${spec.prompt}`); };
-  const { manager, request, stateDir } = await setup(t, adapter);
-  const id = idOf(await manager.start({ ...request, prompt }, deadline()));
-  await statusIs(manager, id, "failed");
-  const [entry] = await debugEntries(stateDir, "adapter");
-  assert.equal(entry?.error, "Error: could not send: [redacted]");
+  const { manager, request, stateDir } = await setup(t, adapter, { repoNote: async () => "repository note" });
+  for (const [prompt, resume_session, shown] of [
+    ["SENTINEL-PROMPT-" + "x".repeat(40), undefined, "[redacted]"],
+    ["SENTINEL-PROMPT-" + "x".repeat(40), "session-1", "[redacted]"],
+    ["short prompt", "session-1", "short prompt"],
+  ] as const) {
+    let sentPrompt: string | undefined;
+    adapter.start = async (spec) => {
+      sentPrompt = spec.prompt;
+      throw new Error(`could not send: ${prompt}`);
+    };
+    const id = idOf(await manager.start({ ...request, prompt, resume_session }, deadline()));
+    await statusIs(manager, id, "failed");
+    const entry = (await debugEntries(stateDir, "adapter")).find((line) => line.run_id === id);
+    assert.equal(entry?.error, `Error: could not send: ${shown}`);
+    assert.equal(sentPrompt, resume_session ? `repository note\n\n${prompt}` : prompt);
+  }
   assert.ok(!(await debugText(stateDir)).includes("SENTINEL-PROMPT"));
 });
 
