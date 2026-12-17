@@ -33,8 +33,9 @@ A run that quietly changed agy's settings is the thing #149 exists to catch.
   confirmed no member is left. When that cannot be confirmed (no recorded leader start time, not Linux, or a
   member outlives the kill wait), the run's event log says `cleanup_unverified`, and a write after the check
   is not covered.
-- **O4b.** A settings change made by an agy command agent-mcp runs while starting a run (agent or MCP server
-  discovery) is reported even when that start fails.
+- **O4b.** A settings change made by agy's agent or MCP server discovery inside the adapter's start is reported
+  even when that start fails. agy commands run before the run's first fingerprint (probes, version and
+  handshake rechecks) are not covered.
 - **O5.** agy runs that change nothing, and every non-agy run, are unchanged; `npm run check` passes.
 - **O6.** Live on p620 after the deploy: a cancelled agy run against a scratch HOME whose settings it changed
   reports `agy_settings_changed`.

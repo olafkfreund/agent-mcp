@@ -35,13 +35,14 @@ which fingerprints again, compares with the same `before`, and:
 `afterStop()` is called after every place agent-mcp has stopped the run's process group, and before the result
 is written:
 
-1. **The end of a run** (`finish()`, `src/runs.ts:1066`). The normal path stops leftover processes at
-   `src/runs.ts:1021-1026` before calling `finish()`, and a stopped run awaits `run.stopping` (the group stop)
-   on `finish()`'s first line. Right after that first `await run.stopping`, `finish()` calls
-   `run.handle?.afterStop?.()`. This covers O1, O2, O3 and O4.
-2. **Before a transient retry** (`src/runs.ts:1014`). After the `stopGroup` there, the old handle's
-   `afterStop()` runs; on an error the loop records it on `outcome` and breaks instead of retrying. Otherwise
-   the next attempt's `before` would absorb the change.
+1. **The end of a run**, in `execute()` just before `await this.finish(run, outcome)` (`src/runs.ts:1027`).
+   By then the normal path has stopped leftover processes (`src/runs.ts:1021-1026`), and a stopped run has
+   awaited `run.stopping` (the group stop) in the race at `src/runs.ts:997-1000`. It is not called inside
+   `finish()`: the event sink drops events once `run.finishing` is set (`src/runs.ts:937`). This covers O1, O2,
+   O3 and O4.
+2. **Before a transient retry** (`src/runs.ts:1014`). After the `stopGroup` there (its value used as above),
+   the old handle's `afterStop()` runs before `run.handle` is cleared; on an error the loop records it on
+   `outcome` and breaks instead of retrying. Otherwise the next attempt's `before` would absorb the change.
 
 The returned error is applied by the run's state:
 
@@ -52,22 +53,25 @@ The returned error is applied by the run's state:
   `reason: outcome.error === "agy_settings_changed" ? "agy_settings_changed" : outcome.status` for a stopped
   run, and the result's `error` is the code (`errorCode` already passes it through, `src/runs.ts:222`).
 
-A stopped run reaches `finish()` with `emptyOutcome(run.stop)`; `finish()` sets the error on that outcome, so
+A stopped run reaches that point with `emptyOutcome(run.stop)`; the error is set on that outcome, so
 nothing else of the adapter's discarded outcome comes back.
 
 ### Confirming the group is gone (O4)
 
 `stopGroup()` (`src/process-group.ts:31`) signals the members it found in one scan of `/proc` and returns
 without saying whether the group is gone. A member forked after that scan, or one that outlives the KILL wait,
-can still write after the after-stop check. So:
+can still write after the after-stop check. A scan alone cannot prove the group empty either: a process can
+fork and exit between listing `/proc` and reading each PID. So:
 
-- `stopGroup()` returns `Promise<boolean>`: `true` only when a fresh scan after the stop finds no live member
-  of the group. If the fresh scan finds new members, it stops them once more (one extra round, bounded by the
-  same grace) and scans again. It returns `false` when it cannot tell: no leader start time, not Linux, or
-  members still alive. Existing callers ignore the value or already treat a reject as unverified, so they keep
-  working.
-- Before `afterStop()`, `RunManager` uses that value. When it is `false`, the run's event log gets a
-  `cleanup_unverified` warning (the code the normal path already uses, `src/runs.ts:1025`), once per run, and
+- `stopGroup()` returns `Promise<boolean>`. It is `true` only when `kill(-pgid, 0)` fails with `ESRCH` (no
+  process, zombies included, has that group) within the grace after the stop. If the group still exists after
+  the first round, it scans again and runs one more round on the members it finds, then probes again. It
+  returns `false` when it cannot tell: no leader start time, not Linux, or the group still exists.
+- Stop failures are normalized where they happen: every `stopGroup` call whose value is used catches a
+  rejection as `false`.
+- `RunManager` uses the value only for runs whose handle has `afterStop` (agy), so other backends keep today's
+  events. For those runs, an unconfirmed stop (the value `false`, or a handle with no recorded PID) adds one
+  `cleanup_unverified` error event per run (the code the normal path already uses, `src/runs.ts:1025`), and
   the check still runs. A write after the check is then not covered; that is documented.
 
 ### Commands run while starting (O4b)
@@ -83,6 +87,9 @@ discovery) and then throw before a handle exists (`src/backends/agy.ts:78-88`). 
 - When the server itself exits, `src/runs.ts:1407-1414` marks a still-running run cancelled without
   `finish()`. Adding a fingerprint there would delay the exit. Out of scope, listed under Risks.
 - A process that left the process group (`setsid`, a daemon): accepted gap (owner decision 2).
+- agy commands agent-mcp runs before the run's `before` fingerprint: backend probes and the version and
+  handshake rechecks of an implement run (`src/runs.ts:975-978`). A change there is in `before` already, so it
+  is not reported. O4b covers agent and MCP server discovery inside agy's `start()` only.
 
 ## Alternatives rejected
 

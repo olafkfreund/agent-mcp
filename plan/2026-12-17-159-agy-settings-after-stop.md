@@ -17,6 +17,7 @@ files:
   - src/backends/agy.ts            # start(): afterStop, reported labels, failed-start check
   - src/runs.ts                    # retry path, after-stop call before finish()
   - src/policy.ts                  # verdict() reason for a stopped run
+                                   # (RunManager also gets a test-only stopGroup option, step 3)
   - test/process-group.test.ts     # new
   - test/fixtures/agy/fake-acp.mjs # settingsWrite before stall; termWrite; agentsWrite
   - test/agy.test.ts
@@ -43,15 +44,20 @@ Approved decisions carried over from the spec:
   change `fingerprint`.
 - A failed start (`startTransport()` throws) is checked too: a change turns the throw into
   `Error("agy_settings_changed")`, which is never retried.
-- `stopGroup()` returns `true` only when a fresh scan after the stop finds no live member; new members found by
-  that scan get one more stop round. `false` when it cannot tell (no leader start time, not Linux, members left).
-  An unconfirmed stop adds one `cleanup_unverified` warning; the check still runs, and a later write is a
-  documented gap.
+- `stopGroup()` returns `true` only when `kill(-pgid, 0)` fails with `ESRCH` within the grace after the stop
+  (no process of the group is left, zombies included). If the group still exists after the first round, one
+  more round runs on a fresh scan. `false` when it cannot tell: no leader start time, not Linux, or the group
+  still exists. Every `stopGroup` call whose value is used catches a rejection as `false`.
+- For agy runs only (a handle with `afterStop`), an unconfirmed stop, or a handle with no recorded PID, adds one
+  `cleanup_unverified` error event per run; the check still runs, and a later write is a documented gap. Other
+  backends keep today's events.
 - `RunManager` calls `afterStop()` after every group stop: before `finish()` (normal end, cancel, timeout) and
   before a transient retry (a change there ends the loop).
 - A run that was not stopped becomes `failed` / `agy_settings_changed`. A cancelled or timed-out run keeps its
   state and gets `error` and `verdict.reason` `agy_settings_changed` (owner decision, option a).
-- Not covered: the server-exit path (`src/runs.ts:1407-1414`) and a process that left the group (accepted).
+- Not covered: the server-exit path (`src/runs.ts:1407-1414`), a process that left the group (accepted), and
+  agy commands run before the run's `before` fingerprint (probes; an implement run's version and handshake
+  rechecks, `src/runs.ts:975-978`). O4b covers agent and MCP server discovery inside agy's `start()` only.
 
 ## Done when
 
@@ -60,35 +66,38 @@ Approved decisions carried over from the spec:
 | O1 A cancelled agy run that changed a watched settings path reports it | `#159 cancelled` test (step 3) | pre-merge |
 | O2 A timed-out agy run that changed a watched settings path reports it | `#159 timed out` test (step 3) | pre-merge |
 | O3 A change written by a group process after the agy transport finished, before the group stop, is reported | `#159 leftover` test (step 3) | pre-merge |
-| O4 The after-stop fingerprint is taken once the group stop is confirmed, else the run says cleanup_unverified | `#159 order` test (step 3) and the step 1 tests | pre-merge |
-| O4b A settings change by an agy command run while starting is reported even when the start fails | `#159 failed start` test (step 2) | pre-merge |
+| O4 The after-stop fingerprint is taken once the group stop is confirmed, else the run says cleanup_unverified | step 1 tests, `#159 order` and `#159 unconfirmed` tests (step 3) | pre-merge |
+| O4b A settings change by agy's agent or MCP server discovery inside start() is reported even when the start fails | `#159 failed start` test (step 2) | pre-merge |
 | O5 No-change agy runs and non-agy runs are unchanged; npm run check passes | existing #149 tests, `#159 once` and `#159 no change` tests, `npm run check` | pre-merge |
 | O6 Live on p620: a cancelled agy run against a scratch HOME reports the change | the live run in Post-merge | post-merge |
 
 ## Steps
 
 1. `src/process-group.ts:31-50` (`stopGroup`), confirmed stop (O4).
-   - Return type `Promise<boolean>`. Every early `return` that means "nothing could be checked" (`!pgid`,
-     invalid pgid, Linux without `startTime`) returns `false`. The non-Linux path returns
-     `!signalGroup(pgid, 0)` at the end.
-   - After the existing TERM/KILL logic (also when `sameGroup()` was false at the start), Linux scans again
-     with `groupMembers(pgid, startTime)`. Empty → `true`. Non-empty (members forked after the first scan) →
-     one more round on those members with the same TERM, grace, KILL, give-up wait, then scan again and return
-     whether it is empty. Factor the round into a local helper so both rounds share it.
-   - Existing callers (`src/runs.ts:995, 1014, 1024, 1061, 1409, 1856`) keep compiling; only 1024 and 1061 use
-     the value (step 3).
-   - New `test/process-group.test.ts` (Linux only, `skip` elsewhere):
-     - a `setsid sh` group whose leader, on TERM, starts a new member in the group (`sleep 30 &`) and exits:
-       `stopGroup` returns `true` and the new member is gone (`processIdentity(pid)` undefined or state `Z`);
-       red before (returns undefined and the member is alive);
-     - `startTime` undefined → `false`; an already-gone group → `true`.
+   - Return type `Promise<boolean>`. Early returns where nothing can be checked (`!pgid`, invalid pgid, Linux
+     without `startTime`) return `false`. Non-Linux keeps its signalling and returns `false` at the end
+     (intent O4: not confirmable there).
+   - Linux: factor today's TERM / wait / KILL / give-up sequence into a local `round(members)`. Run it on the
+     first scan (skip the signals when `sameGroup()` is already false, as today). Then `gone()` polls
+     `!signalGroup(pgid, 0)` (ESRCH) every 25 ms up to `grace` (at least 200 ms). If not gone: scan again with
+     `groupMembers`, run `round` on those members, and poll `gone()` once more. Return its value.
+     `signalGroup` already maps ESRCH to `false` and throws on other errors; a throw rejects `stopGroup`
+     (callers that use the value catch it, step 3).
+   - Existing callers (`src/runs.ts:995, 1409, 1856`) ignore the value and keep compiling.
+   - New `test/process-group.test.ts` (Linux only, `skip` elsewhere), every spawned process killed in `t.after`:
+     - fork on TERM: a `setsid sh -c` group whose leader traps TERM, starts `sleep 30 &` in the group, writes its
+       PID to a file, and exits. `stopGroup` returns `true`; that PID is gone (`processIdentity(pid)` undefined
+       or state `Z`). Red before: returns `undefined`, the sleep is alive.
+     - a member that ignores TERM and KILL cannot be faked; instead a group whose leader start time does not
+       match (`startTime: "0"`) → `false`, and `startTime` undefined → `false`.
+     - an already-gone group (spawn, wait for exit, reap) → `true`.
    → verify by `node --test test/process-group.test.ts`.
    Deps: none
    Traps:
    - A new worktree needs `npm ci` first.
-   - `kill(pid, 0)` succeeds on a zombie; use `processIdentity` and treat state `Z` as gone, as
-     `groupMembers` does.
-   - Kill every process a test starts in `t.after`.
+   - `kill(pid, 0)` succeeds on a zombie; `processIdentity` state `Z` counts as gone in the test helper. The
+     group probe `kill(-pgid, 0)` also sees zombies, so `gone()` waits for the reaping; agent-mcp's own leader
+     is reaped by Node, orphans by init.
    Skills: none
 
 2. agy adapter and handle type (O3 part, O4b, O5 part).
@@ -114,7 +123,7 @@ Approved decisions carried over from the spec:
      - `test/agy-acp.test.ts` after the test at line 1301, `#159 failed start`: harness with
        `agentsWrite: { path: "config/hooks.json" }` and a spec with `agent: "x"`: `start()` rejects with
        `agy_settings_changed`, one warning. Without `agentsWrite` it still rejects with
-       `agy agent discovery failed`.
+       `unknown agy agent: x` (the fake lists its agents and exits 0; only the write differs).
    → verify by `node --test --test-name-pattern="#159|settings" test/agy.test.ts test/agy-acp.test.ts`
      (red before: `afterStop` is not a function; the failed start rejects with the discovery error).
    Deps: none
@@ -126,30 +135,41 @@ Approved decisions carried over from the spec:
 3. RunManager and verdict (O1-O4).
    - `src/policy.ts:749-752` (`verdict()`): for `cancelled` / `timed_out` return
      `reason: outcome.error === "agy_settings_changed" ? "agy_settings_changed" : outcome.status`.
-   - `src/runs.ts:1061`: `run.stopping` resolves to `stopGroup`'s boolean (type `Promise<boolean>`; the
-     `within` fallback still leads to the `stopGroup` call).
-   - `src/runs.ts:1011-1016` (retry path): after `if (run.handle) await stopGroup(...)` and before
-     `run.handle = undefined`: `const stopError = await run.handle?.afterStop?.().catch(() => "cleanup_failed")`;
-     if set, `outcome = { ...outcome, status: "failed", error: stopError }` and `break`.
-   - `src/runs.ts:1020-1027`, in `execute()` where `record` is in scope and `run.finishing` is still false:
-     - normal path: `stopped` is `await stopGroup(...)`'s value (a reject is `false`), so a member forked after
-       the scan also gives `cleanup_unverified`;
-     - stopped path (`run.stop` set): `if (run.handle && !(await run.stopping)) record(cleanup_unverified)`;
-     - then, before `await this.finish(run, outcome)`:
-       `const stopError = await run.handle?.afterStop?.().catch(() => "cleanup_failed")`; if set and
+   - `src/runs.ts:1057-1063` (`stopHandle`): `run.stopping` resolves to `stopGroup`'s boolean, with
+     `.catch(() => false)` on the chain, so the awaits at `src/runs.ts:997-1000, 1067, 1075` never see a
+     rejection. Type `Promise<boolean> | undefined`.
+   - One helper inside `execute()`, next to `record`: `unconfirmed()` records
+     `{ type: "error", text: "cleanup_unverified" }` once per run (a flag on the closure).
+   - `src/runs.ts:1011-1016` (retry path): replace `if (run.handle) await stopGroup(...)` with
+     `const confirmed = run.handle ? await stopGroup(...).catch(() => false) : true;` then, if
+     `run.handle?.afterStop`: `if (!confirmed || !run.meta.pgid) unconfirmed();`
+     `const stopError = await run.handle.afterStop().catch(() => "cleanup_failed");` and if set,
+     `outcome = { ...outcome, status: "failed", error: stopError }` and `break`. All before
+     `run.handle = undefined`.
+   - `src/runs.ts:1020-1027`, in `execute()` before `await this.finish(run, outcome)` (`record` is in scope and
+     `run.finishing` is still false):
+     - normal path: keep today's `stopped` expression and `cleanup_unverified` event for every backend, but
+       take `stopGroup`'s value: `.then((value) => value, () => false)`. For non-agy runs keep today's meaning
+       (resolved means stopped): `stopped = run.handle?.afterStop ? value : resolved`.
+     - then, if `run.handle?.afterStop`: on the stopped path (`run.stop` set) call `unconfirmed()` when
+       `!(await run.stopping)`; on either path call it when `!run.meta.pgid`. Then
+       `const stopError = await run.handle.afterStop().catch(() => "cleanup_failed")`; if set and
        `outcome.error !== stopError`: `outcome = { ...outcome, ...(!run.stop && { status: "failed" as const }),
        error: stopError }`. `finish()` keeps `status: run.stop` for a stopped run, so the state stays.
-     Calling it here, not inside `finish()`, keeps the warnings: `record` drops events once
-     `run.finishing` is set (`src/runs.ts:937`).
+     - `cleanup_unverified` is written once per run: the normal path's existing event and `unconfirmed()` share
+       the flag.
    - Result `error`: no change. `errorCode` passes `agy_settings_changed` and `cleanup_failed` through
      (`src/runs.ts:222`); agy failures are never classified, so `failure` does not hide it.
    - Fake, `test/fixtures/agy/fake-acp.mjs`:
      - move the `if (spec.settingsWrite)` block (lines 148-160) above the `if (spec.stall)` block (line 134),
        so a stalled turn writes and records first. No current test uses both.
-     - `scenario.termWrite: { path }`: on the first `session/prompt` (not in probes), create
+     - `scenario.termWrite: { path }`: on the first `session/prompt` (so probes never start it), create
        `$HOME/.gemini/config`, spawn in the fake's process group (not detached)
        `sh -c 'trap "printf X > \"$1\"; exit 0" TERM; : > "$2"; sleep 30 & wait' sh <file> <ready>` with
-       `<ready>` = `$HOME/.termwrite-ready`, and record `{ termWritePid }`.
+       `<ready>` = `$HOME/.termwrite-ready`, record `{ termWritePid }`, and wait (poll, 2 s cap) until the ready
+       file exists before handling the prompt any further.
+     - `turn.promptError: true`: after the `termWrite` readiness wait, reply to that `session/prompt` with
+       `{ error: { code: -32603, message: "fake transient prompt error" } }` instead of running the turn.
    - Tests, red first, `test/agy-acp.test.ts` after the step 2 test. `imageManager` gets an optional
      `request` option merged into `manager.start(...)` (e.g. `kind`, `timeout_s`, `wait_s`); current callers
      unchanged. Cancel tests call `h.manager.start` directly with `wait_s: 0` and keep the `run_id`.
@@ -157,18 +177,24 @@ Approved decisions carried over from the spec:
        wait until the transcript records the write; `manager.cancel(run_id, ...)`; then `manager.result`.
        `state: "cancelled"`, `verdict.reason` and `error` `agy_settings_changed`, exactly one
        `agy_settings_changed: config/hooks.json` warning in the run's `events.ndjson`.
-     - `#159 timed out`: the same turn with `timeout_s: 1`: `state: "timed_out"`, same reason, error, warning.
-     - `#159 leftover`: `kind: "ask"`, turn `{ chunks: ["done"] }`, `termWrite: { path: "config/hooks.json" }`;
-       the test waits for the ready file before the turn ends (a `delayOn` on the prompt). The `finished`
-       callback (on `done`) asserts the settings file is absent then. Result: `failed`,
-       `verdict.reason` and `error` `agy_settings_changed`, one warning in `events.ndjson` (from `afterStop`,
-       since `done` saw nothing), the file holds `X`.
+     - `#159 timed out`: the same turn with `timeout_s: 2`; the test asserts the transcript recorded the write
+       before reading the result: `state: "timed_out"`, same reason, error, warning.
+     - `#159 leftover`: `kind: "ask"`, turn `{ chunks: ["done"] }`, `termWrite: { path: "config/hooks.json" }`.
+       The `finished` callback (on the adapter's `done`) only records, into test variables, whether the settings
+       file exists and the adapter outcome's `error`; the test asserts after the result: absent, no error.
+       Result: `failed`, `verdict.reason` and `error` `agy_settings_changed`, exactly one warning in
+       `events.ndjson` (from `afterStop`, since `done` saw nothing), the file holds `X`.
      - `#159 order`: the leftover setup with `launched` wrapping `handle.afterStop` to record, when called,
-       whether `termWritePid` is gone (`processIdentity` undefined or state `Z`): it must be gone, and the file
-       must hold `X` at that moment.
-     - `#159 retry`: `policy.transient_errors` matching the fake's `rpcErrorOn: "session/prompt"` error text
-       (confirm the outcome's error text first), plus `termWrite`. Result `agy_settings_changed`, one launch
-       (one `session/prompt` in the transcript), `retried` unset. Red before (the run retries).
+       whether `termWritePid` is gone (`processIdentity` undefined or state `Z`) and whether the file holds `X`;
+       both asserted after the result.
+     - `#159 unconfirmed`: the leftover setup with `stopGroup`'s value forced to `false` for this manager (a
+       test-only constructor option `stopGroup` defaulting to the real one, used at the three call sites in
+       step 3), and a second case where `launched` returns a handle with `pid: undefined`: each run's
+       `events.ndjson` has exactly one `cleanup_unverified`, and the check still reports the change. A Codex-like
+       handle without `afterStop` under the same forced `false` gets no new event (O5).
+     - `#159 retry`: `policy.transient_errors: ["fake transient prompt error"]`, turn `{ promptError: true }`.
+       Control without `termWrite`: two launches (two `session/prompt` records) and `retried: true`, proving the
+       pattern matches. With `termWrite`: one launch, `agy_settings_changed`, `retried` unset. Red before.
      - `#159 no change`: `kind: "ask"`, turn `{ chunks: ["done"] }`: `succeeded`, no `error`, no
        `agy_settings_changed` or `cleanup_unverified` warning.
    - The existing `RunManager preserves agy_settings_changed and never retries it` test stays unchanged and
@@ -186,12 +212,15 @@ Approved decisions carried over from the spec:
 4. Docs (O5).
    - `docs/security.md:414-415`: replace the "Not covered" bullet with: the check runs again after agent-mcp
      stops the run's process group, and on a start that fails after running agy, so a cancelled or timed-out
-     run, a leftover process in the group, and agent or MCP discovery are covered; a cancelled or timed-out run
+     run, a leftover process in the group, and agy's agent or MCP server discovery inside a start that then fails
+     are covered; a cancelled or timed-out run
      keeps its state with `error` and reason `agy_settings_changed`. If the group stop cannot be confirmed the
      run's log says `cleanup_unverified` and a later write is not seen. Not covered: a process that left the
-     group, and a run still going when the server exits (#159).
+     group, a run still going when the server exits, and agy commands run before the run's first fingerprint
+     (probes, an implement run's version and handshake rechecks) (#159).
    - `CHANGELOG.md` Unreleased: `- Security: agy settings changes made by a cancelled or timed-out run, by a
-     process agy left behind in its group, or by agy commands run while starting, are reported as
+     process agy left behind in its group, or by agy's agent or MCP server discovery during a failed start, are
+     reported as
      `agy_settings_changed` (#159).`
    → verify by `grep -n "#159" docs/security.md CHANGELOG.md` and `npm run check`.
    Deps: 3
@@ -203,12 +232,15 @@ Approved decisions carried over from the spec:
 1. Deploy with the next nixos_config bump on p620 and razer (owner's OK); check that
    `pkgs/agent-mcp/herdr-observation.patch` still applies (it touches `src/runs.ts`).
 2. O6 on p620, all in a scratch folder: scratch `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, a scratch HOME with
-   an empty `.gemini/config`, a scratch git repo, and `backends.agy.binary` set to a wrapper script. The
-   wrapper starts, in its own process group, the same TERM-trap writer as the `termWrite` fake (writes
-   `<scratch HOME>/.gemini/config/hooks.json` on TERM, touches a ready file), then `exec`s the real agy with
-   its arguments. Start an agy ask with a prompt that keeps it busy ("count slowly to 200"), wait for the
-   ready file, cancel the run, then read its result: `state: cancelled`, `error: agy_settings_changed`.
-   Never point it at the real HOME; do not print other settings paths.
+   an empty `.gemini/config`, a scratch git repo, and `backends.agy.binary` set to a wrapper script. When its
+   arguments are the run transport (`acp` with no probe-only flags, or the print transport's prompt arguments,
+   as recorded by an argv log like #148's), the wrapper starts, as its own child (same process group), a
+   TERM-trap writer that writes its own process group ID into `<scratch HOME>/.gemini/config/hooks.json` on TERM
+   and touches `ready-<pgid>`; then it `exec`s the real agy with its arguments. Any other invocation just
+   `exec`s agy. Start an agy ask with a prompt that keeps it busy ("count slowly to 200"), read the run's
+   recorded `pgid` from its `meta.json`, wait for `ready-<that pgid>`, cancel the run, then read its result:
+   `state: cancelled`, `error: agy_settings_changed`, and `hooks.json` holds that pgid. Never point it at the
+   real HOME; do not print other settings paths.
 
 ## Tests
 
@@ -237,3 +269,11 @@ None yet.
 - codex-plan r1 F5 the existing retry test cannot reach the new retry branch => fixed (step 3 `#159 retry` test)
 - codex-plan r1 F6 O6 has no reproducible live trigger => fixed (Post-merge 2: wrapper binary with a TERM-trap writer and a ready file)
 - codex-plan r1 F7 fixture details: config dir, ready signal, probe isolation, zombie check, ask kind for no-change, line numbers => fixed (step 3 fake and tests; line numbers corrected)
+- codex-plan r2: 7 findings
+- codex-plan r2 F1 [blocker] a scan can miss a member that forks and exits mid-scan; non-Linux could return true => fixed (spec amended: confirmation is kill(-pgid, 0) ESRCH, non-Linux false; step 1)
+- codex-plan r2 F2 [blocker] retry path drops the stop result; rejections skip afterStop; no-PID handles; keep other backends unchanged => fixed (step 3: catch at source, unconfirmed() for agy handles only, retry path, `#159 unconfirmed` test)
+- codex-plan r2 F3 rpcErrorOn does not cover session/prompt, so the retry test cannot fail the prompt => fixed (step 3: `turn.promptError` after writer readiness, control run proves the retry)
+- codex-plan r2 F4 the leftover test's callback assertion can be masked; the fake must wait for writer readiness => fixed (step 3: record in callback, assert after the result; fake waits for the ready file)
+- codex-plan r2 F5 the O6 ready file can come from a probe => fixed (Post-merge 2: writer only on the run transport, ready file and content keyed by the run's recorded pgid)
+- codex-plan r2 F6 the failed-start control expects the wrong error => fixed (step 2: `unknown agy agent: x`)
+- codex-plan r2 F7 startup coverage boundary (probes, version and handshake rechecks before the baseline) => fixed (spec Not covered, O4b narrowed to discovery in start(); docs and changelog wording narrowed)
