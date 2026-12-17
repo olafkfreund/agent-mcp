@@ -105,6 +105,7 @@ None yet.
 - 1: after codex-diff r1: `node --test --test-name-pattern "#175|relative links" test/package.test.ts` → pass 2, fail 0; `npm run check` → pass 810, fail 0, skipped 0
 - 1 red: the review's cases against dddecef's anchors() → fence `inside` (should be `outside`), repeats `foo,foo-1` (no `foo-2`), emphasis `__setup__-and-more` (should be `setup-and-more`)
 - O3: gitleaks 8.30.1 from the flake's pinned nixpkgs (`nix run --inputs-from . nixpkgs#gitleaks`), the same command the `secrets` job runs
+- O3: `gh pr checks 179` → secrets pass (twice: push and pull_request), node pass, nix pass
 
 ## Review triage
 
@@ -115,4 +116,4 @@ None yet.
 - codex-diff r1 F1 [blocker] fence handling: `~~~js` closed an open fence, and links inside fenced examples were checked => fixed (prose() follows GFM: only a bare marker of the same kind and length closes; links are read from prose only; unit test)
 - codex-diff r1 F2 repeated slugs could collide (`foo-1` twice) and emphasis markers stayed in slugs => fixed (next free `-n` suffix; `*` and word-edge `_` dropped outside code spans; unit test)
 - codex-diff r1 F3 `?query` and percent-encoding in link targets were compared raw => fixed (query dropped, path and fragment decoded)
-- codex-diff r1 F4 [blocker] O3 lacked the PR job result and the scanner's provenance => fixed (provenance in Evidence; the PR's `secrets` job result is recorded once CI runs)
+- codex-diff r1 F4 [blocker] O3 lacked the PR job result and the scanner's provenance => fixed (provenance in Evidence; the PR's `secrets` job passed on #179)
