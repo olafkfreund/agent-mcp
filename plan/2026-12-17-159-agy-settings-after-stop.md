@@ -15,6 +15,7 @@ files:
   - src/process-group.ts           # stopGroup returns whether the group is confirmed gone
   - src/backends/types.ts          # RunHandle.afterStop
   - src/backends/agy.ts            # start(): afterStop, reported labels, failed-start check
+  - src/backends/agy-acp.ts        # done waits for MCP discovery to settle
   - src/runs.ts                    # retry path, after-stop call before finish()
   - src/policy.ts                  # verdict() reason for a stopped run
                                    # (RunManager also gets a test-only stopGroup option, step 3)
@@ -43,8 +44,10 @@ Approved decisions carried over from the spec:
   `"agy_settings_changed"` when any label changed during the run (either check). A fingerprint failure is the
   change `fingerprint`.
 - A failed start (`startTransport()` throws) is checked too: a change turns the throw into
-  `Error("agy_settings_changed")`, which is never retried.
-- `stopGroup()` returns `true` only when `kill(-pgid, 0)` fails with `ESRCH` within the grace after the stop
+  `Error("agy_settings_changed")`, which is never retried. The ACP transport's `done` waits for its `agy mcp
+  list` discovery to settle, so a discovery write is seen even when `initialize` fails first.
+- `stopGroup()` gets a `confirm` flag (default `false`: today's behaviour, returns `false`); RunManager passes
+  it only for agy handles. With it, `stopGroup()` returns `true` only when `kill(-pgid, 0)` fails with `ESRCH` within the grace after the stop
   (no process of the group is left, zombies included). If the group still exists after the first round, one
   more round runs on a fresh scan. `false` when it cannot tell: no leader start time, not Linux, or the group
   still exists. Every `stopGroup` call whose value is used catches a rejection as `false`.
@@ -74,7 +77,9 @@ Approved decisions carried over from the spec:
 ## Steps
 
 1. `src/process-group.ts:31-50` (`stopGroup`), confirmed stop (O4).
-   - Return type `Promise<boolean>`. Early returns where nothing can be checked (`!pgid`, invalid pgid, Linux
+   - Signature `stopGroup(pgid, startTime, grace, confirm = false): Promise<boolean>`. Without `confirm`, the
+     body is today's code unchanged and every exit returns `false`. The rest of this step is the `confirm` path.
+   - Early returns where nothing can be checked (`!pgid`, invalid pgid, Linux
      without `startTime`) return `false`. Non-Linux keeps its signalling and returns `false` at the end
      (intent O4: not confirmable there).
    - Linux: factor today's TERM / wait / KILL / give-up sequence into a local `round(members)`. Run it on the
@@ -83,7 +88,7 @@ Approved decisions carried over from the spec:
      `groupMembers`, run `round` on those members, and poll `gone()` once more. Return its value.
      `signalGroup` already maps ESRCH to `false` and throws on other errors; a throw rejects `stopGroup`
      (callers that use the value catch it, step 3).
-   - Existing callers (`src/runs.ts:995, 1409, 1856`) ignore the value and keep compiling.
+   - Existing callers (`src/runs.ts:995, 1409, 1856`) pass no `confirm`, ignore the value and behave as today.
    - New `test/process-group.test.ts` (Linux only, `skip` elsewhere), every spawned process killed in `t.after`:
      - fork on TERM: a `setsid sh -c` group whose leader traps TERM, starts `sleep 30 &` in the group, writes its
        PID to a file, and exits. `stopGroup` returns `true`; that PID is gone (`processIdentity(pid)` undefined
@@ -91,6 +96,8 @@ Approved decisions carried over from the spec:
      - a member that ignores TERM and KILL cannot be faked; instead a group whose leader start time does not
        match (`startTime: "0"`) → `false`, and `startTime` undefined → `false`.
      - an already-gone group (spawn, wait for exit, reap) → `true`.
+     - without `confirm`, the fork-on-TERM group gives `false` and the same signals as today (a control that
+       the default path is unchanged).
    → verify by `node --test test/process-group.test.ts`.
    Deps: none
    Traps:
@@ -112,6 +119,13 @@ Approved decisions carried over from the spec:
      `afterStop` never rejects.
    - Failed start: wrap `await startTransport(spec, sink)` in `try`; in `catch (error)`,
      `if (await check()) throw new Error("agy_settings_changed"); throw error;`.
+   - `src/backends/agy-acp.ts:663-666` (`flow`): start discovery before the flow,
+     `const discovery = configuredServers(binary, spec.cwd, env); discovery.catch(() => {});`, use it in the
+     `Promise.all`, and in `done` (`src/backends/agy-acp.ts:712`) `await discovery.catch(() => {})` right after
+     `await flow`, so the outcome (and agy's `done` check) comes after discovery has ended.
+   - Fake, `test/fixtures/agy/fake-acp.mjs`: `scenario.mcpListWrite: { path, ms }`: in the `mcp list` branch
+     (line 18), wait `ms`, write `$HOME/.gemini/<path>`, then answer as today; and `scenario.rpcErrorOn ===
+     "initialize"` answers `initialize` with the RPC error (the branch at line ~195).
    - Fake, `test/fixtures/agy/fake-acp.mjs` before the `plain` subcommand table (line 22):
      `scenario.agentsWrite: { path }`: when `process.argv[4] === "agents"`, create
      `$HOME/.gemini/<path>` (with its folder) with `X`, and exit 1.
@@ -124,6 +138,10 @@ Approved decisions carried over from the spec:
        `agentsWrite: { path: "config/hooks.json" }` and a spec with `agent: "x"`: `start()` rejects with
        `agy_settings_changed`, one warning. Without `agentsWrite` it still rejects with
        `unknown agy agent: x` (the fake lists its agents and exits 0; only the write differs).
+     - `test/agy-acp.test.ts`, `#159 acp discovery`: ACP harness with a non-`inherit` `child_mcp` (so discovery
+       runs), `rpcErrorOn: "initialize"`, `mcpListWrite: { path: "config/hooks.json", ms: 300 }`: `done` is
+       `failed` with `agy_settings_changed` and one `agy_settings_changed: hooks.json` warning. Red before: the
+       outcome is the handshake failure and no warning.
    → verify by `node --test --test-name-pattern="#159|settings" test/agy.test.ts test/agy-acp.test.ts`
      (red before: `afterStop` is not a function; the failed start rejects with the discovery error).
    Deps: none
@@ -135,6 +153,7 @@ Approved decisions carried over from the spec:
 3. RunManager and verdict (O1-O4).
    - `src/policy.ts:749-752` (`verdict()`): for `cancelled` / `timed_out` return
      `reason: outcome.error === "agy_settings_changed" ? "agy_settings_changed" : outcome.status`.
+   - Every `stopGroup` call in this step passes `confirm: !!run.handle?.afterStop` (agy only).
    - `src/runs.ts:1057-1063` (`stopHandle`): `run.stopping` resolves to `stopGroup`'s boolean, with
      `.catch(() => false)` on the chain, so the awaits at `src/runs.ts:997-1000, 1067, 1075` never see a
      rejection. Type `Promise<boolean> | undefined`.
@@ -149,8 +168,8 @@ Approved decisions carried over from the spec:
    - `src/runs.ts:1020-1027`, in `execute()` before `await this.finish(run, outcome)` (`record` is in scope and
      `run.finishing` is still false):
      - normal path: keep today's `stopped` expression and `cleanup_unverified` event for every backend, but
-       take `stopGroup`'s value: `.then((value) => value, () => false)`. For non-agy runs keep today's meaning
-       (resolved means stopped): `stopped = run.handle?.afterStop ? value : resolved`.
+       for agy runs take `stopGroup`'s value (`.then((value) => value, () => false)`); for other runs keep
+       today's meaning (resolved means stopped).
      - then, if `run.handle?.afterStop`: on the stopped path (`run.stop` set) call `unconfirmed()` when
        `!(await run.stopping)`; on either path call it when `!run.meta.pgid`. Then
        `const stopError = await run.handle.afterStop().catch(() => "cleanup_failed")`; if set and
@@ -166,35 +185,44 @@ Approved decisions carried over from the spec:
      - `scenario.termWrite: { path }`: on the first `session/prompt` (so probes never start it), create
        `$HOME/.gemini/config`, spawn in the fake's process group (not detached)
        `sh -c 'trap "printf X > \"$1\"; exit 0" TERM; : > "$2"; sleep 30 & wait' sh <file> <ready>` with
-       `<ready>` = `$HOME/.termwrite-ready`, record `{ termWritePid }`, and wait (poll, 2 s cap) until the ready
-       file exists before handling the prompt any further.
-     - `turn.promptError: true`: after the `termWrite` readiness wait, reply to that `session/prompt` with
-       `{ error: { code: -32603, message: "fake transient prompt error" } }` instead of running the turn.
+       `<ready>` = `$HOME/.termwrite-ready`, with `stdio: "ignore"` and `.unref()` like `lingerChild`, record
+       `{ termWritePid }`, and wait (poll, 2 s cap) until the ready file exists before handling the prompt any
+       further.
+     - `turn.promptError: true`: after the `termWrite` readiness wait, reply to that `session/prompt` with an RPC
+       error instead of running the turn (the adapter turns it into `agy acp request failed: session/prompt`;
+       confirm that text in the control run first).
    - Tests, red first, `test/agy-acp.test.ts` after the step 2 test. `imageManager` gets an optional
      `request` option merged into `manager.start(...)` (e.g. `kind`, `timeout_s`, `wait_s`); current callers
-     unchanged. Cancel tests call `h.manager.start` directly with `wait_s: 0` and keep the `run_id`.
+     unchanged. Its `finished` callback also receives the adapter outcome, and a new optional
+     `wrap(handle) => RunHandle` replaces the handle it returns. `RunManager` gets a test-only constructor option
+     `stopGroup` (default: the real one) used at the step 3 call sites. Cancel tests call `h.manager.start`
+     directly with `wait_s: 0` and keep the `run_id`.
      - `#159 cancelled`: turn `{ settingsWrite: { path: "config/hooks.json" }, stall: true }`, `kind: "ask"`;
        wait until the transcript records the write; `manager.cancel(run_id, ...)`; then `manager.result`.
        `state: "cancelled"`, `verdict.reason` and `error` `agy_settings_changed`, exactly one
-       `agy_settings_changed: config/hooks.json` warning in the run's `events.ndjson`.
+       `agy_settings_changed: hooks.json` warning in the run's `events.ndjson`.
      - `#159 timed out`: the same turn with `timeout_s: 2`; the test asserts the transcript recorded the write
        before reading the result: `state: "timed_out"`, same reason, error, warning.
      - `#159 leftover`: `kind: "ask"`, turn `{ chunks: ["done"] }`, `termWrite: { path: "config/hooks.json" }`.
-       The `finished` callback (on the adapter's `done`) only records, into test variables, whether the settings
-       file exists and the adapter outcome's `error`; the test asserts after the result: absent, no error.
+       The `finished` callback (on the adapter's `done`) only records, into test variables, that it ran, whether
+       the settings file exists, and the outcome's `error`; the test asserts after the result: ran, absent, no
+       error.
        Result: `failed`, `verdict.reason` and `error` `agy_settings_changed`, exactly one warning in
        `events.ndjson` (from `afterStop`, since `done` saw nothing), the file holds `X`.
-     - `#159 order`: the leftover setup with `launched` wrapping `handle.afterStop` to record, when called,
-       whether `termWritePid` is gone (`processIdentity` undefined or state `Z`) and whether the file holds `X`;
-       both asserted after the result.
-     - `#159 unconfirmed`: the leftover setup with `stopGroup`'s value forced to `false` for this manager (a
-       test-only constructor option `stopGroup` defaulting to the real one, used at the three call sites in
-       step 3), and a second case where `launched` returns a handle with `pid: undefined`: each run's
-       `events.ndjson` has exactly one `cleanup_unverified`, and the check still reports the change. A Codex-like
-       handle without `afterStop` under the same forced `false` gets no new event (O5).
-     - `#159 retry`: `policy.transient_errors: ["fake transient prompt error"]`, turn `{ promptError: true }`.
-       Control without `termWrite`: two launches (two `session/prompt` records) and `retried: true`, proving the
-       pattern matches. With `termWrite`: one launch, `agy_settings_changed`, `retried` unset. Red before.
+     - `#159 order`: the leftover setup with the injected `stopGroup` running the real stop, then holding its
+       promise on a gate the test controls. While held: `afterStop` (wrapped through `wrap`) has not run. After
+       release: it ran, `termWritePid` was gone (`processIdentity` undefined or state `Z`) and the file held `X`
+       when it ran, and the result is `agy_settings_changed`.
+     - `#159 unconfirmed`: three cases, each a separate run, each with exactly one `cleanup_unverified` error in
+       `events.ndjson` and the change still reported: (a) the injected `stopGroup` runs the real stop and
+       returns `false`; (b) it runs the real stop and rejects; (c) `wrap` returns the handle with
+       `pid: undefined` (so no group is recorded or stopped) and the `finished` callback writes
+       `.gemini/config/hooks.json` after `done`. A handle without `afterStop` (wrap deletes it) under (a) gets no
+       `cleanup_unverified` beyond today's and no `confirm` (O5).
+     - `#159 retry`: `policy.transient_errors: ["agy acp request failed: session/prompt"]` (the fixed text the
+       adapter emits for a failed RPC), turn `{ promptError: true }`. Control without `termWrite`: the first
+       adapter outcome's `error` is that text, two launches (two `session/prompt` records) and `retried: true`,
+       proving the pattern matches. With `termWrite`: one launch, `agy_settings_changed`, `retried` unset. Red before.
      - `#159 no change`: `kind: "ask"`, turn `{ chunks: ["done"] }`: `succeeded`, no `error`, no
        `agy_settings_changed` or `cleanup_unverified` warning.
    - The existing `RunManager preserves agy_settings_changed and never retries it` test stays unchanged and
@@ -277,3 +305,12 @@ None yet.
 - codex-plan r2 F5 the O6 ready file can come from a probe => fixed (Post-merge 2: writer only on the run transport, ready file and content keyed by the run's recorded pgid)
 - codex-plan r2 F6 the failed-start control expects the wrong error => fixed (step 2: `unknown agy agent: x`)
 - codex-plan r2 F7 startup coverage boundary (probes, version and handshake rechecks before the baseline) => fixed (spec Not covered, O4b narrowed to discovery in start(); docs and changelog wording narrowed)
+- codex-plan r3: 8 findings
+- codex-plan r3 F1 [blocker] ACP MCP discovery can outlive a failed initialize and write after both checks => fixed (spec amended; step 2: done awaits discovery, `#159 acp discovery` test)
+- codex-plan r3 F2 [blocker] the retry control cannot retry: the adapter emits a fixed error text => fixed (step 3: pattern `agy acp request failed: session/prompt`, control asserts it)
+- codex-plan r3 F3 the no-PID test cannot write; launched cannot replace the handle => fixed (step 3: `wrap` hook, write in `finished`, real stop before forced false)
+- codex-plan r3 F4 the warning label is hooks.json, not config/hooks.json => fixed (step 3 assertions)
+- codex-plan r3 F5 the order test can pass before confirmation; rejection path untested => fixed (step 3: gated stop promise; rejected-stop case)
+- codex-plan r3 F6 the stricter stop changes every caller, against O5 => fixed (spec and step 1: `confirm` flag, agy only)
+- codex-plan r3 F7 the leftover writer's lifetime and the finished callback contract => fixed (step 3: stdio ignore and unref; finished gets the outcome and records that it ran)
+- codex-plan r3 F8 the spec's Verification omits O4b and disagrees on O6 => fixed (spec Verification rewritten)

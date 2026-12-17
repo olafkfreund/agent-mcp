@@ -63,14 +63,16 @@ without saying whether the group is gone. A member forked after that scan, or on
 can still write after the after-stop check. A scan alone cannot prove the group empty either: a process can
 fork and exit between listing `/proc` and reading each PID. So:
 
-- `stopGroup()` returns `Promise<boolean>`. It is `true` only when `kill(-pgid, 0)` fails with `ESRCH` (no
+- `stopGroup(pgid, startTime, grace, confirm = false)` returns `Promise<boolean>`. Without `confirm` it does
+  exactly what it does today (callers that ignore the value, and every non-agy run, are unchanged: same
+  timing, same signals) and returns `false`. With `confirm` it is `true` only when `kill(-pgid, 0)` fails with `ESRCH` (no
   process, zombies included, has that group) within the grace after the stop. If the group still exists after
   the first round, it scans again and runs one more round on the members it finds, then probes again. It
   returns `false` when it cannot tell: no leader start time, not Linux, or the group still exists.
 - Stop failures are normalized where they happen: every `stopGroup` call whose value is used catches a
   rejection as `false`.
-- `RunManager` uses the value only for runs whose handle has `afterStop` (agy), so other backends keep today's
-  events. For those runs, an unconfirmed stop (the value `false`, or a handle with no recorded PID) adds one
+- `RunManager` passes `confirm` and uses the value only for runs whose handle has `afterStop` (agy), so other
+  backends keep today's stop and events. For those runs, an unconfirmed stop (the value `false`, or a handle with no recorded PID) adds one
   `cleanup_unverified` error event per run (the code the normal path already uses, `src/runs.ts:1025`), and
   the check still runs. A write after the check is then not covered; that is documented.
 
@@ -81,6 +83,12 @@ discovery) and then throw before a handle exists (`src/backends/agy.ts:78-88`). 
 `startTransport()`: on a throw it runs the same check; if a label changed it emits the warning and throws
 `Error("agy_settings_changed")`, which `RunManager` turns into a failed run with that error and never retries
 (`src/runs.ts:1001-1012`). Otherwise it rethrows the original error.
+
+The ACP transport starts `agy mcp list` (`configuredServers`, `src/backends/agy-acp.ts:75`) together with
+`initialize` (`src/backends/agy-acp.ts:664-666`). If `initialize` fails first, the transport can finish while
+discovery still runs, so a discovery write could land after the `done` check and outside the process group.
+`startAcp` keeps the discovery promise and `done` awaits its settlement before it builds the outcome, so both
+checks run after discovery has ended.
 
 ### Not covered
 
@@ -110,17 +118,19 @@ discovery) and then throw before a handle exists (`src/backends/agy.ts:78-88`). 
 
 ## Verification
 
-- O1: a RunManager test with the agy fake: the fake writes a watched settings file, then the run is cancelled.
-  Result `state: cancelled`, `verdict.reason: agy_settings_changed`, `error: agy_settings_changed`, one
-  `agy_settings_changed: <label>` warning in `events.ndjson`. Fails on today's code (reason `cancelled`, no
-  warning).
-- O2: the same with a short `timeout_s` and a fake that sleeps: `state: timed_out`, same reason and error.
-- O3: the fake starts a child in its process group that writes the settings file after the transport's
-  `done`, before the group stop. The run ends `failed`, `agy_settings_changed`. Fails today.
-- O4: covered by O3 (the write lands after `done` and is still seen) plus a check that `afterStop` is called
-  only after the group stop resolved (call order recorded in the test).
-- O5: the existing #149 tests (`test/agy.test.ts:288`, `test/agy-acp.test.ts:1164-1310`) still pass, a
-  no-change agy run's result has no `error`, the event log has no duplicate warning lines, and `npm run check`
-  passes.
-- O6: live on p620 after the deploy, with a scratch HOME: an agy run whose prompt makes it write a watched
-  settings path, cancelled after the write, reports `agy_settings_changed`.
+- O1: a RunManager test with the agy ACP fake: a turn writes `config/hooks.json`, then stalls; the run is
+  cancelled. Result `state: cancelled`, `verdict.reason` and `error` `agy_settings_changed`, exactly one
+  `agy_settings_changed: hooks.json` warning in `events.ndjson`. Fails on today's code.
+- O2: the same with a short `timeout_s`: `state: timed_out`, same reason, error and warning.
+- O3: the fake leaves a TERM-trap writer in its group that writes the file only when the group gets SIGTERM,
+  after the transport's `done`. The run ends `failed`, `agy_settings_changed`. Fails today.
+- O4: `stopGroup(..., confirm)` tests (a member forked on TERM is stopped and the result is `true`; no start
+  time or a mismatched one gives `false`); RunManager tests that `afterStop` runs only after the stop promise
+  resolves, and that an unconfirmed, rejected or PID-less stop adds one `cleanup_unverified` and still checks.
+- O4b: a failed start whose agent discovery writes a watched file rejects with `agy_settings_changed`; an ACP
+  start whose `initialize` fails while a delayed `mcp list` writes a watched file still reports the change.
+- O5: the existing #149 tests pass, a no-change agy run has no `error` and no warning, a non-agy handle gets
+  no new event and `stopGroup` without `confirm` behaves as today, and `npm run check` passes.
+- O6: live on p620 after the deploy, scratch HOME and config: a wrapper around the real agy starts, for the
+  run transport only, a TERM-trap writer in the run's process group; the run is cancelled once that writer is
+  ready, and its result reports `agy_settings_changed`.
