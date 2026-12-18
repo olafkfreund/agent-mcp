@@ -342,7 +342,7 @@ None yet.
 - codex-plan r1 F7 no partly deleted multi-item token fixture => fixed (c63a440)
 - codex-plan r1 F8 failed put-back or delete in the same pass is not reported => fixed (c63a440)
 - codex-plan r1 F9 the "left in place" heading placement is unspecified => fixed (c63a440)
-- agy-plan r1: 7 findings
+- agy-plan r1: 6 findings
 - agy-plan r1 F1 the batch clock-swap red test cannot fail on main => fixed (c63a440)
 - agy-plan r1 F2 the previewPrune return change breaks its callers => fixed (c63a440)
 - agy-plan r1 F3 removing clearActive breaks test/runs.test.ts:1646 => fixed (c63a440)
