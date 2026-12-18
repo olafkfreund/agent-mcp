@@ -184,14 +184,15 @@ owner-only directory. Treat each answer as advice that needs verification.
   Ignored files are treated as disposable. The lock is agent-mcp's own, so a
   worktree moved with plain `git` between the last check and the removal is
   not caught.
-- `runs prune`, with or without a token, moves an item aside, checks it again,
-  and only then deletes it. The server's own prune claims a batch, config
-  preview or cleanup token only once it looks expired, so live readers never
-  see one vanish. Each claim names an owner record (pid and start time) and is
+- `runs prune --confirm` and the server's own prune move an item aside, check
+  it again, and only then delete it (`runs prune` without a token only reads).
+  The server's prune claims a batch, config preview or cleanup token only once
+  it looks expired, so an unexpired one is never moved. Each claim names an owner record (pid and start time) and is
   deleted only after its owner commits, or by a later pass once that owner is
-  proven gone, from `/proc`, or has given the claim up (#183). An owner that
-  can't be proven gone (a reused pid, an unreadable record, a non-Linux host)
-  keeps its claims, and the prune reports them. Claims from versions before
+  proven gone, from `/proc`, or has given the claim up (#183). A process that
+  reused the pid has another start time, so that owner counts as gone. An
+  owner that can't be proven gone (no start time, an unreadable record, a
+  non-Linux host) keeps its claims, and the prune reports them. Claims from versions before
   #183 are reported and never deleted. Accepted gap: Node has no rename that
   refuses to replace, so an empty folder created at a run's path in the instant
   before the run is put back is replaced.

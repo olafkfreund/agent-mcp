@@ -116,6 +116,10 @@ export async function putBackFile(claim: string, path: string): Promise<PutBack>
 
 /** Moves a claimed folder back when the path is free. */
 export async function putBackDir(claim: string, path: string): Promise<PutBack> {
+  // The claim holds what was renamed, which may not be a folder: never rename a file over a path.
+  const claimed = await lstat(claim).catch(() => undefined);
+  if (!claimed) return leftIfPresent(claim);
+  if (!claimed.isDirectory()) return putBackFile(claim, path);
   try {
     await lstat(path);
     return leftIfPresent(claim);

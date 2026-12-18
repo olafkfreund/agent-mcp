@@ -254,6 +254,43 @@ test("a claim another sweep finishes between the owner read and the action is si
   assert.equal(await readOwner(stateDir, uuid), "absent");
 });
 
+test("a commit made after the sweep's first owner read is honoured: the claim is deleted, not put back", async (t) => {
+  const stateDir = await makeStateDir();
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+
+  const uuid = randomUUID();
+  await seedOwner(stateDir, uuid, goneOwner());
+  const claim = join(stateDir, "runs", `.pruning-late-commit-${uuid}`);
+  await mkdir(claim);
+  const res = await sweepClaims(stateDir, {
+    hooks: {
+      afterOwnerRead: async () => {
+        await writeFile(join(stateDir, "prune-owners", uuid, "committed"), "");
+      },
+    },
+  });
+  assert.equal(res.resolved, 1);
+  assert.deepEqual(res.left, []);
+  assert.equal(await exists(claim), false);
+  assert.equal(await exists(join(stateDir, "runs", "late-commit")), false);
+});
+
+test("a dry run reports a dead owner's claim whose path is taken, as the real sweep does", async (t) => {
+  const stateDir = await makeStateDir();
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+
+  const uuid = randomUUID();
+  await seedOwner(stateDir, uuid, goneOwner());
+  const claim = join(stateDir, "runs", `.pruning-taken-${uuid}`);
+  await mkdir(claim);
+  await mkdir(join(stateDir, "runs", "taken"));
+  await writeFile(join(stateDir, "runs", "taken", "meta.json"), "{}");
+  const expected = [{ path: claim, reason: "put-back path taken" }];
+  assert.deepEqual((await sweepClaims(stateDir, { dryRun: true })).left, expected);
+  assert.equal(await exists(claim), true);
+  assert.deepEqual((await sweepClaims(stateDir)).left, expected);
+});
+
 test("publishing refuses a symlinked owners folder", async (t) => {
   const stateDir = await makeStateDir();
   const outsideDir = await mkdtemp(join(tmpdir(), "agent-mcp-outside-"));

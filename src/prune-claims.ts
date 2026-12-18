@@ -241,7 +241,7 @@ async function scanStores(stateDir: string): Promise<{ claims: ObservedClaim[]; 
       continue;
     }
 
-    for (const entry of entries) {
+    for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const parsed = parseClaimName(entry.name);
       if (!parsed) continue;
       claims.push({
@@ -268,7 +268,8 @@ async function deleteClaim(claimPath: string): Promise<"deleted" | "absent" | "e
 
   try {
     if (st.isDirectory()) {
-      await rm(claimPath, { recursive: true });
+      // force: another sweep may be removing the same committed claim.
+      await rm(claimPath, { recursive: true, force: true });
     } else {
       await unlink(claimPath);
     }
@@ -305,6 +306,11 @@ async function resolveSingleUseClaim(claim: ObservedClaim, dryRun: boolean): Pro
     }
   }
   return "resolved";
+}
+
+async function pathTaken(claim: ObservedClaim): Promise<boolean> {
+  const [claimed, original] = await Promise.all([lstat(claim.claimPath), lstat(claim.originalPath)].map((p) => p.catch(() => undefined)));
+  return !!claimed && !!original && (claimed.dev !== original.dev || claimed.ino !== original.ino);
 }
 
 function deadlinePassed(deadline: number | undefined): boolean {
@@ -414,8 +420,16 @@ export async function sweepClaims(stateDir: string, options: SweepOptions = {}):
       left.push({ path: claim.claimPath, reason: "unknown owner state" });
       continue;
     }
+    // Read the commit marker only now: a gone or abandoned owner never changes it again, but the first read may
+    // predate a commit the owner made before it died or gave up.
+    const settled = await readOwner(stateDir, claim.uuid);
+    if (settled === "absent") continue;
+    if (settled === "unreadable") {
+      left.push({ path: claim.claimPath, reason: "unreadable owner record" });
+      continue;
+    }
 
-    if (rec.committed) {
+    if (settled.committed) {
       if (dryRun) {
         resolved++;
         continue;
@@ -428,7 +442,9 @@ export async function sweepClaims(stateDir: string, options: SweepOptions = {}):
 
     if (claim.store === "runs" || claim.store === "batches") {
       if (dryRun) {
-        resolved++;
+        // Read-only: report what the real sweep would refuse, a taken path.
+        if (await pathTaken(claim)) left.push({ path: claim.claimPath, reason: "put-back path taken" });
+        else resolved++;
         continue;
       }
       let st;

@@ -356,7 +356,8 @@ hand.
 - O5: `node --test --test-name-pattern="swapped for a fresh one|claim no longer holds|symlink swapped|fresh by the time|stays usable" test/runs.test.ts` → pass
 - O6: `node --test --test-name-pattern="hidden under another|foreign claim exists|put back between its reads" test/runs.test.ts` → pass
 - O7: `node --test --test-name-pattern="preserves the active marker" test/runs.test.ts` → pass (confirmed and automatic)
-- O8: `npm run check` → 901 pass, 0 fail, 1 skipped; lint and both typechecks clean
+- O8: `npm run check` → 904 pass, 0 fail, 1 skipped; lint and both typechecks clean (after the diff review fixes)
+- O2: `node --test --test-name-pattern="commit made after|dry run reports a dead" test/prune-claims.test.ts` with `src/prune-claims.ts` from 639d4a8 → 0 pass, 2 fail; after the fix → pass
 
 ## Review triage
 
@@ -377,3 +378,14 @@ hand.
 - agy-plan r1 F4 O7 needs no afterDelete hook; use afterClaim => fixed (c63a440)
 - agy-plan r1 F5 a failed rm in pruneRuns must abandon and report => fixed (c63a440)
 - agy-plan r1 F6 the "left in place" placement is ambiguous => fixed (c63a440)
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 the sweep reads `committed` before owner death or abandonment, so a commit made in between is missed and a half-deleted run is put back => fixed (re-read the record after the owner is settled; test "a commit made after the sweep's first owner read")
+- agy-diff r1 F2 a dry run counts a dead owner's uncommitted run or batch claim as resolved without checking whether its path is taken => fixed (read-only path check; test "a dry run reports a dead owner's claim whose path is taken")
+- agy-diff r1 F3 the CLI test depends on readdir order => fixed (the sweep scans each store in name order)
+- agy-diff r1 F4 two sweeps removing one committed folder can each stop on ENOENT and leave it partly removed => fixed (`rm` with `force: true`)
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] the same stale `committed` read as agy-diff r1 F1 => fixed (same change)
+- codex-diff r1 F2 `putBackDir` renames a file claim over a path made after its free-path check => fixed (`putBackDir` puts a non-folder claim back with `putBackFile`, which never replaces; the test checks the result, but the race itself needs a pause point the test cannot reach)
+- codex-diff r1 F3 the same dry-run gap as agy-diff r1 F2 => fixed (same change)
+- codex-diff r1 F4 two sweeps can both count one put-back as resolved => rejected: `resolved` is a count for logs and tests only; no decision reads it, and the claim itself is resolved once
+- codex-diff r1 F5 docs/security.md misstates reused pids and implies the preview moves items => fixed (reworded)

@@ -142,6 +142,20 @@ test("putting a file back succeeds when the claim is missing", async (t) => {
   assert.equal(await readFile(path, "utf8"), "new");
 });
 
+test("putting a folder back moves a file claim back as a file and never over a path", async (t) => {
+  const state = await store(t);
+  const path = join(state, "run");
+  const claim = join(state, ".pruning-run-x");
+  await writeFile(claim, "swapped");
+  await writeFile(path, "new");
+  assert.deepEqual(await putBackDir(claim, path), { left: claim });
+  assert.equal(await readFile(path, "utf8"), "new");
+  await rm(path);
+  assert.deepEqual(await putBackDir(claim, path), { ok: true });
+  assert.equal(await readFile(path, "utf8"), "swapped");
+  assert.ok(!existsSync(claim));
+});
+
 test("putting a folder back never replaces an empty folder already at the path", async (t) => {
   const state = await store(t);
   const path = join(state, "run");
