@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 183
 intent: intent/2026-12-18-183-prune-claim-ownership.md
 ---
