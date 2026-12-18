@@ -401,9 +401,13 @@ restore by hand from `journal.json`.
 
 ## Deviations
 
-None yet.
+- Step 1: the scratch comparison runs `git checkout-index -a -u`, not `-a`, so the temporary index records the checked-out files' stat data. Without `-u`, `git apply --index` rejected valid staged patches as not matching the index (Codex run b929e02e).
 
 ## Evidence
+
+- 1: `node --test test/worktree-patches.test.ts` → 13 pass, 0 fail (Codex run b929e02e, gpt-6.2-astra)
+- 1: `npm run check` → exit 0, 917 pass, 0 fail
+- 1 red: `node --test test/worktree-patches.test.ts` without src/worktree-patches.ts → ERR_MODULE_NOT_FOUND
 
 ## Review triage
 

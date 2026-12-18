@@ -1,0 +1,177 @@
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, lstatSync } from "node:fs";
+import { copyFile, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, stat, utimes } from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { gitEnv } from "./git-env.ts";
+import { GIT_SAFE, OFFLINE } from "./policy.ts";
+
+const inexact = "work can't be saved exactly";
+const diff = ["--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
+const nulCount = (bytes: Buffer) => bytes.reduce((count, byte) => count + Number(byte === 0), 0);
+
+function run(cwd: string, env: NodeJS.ProcessEnv, args: string[], fd?: number, input?: Buffer): Buffer {
+  const result = spawnSync("git", ["-C", cwd, ...GIT_SAFE, "-c", "core.quotePath=false", "-c", "diff.noprefix=false",
+    "-c", "diff.mnemonicPrefix=false", "-c", "color.ui=false", "-c", "diff.external=", ...args], {
+    env: { ...gitEnv(), LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", ...OFFLINE, ...env },
+    stdio: ["pipe", fd ?? "pipe", "pipe"], input, maxBuffer: 64 * 1024 ** 2,
+  });
+  if (result.status !== 0 || result.error) throw new Error(inexact);
+  return result.stdout;
+}
+
+export async function fsyncDir(path: string) {
+  const dir = await open(path, "r");
+  try { await dir.sync(); } finally { await dir.close(); }
+}
+
+async function publish(path: string, write: (file: Awaited<ReturnType<typeof open>>) => Promise<void>) {
+  const tmp = join(dirname(path), `.tmp-${randomUUID()}`);
+  const file = await open(tmp, "wx", 0o600);
+  try {
+    try { await write(file); await file.sync(); } finally { await file.close(); }
+    await rename(tmp, path);
+    await fsyncDir(dirname(path));
+  } finally { await rm(tmp, { force: true }); }
+}
+
+export function fsyncPublish(path: string, bytes: string | Uint8Array) {
+  return publish(path, file => file.writeFile(bytes));
+}
+
+async function digest(path: string | Buffer) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+// Keep raw pathname bytes, including names that do not decode as UTF-8.
+async function* walk(root: Buffer, prefix = Buffer.alloc(0) as Buffer): AsyncGenerator<{ name: Buffer, path: Buffer, mode: number, kind: string }> {
+  for (const entry of await readdir(root, { withFileTypes: true, encoding: "buffer" })) {
+    const name = Buffer.concat([prefix, entry.name]);
+    if (name.equals(Buffer.from(".git"))) continue;
+    const path = Buffer.concat([root, Buffer.from("/"), entry.name]);
+    if (entry.name.equals(Buffer.from(".git"))) yield { name, path, mode: 0, kind: "nested" };
+    else if (entry.isDirectory()) yield* walk(path, Buffer.concat([name, Buffer.from("/")]));
+    else {
+      const mode = (await lstat(path)).mode;
+      const kind = entry.isFile() ? "file" : entry.isSymbolicLink() ? "link" : "special";
+      yield { name, path, mode, kind };
+    }
+  }
+}
+
+export async function refusals(tree: string, gitDir: string, commonDir: string) {
+  const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
+  if (run(tree, env, ["ls-files", "-u", "-z"]).length) return "unmerged entries";
+  if (/(?:^|\0)[a-zS] /.test(run(tree, env, ["ls-files", "-v", "-z"]).toString("latin1"))) return "index flags";
+  if (/(?:^|\0)160000 /.test(run(tree, env, ["ls-files", "-s", "-z"]).toString("latin1")) ||
+      lstatSync(join(tree, ".gitmodules"), { throwIfNoEntry: false })) return "submodules";
+  let special = false;
+  for await (const entry of walk(Buffer.from(tree))) {
+    if (entry.kind === "nested") return "nested repository";
+    if (entry.kind === "special") special = true;
+  }
+  if (special) return "special file";
+  if (run(tree, env, ["ls-files", "-z", "-o", "-i", "--exclude-standard"]).length) return "ignored files";
+}
+
+async function resolvedParent(path: string): Promise<string> {
+  try { return await realpath(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || lstatSync(path, { throwIfNoEntry: false })) throw error;
+    return resolve(await resolvedParent(dirname(path)), basename(path));
+  }
+}
+
+async function scratch<T>(tree: string, gitDir: string, commonDir: string, out: string,
+  use: (dir: string, env: NodeJS.ProcessEnv) => Promise<T>) {
+  const root = await realpath(tree);
+  for (const location of [dirname(resolve(out)), resolve(out)]) {
+    const dest = await resolvedParent(location);
+    if (dest === root || dest.startsWith(root + sep)) throw new Error("state directory inside a worktree");
+  }
+  await mkdir(out, { recursive: true, mode: 0o700 });
+  const output = await lstat(out);
+  if (!output.isDirectory() || (output.mode & 0o077)) throw new Error("patch directory must be private");
+  await fsyncDir(dirname(out));
+  const dir = join(dirname(resolve(out)), `.scratch-${randomUUID()}`);
+  await mkdir(dir, { mode: 0o700 });
+  try {
+    const index = join(dir, "index");
+    const original = join(gitDir, "index");
+    const times = await stat(original);
+    await copyFile(original, index);
+    await utimes(index, times.atimeMs / 1000, times.mtimeMs / 1000);
+    const objects = join(dir, "objects");
+    await mkdir(objects);
+    return await use(dir, { GIT_DIR: gitDir, GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: objects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(commonDir, "objects")), GIT_LITERAL_PATHSPECS: "1" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+export async function capture(tree: string, gitDir: string, commonDir: string, outDir: string, cap = 64 * 1024 ** 2) {
+  return scratch(tree, gitDir, commonDir, outDir, async (_dir, env) => {
+    const staged = join(outDir, "staged.patch");
+    const worktree = join(outDir, "worktree.patch");
+    const save = (path: string, args: string[]) => publish(path, async file => {
+      run(tree, env, args, file.fd);
+      if ((await file.stat()).size > cap) throw new Error("too large to save");
+    });
+    const names = (args: string[]) => nulCount(run(tree, env, ["diff", "--no-renames", "--name-only", "-z", ...args]));
+    const untracked = run(tree, env, ["ls-files", "-z", "-o", "--exclude-standard"]);
+    const counts = { staged: names(["--cached", "HEAD"]), unstaged: names([]), untracked: nulCount(untracked) };
+    await save(staged, ["diff", "--cached", ...diff, "HEAD", "--"]);
+    if (untracked.length) run(tree, env, ["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], undefined, untracked);
+    await save(worktree, ["diff", ...diff, "--"]);
+    return { staged, worktree, stagedSha256: await digest(staged), worktreeSha256: await digest(worktree), counts };
+  });
+}
+
+async function inventory(tree: string) {
+  const files = new Map<string, string>();
+  for await (const { name, path, kind, mode } of walk(Buffer.from(tree))) {
+    if (kind === "link") files.set(name.toString("hex"), "link " + (await readlink(path, { encoding: "hex" })));
+    else if (kind === "file") files.set(name.toString("hex"), `${mode & 0o100} ${await digest(path)}`);
+    else throw new Error(inexact);
+  }
+  return files;
+}
+
+export async function compare(tree: string, gitDir: string, commonDir: string, patchDir: string): Promise<{ok: true} | {ok: false, reason: string}> {
+  try {
+    return await scratch(tree, gitDir, commonDir, patchDir, async (dir, env) => {
+      const entries = ["ls-files", "-s", "-z"];
+      const expected = run(tree, env, entries);
+      const dest = join(dir, "tree");
+      await mkdir(dest);
+      env.GIT_WORK_TREE = dest;
+      env.GIT_INDEX_FILE = join(dir, "restore-index");
+      run(dest, env, ["read-tree", "HEAD"]);
+      run(dest, env, ["checkout-index", "-a", "-u"]);
+      for (const half of ["staged", "worktree"]) {
+        const patch = resolve(patchDir, half + ".patch");
+        if ((await stat(patch)).size) run(dest, env, ["apply", ...(half === "staged" ? ["--index"] : []), "--binary", "--whitespace=nowarn", patch]);
+      }
+      if (!expected.equals(run(dest, env, entries))) throw new Error(inexact);
+      const real = await inventory(tree);
+      const restored = await inventory(dest);
+      if (real.size !== restored.size || [...real].some(([k, v]) => restored.get(k) !== v)) throw new Error(inexact);
+      return { ok: true as const };
+    });
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error && error.message === "state directory inside a worktree" ? error.message : inexact };
+  }
+}
+
+export function writeRestoreMd(patchDir: string, info: { head: string, branch: string, path: string }) {
+  const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
+  return fsyncPublish(join(patchDir, "restore.md"), [
+    "# Restore saved work", "", `Original tree: ${JSON.stringify(info.path)}`, `Original branch: ${JSON.stringify(info.branch)}`,
+    "", "From the repository, choose an unused destination and run:", "", "```sh",
+    `git worktree add --detach restored ${quote(info.head)}`, "cd restored",
+    ...["staged", "worktree"].map(half => {
+      const patch = quote(resolve(patchDir, half + ".patch"));
+      return `if test -s ${patch}; then git apply ${half === "staged" ? "--index " : ""}--binary --whitespace=nowarn ${patch}; fi`;
+    }), "```", "",
+  ].join("\n"));
+}
