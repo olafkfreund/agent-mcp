@@ -603,6 +603,12 @@ async function worktreeCommand(args: string[]): Promise<number> {
       process.stderr.write(`agent-mcp worktree clean: ${printable(result.refused)}; nothing was removed\n${left}`);
       return 1;
     }
+    if (result.recovered) {
+      for (const journal of result.recovered) process.stdout.write(`recovered ${printable(journal)}\n`);
+      for (const { path, reason } of result.failures) process.stderr.write(`${printable(path)}: ${printable(reason)}\n`);
+      process.stderr.write(left);
+      return result.failures.length || left ? 1 : 0;
+    }
     for (const { path, branchKept, patches } of result.removed) {
       process.stdout.write(`removed ${printable(path)}${patches ? ` (work saved in ${printable(patches)})` : ""}${branchKept ? " (branch kept)" : ""}\n`);
     }

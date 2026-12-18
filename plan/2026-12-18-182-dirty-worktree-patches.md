@@ -427,6 +427,10 @@ restore by hand from `journal.json`.
 - 4: `npm run check` → exit 0, 941 pass, 0 fail (Codex run c3f109bf, gpt-6.2-astra)
 - 4: `node --test --test-name-pattern="#182" test/worktrees.test.ts` → O3 restore with modes and index, O4 object listing, changed digest, edited item, state dir inside a tree, HEAD change, post-move cwd/fd/ignored/failed put-back, locked second move with a gone-repository drop: all pass; test/cli.test.ts `runs prune` keeps `worktree-patches/`
 - 4 red: the same tests against the pre-step src → 7 fail (`this version can't confirm dirty removals yet`), the 3 unchanged-behaviour tests pass
+- 5: `npm run check` → exit 0, 963 pass, 0 fail (Codex run bd9f91a2, gpt-6.2-astra)
+- 5: test/worktrees.test.ts: a confirm killed in a child at each of the six hooks, then recovered (afterMove also: a mixed batch, `runs prune` between crash and recovery, a recoverer killed after the lease and finished by another process); seeded rows 1, 2a-2d, 3a-3c, 4 present/gone, 5, 6, `left`, a racing `acquireLock`; mixed/busy/changed/live journals; concurrent recoverers
+- 5 red: `node --test --test-name-pattern="recover|seeded|killed" test/worktrees.test.ts` on the pre-step src → 22 fail, 1 unchanged test passes
+- O6: the step 5 kill-point, seeded-row and lease tests above
 - O1: test/worktrees.test.ts `#182 O1: without --include-dirty the preview is what #186 printed` (expected values taken from main 5e963ac)
 
 ## Review triage

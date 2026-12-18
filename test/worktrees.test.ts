@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
 import { configSchema, type Config } from "../src/config.ts";
 import { checkWorktreeBase, cleanConfirmed, cleanWorktrees, createWorktree, type CleanEntry, type WorktreeRecord } from "../src/worktrees.ts";
-import { processIdentity, snapshot } from "../src/policy.ts";
+import { acquireLock, processIdentity, snapshot } from "../src/policy.ts";
 
 const exec = promisify(execFile);
 const linux = process.platform === "linux";
@@ -1012,4 +1012,129 @@ test("#182 a locked second move restores the first tree and all claims including
   const drop = journalItems.find((i: { kind: string }) => i.kind === "drop");
   assert.equal(drop.run_id, "gone-repo");
   assert.equal(drop.gitDir, undefined);
+});
+
+for (const hook of ["afterJournal", "afterClaim", "afterMove", "duringMoveBack", "afterRemoving", "afterRemove"]) {
+  test(`#182 recover a confirm killed at ${hook}`, { skip: !linux, timeout: 300_000 }, async t => {
+    const { stateDir, config, create } = await cleaning(t);
+    const dirty = await create("HEAD", "dirty-crash");
+    if (hook === "afterMove") await create("HEAD", "clean-crash");
+    await writeFile(join(dirty.path, "work"), "saved");
+    const args = { stateDir, config, now: Date.now() + 30 * DAY };
+    const { items } = await cleanWorktrees({ ...args, includeDirty: true });
+    const script = `import { cleanConfirmed } from "./src/worktrees.ts";
+      const hooks = { [process.argv[2]]: () => process.exit(77) };
+      if (process.argv[2] === "duringMoveBack") hooks.afterMove = () => { throw Error("rollback") };
+      await cleanConfirmed({ ...JSON.parse(process.argv[1]), hooks });`;
+    await assert.rejects(exec(process.execPath, ["--input-type=module", "-e", script,
+      JSON.stringify({ ...args, token: items }), hook]), { code: 77 });
+    const { items: token } = await cleanWorktrees(args);
+    assert.equal(token.length, 1);
+    assert.ok(token[0].kind === "recover");
+    if (hook === "afterMove") {
+      const xdg = join(dirname(stateDir), "xdg");
+      await mkdir(xdg);
+      await symlink(stateDir, join(xdg, "agent-mcp"));
+      const run = join(stateDir, "runs", "old-run");
+      const old = Date.now() - 60 * DAY;
+      await mkdir(run, { recursive: true });
+      await writeFile(join(run, "meta.json"), JSON.stringify({ run_id: "old-run", state: "succeeded", created_at: old, finished_at: old }));
+      const prune = (...args: string[]) => exec(process.execPath, ["src/cli.ts", "runs", "prune", ...args], {
+        env: { PATH: process.env.PATH, HOME: dirname(stateDir), XDG_STATE_HOME: xdg },
+      });
+      const preview = await prune();
+      await prune("--confirm", /runs prune --confirm (\S+)/.exec(preview.stdout)![1]);
+      assert.equal(existsSync(run), false);
+      await assert.rejects(exec(process.execPath, ["--input-type=module", "-e", script,
+        JSON.stringify({ ...args, token }), "afterRecoveryLease"]), { code: 77 });
+    }
+    const result = await cleanConfirmed({ ...args, token });
+    assert.equal(result.refused, undefined);
+    assert.deepEqual(result.failures, []);
+    assert.ok(existsSync(join(stateDir, "worktree-patches", token[0].journal, "done")));
+    const restored = !["afterRemoving", "afterRemove"].includes(hook);
+    assert.equal(existsSync(dirty.path), restored);
+    assert.equal(existsSync(join(stateDir, "worktrees", "dirty-crash.json")), restored);
+    if (restored) assert.equal(await readFile(join(dirty.path, "work"), "utf8"), "saved");
+    if (hook === "afterMove") assert.ok(existsSync(join(stateDir, "worktrees", "clean-crash.json")));
+  });
+}
+
+for (const row of ["1", "2a", "2b", "2c", "2d", "3a", "3b", "3c", "4-present", "4-gone", "5", "6", "left", "locked"]) {
+  test(`#182 seeded recovery row ${row}`, { skip: !linux }, async t => {
+    const { stateDir, config, create, source } = await cleaning(t);
+    const id = "seeded-run";
+    const { path } = await create("HEAD", id);
+    const uuid = "00000000-0000-4000-8000-000000000001";
+    const journal = join(stateDir, "worktree-patches", "confirm-" + uuid);
+    await mkdir(journal, { recursive: true });
+    const recordPath = join(stateDir, "worktrees", id + ".json");
+    const record = JSON.parse(await readFile(recordPath, "utf8")) as WorktreeRecord;
+    const gitDir = await git(path, "rev-parse", "--absolute-git-dir");
+    const claimPath = join(dirname(recordPath), `.pruning-${id}-${uuid}.json`);
+    const to = join(dirname(path), `.agent-mcp-removing-${id}-${uuid}`);
+    const kind = row.startsWith("4") ? "remove" : row === "5" ? "drop" : "remove-dirty";
+    const item = { ...record, recordPath, claimPath, kind, gitDir, to, patches: join(journal, id) };
+    await writeFile(join(journal, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" }, items: [item] }));
+    if (row !== "1") await rename(recordPath, claimPath);
+    if (row.startsWith("2")) await writeFile(join(journal, "removing-" + id), "");
+    if (["2a", "2c", "2d", "3b", "3c"].includes(row)) await git(source, "worktree", "move", path, to);
+    if (row === "2c") await rm(to, { recursive: true });
+    if (row === "2d") await git(source, "worktree", "remove", to);
+    if (row === "4-gone") await git(source, "worktree", "remove", path);
+    if (row === "2b") await mkdir(to);
+    if (row === "3c") await writeFile(path, "replacement");
+    if (row === "6") await rm(path, { recursive: true });
+    if (row === "left") await writeFile(recordPath, "replacement");
+    const { items: token } = await cleanWorktrees({ stateDir, config });
+    const result = await cleanConfirmed({ token, stateDir, config, hooks: {
+      afterRecoveryLease: async () => { if (row === "locked") await acquireLock(gitDir); },
+    } });
+    const open = ["2b", "3c", "6", "left", "locked"].includes(row);
+    assert.equal(result.refused, undefined);
+    assert.equal(result.failures.length, Number(open));
+    assert.equal(existsSync(join(journal, "done")), !open);
+    assert.equal(existsSync(claimPath), open);
+    assert.equal(existsSync(recordPath), ["1", "3a", "3b", "4-present", "left"].includes(row));
+    if (row === "2b") assert.ok(existsSync(to));
+    if (row === "3c") assert.equal(await readFile(path, "utf8"), "replacement");
+    if (row === "left") assert.equal(await readFile(recordPath, "utf8"), "replacement");
+    if (["2a", "2c"].includes(row)) assert.equal(existsSync(gitDir), false);
+  });
+}
+
+test("#182 mixed recovery is refused and busy, changed and live journals leave other journals recoverable", { skip: !linux }, async t => {
+  const { stateDir, config, create } = await cleaning(t);
+  await create();
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const { items: clean } = await cleanWorktrees(args);
+  const folders = [];
+  for (let i = 0; i < 4; i++) {
+    const folder = join(stateDir, "worktree-patches", `confirm-00000000-0000-4000-8000-00000000000${i}`);
+    folders.push(folder);
+    await mkdir(folder, { recursive: true });
+    const owner = { pid: process.pid, start_time: i === 2 ? processIdentity(process.pid)?.start_time : "0" };
+    await writeFile(join(folder, "journal.json"), JSON.stringify({ owner, items: [] }));
+  }
+  const { items: token } = await cleanWorktrees(args);
+  assert.match((await cleanConfirmed({ ...args, token: [...token, ...clean] })).refused!, /mixed/);
+  assert.ok(folders.every(folder => !existsSync(join(folder, "done"))));
+  await acquireLock(folders[0]);
+  await writeFile(join(folders[1], "journal.json"), "{}");
+  const result = await cleanConfirmed({ ...args, token });
+  assert.equal(result.failures.length, 3);
+  assert.ok(folders.slice(0, 3).every(folder => !existsSync(join(folder, "done"))));
+  assert.ok(existsSync(join(folders[3], "done")));
+});
+
+test("#182 concurrent recoverers finish a journal once", { skip: !linux }, async t => {
+  const { stateDir, config } = await cleaning(t);
+  const folder = join(stateDir, "worktree-patches", "confirm-00000000-0000-4000-8000-000000000001");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" }, items: [] }));
+  const { items: token } = await cleanWorktrees({ stateDir, config });
+  const recover = () => cleanConfirmed({ stateDir, config, token });
+  const results = await Promise.all([recover(), recover()]);
+  assert.deepEqual(results.map(result => result.recovered!.length).sort((a, b) => a - b), [0, 1]);
+  assert.deepEqual(results.map(result => result.failures.length).sort((a, b) => a - b), [0, 1]);
 });

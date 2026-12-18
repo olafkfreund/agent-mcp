@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
 import { worktreeRoot, type Config } from "./config.ts";
-import { acquireLock, checkProtected, git, lockHeld, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
+import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
 import { scanTree } from "./process-scan.ts";
 import { capture, compare, fsyncDir, fsyncPublish, refusals, writeRestoreMd } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
@@ -308,11 +308,13 @@ export type CleanConfirmHooks = {
   duringMoveBack?: ConfirmHook;
   afterRemoving?: ConfirmHook;
   afterRemove?: ConfirmHook;
+  afterRecoveryLease?: ConfirmHook;
 
   afterCheck?: () => Promise<void> | void;
 };
 
 export type CleanConfirmResult = {
+  recovered?: string[];
   refused?: string;
   removed: { path: string; branchKept: boolean; patches?: string }[];
   dropped: string[];
@@ -367,7 +369,7 @@ const probeSucceeds = (cwd: string, args: string[]) => probe(cwd, args).then(() 
  * creation marker, and optional expected gitDir / HEAD.
  */
 async function checkWorktreeIdentity(
-  record: WorktreeRecord,
+  record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker">,
   expected?: { gitDir?: string; head?: string },
 ): Promise<{ ok: true; gitDir: string; head: string } | { ok: false; reason: string }> {
   const { path, branch, common_dir } = record;
@@ -560,6 +562,144 @@ async function previewOne(
   }
 }
 
+const journalBase = z.object({
+  run_id: z.string().regex(validId), path: z.string().refine(isAbsolute),
+  recordPath: z.string(), claimPath: z.string(),
+});
+const journalRemoval = journalBase.extend({
+  common_dir: z.string().refine(isAbsolute), gitDir: z.string().refine(isAbsolute),
+  branch: z.string().startsWith("agent/"), marker: z.string().regex(/^[0-9a-f-]{36}$/),
+});
+const journalItem = z.discriminatedUnion("kind", [
+  journalBase.extend({ kind: z.literal("drop") }),
+  journalRemoval.extend({ kind: z.literal("remove") }),
+  journalRemoval.extend({ kind: z.literal("remove-dirty"), to: z.string() }),
+]);
+const journalSchema = z.object({
+  owner: z.object({ pid: z.number(), start_time: z.string().nullable() }), items: z.array(journalItem),
+});
+
+async function withRecoveryLock(dir: string, act: () => Promise<void>) {
+  const lock = await acquireLock(dir);
+  const handle = await open(lock, "r");
+  try {
+    await act();
+  } finally {
+    // Removing the registration also removes its lock. A replacement belongs to another owner.
+    try {
+      const held = await handle.stat();
+      const current = await lstat(lock).catch(error => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      });
+      if (current && held.ino === current.ino && held.dev === current.dev) await unlink(lock);
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
+async function removeRegistration(item: Extract<z.infer<typeof journalItem>, { kind: "remove-dirty" }>, lockedDir?: string) {
+  const { to } = item;
+  const registrations = join(item.common_dir, "worktrees");
+  if (!await exists(registrations)) return;
+  for (const entry of await readdir(registrations, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(registrations, entry.name);
+    const matches = async () => await exists(join(dir, "gitdir"))
+      && (await readFile(join(dir, "gitdir"), "utf8")).replace(/\n$/, "") === join(to, ".git")
+      && await exists(join(dir, MARKER)) && await readFile(join(dir, MARKER), "utf8") === item.marker;
+    if (!await matches()) continue;
+    const remove = async () => {
+      if (await exists(to) || !await matches()) throw new Error("registration changed");
+      await rm(dir, { recursive: true });
+    };
+    if (dir === lockedDir) await remove();
+    else await withRecoveryLock(dir, remove);
+  }
+}
+
+async function recoverItem(folder: string, item: z.infer<typeof journalItem>, result: CleanConfirmResult, lockedDir?: string) {
+  const { path, recordPath, claimPath } = item;
+  if (!await exists(claimPath) && await exists(recordPath)) return;
+  const discard = () => rm(claimPath, { force: true });
+  if (item.kind === "drop") return discard();
+  const verified = async (at: string) => lockedDir === item.gitDir
+    && (await checkWorktreeIdentity({ ...item, path: at }, { gitDir: item.gitDir })).ok;
+  const restore = async () => {
+    const put = await putBackFile(claimPath, recordPath);
+    if ("left" in put) {
+      result.leftClaims.push(put.left);
+      throw new Error("could not restore claim");
+    }
+    if (!await exists(recordPath)) throw new Error("record and claim missing");
+  };
+  if (item.kind === "remove") {
+    if (await verified(path)) return restore();
+    if (await dropEligible(path, item.common_dir)) return discard();
+  } else {
+    const { to } = item;
+    if (await exists(join(folder, `removing-${item.run_id}`))) {
+      if (await exists(to)) {
+        if (!await verified(to)) throw new Error(`unexpected folder at ${to}`);
+        await git(item.common_dir, ["worktree", "remove", "--force", "--", to]);
+      } else {
+        await removeRegistration(item, lockedDir);
+      }
+      return discard();
+    }
+    if (!await exists(to) && await verified(path)) return restore();
+    if (await verified(to)) {
+      if (await exists(path)) throw new Error(`original path taken; worktree kept at ${to}`);
+      await git(item.common_dir, ["worktree", "move", "--", to, path]);
+      if (await verified(path)) return restore();
+    }
+  }
+  throw new Error("worktree no longer matches journal");
+}
+
+async function recoverJournals(stateDir: string, tokens: z.infer<typeof recoverItemSchema>[], hooks?: CleanConfirmHooks): Promise<CleanConfirmResult> {
+  const recovered: string[] = [];
+  const result: CleanConfirmResult = { recovered, removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
+  const fail = (path: string, error: unknown) => result.failures.push({ path, reason: error instanceof Error ? error.message : String(error) });
+  for (const { journal, sha256: expected } of tokens) {
+    const folder = join(patchesDir(stateDir), journal);
+    const uuid = journal.slice("confirm-".length);
+    try {
+      await withRecoveryLock(folder, async () => {
+        await hooks?.afterRecoveryLease?.(journal);
+        if (await exists(join(folder, "done"))) throw new Error("already recovered");
+        const bytes = await readFile(join(folder, "journal.json"));
+        if (sha256(bytes) !== expected) throw new Error("journal changed");
+        const { owner, items } = journalSchema.parse(JSON.parse(bytes.toString("utf8")));
+        if (ownerState(owner) !== "gone") throw new Error("journal owner is live or unknown");
+        const before = result.failures.length;
+        for (const item of items) {
+          try {
+            if (item.recordPath !== join(recordsDir(stateDir), item.run_id + ".json")
+              || item.claimPath !== join(recordsDir(stateDir), `.pruning-${item.run_id}-${uuid}.json`)
+              || (item.kind !== "drop" && dirname(item.gitDir) !== join(item.common_dir, "worktrees"))
+              || (item.kind === "remove-dirty" && item.to !== join(dirname(item.path), `.agent-mcp-removing-${item.run_id}-${uuid}`))) {
+              throw new Error("invalid journal paths");
+            }
+            if (item.kind !== "drop" && await exists(item.gitDir)) {
+              await withRecoveryLock(item.gitDir, () => recoverItem(folder, item, result, item.gitDir));
+            } else await recoverItem(folder, item, result);
+          } catch (error) {
+            fail(`${journal} (${item.path})`, error);
+          }
+        }
+        if (result.failures.length === before) {
+          await fsyncPublish(join(folder, "done"), "");
+          recovered.push(journal);
+        }
+      });
+    } catch (error) {
+      fail(journal, error);
+    }
+  }
+  return result;
+}
+
 /**
  * Confirms and executes worktree cleanup for bound items from a preview token (#178).
  * Phase 1 takes locks in path order, re-checks bindings, and claims records; any failure rolls back.
@@ -575,9 +715,12 @@ export async function cleanConfirmed(
     return { refused: "invalid cleanup token items", removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
   }
   const items = parsed.data;
-  // shortcut: recovery is implemented in step 5 of #182.
-  if (items.some((item) => item.kind === "recover")) {
-    return { refused: "this version can't confirm dirty removals yet", removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
+  const recover = items.filter(item => item.kind === "recover");
+  if (recover.length) {
+    if (recover.length !== items.length) {
+      return { refused: "mixed recovery token", removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
+    }
+    return recoverJournals(stateDir, recover, hooks);
   }
   const removals = items.filter((item) => item.kind === "remove" || item.kind === "remove-dirty");
   const drops = items.filter((item): item is z.infer<typeof dropItemSchema> => item.kind === "drop");

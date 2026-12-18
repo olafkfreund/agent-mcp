@@ -1498,10 +1498,14 @@ test("worktree clean: --include-dirty is preview-only, and an open journal is re
 
   const journal = join(stateDir, "worktree-patches", "confirm-00000000-0000-4000-8000-000000000001");
   await mkdir(journal, { recursive: true });
-  await writeFile(join(journal, "journal.json"), '{"items":[]}');
+  await writeFile(join(journal, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" }, items: [] }));
   const preview = await clean("clean");
   assert.match(preview.stdout, new RegExp(
     `^would recover ${journal}\\nwould recover 1 unfinished cleanups\\nrecover first, then preview again\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
+  if (process.platform !== "linux") return;
+  const confirmed = await clean("clean", "--confirm", /--confirm (\S+)$/m.exec(preview.stdout)![1]);
+  assert.equal(confirmed.code, 0);
+  assert.equal(confirmed.stdout, "recovered confirm-00000000-0000-4000-8000-000000000001\n");
 });
 
 test("run without --backend uses the configured default, and its probe hint names that backend (#38)", { timeout: 30_000 }, async (t) => {
