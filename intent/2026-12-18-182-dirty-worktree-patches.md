@@ -68,14 +68,11 @@ These gaps must be settled first:
 - No new dependency. git through `child_process`, streamed, with the safe git environment (`GIT_SAFE`).
 - Never weaken the default: the opt-in is per command, not a config default.
 
-## Open questions
+## Decisions (owner, 2026-12-18, accepting the proposals)
 
-1. **Quiescence.** Should agent-mcp refuse a dirty removal while any process still has its cwd or an open
-   file inside the tree? (Linux `/proc/*/cwd` and `/proc/*/fd`, so unknown elsewhere.) Or should it only
-   require the agent lock to be free and document the residual risk? I propose refusing when the check finds
-   a process, and refusing on hosts where `/proc` can't tell.
-2. **Ignored files.** Refuse a tree that has any (my proposal), or drop them as today's `remove --force`
-   would?
-3. **Patch retention.** Keep the patches until the owner deletes them (my proposal), or prune them with
-   `policy.retain_days`, through the #183 claim flow?
-4. **Flag name.** `worktree clean --include-dirty` (my proposal), or something else?
+1. **Quiescence.** Refuse a dirty removal while any process has its cwd or an open file inside the tree,
+   from `/proc/*/cwd` and `/proc/*/fd`. Also refuse on hosts where `/proc` can't tell.
+2. **Ignored files.** Refuse a tree that has any.
+3. **Patch retention.** Keep the patches until the owner deletes them. `runs prune` never removes them.
+4. **Flag.** `worktree clean --include-dirty`.
+5. #182 closes only after every outcome is tested and verified.
