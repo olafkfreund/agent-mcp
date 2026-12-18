@@ -5,14 +5,15 @@ set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 pins=$repo/test/offline/pins.json
 image=$(node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).image)' "$pins")
+sentinel=
 work=$(mktemp -d)
-sentinel=$HOME/.offline-e2e-sentinel-$$
-trap 'rm -rf -- "$work"; rm -f -- "$sentinel"' 0
+trap 'rm -rf -- "$work"; [ -z "$sentinel" ] || rm -f -- "$sentinel"' 0
 trap 'exit 1' HUP INT TERM
+# A file only this run created, which the container must not see.
+sentinel=$(mktemp "$HOME/.offline-e2e-sentinel.XXXXXX")
 (cd "$repo" && npm run build --silent)
 sh "$repo/scripts/offline-fetch.sh" "$pins" "$work/codex"
 docker pull -q "$image" > /dev/null
-: > "$sentinel"
 [ $# -gt 0 ] || set -- normal
 for mode in "$@"; do
   case $mode in normal) fault= ;; stall|wrong-port|egress) fault="--fault $mode" ;; *) echo "unknown mode: $mode" >&2; exit 2 ;; esac

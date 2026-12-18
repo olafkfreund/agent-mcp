@@ -52,8 +52,11 @@ jobs:
         run: |
           bad=$RUNNER_TEMP/bad-pins.json
           node -e 'const p = require("./test/offline/pins.json"); const d = p.codex.sha256; p.codex.sha256 = (d[0] === "0" ? "1" : "0") + d.slice(1); require("node:fs").writeFileSync(process.argv[1], JSON.stringify(p))' "$bad"
-          if sh scripts/offline-fetch.sh "$bad" "$RUNNER_TEMP/bad"; then echo "fetch accepted a wrong digest"; exit 1; fi
-          test ! -e "$RUNNER_TEMP/bad/$(node -p 'require("./test/offline/pins.json").codex.binary')"
+          if sh scripts/offline-fetch.sh "$bad" "$RUNNER_TEMP/bad" > "$RUNNER_TEMP/bad.log" 2>&1; then echo "fetch accepted a wrong digest"; exit 1; fi
+          cat "$RUNNER_TEMP/bad.log"
+          # Fail on a download error too: only the checksum mismatch counts, and nothing may have been created.
+          grep -q "did NOT match" "$RUNNER_TEMP/bad.log"
+          test ! -e "$RUNNER_TEMP/bad"
       - name: Allow unprivileged user namespaces for Codex's sandbox
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Offline run and fault runs
