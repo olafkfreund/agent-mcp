@@ -1484,6 +1484,22 @@ test("worktree clean previews with a token, drops a stale record only on --confi
   assert.equal((unknown as { code: number }).code, 2);
 });
 
+test("worktree clean: --include-dirty is preview-only, and an open journal is recovered first (#182)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const clean = (...args: string[]) => exec([cli, "worktree", ...args], env, root);
+  assert.equal((await clean("clean", "--include-dirty")).stdout, "would remove 0 worktrees\n");
+  const usage = await clean("clean", "--include-dirty", "--confirm", "x").catch((error: { code: number; stderr: string }) => error);
+  assert.equal((usage as { code: number }).code, 2);
+  assert.match((usage as { stderr: string }).stderr, /--include-dirty belongs to the preview, not --confirm/);
+
+  const journal = join(stateDir, "worktree-patches", "confirm-00000000-0000-4000-8000-000000000001");
+  await mkdir(journal, { recursive: true });
+  await writeFile(join(journal, "journal.json"), '{"items":[]}');
+  const preview = await clean("clean");
+  assert.match(preview.stdout, new RegExp(
+    `^would recover ${journal}\\nwould recover 1 unfinished cleanups\\nrecover first, then preview again\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
+});
+
 test("run without --backend uses the configured default, and its probe hint names that backend (#38)", { timeout: 30_000 }, async (t) => {
   const { root, env, script } = await home(t);
   const binary = await script("agy", '[ "$1" = --version ] && { echo 9.9.9; exit 0; }\nexit 1');

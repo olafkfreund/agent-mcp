@@ -34,7 +34,7 @@ Commands:
   runs    why <id> | --last [n]
   runs    label <id> --outcome pass|model-fail|brief-fail|env-fail [--cause <text>]
   runs    pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K] | next <id>
-  worktree clean [--dry-run] | clean --confirm <token>: the same preview and token
+  worktree clean [--dry-run] [--include-dirty] | clean --confirm <token>: the same preview and token
   project check [dir]
 
 Options:

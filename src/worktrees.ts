@@ -7,6 +7,8 @@ import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
 import { worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, lockHeld, OFFLINE, PolicyError } from "./policy.ts";
+import { scanTree } from "./process-scan.ts";
+import { capture, compare, refusals } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
@@ -36,6 +38,9 @@ export const inside = (parent: string, child: string) => {
 };
 
 const recordsDir = (stateDir: string) => join(stateDir, "worktrees");
+/** Patches and confirm journals for dirty removals (#182). `runs prune` never touches it. */
+export const patchesDir = (stateDir: string) => join(stateDir, "worktree-patches");
+export const journalName = /^confirm-[0-9a-f-]{36}$/;
 
 async function exists(path: string): Promise<boolean> {
   try {
@@ -252,7 +257,7 @@ export async function createWorktree(
 
 export type CleanEntry = {
   path: string;
-  outcome: "removed" | "would remove" | "kept" | "dropped" | "would drop";
+  outcome: "removed" | "would remove" | "would remove (dirty)" | "would recover" | "kept" | "dropped" | "would drop";
   why?: string;
 };
 
@@ -272,7 +277,21 @@ const dropItemSchema = z.strictObject({
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
 });
 
-export const worktreeCleanItemSchema = z.discriminatedUnion("kind", [removeItemSchema, dropItemSchema]);
+const removeDirtyItemSchema = removeItemSchema.extend({
+  kind: z.literal("remove-dirty"),
+  staged_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  worktree_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+const recoverItemSchema = z.strictObject({
+  kind: z.literal("recover"),
+  journal: z.string().regex(journalName),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+export const worktreeCleanItemSchema = z.discriminatedUnion("kind", [
+  removeItemSchema, dropItemSchema, removeDirtyItemSchema, recoverItemSchema,
+]);
 export type WorktreeCleanItem = z.infer<typeof worktreeCleanItemSchema>;
 
 export type CleanPreviewResult = {
@@ -400,8 +419,17 @@ async function dropEligible(path: string, commonDir: string): Promise<boolean> {
  * Returns display entries and bound items for `--confirm`.
  */
 export async function cleanWorktrees(
-  { stateDir, config, now = Date.now() }: { stateDir: string; config: Config; now?: number },
+  { stateDir, config, now = Date.now(), includeDirty = false }:
+  { stateDir: string; config: Config; now?: number; includeDirty?: boolean },
 ): Promise<CleanPreviewResult> {
+  // An unfinished dirty confirm comes first: only its recovery is offered until it is done (#182).
+  const journals = await openJournals(stateDir);
+  if (journals.length) {
+    return {
+      entries: journals.map(({ path }) => ({ path, outcome: "would recover" })),
+      items: journals.map(({ journal, sha256: hash }) => ({ kind: "recover", journal, sha256: hash })),
+    };
+  }
   const dir = recordsDir(stateDir);
   const names = await readdir(dir).catch((error) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
@@ -413,15 +441,55 @@ export async function cleanWorktrees(
   const entries: CleanEntry[] = [];
   const items: WorktreeCleanItem[] = [];
   for (const { record, sha256: hash } of loaded) {
-    const preview = await previewOne(record, hash, config, now);
+    const preview = await previewOne(record, hash, config, now, includeDirty ? stateDir : undefined);
     entries.push(preview.entry);
     if (preview.item) items.push(preview.item);
   }
   return { entries, items };
 }
 
+/** Confirm journals without a `done` marker, oldest name first. */
+async function openJournals(stateDir: string): Promise<{ journal: string; path: string; sha256: string }[]> {
+  const dir = patchesDir(stateDir);
+  const names = await readdir(dir).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
+    throw error;
+  });
+  const open: { journal: string; path: string; sha256: string }[] = [];
+  for (const journal of names.filter((name) => journalName.test(name)).sort()) {
+    const path = join(dir, journal);
+    if (await exists(join(path, "done"))) continue;
+    // No journal.json: the confirm stopped before claiming anything, so there is nothing to recover.
+    const bytes = await readFile(join(path, "journal.json")).catch(() => undefined);
+    if (bytes) open.push({ journal, path, sha256: sha256(bytes) });
+  }
+  return open;
+}
+
+/** Refusals, the process scan, then a capture and comparison in a scratch folder that is deleted afterwards (#182). */
+async function previewDirty(
+  path: string, gitDir: string, commonDir: string, stateDir: string,
+): Promise<{ kept: string } | { counts: { staged: number; unstaged: number; untracked: number }; staged: string; worktree: string }> {
+  const refused = await refusals(path, gitDir, commonDir);
+  if (refused) return { kept: refused };
+  const scan = await scanTree(path);
+  if ("refuse" in scan) return { kept: scan.refuse };
+  const out = join(patchesDir(stateDir), `.preview-${randomUUID()}`);
+  try {
+    const saved = await capture(path, gitDir, commonDir, out);
+    const compared = await compare(path, gitDir, commonDir, out);
+    if (!compared.ok) return { kept: compared.reason };
+    return { counts: saved.counts, staged: saved.stagedSha256, worktree: saved.worktreeSha256 };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    return { kept: ["too large to save", "state directory inside a worktree"].includes(message) ? message : "work can't be saved exactly" };
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
+}
+
 async function previewOne(
-  record: WorktreeRecord, hash: string, config: Config, now: number,
+  record: WorktreeRecord, hash: string, config: Config, now: number, dirtyStateDir?: string,
 ): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
   const { path, common_dir } = record;
   const kept = (why: string): { entry: CleanEntry } => ({ entry: { path, outcome: "kept", why } });
@@ -449,7 +517,22 @@ async function previewOne(
   try {
     const idCheck = await checkWorktreeIdentity(record, { gitDir });
     if (!idCheck.ok) return kept(idCheck.reason);
-    if (!(await isWorktreeClean(path))) return kept("uncommitted changes");
+    if (!(await isWorktreeClean(path))) {
+      // The default path never captures (#182 O1).
+      if (dirtyStateDir === undefined) return kept("uncommitted changes");
+      const reason = await removalReason(record, config, now);
+      if ("kept" in reason) return kept(reason.kept);
+      const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir);
+      if ("kept" in dirty) return kept(dirty.kept);
+      const { staged, unstaged, untracked } = dirty.counts;
+      return {
+        entry: { path, outcome: "would remove (dirty)", why: `${staged} staged, ${unstaged} unstaged, ${untracked} untracked` },
+        item: {
+          kind: "remove-dirty", run_id: record.run_id, path, sha256: hash, head: idCheck.head, reason: reason.reason,
+          staged_sha256: dirty.staged, worktree_sha256: dirty.worktree,
+        },
+      };
+    }
     const reason = await removalReason(record, config, now);
     if ("kept" in reason) return kept(reason.kept);
     return {
@@ -483,6 +566,10 @@ export async function cleanConfirmed(
     return { refused: "invalid cleanup token items", removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
   }
   const items = parsed.data;
+  // shortcut: removed by plan steps 4 (remove-dirty) and 5 (recover) of #182.
+  if (items.some((item) => item.kind === "remove-dirty" || item.kind === "recover")) {
+    return { refused: "this version can't confirm dirty removals yet", removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
+  }
   const removals = items.filter((item): item is z.infer<typeof removeItemSchema> => item.kind === "remove");
   const drops = items.filter((item): item is z.infer<typeof dropItemSchema> => item.kind === "drop");
 

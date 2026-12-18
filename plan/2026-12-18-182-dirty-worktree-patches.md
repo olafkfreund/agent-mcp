@@ -406,6 +406,7 @@ restore by hand from `journal.json`.
 
 ## Deviations
 
+- Step 3: the dirty entry prints as `would remove (dirty) <path> (n staged, m unstaged, k untracked)`, the existing `outcome path (why)` shape. An open journal is offered for recovery with or without `--include-dirty`, since only a dirty confirm creates one. Until steps 4 and 5 land, `cleanConfirmed` refuses `remove-dirty` and `recover` items (`this version can't confirm dirty removals yet`), so they're never silently skipped. Seven existing test lines narrow on `"path" in item`, because `recover` items have no path.
 - Step 2: agy's run 684b0117 (gemini-4-neon-medium) stopped on a wrong spec premise: 23 same-uid processes on p620 deny `/proc` access, only 7 of them non-dumpable. The owner chose to skip them ("Skip and document"); the spec and plan were revised and re-approved (34a29ec, 3271165, 48be640). The manager finished the step on agy's code: the skip rule, two tests, and synchronous `/proc` reads. p620 has 5,274 same-uid processes with 2.6 million fds; one `await` per fd made a scan take about 63 s, sync reads take about 14 s.
 - Step 1: the scratch comparison runs `git checkout-index -a -u`, not `-a`, so the temporary index records the checked-out files' stat data. Without `-u`, `git apply --index` rejected valid staged patches as not matching the index (Codex run b929e02e).
 
@@ -417,6 +418,11 @@ restore by hand from `journal.json`.
 - 2: `node --test test/process-scan.test.ts` → 13 pass, 0 fail (real children: cwd, open fd, writable mmap with fd closed; fake procRoot: hidepid=2/invisible, subset=pid, hidepid=0/off, missing procfs, an EACCES pid skipped with a later holder still found, an unlistable procRoot, a vanishing pid)
 - 2: `npm run check` → exit 0, 930 pass, 0 fail
 - 2 red: with the EACCES/EPERM skip disabled, `node --test --test-name-pattern="clean tree|skips a same-uid" test/process-scan.test.ts` → both fail with `cannot check processes` on p620
+- 3: `node --test --test-name-pattern="#182" test/worktrees.test.ts` → 4 pass (O1 fixture equal to the #186 values; clean token on a now-dirty tree removes nothing; `--include-dirty` preview with counts and both digests; an open journal offers only `recover`)
+- 3: `node --test --test-name-pattern="worktree clean" test/cli.test.ts` → 2 pass (`--include-dirty --confirm` exits 2; the recover lines)
+- 3: `npm run check` → exit 0, 935 pass, 0 fail
+- 3 red: the new tests against the pre-step src (`git checkout -- src`) → the dirty preview and open-journal tests fail; both O1 tests pass on old and new code
+- O1: test/worktrees.test.ts `#182 O1: without --include-dirty the preview is what #186 printed` (expected values taken from main 5e963ac)
 
 ## Review triage
 

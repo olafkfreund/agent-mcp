@@ -570,17 +570,24 @@ async function configCommand([action, ...args]: string[]): Promise<number> {
 async function worktreeCommand(args: string[]): Promise<number> {
   const [action, ...rest] = args;
   if (action !== "clean") throw new UsageError("worktree takes clean");
-  const { values } = parse(rest, { "dry-run": { type: "boolean" }, confirm: { type: "string" } });
+  const { values } = parse(rest, { "dry-run": { type: "boolean" }, confirm: { type: "string" }, "include-dirty": { type: "boolean" } });
   const confirm = values.confirm;
   if (confirm !== undefined && values["dry-run"]) throw new UsageError("--confirm and --dry-run can't be used together");
+  // The token already says which trees are dirty: the flag belongs to the preview only (#182).
+  if (confirm !== undefined && values["include-dirty"]) throw new UsageError("--include-dirty belongs to the preview, not --confirm");
   const config = loadConfig();
   try {
     if (confirm === undefined) {
-      const { entries, items } = await cleanWorktrees({ stateDir: stateDir(), config });
+      const { entries, items } = await cleanWorktrees({ stateDir: stateDir(), config, includeDirty: values["include-dirty"] });
       for (const { path, outcome, why } of entries) {
         process.stdout.write(`${outcome} ${printable(path)}${why ? ` (${why})` : ""}\n`);
       }
-      process.stdout.write(`would remove ${items.filter((item) => item.kind === "remove").length} worktrees\n`);
+      const recovering = items.filter((item) => item.kind === "recover").length;
+      if (recovering) {
+        process.stdout.write(`would recover ${recovering} unfinished cleanups\nrecover first, then preview again\n`);
+      } else {
+        process.stdout.write(`would remove ${items.filter((item) => item.kind === "remove" || item.kind === "remove-dirty").length} worktrees\n`);
+      }
       await printToken("worktree-clean", items, "worktree clean");
       return 0;
     }
@@ -589,7 +596,7 @@ async function worktreeCommand(args: string[]): Promise<number> {
       process.stderr.write(`agent-mcp worktree clean: ${used.reason}; nothing was removed\n`);
       return 1;
     }
-    const total = used.token.items.filter((item) => item.kind === "remove").length;
+    const total = used.token.items.filter((item) => item.kind !== "drop").length;
     const result = await cleanConfirmed({ token: used.token.items, stateDir: stateDir(), config });
     const left = [...result.leftClaims, ...result.leftLocks].map((path) => `left at ${printable(path)}\n`).join("");
     if (result.refused !== undefined) {
