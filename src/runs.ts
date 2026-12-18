@@ -2235,7 +2235,12 @@ export class RunManager {
     await this.sweepActive();
   }
 
-  /** Removes index entries whose run is final or gone: reaped orphans, hard kills, interrupted prunes (#37). */
+  /**
+   * Removes index entries whose run is final or gone: reaped orphans, hard kills, interrupted prunes (#37).
+   * The check and the unlink are not atomic, and the unlink is by name. That is safe only because run ids are fresh
+   * random UUIDs (`randomUUID()` in prepareRun) and never reused: a new run with this id cannot appear in between. If ids
+   * ever become caller-supplied or reused, give each run generation its own marker path first (#185).
+   */
   private async sweepActive(): Promise<void> {
     const names = await readdir(join(this.stateDir, "active")).catch(() => [] as string[]);
     await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
