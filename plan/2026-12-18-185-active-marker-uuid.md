@@ -87,8 +87,12 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- Step 1 ran before PR #186 merged (Deps said after), on the owner's "start on them". It changes comments only;
+  the branch is rebased onto main after #186 merges, and the check is rerun then.
 
 ## Evidence
+
+- 1: `npm run check` → exit 0; 862 tests, 861 pass, 0 fail, 1 skipped
+- O1: `git diff main -- src/runs.ts src/run-store.ts` → comments only, on sweepActive, markActive and clearActive
 
 ## Review triage

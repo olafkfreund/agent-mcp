@@ -17,13 +17,18 @@ export async function atomicMeta(dir: string, meta: Meta | BatchRecord, filename
   await rename(temp, join(dir, filename));
 }
 
-/** The index of active runs (#37): one empty file per accepted run, so a status line reads only these. */
+/**
+ * The index of active runs (#37): one empty file per accepted run, so a status line reads only these. It is a
+ * best-effort index that `reconcile()` rebuilds from `runs/`. Markers are named by run id and removed by name, so they
+ * assume run ids are never reused (#185).
+ */
 export async function markActive(stateDir: string, id: string): Promise<void> {
   const dir = join(stateDir, "active");
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await writeFile(join(dir, id), "", { flag: "wx", mode: 0o600 });
 }
 
+/** Removes the marker by name: it cannot tell an old run's marker from a new one with the same id (#185). */
 export async function clearActive(stateDir: string, id: string): Promise<void> {
   await unlink(join(stateDir, "active", id)).catch((error) => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
