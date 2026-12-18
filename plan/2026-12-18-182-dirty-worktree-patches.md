@@ -6,6 +6,7 @@ coders:
   1: codex   # heavy and long (capture and comparison); the owner asked for Codex and agy as coders
   2: agy     # independent of step 1 (its own module and test file); the owner asked for agy as a coder
   4: codex   # heavy and long (the confirm phases); a fresh read costs less than carrying it
+  5: codex   # heavy and long (crash recovery); owner moved it from the manager on 2026-12-18
   6: agy     # docs edits only; the owner asked for agy as a coder (the manager files the issue)
 tiers:
   1: "heavy — byte-exact capture of uncommitted work, before a forced deletion"
