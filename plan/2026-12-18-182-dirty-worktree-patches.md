@@ -431,6 +431,8 @@ restore by hand from `journal.json`.
 - 5: test/worktrees.test.ts: a confirm killed in a child at each of the six hooks, then recovered (afterMove also: a mixed batch, `runs prune` between crash and recovery, a recoverer killed after the lease and finished by another process); seeded rows 1, 2a-2d, 3a-3c, 4 present/gone, 5, 6, `left`, a racing `acquireLock`; mixed/busy/changed/live journals; concurrent recoverers
 - 5 red: `node --test --test-name-pattern="recover|seeded|killed" test/worktrees.test.ts` on the pre-step src → 22 fail, 1 unchanged test passes
 - O6: the step 5 kill-point, seeded-row and lease tests above
+- 6: agy run ee0a9013 → docs/tools.md, docs/security.md, CHANGELOG.md; `npm run check` → exit 0, 963 pass (agy's report; the docs-only diff leaves the step 5 run unchanged)
+- 6: `grep -c "issues/190" CHANGELOG.md` → 1; follow-up issue #190 filed by the manager and linked on #182
 - O1: test/worktrees.test.ts `#182 O1: without --include-dirty the preview is what #186 printed` (expected values taken from main 5e963ac)
 
 ## Review triage

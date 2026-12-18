@@ -184,6 +184,15 @@ owner-only directory. Treat each answer as advice that needs verification.
   Ignored files are treated as disposable. The lock is agent-mcp's own, so a
   worktree moved with plain `git` between the last check and the removal is
   not caught.
+- `worktree clean --include-dirty` (#182) scans `/proc` for processes holding
+  the worktree before removing it, but other users' processes and same-uid
+  processes the kernel will not let us inspect (non-dumpable, extra
+  capabilities, or another user namespace) are not seen, and a window remains
+  between the last scan and `git worktree remove --force`. Patch capture and
+  comparison use a temporary index and object directory, so nothing is added to
+  the repository's object store and a partial clone never fetches. Ignored
+  files, submodules, nested repositories, and special files are not saved and
+  cause the worktree to be refused.
 - `runs prune --confirm` and the server's own prune move an item aside, check
   it again, and only then delete it (`runs prune` without a token only reads).
   The server's prune claims a batch, config preview or cleanup token only once
