@@ -402,6 +402,11 @@ async function runsCommand(args: string[]): Promise<number> {
           process.stdout.write(`would prune ${item.kind} ${item.id}${finished}\n`);
         }
         process.stdout.write(`would prune ${count.run} runs, ${count.batch} batches, ${count.preview} previews\n`);
+        // Claims a prune keeps: older versions' leftovers and those whose owner can't be proven dead (#183).
+        const kept = await manager.previewClaims();
+        if (kept.length) {
+          process.stdout.write(`left in place:\n${kept.map(({ path, reason }) => `  ${printable(path)} (${reason})\n`).join("")}`);
+        }
         await printToken("runs-prune", items, "runs prune");
         return 0;
       }

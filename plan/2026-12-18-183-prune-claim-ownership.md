@@ -343,6 +343,8 @@ hand.
 - 4: `node --test test/runs.test.ts test/prune-claims.test.ts test/cleanup.test.ts test/worktrees.test.ts test/cli.test.ts` → 382 pass, 0 fail
 - 4: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
 - 4 red: `node --test --test-name-pattern="swapped for a fresh one|hidden under another" test/runs.test.ts` with `src/runs.ts` from ab9e90e → 0 pass, 2 fail
+- 5: `node --test test/cli.test.ts` → 60 pass, 0 fail (the #178 test pins the no-claim output byte for byte; the #183 test pins the heading and two claim lines)
+- 5: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
 
 ## Review triage
 
