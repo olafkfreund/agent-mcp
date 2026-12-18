@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 182
 spec: spec/2026-12-18-182-dirty-worktree-patches.md
 coders:
