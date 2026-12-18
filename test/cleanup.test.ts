@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,6 +119,39 @@ test("putting a file back never replaces what is at its path", async (t) => {
   assert.deepEqual(await putBackFile(claim, path), { left: claim });
   assert.equal(await readFile(path, "utf8"), "new");
   assert.equal(await readFile(claim, "utf8"), "old");
+});
+
+test("putting a file back removes a second link to the same inode", async (t) => {
+  const state = await store(t);
+  const path = join(state, "batch.json");
+  const claim = join(state, ".pruning-batch-x.json");
+  await writeFile(path, "old");
+  await link(path, claim);
+  assert.deepEqual(await putBackFile(claim, path), { ok: true });
+  assert.equal(await readFile(path, "utf8"), "old");
+  assert.ok(!existsSync(claim));
+});
+
+test("putting a file back succeeds when the claim is missing", async (t) => {
+  const state = await store(t);
+  const path = join(state, "batch.json");
+  const claim = join(state, ".pruning-batch-x.json");
+  assert.deepEqual(await putBackFile(claim, path), { ok: true });
+  await writeFile(path, "new");
+  assert.deepEqual(await putBackFile(claim, path), { ok: true });
+  assert.equal(await readFile(path, "utf8"), "new");
+});
+
+test("putting a folder back never replaces an empty folder already at the path", async (t) => {
+  const state = await store(t);
+  const path = join(state, "run");
+  const claim = join(state, ".pruning-run-x");
+  await mkdir(path);
+  await mkdir(claim);
+  await writeFile(join(claim, "meta.json"), "old");
+  assert.deepEqual(await putBackDir(claim, path), { left: claim });
+  assert.deepEqual(await readdir(path), []);
+  assert.equal(await readFile(join(claim, "meta.json"), "utf8"), "old");
 });
 
 test("putting a folder back never replaces a non-empty folder", async (t) => {

@@ -330,6 +330,10 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test test/policy.test.ts test/cleanup.test.ts test/worktrees.test.ts` → 59 pass, 0 fail
+- 1: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
+- 1 red: `node --test --test-name-pattern="empty folder already" test/cleanup.test.ts` with `src/cleanup.ts` from 3c06352 → 0 pass, 1 fail
+
 ## Review triage
 
 - codex-plan r1: 9 findings
