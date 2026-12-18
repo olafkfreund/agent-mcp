@@ -87,18 +87,50 @@ export function cleanupTokenExpired(record: unknown, now = Date.now()): boolean 
 
 export type PutBack = { ok: true } | { left: string };
 
+async function leftIfPresent(claim: string): Promise<PutBack> {
+  try {
+    await lstat(claim);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: true };
+  }
+  return { left: claim };
+}
+
 /** Moves a claimed file back to its path without replacing anything there. */
 export async function putBackFile(claim: string, path: string): Promise<PutBack> {
   try {
-    await link(claim, path);
+    try {
+      await link(claim, path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const claimed = await lstat(claim);
+      const named = await lstat(path);
+      if (claimed.dev !== named.dev || claimed.ino !== named.ino) return { left: claim };
+    }
+    await unlink(claim);
+    return { ok: true };
   } catch {
-    return { left: claim };
+    return leftIfPresent(claim);
   }
-  // The path holds the file again; a claim name that can't be removed is still reported.
-  return unlink(claim).then(() => ({ ok: true }) as const, () => ({ left: claim }));
 }
 
-/** Moves a claimed folder back. rename fails on a non-empty folder at the path; an empty one is replaced. */
+/** Moves a claimed folder back when the path is free. */
 export async function putBackDir(claim: string, path: string): Promise<PutBack> {
-  return rename(claim, path).then(() => ({ ok: true }) as const, () => ({ left: claim }));
+  // The claim holds what was renamed, which may not be a folder: never rename a file over a path.
+  const claimed = await lstat(claim).catch(() => undefined);
+  if (!claimed) return leftIfPresent(claim);
+  if (!claimed.isDirectory()) return putBackFile(claim, path);
+  try {
+    await lstat(path);
+    return leftIfPresent(claim);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return leftIfPresent(claim);
+  }
+  try {
+    // shortcut: an empty folder created after lstat can be replaced, until Node fs exposes RENAME_NOREPLACE.
+    await rename(claim, path);
+    return { ok: true };
+  } catch {
+    return leftIfPresent(claim);
+  }
 }
