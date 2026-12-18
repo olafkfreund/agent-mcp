@@ -327,6 +327,7 @@ hand.
 ## Deviations
 
 - Step 2: `afterObserve` runs once, after the store scan and before any owner is read, so tests can also seed a claim with no claims present. A second hook, `afterOwnerRead(claimPath)`, runs per claim after its owner state is read and before the sweep acts, as the decisions describe for `afterObserve`. The manager added it, with a test for a claim another sweep finishes in that window.
+- Step 4: the O6 put-back-between-reads test mocks the manager's `meta` reader with `t.mock.method`, instead of adding a `batchExpired` test hook. That adds no test-only API, and the window it covers is the same.
 
 ## Evidence
 
@@ -339,6 +340,9 @@ hand.
 - 3: `node --test test/runs.test.ts test/prune-claims.test.ts test/cleanup.test.ts test/worktrees.test.ts` → 314 pass, 0 fail
 - 3: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
 - 3 red: `node --test --test-name-pattern="preserves a confirmed claim during afterClaim|confirmed prune preserves the active marker" test/runs.test.ts` with `src/runs.ts` from 8e5379f → 0 pass, 2 fail
+- 4: `node --test test/runs.test.ts test/prune-claims.test.ts test/cleanup.test.ts test/worktrees.test.ts test/cli.test.ts` → 382 pass, 0 fail
+- 4: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
+- 4 red: `node --test --test-name-pattern="swapped for a fresh one|hidden under another" test/runs.test.ts` with `src/runs.ts` from ab9e90e → 0 pass, 2 fail
 
 ## Review triage
 

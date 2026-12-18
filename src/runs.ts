@@ -43,7 +43,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { cleanupTokenExpired, putBackDir, putBackFile, type CleanupToken } from "./cleanup.ts";
-import { publishOwner, sweepClaims } from "./prune-claims.ts";
+import { CLAIM_NAME_RE, publishOwner, sweepClaims, type LeftClaim } from "./prune-claims.ts";
 
 export { captureDiff } from "./diff.ts";
 export { batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema } from "./run-schemas.ts";
@@ -1956,11 +1956,15 @@ export class RunManager {
     if (typeof record !== "object" || record === null) return false;
     const { batch_id, created_at, members } = record as Partial<BatchRecord>;
     if (batch_id !== id || typeof created_at !== "number" || created_at >= cutoff || !Array.isArray(members)) return false;
+    const missing = new Set<string>();
+    const ids = new Set<string>();
     for (const member of members) {
       if (member?.run_id === undefined) continue;
       if (typeof member.run_id !== "string" || !validId.test(member.run_id)) return false;
+      ids.add(member.run_id);
       const meta = await this.meta(member.run_id);
       if (meta && !FINAL_STATES.has(meta.state)) return false;
+      if (!meta) missing.add(member.run_id);
       // The original path no longer holds this member after its run has been claimed.
       const claim = claimedRuns?.get(member.run_id);
       if (claim) {
@@ -1968,7 +1972,27 @@ export class RunManager {
         if (!claimedMeta || !FINAL_STATES.has(claimedMeta.state)) return false;
       }
     }
+    if (!ids.size) return true;
+    // Read after the metas (#183): another pass's claim hides a member, and a put-back in between shows it again.
+    const names = await readdir(this.directory).catch(() => undefined);
+    if (!names) return false;
+    for (const name of names) {
+      if (!CLAIM_NAME_RE.test(name)) continue;
+      const member = name.slice(".pruning-".length, -37);
+      if (ids.has(member) && join(this.directory, name) !== claimedRuns?.get(member)) return false;
+    }
+    for (const member of missing) {
+      if (!names.includes(member)) continue;
+      const meta = await this.meta(member);
+      if (!meta || !FINAL_STATES.has(meta.state)) return false;
+    }
     return true;
+  }
+
+  /** The claims a prune would leave in place, read-only: what `runs prune` lists before its token (#183). */
+  async previewClaims(): Promise<LeftClaim[]> {
+    await this.ready;
+    return (await sweepClaims(this.stateDir, { dryRun: true })).left;
   }
 
   /**
@@ -1988,22 +2012,28 @@ export class RunManager {
     const previews = await this.pruneFiles("config-previews", at, options.dryRun, async (record) => {
       const preview = previewSchema.safeParse(record);
       return preview.success && this.now() - Date.parse(preview.data.created_at) > 3_600_000;
-    });
+    }, options.hooks);
     const days = this.setup.config.policy.retain_days;
     const cutoff = this.now() - days * 86_400_000;
     const runs = days ? await this.pruneRuns(cutoff, at, options.dryRun, options.hooks) : 0;
     // After the runs: a batch goes once it is old and none of its members is still unfinished.
     const batches = days
-      ? await this.pruneFiles("batches", at, options.dryRun, (record, id) => this.batchExpired(record, id, cutoff))
+      ? await this.pruneFiles("batches", at, options.dryRun, (record, id) => this.batchExpired(record, id, cutoff), options.hooks)
       : 0;
-    await this.pruneFiles("cleanup-previews", at, options.dryRun, async (record) => cleanupTokenExpired(record, this.now()));
+    await this.pruneFiles(
+      "cleanup-previews", at, options.dryRun, async (record) => cleanupTokenExpired(record, this.now()), options.hooks,
+    );
     return { runs, batches, previews };
   }
 
-  /** Removes the `<id>.json` regular files of a state subdirectory whose JSON passes `expired`; counts them. */
+  /**
+   * Removes the `<id>.json` regular files of a state subdirectory whose JSON passes `expired`; counts them.
+   * Only a file that looks expired is claimed, under an owner record, and it is deleted only if the claim passes again (#183).
+   */
   private async pruneFiles(
     name: string, at: number, dryRun: boolean | undefined,
     expired: (record: Record<string, unknown>, id: string) => Promise<boolean>,
+    hooks?: PruneHooks,
   ): Promise<number> {
     const dir = join(this.stateDir, name);
     // Never follow a symlinked directory out of the store (#59).
@@ -2013,14 +2043,76 @@ export class RunManager {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw new Error("the run store could not be read");
     });
+    // Never follows a symlink: a regular file's JSON object, or nothing.
+    const read = async (path: string): Promise<Record<string, unknown> | undefined> => {
+      const bytes = await this.pruneFileBytes(path).catch(() => undefined);
+      if (!bytes) return;
+      try {
+        const record: unknown = JSON.parse(bytes.toString("utf8"));
+        return record && typeof record === "object" ? record as Record<string, unknown> : undefined;
+      } catch {
+        return;
+      }
+    };
+    const isExpired = async (path: string, id: string) => {
+      const record = await read(path);
+      return !!record && await expired(record, id).catch(() => false);
+    };
     let count = 0;
     for (const entry of entries) {
       if (this.now() >= at) break;
       const id = entry.name.slice(0, -".json".length);
       if (!entry.isFile() || !entry.name.endsWith(".json") || !validId.test(id)) continue;
-      const record = await readJson<Record<string, unknown>>(join(dir, entry.name)).catch(() => undefined);
-      if (!record || typeof record !== "object" || !(await expired(record, id).catch(() => false))) continue;
-      if (dryRun || await unlink(join(dir, entry.name)).then(() => true, () => false)) count++;
+      const path = join(dir, entry.name);
+      if (!(await isExpired(path, id))) continue;
+      if (dryRun) {
+        count++;
+        continue;
+      }
+      const owner = await publishOwner(this.stateDir).catch(() => undefined);
+      if (!owner) {
+        process.stderr.write("agent-mcp: could not publish prune owner\n");
+        break;
+      }
+      const claim = join(dir, `.pruning-${id}-${owner.uuid}.json`);
+      try {
+        await rename(path, claim);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not claim a file to prune\n");
+        await owner.release();
+        continue;
+      }
+      let committed = false;
+      try {
+        await hooks?.afterClaim?.(id, claim);
+        if (await isExpired(claim, id)) {
+          await hooks?.afterCheck?.(id, claim);
+          await owner.commit();
+          committed = true;
+        }
+      } catch {
+        process.stderr.write("agent-mcp: could not recheck or commit file prune claim\n");
+      }
+      if (!committed) {
+        const restored = await putBackFile(claim, path);
+        if ("left" in restored) {
+          process.stderr.write(`agent-mcp: prune left ${restored.left} in place (failed to put back claim)\n`);
+          await owner.abandon();
+        } else {
+          await owner.release();
+        }
+        continue;
+      }
+      try {
+        await hooks?.afterCommit?.();
+        await unlink(claim);
+        count++;
+      } catch {
+        process.stderr.write(`agent-mcp: prune left ${claim} in place (failed to delete committed claim)\n`);
+        await owner.abandon();
+        continue;
+      }
+      await owner.release();
     }
     return count;
   }
