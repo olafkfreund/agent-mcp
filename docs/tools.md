@@ -601,7 +601,7 @@ agent-mcp runs --active --short
 agent-mcp runs --follow [<id>]
 agent-mcp runs result <run id>
 agent-mcp runs news --project "$PWD"
-agent-mcp worktree clean
+agent-mcp worktree clean [--include-dirty]
 agent-mcp worktree clean --confirm <token>
 ```
 
@@ -674,6 +674,25 @@ agent-mcp worktree clean --confirm <token>
   still run, and it exits 1 with `removed <n> of <total>` and each failure.
   agent-mcp's lock does not stop plain `git`: a worktree you move with `git`
   in the moment between the last check and the removal is not caught.
+
+- `agent-mcp worktree clean --include-dirty` is a preview-only flag (passing it
+  with `--confirm` is a usage error). It also previews dirty worktrees that
+  are eligible for removal, printing
+  `would remove (dirty) <path> (n staged, m unstaged, k untracked)`. A dirty
+  worktree is kept instead if it has `unmerged entries`, `index flags`,
+  `submodules`, a `nested repository`, a `special file`, `ignored files`, is
+  `too large to save` (64 MiB per patch), `work can't be saved exactly`, is
+  `in use by a process`, `cannot check processes`, or has the
+  `state directory inside a worktree`.
+  On `--confirm <token>`, it writes patches under
+  `<stateDir>/worktree-patches/confirm-<uuid>/<run_id>/` (`staged.patch`,
+  `worktree.patch`, and `restore.md`; 0600 files in 0700 folders, kept until
+  you delete them) before removing the worktree. To restore, `restore.md`
+  gives `git worktree add --detach` at the recorded HEAD, then
+  `git apply --index staged.patch`, then `git apply worktree.patch`.
+  An unfinished confirm leaves an open journal; the next preview offers only
+  `would recover` items and prints `recover first, then preview again`, and
+  `--confirm` of that token finishes or rolls it back.
 
 - `agent-mcp runs prune` lists finished runs older than `policy.retain_days`,
   old batch records and expired config previews, then `would prune <n> runs,

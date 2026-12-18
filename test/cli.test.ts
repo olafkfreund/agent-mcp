@@ -1340,6 +1340,9 @@ test("runs prune previews with a token, removes only on --confirm, and never tou
   };
   await plant("orphan", { state: "running", owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead" });
   await plant("done", { state: "succeeded", finished_at: old });
+  const patchDir = join(stateDir, "worktree-patches", `confirm-${randomUUID()}`, "done-run");
+  await mkdir(patchDir, { recursive: true });
+  await writeFile(join(patchDir, "staged.patch"), "saved");
   const orphan = await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8");
   const preview = await prune("--dry-run");
   const token = /^agent-mcp runs prune --confirm ([0-9a-f-]{36})$/m.exec(preview.stdout)?.[1];
@@ -1353,6 +1356,7 @@ test("runs prune previews with a token, removes only on --confirm, and never tou
   assert.equal((await prune("--confirm", token, "--dry-run")).code, 2);
   const confirmed = await prune("--confirm", token);
   assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.equal(await readFile(join(patchDir, "staged.patch"), "utf8"), "saved");
   assert.equal(confirmed.stdout, "pruned 1 runs, 0 batches, 0 previews\n");
   assert.ok(!existsSync(join(stateDir, "runs", "done")));
   assert.ok(existsSync(join(stateDir, "runs", "later")), "only listed runs are removed");
@@ -1482,6 +1486,26 @@ test("worktree clean previews with a token, drops a stale record only on --confi
     [1, "agent-mcp worktree clean: token unknown, used or expired; nothing was removed\n"]);
   const unknown = await clean("purge").catch((error: { code: number; stderr: string }) => error);
   assert.equal((unknown as { code: number }).code, 2);
+});
+
+test("worktree clean: --include-dirty is preview-only, and an open journal is recovered first (#182)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const clean = (...args: string[]) => exec([cli, "worktree", ...args], env, root);
+  assert.equal((await clean("clean", "--include-dirty")).stdout, "would remove 0 worktrees\n");
+  const usage = await clean("clean", "--include-dirty", "--confirm", "x").catch((error: { code: number; stderr: string }) => error);
+  assert.equal((usage as { code: number }).code, 2);
+  assert.match((usage as { stderr: string }).stderr, /--include-dirty belongs to the preview, not --confirm/);
+
+  const journal = join(stateDir, "worktree-patches", "confirm-00000000-0000-4000-8000-000000000001");
+  await mkdir(journal, { recursive: true });
+  await writeFile(join(journal, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" }, items: [] }));
+  const preview = await clean("clean");
+  assert.match(preview.stdout, new RegExp(
+    `^would recover ${journal}\\nwould recover 1 unfinished cleanups\\nrecover first, then preview again\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
+  if (process.platform !== "linux") return;
+  const confirmed = await clean("clean", "--confirm", /--confirm (\S+)$/m.exec(preview.stdout)![1]);
+  assert.equal(confirmed.code, 0);
+  assert.equal(confirmed.stdout, "recovered confirm-00000000-0000-4000-8000-000000000001\n");
 });
 
 test("run without --backend uses the configured default, and its probe hint names that backend (#38)", { timeout: 30_000 }, async (t) => {

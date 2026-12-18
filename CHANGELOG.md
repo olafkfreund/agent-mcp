@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `worktree clean --include-dirty` previews dirty agent worktrees and, on `--confirm`, saves their staged, unstaged and untracked work as patches before removing them; after an interrupted confirm, the next preview offers only its recovery, which `--confirm` then runs (#182). Ignored-only trees are unchanged ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)).
+
 - Added: an offline CI job runs the pinned Codex CLI against a fake local provider with no network (#177).
 - Documented: the active-run index assumes run ids are never reused. Its check-then-unlink window is accepted, not
   locked (#185).
