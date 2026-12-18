@@ -511,3 +511,12 @@ runs being admitted.
 > server's tools until a reconnect, so agent-mcp no longer exits by itself.
 > ([#28](https://github.com/olafkfreund/agent-mcp/issues/28),
 > [#80](https://github.com/olafkfreund/agent-mcp/issues/80))
+
+## Offline CLI check
+
+- **What it does:** the CI job `offline-codex` runs the pinned Codex CLI (version in `test/offline/pins.json`) against a fake local model provider in a Docker container with no network and no credentials, through a real `agent-mcp` `run_start`. It checks the answer, that Codex's sandbox refused a write, and that nothing tried to reach the network. Fault runs (stall, wrong port, egress) and a wrong-digest fetch must each fail as expected.
+- **Running it locally:** run `npm run offline-e2e` (needs Docker). To run every mode, use `sh scripts/offline-e2e.sh normal stall wrong-port egress`.
+- **Bumping the pin:** update `codexTestedVersion` and `test/offline/pins.json` together (version, `url` from `npm view @openai/codex@<version>-linux-x64 dist.tarball`, sha256 of that tarball, and the image digest if it changes). `test/offline-pins.test.ts` fails if they differ.
+- **Fake config flags:** the fake config sets `[features] plugins = false` and `[analytics] enabled = false`; without them Codex itself contacts `github.com` and `chatgpt.com`, which the job treats as egress.
+- **Runner requirements:** the runner needs `kernel.apparmor_restrict_unprivileged_userns=0`, and the container needs `seccomp=unconfined` and `apparmor=unconfined`, so Codex's `bwrap` sandbox can start. Without them the run fails closed.
+- **Scope:** Claude is stage two, tracked in [#188](https://github.com/olafkfreund/agent-mcp/issues/188), gated on Claude 2.1.332 starting offline against a fake Messages endpoint through `ANTHROPIC_BASE_URL` and a synthetic `CLAUDE_CONFIG_DIR`, with no API key. `agy` is out of scope until it documents an offline endpoint.

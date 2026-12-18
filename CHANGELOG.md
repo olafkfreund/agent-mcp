@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added: an offline CI job runs the pinned Codex CLI against a fake local provider with no network (#177).
 - **Breaking:** `agent-mcp runs prune` and `agent-mcp worktree clean` only preview now. They list what they
   would remove and print a token. `--confirm <token>` removes exactly those items, after checking each one
   again, and removes nothing if any of them changed. A token works once, for 10 minutes. `--dry-run` is the
