@@ -350,7 +350,10 @@ or removing one is **loosening**.
 ### `retain_days`
 
 Days a finished run's directory is kept before it is pruned. Pruning runs
-at server start, once a day, and on `agent-mcp runs prune`. Only finished
+at server start, once a day, and on `agent-mcp runs prune --confirm <token>`
+after a preview (#178).
+A confirm checks this value again, so raising it after the preview refuses
+the confirm. Only finished
 runs are removed. Batch records older than this are removed once all their
 member runs have finished or are gone. Config previews are removed an hour
 after they were made, even with `0`. Notification cursors (`sessions/`) are
@@ -421,7 +424,8 @@ live source. Defaults to `[]`. Changes are **loosening**.
 
 ### `retain_days`
 
-Days `agent-mcp worktree clean` keeps a created worktree with no commits.
+Days `agent-mcp worktree clean` keeps a created worktree with no commits. A
+`--confirm` checks the age again against the same value.
 Defaults to `7`; `0` never removes one by age. Changes are **loosening**.
 
 ## `defaults`

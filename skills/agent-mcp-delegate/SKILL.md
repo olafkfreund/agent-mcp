@@ -49,7 +49,7 @@ For `implement`, `cwd` must be a linked git worktree (not the main
 checkout), on a branch that is not protected (by default `main` and
 `master`), with nothing staged. Or pass `worktree: "HEAD"` (or a branch) and
 any checkout as `cwd`: agent-mcp creates the worktree and returns its `path`
-and `branch`. Run `agent-mcp worktree clean` after merging.
+and `branch`. After merging, run `agent-mcp worktree clean`, then its `--confirm`.
 Only one `implement` run can use a worktree at a time.
 
 For a diff review by a second provider, add `review_by: "<another backend>"`

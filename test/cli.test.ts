@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1305,12 +1306,17 @@ test("runs why reads debug-only refusals and the latest entries without creating
   assert.ok(!existsSync(join(stateDir, "runs")), "why must not create the store");
 });
 
-test("runs prune counts, deletes, and a dry run never touches an orphaned record", { timeout: 30_000 }, async (t) => {
+test("runs prune previews with a token, removes only on --confirm, and never touches an orphaned record (#178)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
   assert.equal((await prune("--dry-run")).stdout, "would prune 0 runs, 0 batches, 0 previews\n");
-  assert.ok(!existsSync(join(stateDir, "runs")), "a dry run must not create the store");
-  assert.equal((await prune()).stdout, "pruned 0 runs, 0 batches, 0 previews\n");
+  assert.equal((await prune()).stdout, "would prune 0 runs, 0 batches, 0 previews\n");
+  assert.ok(!existsSync(join(stateDir, "runs")), "a preview must not create the store");
+  assert.ok(!existsSync(join(stateDir, "cleanup-previews")), "an empty preview writes no token");
+  const unknown = await prune("--confirm", randomUUID());
+  assert.deepEqual([unknown.code, unknown.stderr],
+    [1, "agent-mcp runs prune: token unknown, used or expired; nothing was removed\n"]);
+  assert.ok(!existsSync(join(stateDir, "runs")), "a confirm must not create the store");
   const old = Date.now() - 60 * 86_400_000;
   const plant = async (id: string, meta: object) => {
     await mkdir(join(stateDir, "runs", id), { recursive: true });
@@ -1319,10 +1325,37 @@ test("runs prune counts, deletes, and a dry run never touches an orphaned record
   await plant("orphan", { state: "running", owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead" });
   await plant("done", { state: "succeeded", finished_at: old });
   const orphan = await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8");
-  assert.equal((await prune("--dry-run")).stdout, "would prune 1 runs, 0 batches, 0 previews\n");
+  const preview = await prune("--dry-run");
+  const token = /^agent-mcp runs prune --confirm ([0-9a-f-]{36})$/m.exec(preview.stdout)?.[1];
+  assert.ok(token, preview.stdout);
+  assert.match(preview.stdout, /^would prune run done \(finished .*Z\)\nwould prune 1 runs, 0 batches, 0 previews\ntoken \S+ \(valid 10 minutes\)\n/);
+  assert.ok(existsSync(join(stateDir, "runs", "done")), "a preview removes nothing");
   assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
-  assert.equal((await prune()).stdout, "pruned 1 runs, 0 batches, 0 previews\n");
+
+  // A run that becomes old after the preview is not in the token, so it stays.
+  await plant("later", { state: "succeeded", finished_at: old });
+  assert.equal((await prune("--confirm", token, "--dry-run")).code, 2);
+  const confirmed = await prune("--confirm", token);
+  assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.equal(confirmed.stdout, "pruned 1 runs, 0 batches, 0 previews\n");
+  assert.ok(!existsSync(join(stateDir, "runs", "done")));
+  assert.ok(existsSync(join(stateDir, "runs", "later")), "only listed runs are removed");
   assert.equal(await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8"), orphan);
+
+  const reused = await prune("--confirm", token);
+  assert.deepEqual([reused.code, reused.stdout, reused.stderr],
+    [1, "", "agent-mcp runs prune: token unknown, used or expired; nothing was removed\n"]);
+  assert.ok(existsSync(join(stateDir, "runs", "later")));
+
+  // A listed run that changed since the preview refuses the whole confirm.
+  const second = /--confirm (\S+)$/m.exec((await prune()).stdout)?.[1];
+  assert.ok(second);
+  await writeFile(join(stateDir, "runs", "later", "meta.json"),
+    JSON.stringify({ run_id: "later", created_at: old, state: "succeeded", finished_at: old + 1 }));
+  const refused = await prune("--confirm", second);
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /^agent-mcp runs prune: later: run timestamp changed; nothing was removed\n$/);
+  assert.ok(existsSync(join(stateDir, "runs", "later")));
   assert.equal((await exec([cli, "runs", "nope"], env, root)).code, 2);
 });
 
@@ -1402,12 +1435,35 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   assert.equal(JSON.parse(stdout).state, "cancelled");
 });
 
-test("worktree clean reports an empty store and refuses an unknown action", { timeout: 30_000 }, async (t) => {
+test("worktree clean previews with a token, drops a stale record only on --confirm, and refuses an unknown action (#178)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const clean = (...args: string[]) => exec([cli, "worktree", ...args], env, root);
   assert.equal((await clean("clean", "--dry-run")).stdout, "would remove 0 worktrees\n");
-  assert.equal((await clean("clean")).stdout, "removed 0 worktrees\n");
+  assert.equal((await clean("clean")).stdout, "would remove 0 worktrees\n");
   assert.ok(!existsSync(join(stateDir, "worktrees")), "clean never creates the record store");
+  assert.ok(!existsSync(join(stateDir, "cleanup-previews")), "an empty preview writes no token");
+
+  // A record whose worktree and repository are both gone is dropped, but only through the token.
+  const id = randomUUID();
+  const gone = join(root, "gone-worktree");
+  const record = join(stateDir, "worktrees", `${id}.json`);
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  await writeFile(record, JSON.stringify({
+    run_id: id, path: gone, branch: "agent/gone", common_dir: join(root, "gone-repo", ".git"),
+    base_commit: "0".repeat(40), marker: randomUUID(), created_at: Date.now(),
+  }));
+  const preview = await clean("clean");
+  assert.match(preview.stdout, new RegExp(`^would drop ${gone}\\nwould remove 0 worktrees\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
+  assert.ok(existsSync(record), "a preview drops nothing");
+  const token = /--confirm (\S+)$/m.exec(preview.stdout)?.[1];
+  assert.ok(token);
+  assert.equal((await clean("clean", "--confirm", token, "--dry-run")).code, 2);
+  const confirmed = await clean("clean", "--confirm", token);
+  assert.deepEqual([confirmed.code, confirmed.stdout], [0, `dropped ${gone}\nremoved 0 worktrees\n`], confirmed.stderr);
+  assert.ok(!existsSync(record));
+  const reused = await clean("clean", "--confirm", token);
+  assert.deepEqual([reused.code, reused.stderr],
+    [1, "agent-mcp worktree clean: token unknown, used or expired; nothing was removed\n"]);
   const unknown = await clean("purge").catch((error: { code: number; stderr: string }) => error);
   assert.equal((unknown as { code: number }).code, 2);
 });
@@ -1669,7 +1725,9 @@ test("runs label appends to route memory first, refuses unfinished, refused and 
     await writeFile(config, JSON.stringify({ routing, policy: { retain_days: 0 } }));
     assert.equal((await exec([cli, "runs", "prune"], env, root)).code, 0);
     await writeFile(config, JSON.stringify({ routing }));
-    assert.match((await exec([cli, "runs", "prune"], env, root)).stdout, /^pruned [1-9]/);
+    const token = /--confirm (\S+)$/m.exec((await exec([cli, "runs", "prune"], env, root)).stdout)?.[1];
+    assert.ok(token, "old runs are listed with a token");
+    assert.match((await exec([cli, "runs", "prune", "--confirm", token], env, root)).stdout, /^pruned [1-9]/);
     assert.equal(readFileSync(log, "utf8"), before);
   });
 

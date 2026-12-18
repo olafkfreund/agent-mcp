@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Breaking:** `agent-mcp runs prune` and `agent-mcp worktree clean` only preview now. They list what they
+  would remove and print a token. `--confirm <token>` removes exactly those items, after checking each one
+  again, and removes nothing if any of them changed. A token works once, for 10 minutes. `--dry-run` is the
+  same as the preview. Scripts that ran either command to delete must now confirm (#178).
+- Changed: `worktree clean` no longer reads a stale lock as in use. A confirmed prune moves items aside and
+  checks them again before it deletes, and puts them back on a failure (#178).
+
 - Security: secret patterns (private keys, common API tokens, JWTs, `Bearer` values, `api_key=`-style assignments)
   are masked in `events.ndjson` and in a result's denials; a match in the answer is flagged, not changed (#174).
 - Added: resumed prompts start with a repository note when available, except for Codex reviews with `review_target` (#176).

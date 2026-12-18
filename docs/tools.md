@@ -595,12 +595,14 @@ follow-up command when applicable.
 agent-mcp runs
 agent-mcp runs list --state failed --limit 5
 agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
-agent-mcp runs prune --dry-run
+agent-mcp runs prune
+agent-mcp runs prune --confirm <token>
 agent-mcp runs --active --short
 agent-mcp runs --follow [<id>]
 agent-mcp runs result <run id>
 agent-mcp runs news --project "$PWD"
-agent-mcp worktree clean --dry-run
+agent-mcp worktree clean
+agent-mcp worktree clean --confirm <token>
 ```
 
 - `agent-mcp runs --active` prints the active runs (queued, running,
@@ -637,19 +639,57 @@ agent-mcp worktree clean --dry-run
   project at once, only one of them prints. The Claude plugin's SessionStart
   hook runs it.
 
-- `agent-mcp worktree clean` removes worktrees agent-mcp created, with
-  their branches, once merged into their base (at least one commit), or once
-  older than `worktrees.retain_days` with no commits. It keeps any with
-  uncommitted or untracked work, in use by a run, or no longer matching their
-  record, and prints one line per worktree (`removed`, `kept (<why>)`,
-  `dropped`) and a total. `--dry-run` changes nothing. It runs only when you
-  run it.
+- **Preview, then confirm (#178).** `runs prune` and `worktree clean` never
+  delete on their own. Run without options (or with `--dry-run`, the same
+  thing), each one lists every item it would remove and prints a token:
 
-- `agent-mcp runs prune` removes finished runs older than
-  `policy.retain_days`, with old batch records and expired config previews, and
-  prints `pruned <n> runs, <m> batches, <k> previews`; `--dry-run` only counts
-  (`would prune …`) and changes nothing. A running server also prunes
-  at start and once a day.
+  ```text
+  token 3f0c…  (valid 10 minutes)
+  agent-mcp runs prune --confirm 3f0c…
+  ```
+
+  `--confirm <token>` then removes exactly the items that preview listed, and
+  nothing that became eligible since. Before it removes anything, it checks every
+  listed item again. If any item changed, has gone, or (for prune) became too new
+  for `policy.retain_days`, it removes nothing and names the item. A token works
+  once, for 10 minutes, and only for the command that printed it. A refused
+  confirm has used its token too: preview again. Tokens are files in
+  `$XDG_STATE_HOME/agent-mcp/cleanup-previews/`. A preview with nothing to remove
+  writes none.
+
+- `agent-mcp worktree clean` lists the worktrees agent-mcp created that are
+  merged into their base (at least one commit), or older than
+  `worktrees.retain_days` with no commits. It prints one line per worktree
+  (`would remove`, `kept (<why>)`, `would drop` for a record whose worktree is
+  gone) and a total. It keeps any worktree with uncommitted or untracked work,
+  a live lock, or no longer matching its record. A stale lock (its process is
+  gone) does not keep it. With `--confirm <token>`, it:
+  - takes the listed worktrees' locks;
+  - checks each one's identity, `HEAD` and clean state again, and moves its
+    record aside;
+  - right before each removal, checks the identity once more;
+  - runs `git worktree remove` and `git branch -d`, never with force.
+
+  It prints `removed`, `dropped` and a total. If one removal fails, the others
+  still run, and it exits 1 with `removed <n> of <total>` and each failure.
+  agent-mcp's lock does not stop plain `git`: a worktree you move with `git`
+  in the moment between the last check and the removal is not caught.
+
+- `agent-mcp runs prune` lists finished runs older than `policy.retain_days`,
+  old batch records and expired config previews, then `would prune <n> runs,
+  <m> batches, <k> previews` and the token. With `--confirm <token>` it moves
+  each listed item aside in its own folder (`.pruning-<id>-<uuid>`), checks it
+  again, and only then deletes. If any check fails, it puts every item back and
+  removes nothing. It never moves a file back over something new at its path,
+  or a run folder over a non-empty folder (an empty one is replaced). Such an
+  item stays at the path it prints (`<id>: left at <path>`). A failed delete
+  exits 1 with `pruned <n> of <total>`. A running server also prunes at start
+  and once a day, with no token, and removes expired tokens. If a confirm
+  crashes after moving items aside:
+  - a run folder left as `.pruning-<id>-<uuid>` is deleted by the next pass
+    without being checked again (#183);
+  - a batch or config preview left as `.pruning-<id>-<uuid>.json` stays where
+    it is, and may be the only copy. Inspect it and rename it back by hand.
 
 - `agent-mcp runs show <id>` prints one run as a JSON line, without the answer
   or structured output. Both `runs list` and `runs show` include saved labels

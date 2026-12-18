@@ -171,12 +171,24 @@ owner-only directory. Treat each answer as advice that needs verification.
 - The record of a created worktree is in
   `$XDG_STATE_HOME/agent-mcp/worktrees/`, outside the worktree and the run
   store. Like the run store, any process of your user can edit it.
-- `agent-mcp worktree clean` holds the worktree's implement lock while it
-  checks and removes, and never removes a worktree with uncommitted or
-  untracked work, a live lock, unmerged commits, or a branch or repository
-  that no longer matches the record. It uses `git worktree remove` and
-  `git branch -d` without force, so git refuses anything dirty or unmerged
-  too. Ignored files are treated as disposable.
+- `agent-mcp worktree clean` and `agent-mcp runs prune` only preview. They
+  remove nothing without `--confirm <token>` (#178). A token is a random UUID
+  in a 0600 file under `$XDG_STATE_HOME/agent-mcp/cleanup-previews/` (0700).
+  Only one confirm can use it, and only within 10 minutes. It removes nothing
+  but the items its preview listed, after checking each one again.
+- `worktree clean --confirm` holds the worktree's implement lock while it
+  checks and removes. It never removes a worktree with uncommitted or untracked
+  work, a live lock, unmerged commits, or a branch, `HEAD` or repository that
+  no longer matches the record. It uses `git worktree remove` and
+  `git branch -d` without force, so git refuses anything dirty or unmerged too.
+  Ignored files are treated as disposable. The lock is agent-mcp's own, so a
+  worktree moved with plain `git` between the last check and the removal is
+  not caught.
+- `runs prune` moves an item aside, checks it again, and only then deletes it.
+  A pass that finds a run folder claim (`.pruning-<id>-<uuid>`) that a crashed
+  or concurrent pruner left behind deletes it without checking it again. This
+  race is in every pass and is tracked in #183. File claims
+  (`.pruning-*.json`) are never deleted by a pass: recover them by hand.
 
 ### 2. Environment
 

@@ -480,8 +480,8 @@ runs by backend and model, with pass rates and token sums. See
 **Housekeeping:**
 
 ```bash
-agent-mcp runs prune --dry-run
-agent-mcp worktree clean --dry-run
+agent-mcp runs prune
+agent-mcp worktree clean
 ```
 
 ```text
@@ -491,7 +491,10 @@ kept ~/.local/share/agent-mcp/worktrees/other-repo/agent/implement-6c3f315e (unc
 would remove 0 worktrees
 ```
 
-`worktree clean` never removes a worktree with uncommitted changes.
+Both commands only preview. When they list something, they print a token.
+Run the printed `--confirm <token>` command within 10 minutes to remove
+exactly what was listed. `worktree clean` never removes a worktree with
+uncommitted changes.
 
 **Upgrades.** After `agent-mcp` is upgraded, a running server reports
 `"stale": true` in `agents_list`. Reconnect your client to load the new
