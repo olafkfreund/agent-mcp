@@ -345,6 +345,18 @@ hand.
 - 4 red: `node --test --test-name-pattern="swapped for a fresh one|hidden under another" test/runs.test.ts` with `src/runs.ts` from ab9e90e → 0 pass, 2 fail
 - 5: `node --test test/cli.test.ts` → 60 pass, 0 fail (the #178 test pins the no-claim output byte for byte; the #183 test pins the heading and two claim lines)
 - 5: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
+- 6: docs/tools.md
+- 6: docs/security.md
+- 6: CHANGELOG.md
+- 6: `gh issue view 185 --json state -q .state` → OPEN (sweepActive check-then-unlink window)
+- O1: `node --test --test-name-pattern="preserves a confirmed claim|paused prune's batch claim" test/runs.test.ts` → pass (3 hooks, run folder and batch file)
+- O2: `node --test test/prune-claims.test.ts test/runs.test.ts` → pass (seeded dead committed and uncommitted owners, partly deleted token, rollback, abandoned claim resolved once its path is free)
+- O3: `node --test test/policy.test.ts test/prune-claims.test.ts` → pass (alive, gone, unknown, absent, malformed, unreadable)
+- O4: `node --test test/cleanup.test.ts test/runs.test.ts` → pass (empty and non-empty folder at the path through both callers, two links to one inode)
+- O5: `node --test --test-name-pattern="swapped for a fresh one|claim no longer holds|symlink swapped|fresh by the time|stays usable" test/runs.test.ts` → pass
+- O6: `node --test --test-name-pattern="hidden under another|foreign claim exists|put back between its reads" test/runs.test.ts` → pass
+- O7: `node --test --test-name-pattern="preserves the active marker" test/runs.test.ts` → pass (confirmed and automatic)
+- O8: `npm run check` → 901 pass, 0 fail, 1 skipped; lint and both typechecks clean
 
 ## Review triage
 

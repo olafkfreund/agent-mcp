@@ -8,6 +8,13 @@
   same as the preview. Scripts that ran either command to delete must now confirm (#178).
 - Changed: `worktree clean` no longer reads a stale lock as in use. A confirmed prune moves items aside and
   checks them again before it deletes, and puts them back on a failure (#178).
+- Fixed: a prune no longer deletes another pass's claim. Each claim has an owner record, and a claim is deleted
+  only after its own pass committed, or once its owner is proven gone. Putting an item back never replaces a
+  file or a non-empty folder. The server's prune claims and rechecks batch and preview files too, and keeps a
+  batch while one of its runs is under another pass's claim. Pruning a run no longer removes a live run's
+  active marker (#183).
+- Changed: `.pruning-*` folders left by older versions are no longer deleted. `runs prune` lists them under
+  `left in place:`. Inspect and remove them by hand (#183).
 
 - Security: secret patterns (private keys, common API tokens, JWTs, `Bearer` values, `api_key=`-style assignments)
   are masked in `events.ndjson` and in a result's denials; a match in the answer is flagged, not changed (#174).
