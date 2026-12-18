@@ -6,208 +6,306 @@ intent: intent/2026-12-18-182-dirty-worktree-patches.md
 
 # Spec: opt-in removal of dirty agent worktrees, with the work saved as patches first
 
-Built on PR #186 (#183) once it is merged. Line numbers are from that branch. `src/worktrees.ts` refers to
-the #178 preview and confirm code there.
+This builds on PR #186 (#183) once it is merged. `src/worktrees.ts` refers to the #178 preview and confirm
+code on that branch (`previewOne`, `cleanConfirmed`, `checkWorktreeIdentity`). Line numbers will move.
 
 ## Design
 
-### Approved decisions carried from the intent
+### Owner decisions carried from the intent
 
-- Refuse a dirty removal while any process has its cwd or an open file inside the tree, and on hosts where
-  `/proc` cannot tell.
-- Refuse a tree that has ignored files.
-- Patches are kept until the owner deletes them; no prune removes them.
-- The opt-in is `worktree clean --include-dirty`.
-- The issue closes only when every outcome is tested and verified.
+1. Refuse while a process has its cwd or an open file inside the tree, and refuse when `/proc` cannot tell.
+   See "Process check" for the uid limit, which needs the owner's confirmation.
+2. Refuse a dirty tree that has ignored files.
+3. Keep the patches until the owner deletes them.
+4. The flag is `worktree clean --include-dirty`.
+5. Close #182 only when every outcome is tested and verified.
 
-### What the opt-in changes
+### Scope of the opt-in (O1)
 
-`--include-dirty` only lifts the "uncommitted changes" refusal (`previewOne`, `src/worktrees.ts:452`). Every
-other rule stays as it is:
-- the tree must still be merged or abandoned (`removalReason`);
-- it must not be in use (`lockHeld`);
-- it must match its record (`checkWorktreeIdentity`).
+- `--include-dirty` lifts only the "uncommitted changes" refusal (`previewOne`). Every other rule stays:
+  merged or abandoned (`removalReason`), not in use (`lockHeld`), identity (`checkWorktreeIdentity`).
+- Without the flag, preview and confirm behave byte for byte as today.
+- That includes a tree whose only extra content is ignored files: `isWorktreeClean` doesn't see them, and
+  `git worktree remove` deletes them today. Changing that changes the default, so it is left to a follow-up
+  issue, filed by this task.
+- `--include-dirty` together with `--confirm` is a usage error, because the token carries the opt-in.
 
-Without the flag, preview and confirm behave byte for byte as today (O1).
+### What a dirty removal must save (O3)
 
-### Preview (O2, O5)
+- **Saved:** the index entries (path, git mode, object bytes, stage 0), and every non-ignored file under the
+  tree with its git type and mode (regular 100644, executable 100755, symlink 120000) and its bytes.
+- **Not saved, and documented:** permission bits beyond git's executable bit, ownership, timestamps.
+- **Refused:** anything git cannot represent:
+  - unmerged entries;
+  - index entries flagged assume-unchanged or skip-worktree (`git ls-files -v`, lowercase tag or `S`);
+  - gitlinks or `.gitmodules`;
+  - any `.git` file or folder below the root;
+  - FIFOs, sockets and device files;
+  - ignored files.
 
-For each dirty tree that is otherwise eligible, the preview checks the refusal rules in this order. The
-first that applies keeps the tree, with that reason:
+### Capture (O3, O4)
 
-1. **Unmerged index entries:** `git ls-files -u` is not empty → `kept (unmerged entries)`.
-2. **Submodules:** any gitlink (mode `160000`) in the index, or a `.gitmodules` file → `kept (submodules)`.
-3. **Nested repositories:** an untracked folder holding `.git` → `kept (nested repository)`.
-4. **Ignored files:** `git ls-files -o -i --exclude-standard` is not empty → `kept (ignored files)`.
-5. **Processes:** the process check below fails → `kept (in use by a process)` or `kept (cannot check
-   processes)`.
-6. **Patches:** make both patches into a throwaway folder, then do the round trip. If it fails →
-   `kept (work can't be saved exactly)`.
+The new module `src/worktree-patches.ts` doesn't use `git()` from `src/policy.ts`, which decodes and trims
+its output. It spawns git and streams stdout to files. The environment for every call:
 
-A tree that passes is listed as `would remove (dirty: <n> staged, <m> unstaged, <k> untracked)`. Its token
-item has a new kind:
+- the existing git environment helper and `GIT_SAFE` config (`src/policy.ts`);
+- `OFFLINE` (`GIT_NO_LAZY_FETCH=1`), so a partial clone fails instead of fetching. A failure refuses the
+  removal;
+- `-c core.quotePath=false -c diff.noprefix=false -c diff.mnemonicPrefix=false -c color.ui=false
+  -c diff.external= -c core.fsmonitor=false`;
+- a temporary object store: `GIT_OBJECT_DIRECTORY=<tmp>/objects` and
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES=<common_dir>/objects`. Git follows that store's own `info/alternates`
+  itself;
+- a temporary index: `<gitDir>/index` copied to `<tmp>/index`, with its atime and mtime kept, as
+  `snapshot()` does. `GIT_INDEX_FILE` points at the copy.
+
+Clean filters and `core.autocrlf` run here as they already do for the `git status` that `previewOne` runs
+today, so nothing new executes. Their effect is caught by the comparison below.
+
+The commands, with `cwd` set to the tree:
+
+1. `git ls-files -z -o --exclude-standard`, then
+   `git add --intent-to-add --pathspec-from-file=- --pathspec-file-nul` on the temporary index.
+2. `staged.patch` is `git diff --cached --binary --full-index --no-ext-diff --no-textconv --no-color
+   --no-renames HEAD`, against the original index copy, taken before step 1.
+3. `worktree.patch` is `git diff` with the same flags, the working tree against the intent-to-add index.
+
+An empty half is an empty file, and restore skips it. Each patch over 64 MiB refuses the removal
+(`too large to save`).
+
+### Comparison: the restore must equal the tree (O3, O5)
+
+This is done in a temp folder outside the tree:
+
+1. `git read-tree HEAD` into a fresh temp index, then `git checkout-index -a` into a temp tree.
+2. `git apply --index --binary --whitespace=nowarn staged.patch` (skipped if empty), then
+   `git apply --binary --whitespace=nowarn worktree.patch` (skipped if empty). Both run with
+   `GIT_WORK_TREE` set to the temp tree and the temp store.
+3. **Index.** `git ls-files -s -z` of the restore equals that of the real index.
+4. **Files.** Walk the real tree and the restore. The real tree's walk skips only its root `.git` entry.
+   Every path must match in git type, executable bit, symlink target and bytes, and the two trees must hold
+   the same set of paths.
+
+Any difference refuses the removal, whether a filter, end-of-line conversion, an ignored file or a new file
+caused it. The temp store is deleted afterwards.
+
+**O4 check.** A recursive listing of `<common_dir>/objects` (names and sizes) is the same before and after a
+preview and a confirm.
+
+### Process check (O5)
+
+Linux only.
+
+1. Resolve the tree's real path.
+2. For every pid in `/proc` whose `/proc/<pid>` is owned by our uid, read `cwd`, `root` and every `fd/*`
+   with `readlink`. A target equal to the tree or inside it, with any `" (deleted)"` suffix stripped,
+   refuses the removal (`in use by a process`).
+3. ENOENT or ESRCH from a process that exited during the scan is skipped.
+4. Any other error on a same-uid process refuses (`cannot check processes`). So does a missing `/proc`, a
+   host that is not Linux, or `/proc` mounted with `hidepid`, detected by our own pid not being listed by
+   another of our processes' view. Simplest form: `/proc/self` must be readable, and `/proc` must list
+   more than one pid.
+
+**Owner decision needed.** An unprivileged process cannot read other users' `/proc/<pid>/fd`. So "refuse when
+`/proc` cannot tell", taken literally, would refuse on every normal host, because root's processes are always
+unreadable. This spec checks same-uid processes only, and documents that other users' processes are not
+seen. Agent worktrees are written by the owner's own agents. **The owner confirms this narrowing when
+approving the spec.**
+
+The check runs at preview, at confirm before the move, and at confirm after the move. A writer that opens
+by path after the move can no longer reach the original path. A writer holding an fd or a cwd from before
+the move is caught by the post-move scan. The remaining window is between the post-move check and
+`remove --force`. It is documented.
+
+### Token (O2)
+
+A new item kind:
 
 ```text
 { kind: "remove-dirty", run_id, path, sha256 (record), head, reason, staged_sha256, worktree_sha256 }
 ```
 
-`worktreeCleanItemSchema` gains this kind. A preview without `--include-dirty` never emits it, so a clean
-token cannot authorise a dirty removal. The confirm needs no flag, because the token carries the opt-in.
+- `worktreeCleanItemSchema` gains it. Only a preview with `--include-dirty` emits it.
+- A `remove` item still requires a clean tree at confirm. So a token from a clean preview refuses if the tree
+  became dirty, as it does today.
 
-### Byte-exact patches (O3, O4)
+### Journal (O6)
 
-A new module, `src/worktree-patches.ts`, has no `git()` from `src/policy.ts`: that one decodes its output and
-trims it. It runs git through `spawn` and streams stdout to a 0600 file. Every call:
+There is one journal per dirty item: `<stateDir>/worktree-patches/<run_id>-<iso>/move.json`.
+- It is written to a temp file, fsynced and renamed into place, so it is never partial.
+- The folder is fsynced.
+- The folder must resolve outside every tree in the token.
 
-- uses the safe git environment (`GIT_SAFE`);
-- adds `-c core.quotePath=false -c diff.noprefix=false -c diff.mnemonicPrefix=false -c color.ui=false`;
-- passes `--binary --full-index --no-ext-diff --no-textconv --no-color --no-renames`;
-- runs with a temporary object store: `GIT_OBJECT_DIRECTORY=<tmp>/objects`, and
-  `GIT_ALTERNATE_OBJECT_DIRECTORIES=<common_dir>/objects` plus every line of its `info/alternates`;
-- runs with a temporary index: `<gitDir>/index` is copied to `<tmp>/index` with its atime and mtime kept
-  (the precaution `snapshot()` takes, `src/policy.ts:370-407`), and `GIT_INDEX_FILE` points at the copy.
+The journal holds:
+- `from`, `to` (the sibling `<parent>/.agent-mcp-removing-<run_id>-<uuid>`), `common_dir`, `gitDir`,
+  `branch`, `marker`;
+- `recordPath`, `claimPath`;
+- the lock path and the exact lock content this confirm wrote (pid, start_time);
+- its own owner (pid, start_time).
 
-The two patches:
+It doesn't use #183's `prune-owners`, whose cleanup deletes owners that no listed claim store references.
+Recovery checks the journal's owner with `ownerState` (`src/policy.ts`). `runs prune` never touches
+`worktree-patches/`.
 
-1. `staged.patch` is `git diff --cached HEAD` against the temporary index.
-2. `worktree.patch`: first `git add --intent-to-add -- <untracked files>` on the temporary index, then
-   `git diff`, the working tree against that index. Untracked files appear as new files.
-
-An empty half is written as an empty file, and restore skips it.
-
-**Round trip.** In a temp folder:
-1. `git read-tree HEAD` into a fresh temp index.
-2. `git checkout-index -a` into a temp working tree.
-3. `git apply --index --binary staged.patch`, skipped if empty.
-4. `git apply --binary worktree.patch`, skipped if empty.
-5. Compare `git ls-files -s` of the result with the tree's real index.
-6. Walk both working trees (`.git` excluded) and compare every entry's type, executable bit, symlink target
-   and bytes.
-
-Any difference refuses the removal, including one made by a filter or by end-of-line conversion. Every git
-object made along the way goes to the temp store, which is deleted afterwards. A test proves that
-`<common_dir>/objects` gains no file (O4).
-
-### Process check (O5)
-
-- Linux only. Read `/proc/*/cwd` and `/proc/*/fd/*` with `readlink`. Any target inside the tree's real path
-  refuses the removal.
-- An entry of a process with our uid that we cannot read means we can't tell, so the removal is refused.
-- Processes of other uids are skipped, and the docs say so.
-- On a host that is not Linux, or has no `/proc`, the removal is refused.
-- The check runs at preview, at confirm before the move, and again after the move.
+Progress markers are empty files in the folder: `removing`, then `done`.
 
 ### Confirm (O2, O3, O6)
 
-`cleanConfirmed` keeps its phases (`src/worktrees.ts:477-651`). For a `remove-dirty` item, under the
-worktree lock and after the existing record and identity checks:
+Order, extending #186's phases (`cleanConfirmed`):
 
-1. Run the refusal rules again, then make both patches into
-   `<stateDir>/worktree-patches/<run_id>-<ISO time>/`: folder 0700, files 0600. The folder also gets
-   `restore.md`, which holds the base `HEAD`, the branch, the original path and the restore commands. Their
-   sha256 must equal the token's `staged_sha256` and `worktree_sha256`; otherwise refuse, and delete that
-   new folder. Then do the round trip.
-2. **Publish an owner and a journal.** Publish an owner with `publishOwner` (`src/prune-claims.ts`). Write
-   `move.json` into the patch folder (`wx`), holding:
-   - `from`, the original path;
-   - `to`, a sibling path `<parent>/.agent-mcp-removing-<run_id>-<uuid>` on the same filesystem;
-   - the record claim path;
-   - the lock path;
-   - the owner uuid.
-3. `git worktree move <from> <to>`.
-4. At `to`: check the identity (record with `path` replaced by `to`), `HEAD` and branch; run the process
-   check; make both patches again into a temp folder and compare their sha256 with step 1. Any difference
-   moves the tree back (step R below) and reports it.
-5. `git worktree remove --force -- <to>`. Then `git branch -d`, as today, which keeps an unmerged branch.
-   Then unlink the record claim, write `done` into the journal folder, and release the owner.
+1. **Phase 1, nothing destructive yet.** For every item, under its worktree lock and after today's record and
+   identity checks: run the refusal rules and the process check. For `remove-dirty` items:
+   - write the patches and `restore.md` (base `HEAD`, branch, original path, restore commands), fsync each
+     file and the folder, check the patch hashes against the token, and do the comparison;
+   - write the journal before the record claim. Then claim the record, as #186 does.
 
-The confirm prints the patch folder for each removed tree.
+   Any failure refuses the whole confirm. Claims are put back, locks released, and this confirm's new patch
+   folders deleted, since nothing was removed.
+2. **Phase 2a, move and check.** For each `remove-dirty` item:
+   - `git worktree move <from> <to>`; git refuses an existing destination;
+   - then at `to`: identity (the record with `path` set to `to`), `HEAD`, branch, every refusal rule, the
+     process check, and the comparison against the saved patches.
+
+   If any item fails, every moved item is moved back (`R` below) and the confirm refuses. Nothing has been
+   removed yet.
+3. **Phase 2b, remove.** Only after every item passed:
+   - for each dirty item: write `removing` (fsynced), `git worktree remove --force -- <to>`,
+     `git branch -d` (which keeps an unmerged branch), unlink the claim, write `done`;
+   - then the clean `remove` items and the drops, as in #186.
+
+The output prints each patch folder.
 
 ### Recovery (O6)
 
-Every `worktree clean`, preview or confirm, first reads `<stateDir>/worktree-patches/*/move.json`, and only
-those with no `done` marker. A preview reports and changes nothing; a confirm acts. Owner states use
-`readOwner` and `ownerState`:
+- `worktree clean` (the preview) lists every journal without `done`, as a `recover` item in its token, with
+  what it found. So recovery works even when nothing else is removable.
+- Confirming the token runs recovery first.
+- A journal is taken by renaming `move.json` to `move.json.recovering-<uuid>`. That gives one recoverer at
+  a time. A failed recovery renames it back.
+- Recovery needs the journal's owner gone or abandoned, and the worktree lock free or held by the journal's
+  exact lock content.
 
-| Owner | `to` exists | `from` | Action |
-|---|---|---|---|
-| alive, not abandoned | — | — | skip |
-| unknown or unreadable | — | — | report, keep |
-| gone or abandoned | yes | absent | **R:** `git worktree move <to> <from>`, put the record claim back with `putBackFile`, remove the lock if it is the journal's, mark `done`, release |
-| gone or abandoned | yes | present | report `original path taken; worktree kept at <to>`, keep |
-| gone or abandoned | no | — | the removal finished: unlink the record claim if it is still there, mark `done`, release |
+The decision comes from what is on disk. `at X` means `checkWorktreeIdentity` matches the journal's gitDir,
+marker and branch at path X.
 
-Patches are never deleted by recovery or by any prune (`PRUNE_CLAIM_STORES` does not list
-`worktree-patches`).
+| State on disk | Action |
+|---|---|
+| tree at `from`, `to` absent | never moved, or moved back. `putBackFile(claim, record)`; release the lock if it is ours; `done` |
+| tree at `to`, `from` absent | **R:** `git worktree move <to> <from>`, check the tree at `from`, then as the row above |
+| tree at `to`, `from` taken | report `original path taken; worktree kept at <to>`, keep |
+| tree at neither, `removing` present, git doesn't list `to` | removal finished. Unlink the claim if present; release the lock if ours and still there; `done` |
+| tree at neither, no `removing` | report `worktree missing, not removed by agent-mcp`, keep |
+| owner alive or unknown, or the lock held by someone else | skip and report |
+
+- A `putBackFile` that returns `left` (the record path is taken) leaves the journal open and reports it.
+- `done` is written only after every step of a row has succeeded.
 
 ### CLI and docs
 
-- `src/cli.ts` and `src/commands.ts` add the `--include-dirty` flag to `worktree clean`. It is refused with
-  `--confirm`, because the token carries the opt-in.
-- `docs/tools.md` gets the flag, the refusal reasons, the patch folder layout and how to restore.
-- `docs/security.md` gets the process-check limits and the object-store guarantee.
-- `CHANGELOG.md` gets an entry.
+- **`src/cli.ts`, `src/commands.ts`:** add `--include-dirty`; print the patch folder on removal; print
+  `recover` items.
+- **`docs/tools.md`:** the flag, the refusal reasons, the patch folder layout, restoring with
+  `git apply --index` and then `git apply`, and recovery.
+- **`docs/security.md`:** the process-check limits, the object-store guarantee, and what is not saved.
+- **`CHANGELOG.md`:** an entry.
+- **Follow-up issue:** ignored-only trees in the default path.
 
 ## Alternatives rejected
 
-- **`git stash create`:** it writes objects to the shared store and merges the staged and unstaged halves.
-- **Reusing `snapshot()` or `captureDiff()`:** the first writes untracked blobs to the shared store; the
-  second truncates at 1 MiB.
+- **`git stash create`:** it writes to the shared store and merges the two halves.
+- **`snapshot()` or `captureDiff()`:** one pollutes the shared store, the other truncates at 1 MiB.
 - **One combined patch:** it loses the staged/unstaged split.
-- **`--force` removal without a move:** a writer keeps writing by path until the removal ends. The move
-  closes the original path to new opens, and the checks after the move catch a change.
-- **Tracking worktree claims in `PRUNE_CLAIM_STORES`:** recovering a worktree needs git (`worktree move`),
-  which the generic sweep does not have.
+- **Comparing patch hashes only after the move:** it misses ignored files and changes a filter normalises.
+  The direct comparison against the restore catches both.
+- **Tracking journals in #183's `prune-owners`:** its owner cleanup can delete them.
+- **`--force` without a move:** writers keep reaching the original path.
 
 ## Risks
 
-- **A process of another uid writing into the tree is not seen.** The docs say so.
-- **A writer that already holds an open file can still write after the post-move check.** Its writes then go
-  to a tree being deleted, and they are lost. The process check makes this unlikely; it can't make it
-  impossible. The docs say so.
-- **Large trees make patches slow.** The preview does the full round trip. A tree whose patch size is over
-  64 MiB is refused (`kept (too large to save)`), as a guard.
-- **The patch store grows until the owner prunes it by hand.** `doctor` could report its size later; that is
-  not in scope.
-- **Line numbers move once #186 merges.** The plan names functions, not just lines.
+- **Other users' processes are not checked.** This needs the owner's confirmation; see above.
+- **A writer holding an fd can still write in the last window.** The post-move scan makes this narrow; it
+  cannot make it impossible. Documented.
+- **Large trees are slow,** because the preview builds a full restore. Patches are capped at 64 MiB each.
+- **The patch store grows** until the owner prunes it.
+- **A filter that is nondeterministic** fails the comparison and refuses. That is safe.
 
 ## Verification
 
-All of these tests use real git in temp repos, in a new `test/worktree-patches.test.ts` and in
-`test/worktrees.test.ts`.
+Real git in temp repos, in `test/worktree-patches.test.ts` and `test/worktrees.test.ts`:
 
 - **O1:**
-  - a dirty tree without the flag is kept, and the preview output is byte-identical to today's;
-  - a token from a preview without the flag never holds `remove-dirty`.
+  - the default preview and confirm output for a mixed set of trees is byte-identical to the #186 code;
+  - an ignored-only tree behaves as today;
+  - `--include-dirty --confirm` is refused;
+  - a clean-preview token whose tree became dirty refuses at confirm, with nothing removed.
 - **O2:**
-  - the preview lists a dirty tree with its counts;
-  - a confirm after a file changed in the tree refuses and removes nothing;
-  - a confirm with an edited item (a different sha) refuses.
-- **O3:** for each case, the patches round-trip, `git apply --index` and then `git apply` onto `HEAD`
-  reproduce the index and the files, and the patch files are 0600 in a 0700 folder. The cases:
-  - staged only, unstaged only, partly staged;
-  - untracked text, binary, symlink, mode change;
+  - the preview shows the counts;
+  - a confirm after a byte changed refuses;
+  - an edited token item refuses;
+  - a token with clean and dirty items whose last dirty item changed removes nothing, and its new patch
+    folders are gone.
+- **O3:** each of these cases round-trips, and `git apply --index` then `git apply` onto `HEAD` reproduces
+  the index and files:
+  - staged, unstaged, partly staged;
+  - untracked text, binary and symlink;
+  - mode changes;
   - a same-size edit, with the index mtime kept;
-  - an empty staged half, and an empty worktree half.
-- **O4:** the number and list of files under `<common_dir>/objects` is identical before and after a
-  preview and a confirm, including for untracked binary files.
+  - an empty staged half, and an empty worktree half;
+  - non-ASCII and space-containing names;
+  - a patch over 1 MiB.
+
+  Also: the patches are 0600 in a 0700 folder; `restore.md` holds the base `HEAD`; and `runs prune` leaves
+  the folder intact.
+- **O4:** a listing of `<common_dir>/objects` is identical before and after a preview and a confirm with
+  untracked binaries, and in a partial clone, which refuses without fetching.
 - **O5:** each case is kept with its reason:
-  - unmerged entries;
-  - a submodule;
-  - a nested `.git`;
-  - an ignored file;
-  - a CRLF file under `core.autocrlf`/`text=auto`;
-  - a clean filter;
-  - a child process with its cwd in the tree;
-  - a child holding an open file in the tree;
-  - unknown `/proc` (stubbed).
-- **O6:** seeded journals for each recovery row, and an injected failure after the move (hook):
-  - the tree comes back, with its record and with its lock released;
-  - a replacement at `from` is never overwritten;
-  - a finished removal is closed out;
-  - the owner is live and the claim is skipped.
-- **O7:** `npm run check` passes. The red evidence: the O1 output test and the O5 refusals fail on `main`
-  for the new flag (the CLI refuses an unknown option). The O3/O4/O6 tests are new behaviour.
-- **Post-merge:** on p620, with a real agent worktree, `--include-dirty` preview, confirm, then restore
-  from the patches in a fresh worktree. The result matches the original (manual, recorded on the issue
-  before closing).
+  - unmerged entries, assume-unchanged, skip-worktree;
+  - a submodule, a nested `.git` folder or file;
+  - an ignored file, and an ignored file created after the preview (refused after the move, and the tree
+    moved back intact);
+  - a FIFO;
+  - CRLF with `core.autocrlf=true` on a file that doesn't round-trip, beside a CRLF case that does and is
+    removed;
+  - a clean filter that changes bytes, beside a no-op filter that is removed;
+  - a child process with its cwd in the tree, and one holding an open fd (before and after the move);
+  - `/proc` unreadable (stubbed);
+  - a patch over the cap (stubbed cap).
+- **O6:**
+  - a hook kills the operation at each point, and the next preview and confirm recover it:
+    - after the journal is written;
+    - after the claim;
+    - after the move;
+    - in the middle of moving back;
+    - after `removing`;
+    - after the removal;
+  - each recovery table row from a seeded state;
+  - two concurrent recoverers (one wins, one skips);
+  - a replacement at `from`, never overwritten;
+  - `runs prune` between the crash and the recovery (the journal and patches survive);
+  - a live owner, skipped.
+- **O7:** `npm run check` passes. The red evidence: the new tests fail on the #186 code (unknown flag,
+  missing module).
+- **Post-merge, on p620, before closing #182:**
+  1. A real agent worktree with staged, unstaged and untracked work: `--include-dirty` preview, then
+     confirm.
+  2. Restore from the patches into a fresh worktree at the same base.
+  3. `git diff --no-index` against a copy taken beforehand shows no difference.
+  4. The result is recorded on the issue.
+
+## Review history
+
+- r1: Codex `gpt-6.2-astra` (10 findings), agy `gemini-4-neon-medium` (9), both NOT READY. Changes:
+  - **Moved tree:** a direct comparison of the tree against the restore, at preview and after the move,
+    replaces checking patch hashes after the move;
+  - **Refusal rules:** all of them run again after the move;
+  - **Recovery:** it decides from what is on disk; the journal is written before the claim; recovery takes
+    the journal exclusively; recovery items go in the token; journals don't use `prune-owners`;
+  - **Durability:** fsynced, atomic journal and patches;
+  - **Batches:** a barrier across the whole batch before any removal;
+  - **Saved state:** an explicit list of what is saved, what isn't, and what is refused (index flags, FIFOs,
+    nested `.git` anywhere);
+  - **Git commands:** each command specified, NUL-delimited paths, `OFFLINE`, `--whitespace=nowarn`, git's
+    own handling of alternates;
+  - **Process check:** edge cases specified, and the uid limit raised with the owner;
+  - **Ignored-only default:** split out to a follow-up issue;
+  - **Verification:** extended.
