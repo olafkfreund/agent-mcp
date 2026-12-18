@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
+  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
   verdict,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
@@ -317,6 +318,27 @@ test("secret names never reach the fake backend, even through markers or extra_e
   assert.deepEqual(JSON.parse(await readFile(join(cwd, "env.json"), "utf8")), [
     "AGENT_MCP_DEPTH", "AGY_CODER", "EXTRA", "LANG", "LC_ALL", "NIX_PATH",
   ]);
+});
+
+test("ownerState distinguishes live, gone and unknown owners", { skip: process.platform !== "linux" }, async (t) => {
+  const start_time = processIdentity(process.pid)?.start_time;
+  assert.ok(start_time);
+  const self = { pid: process.pid, start_time };
+  assert.equal(ownerState(self), "alive");
+  assert.equal(ownerState({ ...self, start_time: (BigInt(start_time) + 1n).toString() }), "gone");
+  assert.equal(ownerState({ ...self, start_time: null }), "unknown");
+  assert.equal(ownerState({ ...self, start_time: "invalid" }), "unknown");
+
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+  t.after(() => { child.stdin.end(); });
+  await once(child, "spawn");
+  const pid = child.pid!;
+  const childStart = processIdentity(pid)?.start_time;
+  assert.ok(childStart);
+  const exited = once(child, "exit");
+  child.stdin.end();
+  assert.deepEqual(await exited, [0, null]);
+  assert.equal(ownerState({ pid, start_time: childStart }), "gone");
 });
 
 test("lockHeld reads the lock as acquireLock would, and changes nothing (#65)", { skip: process.platform !== "linux" }, async (t) => {

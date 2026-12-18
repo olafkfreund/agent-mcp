@@ -680,16 +680,23 @@ agent-mcp worktree clean --confirm <token>
   <m> batches, <k> previews` and the token. With `--confirm <token>` it moves
   each listed item aside in its own folder (`.pruning-<id>-<uuid>`), checks it
   again, and only then deletes. If any check fails, it puts every item back and
-  removes nothing. It never moves a file back over something new at its path,
-  or a run folder over a non-empty folder (an empty one is replaced). Such an
-  item stays at the path it prints (`<id>: left at <path>`). A failed delete
-  exits 1 with `pruned <n> of <total>`. A running server also prunes at start
-  and once a day, with no token, and removes expired tokens. If a confirm
-  crashes after moving items aside:
-  - a run folder left as `.pruning-<id>-<uuid>` is deleted by the next pass
-    without being checked again (#183);
-  - a batch or config preview left as `.pruning-<id>-<uuid>.json` stays where
-    it is, and may be the only copy. Inspect it and rename it back by hand.
+  removes nothing. It never moves an item back over anything at its path. A run
+  folder goes back only when its path is free; an empty folder made in the
+  instant between that look and the move is the one thing it can replace. An
+  item that can't go back stays at the path it prints (`<id>: left at <path>`).
+  A failed delete exits 1 with `pruned <n> of <total>`. A running server also
+  prunes at start and once a day, with no token, and removes expired tokens.
+- Every claim (`.pruning-<id>-<uuid>`) has an owner record in
+  `prune-owners/<uuid>/`: the pruning process, by pid and start time, and a
+  `committed` marker written only after every check passed (#183). The next
+  prune finishes a claim only when its owner is proven gone or has given the
+  claim up: a committed claim is deleted, and an uncommitted run folder or
+  batch is put back. A config preview or cleanup token is never put back,
+  because it may have been used since. A claim whose owner is alive is left
+  alone. `runs prune` lists the claims it leaves in place, with the reason,
+  under `left in place:` before the token. Claims from versions before #183
+  have no owner record: they are listed, never deleted. Inspect each one, then
+  rename it back or remove it by hand.
 
 - `agent-mcp runs show <id>` prints one run as a JSON line, without the answer
   or structured output. Both `runs list` and `runs show` include saved labels

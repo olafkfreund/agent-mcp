@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,6 +16,7 @@ import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
+import { publishOwner } from "../src/prune-claims.ts";
 import { roleContract } from "../src/roles.ts";
 import { launch } from "../src/backends/codex.ts";
 import { claudeDenial } from "../src/backends/claude.ts";
@@ -1404,7 +1405,7 @@ async function pruneStore(t: TestContext) {
   const stateDir = join(root, "state");
   const runs = join(stateDir, "runs");
   await mkdir(runs, { recursive: true, mode: 0o700 });
-  const now = 100 * DAY;
+  const now = Date.now();
   const at = (days: number) => now - days * DAY;
   const plant = async (id: string, meta?: Record<string, unknown>) => {
     await mkdir(join(runs, id), { mode: 0o700 });
@@ -1640,11 +1641,64 @@ test("confirmed prune deletes exactly the token items", async (t) => {
   const used = await useCleanupToken(stateDir, id, token.kind, at(0));
   assert.ok("token" in used);
   await oldRun("unlisted");
-  const result = await manage(30, "pruner", at(-2)).pruneConfirmed(used.token);
+  const manager = manage(30, "pruner", at(-2));
+  const result = await manager.pruneConfirmed(used.token);
   assert.deepEqual(result, { runs: 1, batches: 1, previews: 1, total: 3, left: [] });
   assert.deepEqual(await left(), ["later", "unlisted"]);
-  for (const path of [batch, preview, join(active, "old")]) assert.equal(existsSync(path), false);
+  for (const path of [batch, preview]) assert.equal(existsSync(path), false);
+  assert.equal(existsSync(join(active, "old")), true);
+  if (linux) {
+    await manager.reconcile();
+    assert.equal(existsSync(join(active, "old")), false);
+  }
 });
+
+for (const hook of ["afterClaim", "afterCheck", "afterCommit"] as const) {
+  test(`automatic prune preserves a confirmed claim during ${hook}`, async (t) => {
+    const { oldRun, manage, tokenFor, left } = await confirmedPruneStore(t);
+    await oldRun("old");
+    let claim = "";
+    let survived = false;
+    const interleave = async () => {
+      await manage().prune();
+      survived = existsSync(claim);
+    };
+    const result = await manage().pruneConfirmed(await tokenFor(), {
+      async afterClaim(_id, path) {
+        claim = path;
+        if (hook === "afterClaim") await interleave();
+      },
+      afterCheck: hook === "afterCheck" ? interleave : undefined,
+      afterCommit: hook === "afterCommit" ? interleave : undefined,
+    });
+    assert.equal(survived, true, "the automatic prune must leave the live claim in place");
+    assert.equal(result.runs, 1);
+    assert.deepEqual(await left(), []);
+  });
+}
+
+for (const mode of ["confirmed", "automatic"] as const) {
+  test(`${mode} prune preserves the active marker of a replacement run`, async (t) => {
+    const { oldRun, plant, stateDir, manage, tokenFor, left } = await confirmedPruneStore(t);
+    await oldRun("old");
+    const active = join(stateDir, "active");
+    await mkdir(active);
+    const marker = join(active, "old");
+    const manager = manage();
+    const hooks = {
+      async afterClaim() {
+        await plant("old", { state: "running" });
+        await writeFile(marker, "");
+      },
+    };
+    const result = mode === "confirmed"
+      ? await manager.pruneConfirmed(await tokenFor(), hooks)
+      : await manager.prune({ hooks });
+    assert.equal(result.runs, 1);
+    assert.deepEqual(await left(), ["old"]);
+    assert.equal(existsSync(marker), true);
+  });
+}
 
 test("confirmed prune refuses changed bindings before claiming anything", async (t) => {
   for (const scenario of ["new inode", "changed finish", "larger retain_days", "gone", "unfinished", "batch bytes", "batch member unfinished"]) {
@@ -1679,7 +1733,7 @@ test("confirmed prune refuses changed bindings before claiming anything", async 
 
 test("confirmed prune rolls back the original inodes on a failed recheck or ENOENT", async (t) => {
   for (const vanished of [false, true]) {
-    await t.test(vanished ? "third source vanished" : "third claim changed", async (subtest) => {
+    await t.test(vanished ? "third source vanished" : "second claim changed", async (subtest) => {
       const { runs, oldRun, updateRun, manage, left, inode, tokenFor } = await confirmedPruneStore(subtest);
       const ids = ["first", "second", "third", "untouched"];
       for (const id of ids) await oldRun(id);
@@ -1689,18 +1743,92 @@ test("confirmed prune rolls back the original inodes on a failed recheck or ENOE
         async afterClaim(id, path) {
           claimed.push(id);
           if (vanished && id === "second") await rm(join(runs, "third"), { recursive: true });
-          if (!vanished && id === "third") await updateRun(path, id, { state: "running" });
+          if (!vanished && id === "second") await updateRun(path, id, { state: "running" });
         },
       });
-      assert.match(result.reason ?? "", /^third: .+; nothing was removed$/);
+      assert.match(result.reason ?? "", vanished ? /^third: .+; nothing was removed$/ : /^second: .+; nothing was removed$/);
+      assert.equal(result.runs, 0);
       assert.deepEqual(result.left, []);
-      assert.deepEqual(claimed, ids.slice(0, vanished ? 2 : 3));
+      assert.deepEqual(claimed, ids.slice(0, 2));
       const remaining = vanished ? ids.filter((id) => id !== "third") : ids;
       assert.deepEqual(await left(), remaining);
       assert.deepEqual(await Promise.all(remaining.map(inode)), remaining.map((id) => before[ids.indexOf(id)]));
     });
   }
 });
+
+for (const mode of ["confirmed", "automatic"] as const) {
+  for (const nonempty of [false, true]) {
+    test(`${mode} prune rollback keeps the ${nonempty ? "non-empty" : "empty"} replacement folder`, async (t) => {
+      const { runs, oldRun, plant, updateRun, manage, tokenFor, inode } = await confirmedPruneStore(t);
+      await oldRun("old");
+      const originalInode = await inode("old");
+      const original = join(runs, "old");
+      let claim = "";
+      let replacementInode = 0;
+      const hooks = {
+        async afterClaim(id: string, path: string) {
+          claim = path;
+          await plant(id, nonempty ? { state: "running" } : undefined);
+          replacementInode = await inode(id);
+          await updateRun(path, id, { state: "running" });
+        },
+      };
+      const stderr = t.mock.method(process.stderr, "write", () => true);
+      const manager = manage();
+      if (mode === "confirmed") {
+        const result = await manager.pruneConfirmed(await tokenFor(), hooks);
+        assert.equal(result.runs, 0);
+        assert.deepEqual(result.left, [{ id: "old", path: claim }]);
+      } else {
+        assert.equal((await manager.prune({ hooks })).runs, 0);
+        assert.deepEqual(stderr.mock.calls.map(({ arguments: args }) => args[0]), [
+          `agent-mcp: prune left ${claim} in place (failed to put back claim)\n`,
+        ]);
+      }
+      assert.equal(await inode("old"), replacementInode);
+      assert.deepEqual(await readdir(original), nonempty ? ["meta.json"] : []);
+      assert.equal((await lstat(claim)).ino, originalInode);
+      await rm(original, { recursive: true });
+      assert.equal((await manager.prune()).runs, 0);
+      assert.equal(await inode("old"), originalInode);
+      assert.equal(existsSync(claim), false);
+    });
+  }
+
+  for (const timing of ["before", "after"] as const) {
+    test(`${mode} prune keeps an eligible replacement placed ${timing} the claim`, async (t) => {
+      const { stateDir, runs, oldRun, manage, tokenFor, inode, left } = await confirmedPruneStore(t);
+      await oldRun("old");
+      const originalInode = await inode("old");
+      const manager = manage();
+      const token = await tokenFor(manager);
+      let replacementInode = 0;
+      const replace = async () => {
+        await oldRun("old");
+        replacementInode = await inode("old");
+      };
+      if (timing === "before") {
+        const expired = manager["expired"].bind(manager);
+        // Swap after the eligibility read has bound the original inode.
+        t.mock.method(manager as unknown as { expired: typeof expired }, "expired", async (dir: string, id: string, cutoff: number) => {
+          const seen = await expired(dir, id, cutoff);
+          await rename(join(runs, "old"), join(stateDir, "previous"));
+          await replace();
+          return seen;
+        }, { times: 1 });
+      }
+      const hooks = { afterClaim: timing === "after" ? replace : undefined };
+      const result = mode === "confirmed"
+        ? await manager.pruneConfirmed(token, hooks)
+        : await manager.prune({ hooks });
+      assert.equal(result.runs, timing === "before" ? 0 : 1);
+      assert.notEqual(replacementInode, originalInode);
+      assert.equal(await inode("old"), replacementInode);
+      assert.deepEqual(await left(), ["old"]);
+    });
+  }
+}
 
 test("confirmed prune preserves a batch replacement and reports the failed put-back", async (t) => {
   const { at, oldRun, plant, updateRun, runs, seedBatch, batch, manage, left, tokenFor } = await confirmedPruneStore(t);
@@ -2259,7 +2387,7 @@ test("a run whose index entry can't be written is not accepted and leaves nothin
   assert.deepEqual(await readdir(join(stateDir, "runs")), []);
 });
 
-test("reconcile sweeps index entries of final and missing runs and keeps live ones; prune clears a pruned run's", async (t) => {
+test("reconcile sweeps index entries of final, missing, and pruned runs and keeps live ones", async (t) => {
   const { runs, at, plant, manage } = await pruneStore(t);
   const active = join(runs, "..", "active");
   await mkdir(active, { mode: 0o700 });
@@ -2277,7 +2405,9 @@ test("reconcile sweeps index entries of final and missing runs and keeps live on
   assert.equal((await manage().prune({ dryRun: true })).runs, 1);
   assert.ok(existsSync(join(active, "old")), "a dry run keeps the entry");
   assert.equal((await manage().prune()).runs, 1);
-  assert.equal(existsSync(join(active, "old")), false);
+  assert.equal(existsSync(join(active, "old")), true);
+  await manage().reconcile(deadline());
+  assert.equal(existsSync(join(active, "old")), !linux);
 });
 
 test("busy() covers a run still being prepared, before it is accepted (#28)", async (t) => {
@@ -4951,4 +5081,164 @@ test("ordinary event bytes match the original NDJSON serialization (#174)", asyn
   ];
   const expected = events.map((event) => JSON.stringify(event) + "\n").join("");
   assert.equal((await recordToolEvents(t, events)).raw, expected);
+});
+
+// #183 step 4: the automatic file prune claims and rechecks, and a batch waits while a member is hidden.
+const freshPreview = () => JSON.stringify({
+  patch: {}, sha256_of_base_bytes: "1".repeat(64), loosening: [], created_at: new Date().toISOString(),
+});
+
+test("automatic prune keeps a config preview swapped for a fresh one during its expiry check", async (t) => {
+  const { stateDir, preview, seedPreview } = await confirmedPruneStore(t);
+  await seedPreview();
+  const fresh = freshPreview();
+  let swapped = false;
+  // Swap inside the preview rule's own clock call, between the read and the delete: not the loop's deadline check.
+  const now = () => {
+    const stack = new Error().stack ?? "";
+    if (!swapped && stack.includes("pruneFiles") && !(stack.split("\n")[2] ?? "").includes("pruneFiles")) {
+      swapped = true;
+      writeFileSync(`${preview}.tmp`, fresh);
+      renameSync(`${preview}.tmp`, preview);
+    }
+    return Date.now();
+  };
+  const manager = new RunManager({
+    config: { ...config, policy: { ...config.policy, retain_days: 30 } }, adapters: new Map(), stateDir, now,
+    serverId: "pruner", reconcileOnStart: false, createStore: false,
+  });
+  assert.equal((await manager.prune()).previews, 0);
+  assert.ok(swapped);
+  assert.equal(readFileSync(preview, "utf8"), fresh);
+});
+
+test("automatic prune puts back a batch whose claim no longer holds an expired batch", async (t) => {
+  const { batch, seedBatch, manage } = await confirmedPruneStore(t);
+  await seedBatch();
+  const fresh = JSON.stringify({ batch_id: "batch", created_at: Date.now(), members: [] });
+  const hooks = {
+    async afterClaim(_id: string, path: string) {
+      if (path.includes("batches")) await writeFile(path, fresh);
+    },
+  };
+  assert.equal((await manage().prune({ hooks })).batches, 0);
+  assert.equal(await readFile(batch, "utf8"), fresh);
+  assert.deepEqual((await readdir(dirname(batch))).filter((name) => name.startsWith(".pruning-")), []);
+});
+
+test("automatic prune never follows a symlink swapped in after its pre-check", async (t) => {
+  const { root, preview, seedPreview, manage } = await confirmedPruneStore(t);
+  await seedPreview();
+  const outside = join(root, "outside.json");
+  const original = await readFile(preview, "utf8");
+  await writeFile(outside, original);
+  const hooks = {
+    async afterClaim(_id: string, path: string) {
+      if (!path.includes("config-previews")) return;
+      await rm(path);
+      await symlink(outside, path);
+    },
+  };
+  assert.equal((await manage().prune({ hooks })).previews, 0);
+  assert.ok((await lstat(preview)).isSymbolicLink());
+  assert.equal(await readFile(outside, "utf8"), original);
+});
+
+test("automatic prune puts back a cleanup token that is fresh by the time it is rechecked", async (t) => {
+  const { stateDir, at, manage } = await confirmedPruneStore(t);
+  const items = [{ kind: "run", id: "x" }];
+  const stale = await saveCleanupToken(stateDir, "runs-prune", items, at(0) - CLEANUP_TOKEN_MS - 1);
+  const path = join(stateDir, "cleanup-previews", `${stale}.json`);
+  const fresh = JSON.stringify({ kind: "runs-prune", created_at: new Date().toISOString(), items });
+  const hooks = {
+    async afterClaim(_id: string, claim: string) {
+      if (claim.includes("cleanup-previews")) await writeFile(claim, fresh);
+    },
+  };
+  await manage().prune({ hooks });
+  assert.equal(await readFile(path, "utf8"), fresh);
+});
+
+test("an unexpired cleanup token stays usable while a prune runs", async (t) => {
+  const { stateDir, seedBatch, manage } = await confirmedPruneStore(t);
+  await seedBatch();
+  const id = await saveCleanupToken(stateDir, "runs-prune", [{ kind: "run", id: "x" }]);
+  let used = false;
+  const hooks = {
+    async afterClaim() {
+      if (used) return;
+      used = true;
+      assert.ok("token" in await useCleanupToken(stateDir, id, "runs-prune"));
+    },
+  };
+  assert.equal((await manage().prune({ hooks })).batches, 1);
+  assert.ok(used);
+});
+
+test("automatic prune keeps a batch whose member is hidden under another pass's claim", async (t) => {
+  const { stateDir, runs, batch, seedBatch, plant, manage } = await confirmedPruneStore(t);
+  await seedBatch("member");
+  const owner = await publishOwner(stateDir);
+  t.after(() => owner.release());
+  const claim = join(runs, `.pruning-member-${owner.uuid}`);
+  await plant(`.pruning-member-${owner.uuid}`, { state: "running" });
+  await writeFile(join(claim, "meta.json"), JSON.stringify({ run_id: "member", state: "running" }));
+  assert.equal((await manage().prune()).batches, 0);
+  assert.ok(existsSync(batch));
+  assert.ok(existsSync(claim));
+});
+
+test("automatic prune keeps the batch while a foreign claim exists, even with a final run at the path", async (t) => {
+  const { stateDir, runs, batch, seedBatch, plant, updateRun, manage } = await confirmedPruneStore(t);
+  await seedBatch("member");
+  await plant("member");
+  await updateRun(join(runs, "member"), "member", { state: "succeeded", finished_at: Date.now() });
+  const owner = await publishOwner(stateDir);
+  t.after(() => owner.release());
+  const claim = join(runs, `.pruning-member-${owner.uuid}`);
+  await mkdir(claim);
+  await writeFile(join(claim, "meta.json"), JSON.stringify({ run_id: "member", state: "running" }));
+  assert.equal((await manage().prune()).batches, 0);
+  assert.ok(existsSync(batch));
+});
+
+test("automatic prune keeps the batch when a hidden member is put back between its reads", async (t) => {
+  const { stateDir, runs, batch, seedBatch, manage } = await confirmedPruneStore(t);
+  await seedBatch("member");
+  const owner = await publishOwner(stateDir);
+  t.after(() => owner.release());
+  const claim = join(runs, `.pruning-member-${owner.uuid}`);
+  await mkdir(claim);
+  await writeFile(join(claim, "meta.json"), JSON.stringify({ run_id: "member", state: "running" }));
+  const manager = manage();
+  const reader = manager as unknown as { meta(id: string): Promise<Meta | undefined> };
+  const original = reader.meta.bind(manager);
+  let restored = false;
+  t.mock.method(reader, "meta", async (id: string) => {
+    const found = await original(id);
+    if (id === "member" && !restored) {
+      restored = true;
+      await rename(claim, join(runs, "member"));
+    }
+    return found;
+  });
+  assert.equal((await manager.prune()).batches, 0);
+  assert.ok(restored);
+  assert.ok(existsSync(batch));
+});
+
+test("a second automatic prune leaves a paused prune's batch claim alone", async (t) => {
+  const { batch, seedBatch, manage } = await confirmedPruneStore(t);
+  await seedBatch();
+  let seen = false;
+  const hooks = {
+    async afterClaim(_id: string, path: string) {
+      if (!path.includes("batches")) return;
+      await manage().prune();
+      seen = existsSync(path);
+    },
+  };
+  assert.equal((await manage().prune({ hooks })).batches, 1);
+  assert.ok(seen);
+  assert.ok(!existsSync(batch));
 });

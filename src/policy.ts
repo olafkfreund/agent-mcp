@@ -43,6 +43,28 @@ export function ownerGone(owner: ProcessOwner): boolean {
   }
 }
 
+export function ownerState(owner: ProcessOwner): "alive" | "gone" | "unknown" {
+  if (process.platform !== "linux" || !owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
+    || typeof owner.start_time !== "string" || !/^\d+$/.test(owner.start_time)) return "unknown";
+  try {
+    const identity = processIdentity(owner.pid);
+    if (!identity) {
+      if (!processIdentity(process.pid)) return "unknown";
+      // A restricted procfs can hide a live PID with ENOENT.
+      try {
+        process.kill(owner.pid, 0);
+        return "unknown";
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown";
+      }
+    }
+    if (!identity.state || !/^\d+$/.test(identity.start_time ?? "")) return "unknown";
+    return identity.start_time !== owner.start_time || identity.state === "Z" ? "gone" : "alive";
+  } catch {
+    return "unknown";
+  }
+}
+
 const REAP_STALE_MS = 60_000;
 
 /** The lock's owner, or undefined where it can't be read: what removeStaleLock never reaps. */
