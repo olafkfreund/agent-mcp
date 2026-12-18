@@ -433,6 +433,11 @@ restore by hand from `journal.json`.
 - O6: the step 5 kill-point, seeded-row and lease tests above
 - 6: agy run ee0a9013 → docs/tools.md, docs/security.md, CHANGELOG.md; `npm run check` → exit 0, 963 pass (agy's report; the docs-only diff leaves the step 5 run unchanged)
 - 6: `grep -c "issues/190" CHANGELOG.md` → 1; follow-up issue #190 filed by the manager and linked on #182
+- O2: test/worktrees.test.ts `#182 O2: --include-dirty previews a dirty tree with its counts and binds both patch digests` and `#182 a changed dirty binding refuses the whole batch before claiming` (changed byte, edited item, mixed batch: nothing removed, no new folders)
+- O3: test/worktree-patches.test.ts (O3 case matrix round-trips, size cap); test/worktrees.test.ts restore end to end (0600/0700 modes, restore.md with HEAD, index equal); test/cli.test.ts `runs prune` keeps `worktree-patches/`
+- O4: test/worktree-patches.test.ts object listing unchanged and partial clone refuses without fetching; test/worktrees.test.ts object listing through preview and confirm
+- O5: test/worktree-patches.test.ts refusal rules; test/process-scan.test.ts; test/worktrees.test.ts post-move ignored/cwd/fd and `a state directory resolving inside another tree of the batch keeps dirty trees`
+- O7: `npm run check` after the diff review fixes → exit 0, 968 pass, 0 fail; red runs recorded for steps 1-5 and the review fixes (5 new tests fail on the pre-fix src)
 - O1: test/worktrees.test.ts `#182 O1: without --include-dirty the preview is what #186 printed` (expected values taken from main 5e963ac)
 
 ## Review triage
@@ -457,3 +462,14 @@ restore by hand from `journal.json`.
 - agy-plan r1 F5 [blocker] the recovery table had no precedence and no registration check => fixed (ordered rules 2c)
 - agy-plan r1 F6 duplicate O7 row; optional getuid; mountinfo rule; ls-files -v and refusal texts; GIT_SAFE is an argument array => fixed
 - agy-plan r1 F7 agy can't file issues => fixed (the manager files the issue)
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 [blocker] a rollback that couldn't move a tree back still put its claim back, so recovery rule 1 wrote `done` with the tree stranded at `to` => fixed (rollback keeps the stranded tree's claim; rule 1 refuses a `remove-dirty` item whose `to` exists; test `#182 a rollback that can't move a tree back ...`)
+- agy-diff r1 F2 rollback checked HEAD at `to`, so a HEAD change stranded the tree => fixed (rollback verifies `gitDir` only; test `#182 a HEAD change after the move rolls the tree back to its path`)
+- agy-diff r1 F3 Phase 2b wrote `done` before releasing locks => fixed (locks released first; `done` only without left claims or locks)
+- agy-diff r1 F4 confirm scratch folders sit inside `confirm-<uuid>/`, not `worktree-patches/.scratch-<uuid>` => rejected: still under `<stateDir>/worktree-patches/`, outside every tree, and removed afterwards; the Locations rule is met
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 an unreadable journal was treated as absent, so the preview offered removals => fixed (only ENOENT is absent; test `#182 an unreadable journal stops the preview ...`)
+- codex-diff r1 F2 the preview checked the state directory only against the tree being captured => fixed (checked against every tree in the batch; test `#182 a state directory resolving inside another tree ...`)
+- codex-diff r1 F3 a newline in a mapped path is written `\012` and was missed => fixed (decoded form checked too; test `#182 scanTree decodes a newline ...`)
+- codex-diff r1 F4 docs/security.md overstated what is refused and omitted the restore limits; the CHANGELOG said the preview recovers => fixed (security.md and CHANGELOG reworded)
+- codex-diff r1 F5 Evidence lacked O2-O5 and O7 lines => fixed (Evidence)

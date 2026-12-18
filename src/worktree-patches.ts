@@ -76,7 +76,7 @@ export async function refusals(tree: string, gitDir: string, commonDir: string) 
   if (run(tree, env, ["ls-files", "-z", "-o", "-i", "--exclude-standard"]).length) return "ignored files";
 }
 
-async function resolvedParent(path: string): Promise<string> {
+export async function resolvedParent(path: string): Promise<string> {
   try { return await realpath(path); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT" || lstatSync(path, { throwIfNoEntry: false })) throw error;
     return resolve(await resolvedParent(dirname(path)), basename(path));

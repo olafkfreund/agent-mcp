@@ -252,3 +252,16 @@ test("#182 scanTree strips (deleted) suffix and ignores read-only maps and sibli
   );
   assert.deepEqual(await scanTree(tree, { procRoot: procDeleted }), { refuse: "in use by a process" });
 });
+
+test("#182 scanTree decodes a newline written as \\012 in a writable mapping's path", { skip: !linux }, async (t) => {
+  const parent = await makeTempDir(t);
+  const tree = join(parent, "work\ntree");
+  await mkdir(tree);
+  const procRoot = await makeFakeProc(t, {});
+  const pid = join(procRoot, "1003");
+  await mkdir(join(pid, "fd"), { recursive: true });
+  await symlink("/", join(pid, "cwd"));
+  await symlink("/", join(pid, "root"));
+  await writeFile(join(pid, "maps"), `7f0000-7f1000 rw-s 00000000 00:00 1   ${join(parent, "work\\012tree", "m.bin")}\n`, "utf8");
+  assert.deepEqual(await scanTree(tree, { procRoot }), { refuse: "in use by a process" });
+});

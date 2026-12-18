@@ -154,7 +154,9 @@ export async function scanTree(
     if (maps) {
       for (const line of maps.split("\n")) {
         const match = /^\S+\s+(\S+)\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line);
-        if (match && match[1].includes("w") && pathInTree(match[2], treePath, treePrefix)) {
+        // The kernel writes a newline in a mapped path as "\012": check the decoded form too (#182 diff review).
+        if (match && match[1].includes("w") && (pathInTree(match[2], treePath, treePrefix)
+          || pathInTree(match[2].replaceAll("\\012", "\n"), treePath, treePrefix))) {
           return IN_USE;
         }
       }

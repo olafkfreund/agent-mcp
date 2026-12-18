@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added: `worktree clean --include-dirty` previews dirty agent worktrees and, on `--confirm`, saves their staged, unstaged and untracked work as patches before removing them; an interrupted confirm is recovered by the next preview (#182). Ignored-only trees are unchanged ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)).
+- Added: `worktree clean --include-dirty` previews dirty agent worktrees and, on `--confirm`, saves their staged, unstaged and untracked work as patches before removing them; after an interrupted confirm, the next preview offers only its recovery, which `--confirm` then runs (#182). Ignored-only trees are unchanged ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)).
 
 - **Breaking:** `agent-mcp runs prune` and `agent-mcp worktree clean` only preview now. They list what they
   would remove and print a token. `--confirm <token>` removes exactly those items, after checking each one
