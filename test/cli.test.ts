@@ -1340,6 +1340,9 @@ test("runs prune previews with a token, removes only on --confirm, and never tou
   };
   await plant("orphan", { state: "running", owner: { pid: 999_999_999, start_time: 1, boot_id: "gone" }, server_id: "dead" });
   await plant("done", { state: "succeeded", finished_at: old });
+  const patchDir = join(stateDir, "worktree-patches", `confirm-${randomUUID()}`, "done-run");
+  await mkdir(patchDir, { recursive: true });
+  await writeFile(join(patchDir, "staged.patch"), "saved");
   const orphan = await readFile(join(stateDir, "runs", "orphan", "meta.json"), "utf8");
   const preview = await prune("--dry-run");
   const token = /^agent-mcp runs prune --confirm ([0-9a-f-]{36})$/m.exec(preview.stdout)?.[1];
@@ -1353,6 +1356,7 @@ test("runs prune previews with a token, removes only on --confirm, and never tou
   assert.equal((await prune("--confirm", token, "--dry-run")).code, 2);
   const confirmed = await prune("--confirm", token);
   assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.equal(await readFile(join(patchDir, "staged.patch"), "utf8"), "saved");
   assert.equal(confirmed.stdout, "pruned 1 runs, 0 batches, 0 previews\n");
   assert.ok(!existsSync(join(stateDir, "runs", "done")));
   assert.ok(existsSync(join(stateDir, "runs", "later")), "only listed runs are removed");
