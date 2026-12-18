@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 185
 tiers:
   1: "light — comments in two source files and one docs line, checked by npm run check and a read"
