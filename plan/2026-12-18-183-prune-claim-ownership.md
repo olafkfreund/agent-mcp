@@ -78,7 +78,7 @@ intent or the spec.
   | present | `unknown`, not abandoned | — | report, keep |
   | present | `gone` or abandoned | committed | delete the claim |
   | present | `gone` or abandoned | uncommitted, `runs/` or `batches/` | put back; if the path is taken, report and keep |
-  | present | `gone` or abandoned | uncommitted, `config-previews/` or `cleanup-previews/` | delete the claim (single-use store) |
+  | present | `gone` or abandoned | uncommitted, `config-previews/` or `cleanup-previews/` | same inode at the path → unlink the claim name; otherwise report and keep (single-use store: never put back, never deleted) |
 
   `ENOENT` on the claim at any step means done, and silent.
 - **Directory guards.** Before the sweep reads a store, `prune-owners/`, or a `<uuid>` folder, it checks
@@ -331,3 +331,21 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 9 findings
+- codex-plan r1 F1 [blocker] O1/O2 contradict the spec's abandonment and single-use deletion => fixed (intent O1/O2 name abandonment; single-use claims are kept and reported, owner decision 2026-12-18)
+- codex-plan r1 F2 O7 has no pause point after deletion; the test at test/runs.test.ts:1646 expects the marker gone => fixed (c63a440)
+- codex-plan r1 F3 the batch clock-swap red test cannot fail on main => fixed (c63a440)
+- codex-plan r1 F4 red tests rely on hooks that main lacks => fixed (c63a440)
+- codex-plan r1 F5 symlinked store and owner folders are not guarded => fixed (c63a440)
+- codex-plan r1 F6 the previewPrune return change breaks its callers => fixed (c63a440)
+- codex-plan r1 F7 no partly deleted multi-item token fixture => fixed (c63a440)
+- codex-plan r1 F8 failed put-back or delete in the same pass is not reported => fixed (c63a440)
+- codex-plan r1 F9 the "left in place" heading placement is unspecified => fixed (c63a440)
+- agy-plan r1: 7 findings
+- agy-plan r1 F1 the batch clock-swap red test cannot fail on main => fixed (c63a440)
+- agy-plan r1 F2 the previewPrune return change breaks its callers => fixed (c63a440)
+- agy-plan r1 F3 removing clearActive breaks test/runs.test.ts:1646 => fixed (c63a440)
+- agy-plan r1 F4 O7 needs no afterDelete hook; use afterClaim => fixed (c63a440)
+- agy-plan r1 F5 a failed rm in pruneRuns must abandon and report => fixed (c63a440)
+- agy-plan r1 F6 the "left in place" placement is ambiguous => fixed (c63a440)

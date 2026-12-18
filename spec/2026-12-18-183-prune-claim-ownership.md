@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 183
 intent: intent/2026-12-18-183-prune-claim-ownership.md
 ---
@@ -68,16 +68,19 @@ the claim pattern, whatever its type (a claimed symlink is a claim too). For eac
 | present | `unknown`, not abandoned | — | report, keep |
 | present | `gone`, or abandoned | committed | delete the claim (folder `rm -r`, file `unlink`) |
 | present | `gone`, or abandoned | not committed, `runs/` or `batches/` | put back (below). If the path is taken, report and keep. |
-| present | `gone`, or abandoned | not committed, `config-previews/` or `cleanup-previews/` | delete the claim (see single-use stores) |
+| present | `gone`, or abandoned | not committed, `config-previews/` or `cleanup-previews/` | unlink the claim only if the path holds the same inode, otherwise report and keep (see single-use stores) |
 
 `ENOENT` on the claim at any step counts as done, and nothing is reported.
 
 **Single-use stores.** A config preview is removed once it is applied (`src/configure.ts:328`). A cleanup
 token is consumed by unlinking it (`src/cleanup.ts:67`). Suppose a crashed put-back has already linked the
 file back, and the file was then consumed. Putting the claim back a second time would bring a used token
-back to life (Codex, spec review). So a dead pass's uncommitted claims in these two stores are deleted, never
-put back. Only the automatic prune claims them, and only once they look expired (below). The worst case is
-that a preview has to be made again. A live pass still puts its own claim back.
+back to life (Codex, spec review). So a dead or abandoning pass's uncommitted claims in these two stores
+are never put back and never deleted. If the original path holds the same inode, an earlier put-back
+crashed between `link` and `unlink`, and the claim's name is unlinked; the file itself stays. Otherwise the
+claim is left in place and reported, as intent O2 requires (owner decision, 2026-12-18, after the plan
+review). Only the automatic prune claims these files, and only once they look expired (below), so a kept
+claim is an expired preview or token. A live pass still puts its own claim back.
 
 **Garbage collection of owner records.** For each `prune-owners/<uuid>` whose owner is `gone` or abandoned:
 first establish that, then read all four stores again. Only if every read succeeds and none names `<uuid>`

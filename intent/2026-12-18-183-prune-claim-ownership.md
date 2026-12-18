@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 183
 author: olafkfreund
 ---
@@ -47,12 +47,15 @@ reviewing this intent. All of this code dates from before #178, except the secon
 ## Proposed outcome
 
 - **O1.** No prune pass, automatic or confirmed, in this process or another, deletes or moves a claim that
-  belongs to another pass whose owner is alive. Proven by tests that pause one pruner after it claims, and
+  belongs to another pass whose owner is alive, unless that pass has abandoned it. A pass abandons a claim
+  only by an explicit record, when it ends with a claim it could not put back or delete, and so hands it to a
+  later pass. Proven by tests that pause one pruner after it claims, and
   again after it checks, while a second pass runs, for a run folder and a batch file.
 - **O2.** A claim is deleted only by its own pass once that pass has committed to delete, or by a later pass
   once the owner is proven dead and the claim was committed. For a confirmed prune, committed means every
   item on the token passed its check, not only this item. A claim whose owner died before committing is put
-  back (O4) or left in place and reported, never deleted.
+  back (O4) or left in place and reported, never deleted. An abandoned claim is treated the same way as one
+  whose owner is dead.
 - **O3.** An owner counts as dead only on positive proof: its recorded process, by pid and start time read
   from `/proc` (the existing `ownerGone`, `src/policy.ts:35-44`), no longer exists. A missing, malformed or
   unreadable owner record, or a live process that reused the pid with the same start time, is not proof:
