@@ -117,7 +117,7 @@ Linux only.
 of same-uid processes that made themselves non-dumpable (for example `ssh-agent`), whose `/proc/<pid>`
 belongs to root. So "refuse when `/proc` cannot tell", taken literally, refuses on every normal host. This
 spec checks same-uid, dumpable processes only and documents the rest as not seen. Agent worktrees are
-written by the owner's own agents. **The owner confirms this narrowing when approving the spec.**
+written by the owner's own agents. **The owner confirmed this narrowing on 2026-12-18 ("approve all").**
 
 The check runs at preview, at confirm before the move, and at confirm after the move. A writer that opens
 by path after the move can no longer reach the original path. A writer holding an fd, a cwd or a writable
