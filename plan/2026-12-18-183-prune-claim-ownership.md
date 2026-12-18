@@ -81,6 +81,10 @@ intent or the spec.
   | present | `gone` or abandoned | uncommitted, `config-previews/` or `cleanup-previews/` | delete the claim (single-use store) |
 
   `ENOENT` on the claim at any step means done, and silent.
+- **Directory guards.** Before the sweep reads a store, `prune-owners/`, or a `<uuid>` folder, it checks
+  with `lstat` that the folder is a real folder and not a symlink, as `pruneFiles` already does
+  (`src/runs.ts:1983-1985`). If the check fails, it skips that folder and reports it, and touches nothing
+  outside.
 - **Garbage collection.** A record is removed only when its owner is `gone` or abandoned, and a fresh read
   of all four stores, started after that, succeeds and finds no claim with its uuid. A failed read, or a
   passed deadline, keeps the record. Leftovers:
@@ -116,9 +120,13 @@ intent or the spec.
 - **Active index.** Prune no longer calls `clearActive` (`src/runs.ts:1880`, `2041`). `sweepActive` removes a
   stale marker at the next reconcile. `indexedRecords` already skips missing runs.
 - **Reporting.**
-  - The automatic prune writes `agent-mcp: prune left <path> in place (<reason>)` to stderr.
-  - `runs prune` (preview) runs the sweep read-only and lists the claims it would keep under a new "left in
-    place" heading.
+  - The automatic prune writes `agent-mcp: prune left <path> in place (<reason>)` to stderr. That covers
+    claims the sweep keeps, and claims the same pass fails to put back or delete. Each goes out as it
+    happens, in that pass.
+  - `runs prune` (preview) runs the sweep read-only through a new `RunManager.previewClaims()`, which returns
+    `{ path, reason }[]`. `previewPrune` keeps its `PruneItem[]` return type and its callers.
+  - The claims are printed under one heading line, `left in place:`, after the `would prune …` summary line
+    and before the token, as `  <printable(path)> (<reason>)`. With no claims, nothing is printed.
   - `--confirm` adds the claims it abandons to `left`.
   - The token format and the other output lines are unchanged.
 - **Hooks.**
@@ -179,12 +187,17 @@ intent or the spec.
      - an absent record where the claim vanishes during `afterObserve` (silent);
      - two sweeps interleaved through `afterObserve`: each claim is resolved once, and nothing is reported
        in error;
+     - a committed uuid shared by three items of one token, with one claim already gone. The sweep deletes
+       the other two, then collects the record;
+     - a symlinked store folder and a symlinked `<uuid>` folder, each pointing at an outside folder that
+       holds a claim-named entry and an `owner.json`. Nothing outside is read, deleted or moved;
      - garbage collection: a claim made between the store scan and the record scan keeps its record;
      - `.gone-` and old `.new-` folders are removed, and a fresh `.new-` folder is kept;
      - a consumed cleanup token whose claim is left stays consumed;
      - a dry run changes nothing.
 
-   → verify by `node --test test/prune-claims.test.ts`
+   → verify by `node --test test/prune-claims.test.ts`. Red: the module does not exist on `main`, so the
+   behaviour it adds is proven red through step 3's O1 test, which `main`'s leftover rule fails.
    Deps: 1
    Traps: no import from `src/runs.ts` (that would be a cycle: `runs.ts` imports this module). Use
    `ownerState` and the put-backs from step 1. Every fs read uses `lstat`/`O_NOFOLLOW`.
@@ -201,21 +214,33 @@ intent or the spec.
      - remove the leftover rule;
      - one owner per item: claim, recheck, commit, delete, release;
      - put back with `putBackDir`, and abandon on `left`;
+     - when `rm` of a committed claim fails: abandon, and report it on stderr. The existing test "a run
+       prune can't remove is not counted, and a later pass clears the leftover claim"
+       (`test/runs.test.ts:1828-1844`) must still pass: the next prune in the same live process sweeps that
+       abandoned, committed claim;
      - remove `clearActive`.
    - `prune`:
      - run `sweepClaims` first, and write its `left` lines to stderr in the format given;
      - accept `hooks`.
+   - Update the assertion at `test/runs.test.ts:1646`: `active/old` now survives `pruneConfirmed`. Assert
+     that it exists, and that the next `sweepActive` (through `reconcile`) removes it.
    - Tests in `test/runs.test.ts`:
-     - O1: a confirmed prune paused at each of the three hooks while an automatic prune runs. The claim
-       survives, then the confirmed prune finishes;
+     - O1: a confirmed prune paused in `afterClaim` while an automatic prune runs. The claim survives, then
+       the confirmed prune finishes. This fails on `main`. Repeat it with `afterCheck` and `afterCommit`;
      - O2: a second item fails its recheck, so nothing is deleted and everything is put back. An abandoned
        claim of the live process is resolved by the next prune once its path is free;
      - O4: an empty and a non-empty folder at the path during rollback, through both callers;
-     - O7: pause after a delete, create a run with the same id and its marker, and check that the marker
-       survives;
-     - O8: a replacement placed before the claim and, in a separate case, after it.
+     - O7: in `afterClaim`, which exists on `main`, create a run folder with the same id and its
+       `active/<id>` marker. Let `pruneConfirmed` finish, and check that the marker survives. On `main`,
+       `clearActive` at `src/runs.ts:1880` removes it. Repeat it for the automatic path with the new
+       `afterClaim`;
+     - O8: for both paths, an eligible replacement placed before the claim and, in a separate case, after
+       it;
+     - reporting: a put-back refused in an automatic pass writes its `prune left … in place` line to stderr
+       in that same pass.
 
-   → verify by `node --test test/runs.test.ts`. Red: the O1 and O7 tests fail on `main`.
+   → verify by `node --test test/runs.test.ts`. Red, on `main` with only the test added: the O1
+   `afterClaim` test and the O7 confirmed-path test fail.
    Deps: 1, 2
    Traps:
    - `plant()` (`test/runs.test.ts`, about line 1494) seeds old runs; reuse it.
@@ -223,32 +248,44 @@ intent or the spec.
    - The nixos_config herdr patch touches `src/runs.ts`: keep edits inside these functions.
    Skills: none
 
-4. **`src/runs.ts`: `pruneFiles` (1978-2000), `batchExpired` (1929-1948), `previewPrune` (about 1780-1822).**
+4. **`src/runs.ts`: `pruneFiles` (1978-2000), `batchExpired` (1929-1948), new `previewClaims()`.**
    - `pruneFiles`: pre-check, publish, claim, recheck, then commit and unlink, or put back and release or
      abandon, as in the decisions. The `hooks` from step 3 apply. A dry run only pre-checks.
    - `batchExpired`: the three-step member check.
-   - `previewPrune`: add the sweep's read-only `left` list to its result.
+   - `previewClaims()`: the sweep in dry-run mode, returning its `left` list. `previewPrune` is unchanged.
    - Tests:
-     - O5: the test clock swaps a batch file for a non-expired one during the `expired` call. The
-       replacement is kept, and on `main` it is deleted;
-     - O5: a symlink to an expired preview is never claimed or followed;
-     - O5: the same tests for config and cleanup previews;
+     - O5 (fails on `main`): an expired config preview. The test clock, which the preview `expired` rule
+       calls between the read and the unlink (`src/runs.ts:1964`), swaps the file for an unexpired preview
+       with the same id. The replacement is kept; on `main` it is deleted;
+     - O5: the same swap for a batch file, made in the new `afterClaim` hook. The batch `expired` rule never
+       asks the clock. The recheck keeps the replacement;
+     - O5: a file swapped for a symlink to an expired preview after the pre-check, in `afterClaim`. The
+       target is never read, and the symlink is put back. A symlink already there before `readdir` is
+       skipped on `main` too, so that case alone proves nothing;
+     - O5: the same for a cleanup preview;
      - O5: `useCleanupToken` succeeds on an unexpired token while a prune runs;
-     - O6: a member under a foreign live claim, with the path missing, with a final run at the path, and
-       with a put-back between steps 1 and 2. The batch is kept each time;
+     - O6 (fails on `main`): a member already hidden under a foreign live claim, with `runs/<member>`
+       missing. The batch is kept;
+     - O6: the same with a final run at `runs/<member>`, and with the claim put back between steps 1 and 2
+       through a new `batchExpired` test hook;
      - O1: an automatic batch prune paused at `afterClaim` while a second prune runs.
 
-   → verify by `node --test test/runs.test.ts`. Red: the O5 swap test and the O6 tests fail on `main`.
+   → verify by `node --test test/runs.test.ts`. Red, on `main` with only the test added: the O5
+   config-preview clock swap and the O6 already-hidden member.
    Deps: 3
    Traps: `pruneFileBytes` (`src/runs.ts:1919`) is the only reader. `batchExpired` is also called from
    `previewPrune` and `checkPruneItem`, and all three callers must keep working.
    Skills: none
 
 5. **`src/commands.ts` (388-428), `test/cli.test.ts`.**
-   - `runs prune` without `--confirm` prints `left in place: <path> (<reason>)` lines after the item lines,
-     before the token.
+   - `runs prune` without `--confirm` calls `manager.previewClaims()`. When it returns claims, it prints the
+     `left in place:` heading and one `  <printable(path)> (<reason>)` line per claim. These go after the
+     `would prune …` summary line (`src/commands.ts:404`) and before `printToken`, even when there are no
+     items. With no claims, nothing extra is printed.
    - `--confirm` output is unchanged except for the `left` paths it already prints.
-   - A CLI test seeds an old-version claim and checks the line.
+   - CLI tests:
+     - two old-version claims: one heading and two lines, in that place;
+     - no claims: output byte-for-byte as before.
 
    → verify by `node --test test/cli.test.ts`
    Deps: 4
