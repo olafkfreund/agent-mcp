@@ -336,6 +336,9 @@ hand.
 - 2: `node --test test/prune-claims.test.ts` → 13 pass, 0 fail
 - 2: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
 - 2 red: `node --test test/prune-claims.test.ts` without `src/prune-claims.ts` (as at 006dab4) → fails, module not found; behaviour red is step 3's O1 test
+- 3: `node --test test/runs.test.ts test/prune-claims.test.ts test/cleanup.test.ts test/worktrees.test.ts` → 314 pass, 0 fail
+- 3: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
+- 3 red: `node --test --test-name-pattern="preserves a confirmed claim during afterClaim|confirmed prune preserves the active marker" test/runs.test.ts` with `src/runs.ts` from 8e5379f → 0 pass, 2 fail
 
 ## Review triage
 
