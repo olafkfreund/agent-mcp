@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 183
 spec: spec/2026-12-18-183-prune-claim-ownership.md
 coders:
