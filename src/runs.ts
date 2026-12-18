@@ -43,6 +43,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { cleanupTokenExpired, putBackDir, putBackFile, type CleanupToken } from "./cleanup.ts";
+import { CLAIM_NAME_RE, publishOwner, sweepClaims, type LeftClaim } from "./prune-claims.ts";
 
 export { captureDiff } from "./diff.ts";
 export { batchRequestSchema, FINDINGS_SCHEMA, runRequestSchema } from "./run-schemas.ts";
@@ -63,6 +64,9 @@ type PruneResult = {
 };
 
 const pruneFolders = { run: "runs", batch: "batches", preview: "config-previews" } as const;
+
+type PruneHook = (id: string, path: string) => void | Promise<void>;
+type PruneHooks = { afterClaim?: PruneHook; afterCheck?: PruneHook; afterCommit?: () => void | Promise<void> };
 
 export function nextDelay(previousMs: number, changed: boolean): number {
   return changed ? 25 : Math.min(previousMs * 2, 250);
@@ -1824,12 +1828,11 @@ export class RunManager {
   /** Checks the consumed token, claims its items, then deletes only after every claim passes its recheck. */
   async pruneConfirmed(
     token: CleanupToken,
-    hooks?: { afterClaim?: (id: string, path: string) => void | Promise<void> },
+    hooks?: PruneHooks,
   ): Promise<PruneResult> {
     const result: PruneResult = { runs: 0, batches: 0, previews: 0, total: token.items.length, left: [] };
     if (token.kind !== "runs-prune") return { ...result, reason: `token is for ${token.kind}; nothing was removed` };
-    const uuid = randomUUID();
-    const planned: { id: string; kind: PruneItem["kind"]; path: string; claim: string; item: CleanupToken["items"][number] }[] = [];
+    const planned: { id: string; kind: PruneItem["kind"]; path: string; item: CleanupToken["items"][number] }[] = [];
     const claimedRuns = new Map<string, string>();
     for (const item of token.items) {
       const { id, kind } = item;
@@ -1841,16 +1844,31 @@ export class RunManager {
       const path = join(dir, id + ext);
       const reason = await this.checkPruneItem(item, kind, id, path, claimedRuns);
       if (reason) return { ...result, reason: `${id}: ${reason}; nothing was removed` };
-      planned.push({ id, kind, path, claim: join(dir, `.pruning-${id}-${uuid}${ext}`), item });
+      planned.push({ id, kind, path, item });
     }
+    if (!planned.length) return result;
 
-    const claimed: typeof planned = [];
+    const owner = await publishOwner(this.stateDir).catch(() => undefined);
+    if (!owner) return { ...result, reason: "could not publish prune owner; nothing was removed" };
+    const claimed: ((typeof planned)[number] & { claim: string })[] = [];
+    const rollback = async (reason: string) => {
+      for (const previous of claimed.reverse()) {
+        const putBack = previous.kind === "run" ? putBackDir : putBackFile;
+        const restored = await putBack(previous.claim, previous.path);
+        if ("left" in restored) result.left.push({ id: previous.id, path: restored.left });
+      }
+      if (result.left.length) await owner.abandon();
+      else await owner.release();
+      result.reason = `${reason}${result.left.length ? "" : "; nothing was removed"}`;
+      return result;
+    };
     for (const entry of planned) {
-      const { id, kind, path, claim, item } = entry;
+      const { id, kind, path, item } = entry;
+      const claim = join(dirname(path), `.pruning-${id}-${owner.uuid}${kind === "run" ? "" : ".json"}`);
       let reason: string | undefined;
       try {
         await rename(path, claim);
-        claimed.push(entry);
+        claimed.push({ ...entry, claim });
         if (kind === "run") claimedRuns.set(id, claim);
       } catch (error) {
         reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "item vanished before it could be claimed" : "could not claim item";
@@ -1859,25 +1877,29 @@ export class RunManager {
         try {
           await hooks?.afterClaim?.(id, claim);
           reason = await this.checkPruneItem(item, kind, id, claim, claimedRuns);
+          if (!reason) await hooks?.afterCheck?.(id, claim);
         } catch {
           reason = "could not recheck claim";
         }
       }
-      if (!reason) continue;
-      for (const previous of claimed.reverse()) {
-        const putBack = previous.kind === "run" ? putBackDir : putBackFile;
-        const restored = await putBack(previous.claim, previous.path);
-        if ("left" in restored) result.left.push({ id: previous.id, path: restored.left });
-      }
-      result.reason = `${id}: ${reason}${result.left.length ? "" : "; nothing was removed"}`;
-      return result;
+      if (reason) return rollback(`${id}: ${reason}`);
+    }
+    try {
+      await owner.commit();
+    } catch {
+      return rollback("could not commit prune claims");
     }
 
+    try {
+      await hooks?.afterCommit?.();
+    } catch (error) {
+      await owner.abandon();
+      throw error;
+    }
     for (const { id, kind, claim } of claimed) {
       try {
         if (kind === "run") {
           await rm(claim, { recursive: true });
-          await clearActive(this.stateDir, id).catch(() => {});
           result.runs++;
         } else {
           await unlink(claim);
@@ -1887,6 +1909,8 @@ export class RunManager {
         result.left.push({ id, path: claim });
       }
     }
+    if (result.left.length) await owner.abandon();
+    else await owner.release();
     return result;
   }
 
@@ -1932,11 +1956,15 @@ export class RunManager {
     if (typeof record !== "object" || record === null) return false;
     const { batch_id, created_at, members } = record as Partial<BatchRecord>;
     if (batch_id !== id || typeof created_at !== "number" || created_at >= cutoff || !Array.isArray(members)) return false;
+    const missing = new Set<string>();
+    const ids = new Set<string>();
     for (const member of members) {
       if (member?.run_id === undefined) continue;
       if (typeof member.run_id !== "string" || !validId.test(member.run_id)) return false;
+      ids.add(member.run_id);
       const meta = await this.meta(member.run_id);
       if (meta && !FINAL_STATES.has(meta.state)) return false;
+      if (!meta) missing.add(member.run_id);
       // The original path no longer holds this member after its run has been claimed.
       const claim = claimedRuns?.get(member.run_id);
       if (claim) {
@@ -1944,7 +1972,27 @@ export class RunManager {
         if (!claimedMeta || !FINAL_STATES.has(claimedMeta.state)) return false;
       }
     }
+    if (!ids.size) return true;
+    // Read after the metas (#183): another pass's claim hides a member, and a put-back in between shows it again.
+    const names = await readdir(this.directory).catch(() => undefined);
+    if (!names) return false;
+    for (const name of names) {
+      if (!CLAIM_NAME_RE.test(name)) continue;
+      const member = name.slice(".pruning-".length, -37);
+      if (ids.has(member) && join(this.directory, name) !== claimedRuns?.get(member)) return false;
+    }
+    for (const member of missing) {
+      if (!names.includes(member)) continue;
+      const meta = await this.meta(member);
+      if (!meta || !FINAL_STATES.has(meta.state)) return false;
+    }
     return true;
+  }
+
+  /** The claims a prune would leave in place, read-only: what `runs prune` lists before its token (#183). */
+  async previewClaims(): Promise<LeftClaim[]> {
+    await this.ready;
+    return (await sweepClaims(this.stateDir, { dryRun: true })).left;
   }
 
   /**
@@ -1952,9 +2000,11 @@ export class RunManager {
    * returns how many of each this call removed (#33, #59).
    * Keeps anything it can't prove is an old, finished run of this store: symlinks, bad names, odd metadata.
    */
-  async prune(options: Partial<Deadline> & { dryRun?: boolean } = {}): Promise<{ runs: number; batches: number; previews: number }> {
+  async prune(options: Partial<Deadline> & { dryRun?: boolean; hooks?: PruneHooks } = {}): Promise<{ runs: number; batches: number; previews: number }> {
     await this.ready;
     const at = this.deadline(options);
+    const { left } = await sweepClaims(this.stateDir, { dryRun: options.dryRun, deadline: at });
+    for (const { path, reason } of left) process.stderr.write(`agent-mcp: prune left ${path} in place (${reason})\n`);
     // A preview is refused after an hour whatever retain_days says, so it goes even when that is 0.
     // Only files that are agent-mcp previews, by the preview reader's own schema. Imported here: configure.ts
     // reaches doctor.ts, which imports this module.
@@ -1962,22 +2012,28 @@ export class RunManager {
     const previews = await this.pruneFiles("config-previews", at, options.dryRun, async (record) => {
       const preview = previewSchema.safeParse(record);
       return preview.success && this.now() - Date.parse(preview.data.created_at) > 3_600_000;
-    });
+    }, options.hooks);
     const days = this.setup.config.policy.retain_days;
     const cutoff = this.now() - days * 86_400_000;
-    const runs = days ? await this.pruneRuns(cutoff, at, options.dryRun) : 0;
+    const runs = days ? await this.pruneRuns(cutoff, at, options.dryRun, options.hooks) : 0;
     // After the runs: a batch goes once it is old and none of its members is still unfinished.
     const batches = days
-      ? await this.pruneFiles("batches", at, options.dryRun, (record, id) => this.batchExpired(record, id, cutoff))
+      ? await this.pruneFiles("batches", at, options.dryRun, (record, id) => this.batchExpired(record, id, cutoff), options.hooks)
       : 0;
-    await this.pruneFiles("cleanup-previews", at, options.dryRun, async (record) => cleanupTokenExpired(record, this.now()));
+    await this.pruneFiles(
+      "cleanup-previews", at, options.dryRun, async (record) => cleanupTokenExpired(record, this.now()), options.hooks,
+    );
     return { runs, batches, previews };
   }
 
-  /** Removes the `<id>.json` regular files of a state subdirectory whose JSON passes `expired`; counts them. */
+  /**
+   * Removes the `<id>.json` regular files of a state subdirectory whose JSON passes `expired`; counts them.
+   * Only a file that looks expired is claimed, under an owner record, and it is deleted only if the claim passes again (#183).
+   */
   private async pruneFiles(
     name: string, at: number, dryRun: boolean | undefined,
     expired: (record: Record<string, unknown>, id: string) => Promise<boolean>,
+    hooks?: PruneHooks,
   ): Promise<number> {
     const dir = join(this.stateDir, name);
     // Never follow a symlinked directory out of the store (#59).
@@ -1987,19 +2043,81 @@ export class RunManager {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw new Error("the run store could not be read");
     });
+    // Never follows a symlink: a regular file's JSON object, or nothing.
+    const read = async (path: string): Promise<Record<string, unknown> | undefined> => {
+      const bytes = await this.pruneFileBytes(path).catch(() => undefined);
+      if (!bytes) return;
+      try {
+        const record: unknown = JSON.parse(bytes.toString("utf8"));
+        return record && typeof record === "object" ? record as Record<string, unknown> : undefined;
+      } catch {
+        return;
+      }
+    };
+    const isExpired = async (path: string, id: string) => {
+      const record = await read(path);
+      return !!record && await expired(record, id).catch(() => false);
+    };
     let count = 0;
     for (const entry of entries) {
       if (this.now() >= at) break;
       const id = entry.name.slice(0, -".json".length);
       if (!entry.isFile() || !entry.name.endsWith(".json") || !validId.test(id)) continue;
-      const record = await readJson<Record<string, unknown>>(join(dir, entry.name)).catch(() => undefined);
-      if (!record || typeof record !== "object" || !(await expired(record, id).catch(() => false))) continue;
-      if (dryRun || await unlink(join(dir, entry.name)).then(() => true, () => false)) count++;
+      const path = join(dir, entry.name);
+      if (!(await isExpired(path, id))) continue;
+      if (dryRun) {
+        count++;
+        continue;
+      }
+      const owner = await publishOwner(this.stateDir).catch(() => undefined);
+      if (!owner) {
+        process.stderr.write("agent-mcp: could not publish prune owner\n");
+        break;
+      }
+      const claim = join(dir, `.pruning-${id}-${owner.uuid}.json`);
+      try {
+        await rename(path, claim);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not claim a file to prune\n");
+        await owner.release();
+        continue;
+      }
+      let committed = false;
+      try {
+        await hooks?.afterClaim?.(id, claim);
+        if (await isExpired(claim, id)) {
+          await hooks?.afterCheck?.(id, claim);
+          await owner.commit();
+          committed = true;
+        }
+      } catch {
+        process.stderr.write("agent-mcp: could not recheck or commit file prune claim\n");
+      }
+      if (!committed) {
+        const restored = await putBackFile(claim, path);
+        if ("left" in restored) {
+          process.stderr.write(`agent-mcp: prune left ${restored.left} in place (failed to put back claim)\n`);
+          await owner.abandon();
+        } else {
+          await owner.release();
+        }
+        continue;
+      }
+      try {
+        await hooks?.afterCommit?.();
+        await unlink(claim);
+        count++;
+      } catch {
+        process.stderr.write(`agent-mcp: prune left ${claim} in place (failed to delete committed claim)\n`);
+        await owner.abandon();
+        continue;
+      }
+      await owner.release();
     }
     return count;
   }
 
-  private async pruneRuns(cutoff: number, at: number, dryRun: boolean | undefined): Promise<number> {
+  private async pruneRuns(cutoff: number, at: number, dryRun: boolean | undefined, hooks?: PruneHooks): Promise<number> {
     const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw new Error("the run store could not be read");
@@ -2007,14 +2125,7 @@ export class RunManager {
     let count = 0;
     for (const entry of entries) {
       if (this.now() >= at) break;
-      if (!entry.isDirectory()) continue;
-      // A claim a crashed or failed pass left behind: finish removing it. It is never counted.
-      // Claim-name pattern, not a run id.
-      if (/^\.pruning-[A-Za-z0-9_-]{1,128}-[0-9a-f-]{36}$/.test(entry.name)) {
-        if (!dryRun) await rm(join(this.directory, entry.name), { recursive: true, force: true }).catch(() => {});
-        continue;
-      }
-      if (!validId.test(entry.name)) continue;
+      if (!entry.isDirectory() || !validId.test(entry.name)) continue;
       const dir = join(this.directory, entry.name);
       const seen = await this.expired(dir, entry.name, cutoff);
       if (!seen) continue;
@@ -2022,27 +2133,53 @@ export class RunManager {
         count++;
         continue;
       }
+      const owner = await publishOwner(this.stateDir).catch(() => undefined);
+      if (!owner) {
+        process.stderr.write("agent-mcp: could not publish prune owner\n");
+        break;
+      }
       // The rename is the claim: when two servers prune at once, only one of them gets it.
-      const claimed = join(this.directory, `.pruning-${entry.name}-${randomUUID()}`);
+      const claimed = join(this.directory, `.pruning-${entry.name}-${owner.uuid}`);
       try {
         await rename(dir, claimed);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not claim a run to prune\n");
+        await owner.release();
         continue;
       }
-      // Remove only what was checked: same directory (device and inode) and still an expired, finished run.
-      const now = await this.expired(claimed, entry.name, cutoff);
-      if (!now || now.dev !== seen.dev || now.ino !== seen.ino) {
-        await rename(claimed, dir).catch(() => process.stderr.write("agent-mcp: a claimed run could not be put back\n"));
+      let committed = false;
+      try {
+        await hooks?.afterClaim?.(entry.name, claimed);
+        // Remove only what was checked: same directory (device and inode) and still an expired, finished run.
+        const now = await this.expired(claimed, entry.name, cutoff);
+        if (now && now.dev === seen.dev && now.ino === seen.ino) {
+          await hooks?.afterCheck?.(entry.name, claimed);
+          await owner.commit();
+          committed = true;
+        }
+      } catch {
+        process.stderr.write("agent-mcp: could not recheck or commit run prune claim\n");
+      }
+      if (!committed) {
+        const restored = await putBackDir(claimed, dir);
+        if ("left" in restored) {
+          process.stderr.write(`agent-mcp: prune left ${restored.left} in place (failed to put back claim)\n`);
+          await owner.abandon();
+        } else {
+          await owner.release();
+        }
         continue;
       }
       try {
+        await hooks?.afterCommit?.();
         await rm(claimed, { recursive: true });
-        await clearActive(this.stateDir, entry.name).catch(() => {});
         count++;
       } catch {
-        process.stderr.write("agent-mcp: could not remove a pruned run\n");
+        process.stderr.write(`agent-mcp: prune left ${claimed} in place (failed to delete committed claim)\n`);
+        await owner.abandon();
+        continue;
       }
+      await owner.release();
     }
     return count;
   }
@@ -2098,7 +2235,12 @@ export class RunManager {
     await this.sweepActive();
   }
 
-  /** Removes index entries whose run is final or gone: reaped orphans, hard kills, interrupted prunes (#37). */
+  /**
+   * Removes index entries whose run is final or gone: reaped orphans, hard kills, interrupted prunes (#37).
+   * The check and the unlink are not atomic, and the unlink is by name. That is safe only because run ids are fresh
+   * random UUIDs (`randomUUID()` in prepareRun) and never reused: a new run with this id cannot appear in between. If ids
+   * ever become caller-supplied or reused, give each run generation its own marker path first (#185).
+   */
   private async sweepActive(): Promise<void> {
     const names = await readdir(join(this.stateDir, "active")).catch(() => [] as string[]);
     await Promise.all(names.filter((name) => validId.test(name)).map(async (name) => {
