@@ -326,13 +326,16 @@ hand.
 
 ## Deviations
 
-None yet.
+- Step 2: `afterObserve` runs once, after the store scan and before any owner is read, so tests can also seed a claim with no claims present. A second hook, `afterOwnerRead(claimPath)`, runs per claim after its owner state is read and before the sweep acts, as the decisions describe for `afterObserve`. The manager added it, with a test for a claim another sweep finishes in that window.
 
 ## Evidence
 
 - 1: `node --test test/policy.test.ts test/cleanup.test.ts test/worktrees.test.ts` → 59 pass, 0 fail
 - 1: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
 - 1 red: `node --test --test-name-pattern="empty folder already" test/cleanup.test.ts` with `src/cleanup.ts` from 3c06352 → 0 pass, 1 fail
+- 2: `node --test test/prune-claims.test.ts` → 13 pass, 0 fail
+- 2: `npx tsc --noEmit && npx tsc --noEmit -p tsconfig.test.json && npx oxlint --type-aware --deny-warnings src test scripts` → clean
+- 2 red: `node --test test/prune-claims.test.ts` without `src/prune-claims.ts` (as at 006dab4) → fails, module not found; behaviour red is step 3's O1 test
 
 ## Review triage
 
