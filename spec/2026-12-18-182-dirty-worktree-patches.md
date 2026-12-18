@@ -110,14 +110,23 @@ Linux only.
 
    A target equal to the tree or inside it, with any `" (deleted)"` suffix stripped, refuses the removal
    (`in use by a process`).
-4. ENOENT or ESRCH from a process that exited during the scan is skipped. Any other error on a same-uid
-   process refuses (`cannot check processes`), as does a host that is not Linux or has no `/proc`.
+4. ENOENT or ESRCH from a process that exited during the scan is skipped. EACCES or EPERM on a same-uid
+   process's `cwd`, `root`, `fd` or `maps` means the kernel won't let us inspect it: that process is not
+   seen, and is skipped. Any other error refuses (`cannot check processes`), as does a host that is not
+   Linux or has no `/proc`, or a `/proc` that can't be listed.
 
 **Owner decision needed.** An unprivileged process cannot read other users' `/proc/<pid>`. The same is true
 of same-uid processes that made themselves non-dumpable (for example `ssh-agent`), whose `/proc/<pid>`
 belongs to root. So "refuse when `/proc` cannot tell", taken literally, refuses on every normal host. This
 spec checks same-uid, dumpable processes only and documents the rest as not seen. Agent worktrees are
 written by the owner's own agents. **The owner confirmed this narrowing on 2026-12-18 ("approve all").**
+
+**Revised 2026-12-18 during step 2 (owner decision).** The premise above was wrong: a non-dumpable process's
+`/proc/<pid>` is still owned by our uid, and only its `cwd`, `fd` and `maps` turn root-owned. Other same-uid
+processes deny access too: ones with extra capabilities, ones in another user namespace, and container
+processes. On p620, 23 same-uid processes denied access and only 7 were non-dumpable. Refusing on that
+EACCES refuses every dirty removal. **The owner chose to skip any same-uid process the kernel won't let us
+inspect, and document it ("Skip and document").** Agent worktrees are not written by such processes.
 
 The check runs at preview, at confirm before the move, and at confirm after the move. A writer that opens
 by path after the move can no longer reach the original path. A writer holding an fd, a cwd or a writable
@@ -341,8 +350,8 @@ Real git in temp repos, in `test/worktree-patches.test.ts` and `test/worktrees.t
   - **Rollback:** fully specified, keeping the journal open when a claim can't go back; `recover`-only
     tokens with a schema;
   - **Durability:** parent folders fsynced;
-  - **Process check:** writable mappings checked; `hidepid` read from `mountinfo`; the non-dumpable limit
-    disclosed;
+  - **Process check:** writable mappings checked; `hidepid` read from `mountinfo`; the limit for processes
+    we can't inspect disclosed;
   - **Git environment:** explicit restore environment, plus `LC_ALL=C` and `GIT_OPTIONAL_LOCKS=0`;
   - **Empty folders:** listed as not saved.
 - r1: Codex `gpt-6.2-astra` (10 findings), agy `gemini-4-neon-medium` (9), both NOT READY. Changes:

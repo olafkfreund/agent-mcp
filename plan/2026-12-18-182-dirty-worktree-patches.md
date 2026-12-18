@@ -45,8 +45,10 @@ step builds on #186's `cleanConfirmed`, `putBackFile`, `acquireLock` and `ownerS
 
 **Owner decisions.**
 - Refuse while a same-uid process holds the tree (cwd, root, an fd, or a writable mapping), or when
-  `/proc` can't tell. Other users' processes and non-dumpable same-uid processes are not seen; the owner
-  confirmed this on 2026-12-18.
+  `/proc` can't tell. Other users' processes, and same-uid processes the kernel won't let us inspect
+  (EACCES or EPERM on their `cwd`, `root`, `fd` or `maps`: non-dumpable, extra capabilities, another user
+  namespace), are not seen. The owner confirmed this on 2026-12-18, and widened it from non-dumpable only
+  during step 2 ("Skip and document").
 - Refuse ignored files.
 - Keep the patches until the owner deletes them.
 - The flag is `--include-dirty`.
@@ -251,14 +253,17 @@ journal lock is released.
      that vanishes mid-scan;
    - for each pid owned by `uid`, read `cwd`, `root`, `fd/*`, and the writable lines of `maps`;
    - strip `" (deleted)"`, and match a path equal to the tree or inside it;
-   - skip ENOENT and ESRCH; any other error refuses;
+   - skip ENOENT and ESRCH (the process exited); skip EACCES and EPERM on a pid's `cwd`, `root`, `fd` or
+     `maps` (not inspectable, not seen); any other error refuses, and so does a `<procRoot>` that can't
+     be listed;
    - refuse when the platform is not Linux.
 
    Tests:
    - real children: a cwd inside the tree, an open fd, and a writable `mmap` with its fd closed (through a
      small helper child script);
    - a fake `procRoot` for `hidepid=2`, `hidepid=invisible`, `subset=pid`, an accepted `hidepid=0`, a
-     missing procfs, EACCES on a same-uid process, and a vanishing pid.
+     missing procfs, EACCES on a same-uid process (skipped, so a clean scan), a `<procRoot>` that can't be
+     listed (refuses), and a vanishing pid.
 
    → verify by `node --test test/process-scan.test.ts`, and `npm run check`.
    Deps: #186 merged and rebased. Not step 1, so it runs in parallel.
@@ -366,7 +371,7 @@ journal lock is released.
    docs edits:
    - `docs/tools.md`: the flag, the refusal reasons, the patch folder layout, restoring with
      `git apply --index` and then `git apply`, and recovery.
-   - `docs/security.md`: the process-scan limits (other uids, non-dumpable, the last window), the
+   - `docs/security.md`: the process-scan limits (other uids, same-uid processes we can't inspect, the last window), the
      object-store guarantee, and what is not saved.
    - `CHANGELOG.md`: an entry, linking the follow-up issue.
 
