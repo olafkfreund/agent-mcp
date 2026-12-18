@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added: an offline CI job runs the pinned Codex CLI against a fake local provider with no network (#177).
 - Documented: the active-run index assumes run ids are never reused. Its check-then-unlink window is accepted, not
   locked (#185).
 - **Breaking:** `agent-mcp runs prune` and `agent-mcp worktree clean` only preview now. They list what they
