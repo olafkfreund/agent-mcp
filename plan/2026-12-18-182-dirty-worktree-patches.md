@@ -6,14 +6,14 @@ coders:
   1: codex   # heavy and long (capture and comparison); the owner asked for Codex and agy as coders
   2: agy     # independent of step 1 (its own module and test file); the owner asked for agy as a coder
   4: codex   # heavy and long (the confirm phases); a fresh read costs less than carrying it
-  6: agy     # independent docs step once 5 is done
+  6: agy     # docs edits only; the owner asked for agy as a coder (the manager files the issue)
 tiers:
   1: "heavy — byte-exact capture of uncommitted work, before a forced deletion"
   2: "heavy — the process check guards a forced deletion; /proc edge cases"
   3: "standard — schema, flag and preview wiring, with regression tests"
   4: "heavy — irreversible --force removal, batch barrier, durability"
   5: "heavy — crash recovery and concurrency"
-  6: "light — docs, changelog and one issue, with an existing check"
+  6: "standard — three docs files (over the light limit), checked by npm run check and a read"
 reviewers:
   - codex-plan  # plan reviewer (team policy)
   - agy-plan    # the owner asked for agy reviews too
@@ -66,8 +66,15 @@ go to a follow-up issue. `--include-dirty` with `--confirm` is a usage error.
   - ignored files;
   - a patch over 64 MiB.
 
-**Capture environment.** `gitEnv()`, `GIT_SAFE`, `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`,
-`GIT_NO_LAZY_FETCH=1`, and
+**Locations.**
+- The journal folder, the patch folders and every comparison scratch folder must resolve (`realpath` of the
+  nearest existing parent) outside every tree in the batch. Otherwise refuse with `state directory inside a
+  worktree`.
+- Scratch folders go under `<stateDir>/worktree-patches/.scratch-<uuid>`, never inside the source tree.
+
+**Capture environment.** `gitEnv()` (`src/git-env.ts`); the `GIT_SAFE` argument array from
+`src/policy.ts`, passed before the subcommand; `LC_ALL=C`; `GIT_OPTIONAL_LOCKS=0`; `GIT_NO_LAZY_FETCH=1`;
+and
 `-c core.quotePath=false -c diff.noprefix=false -c diff.mnemonicPrefix=false -c color.ui=false
 -c diff.external= -c core.fsmonitor=false`. Also:
 - `GIT_OBJECT_DIRECTORY=<tmp>/objects`, `GIT_ALTERNATE_OBJECT_DIRECTORIES=<common_dir>/objects`;
@@ -81,8 +88,10 @@ go to a follow-up issue. `--include-dirty` with `--confirm` is a usage error.
    `git add --intent-to-add --pathspec-from-file=- --pathspec-file-nul` on the copy.
 3. `worktree.patch` is `git diff` with the same flags.
 
-**Comparison.** In a scratch folder, with `GIT_DIR=<gitDir>`, `GIT_WORK_TREE=<scratch>/tree` and
-`GIT_INDEX_FILE=<scratch>/index`:
+**Comparison.** It uses the whole capture environment, including the temporary object store, so
+`git apply --index` writes its blobs there and never into `<common_dir>/objects`. On top of that it sets
+`GIT_DIR=<gitDir>`, `GIT_WORK_TREE=<scratch>/tree` and `GIT_INDEX_FILE=<scratch>/index`. The real side is
+the original index copy from before the intent-to-add step, and the real tree.
 1. `read-tree HEAD`, `checkout-index -a`;
 2. `apply --index --binary --whitespace=nowarn staged.patch`, then
    `apply --binary --whitespace=nowarn worktree.patch` (each skipped if empty);
@@ -92,42 +101,99 @@ go to a follow-up issue. `--include-dirty` with `--confirm` is a usage error.
 
 Any difference refuses.
 
+**Refusal rules** (`refusals`, in this order, with these reasons):
+1. `unmerged entries`: `git ls-files -u -z` is not empty.
+2. `index flags`: `git ls-files -v -z` has a lowercase tag (assume-unchanged) or `S` (skip-worktree).
+3. `submodules`: an index entry with mode 160000, or `.gitmodules` exists.
+4. `nested repository`: a `.git` file or folder anywhere below the root.
+5. `special file`: a FIFO, socket or device anywhere in the tree.
+6. `ignored files`: `git ls-files -z -o -i --exclude-standard` is not empty.
+7. `too large to save`: either patch over 64 MiB (checked during capture).
+8. `work can't be saved exactly`: the comparison failed.
+
+**O3 case matrix** (each must round-trip):
+- staged only, unstaged only, partly staged (the same file with different staged and unstaged edits);
+- untracked text, untracked binary, untracked symlink;
+- an executable bit added and one removed;
+- a same-size edit, with the index mtime kept;
+- an empty staged half, an empty worktree half;
+- non-ASCII and space-containing names;
+- a patch over 1 MiB.
+
 **Token kinds.**
 - `remove-dirty {run_id, path, sha256, head, reason, staged_sha256, worktree_sha256}`.
 - `recover {journal: "confirm-<uuid>", sha256}`.
-- A preview that finds an open journal emits only `recover` items.
+- A preview that finds an open journal emits only `recover` items, and prints `recover first, then preview
+  again`.
+- **Confirm of `recover` items:**
+  - a token mixing `recover` with other kinds is refused before anything changes;
+  - `journal` must match `^confirm-[0-9a-f-]{36}$`;
+  - the journal's sha256 is checked again under its lease;
+  - each journal is handled independently: one that is busy, changed or failing is reported, and the
+    others go on.
+- **Confirm of `remove-dirty` items, in Phase 1:**
+  - the fresh `stagedSha256` and `worktreeSha256` must equal the token's;
+  - `checkWorktreeIdentity` gets `{gitDir, head: item.head}`, both at `from` and, after the move, at `to`.
+    Both arguments are optional in #186, and omitting them skips the check.
 
-**Journal.** `<stateDir>/worktree-patches/confirm-<uuid>/journal.json` lists every item in the confirm.
-For each item it holds `kind`, `run_id`, `recordPath`, `claimPath`, `common_dir`, `gitDir`, `branch`,
-`marker` and `path`, plus `to` and its patch subfolder for dirty items. It also holds the owner's pid and
-start_time.
+**Journal.** Only a confirm with at least one `remove-dirty` item gets one:
+`<stateDir>/worktree-patches/confirm-<uuid>/journal.json`.
+- Claim paths are computed before the journal is published (one claim uuid per confirm, as #186 does).
+- It lists every item in the confirm, with fields by kind:
+  - all items: `kind`, `run_id`, `recordPath`, `claimPath`, `path`;
+  - `remove` and `remove-dirty`: also `common_dir`, `gitDir`, `branch`, `marker`;
+  - `remove-dirty`: also `to` and its patch subfolder;
+  - drops: no `gitDir`, because their tree and even their repository may be gone.
+- It also holds the owner's pid and start_time.
 - Durability: temp file, fsync, rename, fsync the folder; and fsync each new folder and its parent.
 - Markers: `removing-<run_id>`, then `done`.
 - It never goes in `prune-owners`, and `runs prune` never touches `worktree-patches/`.
 
 **Confirm.**
-- **Phase 1:** checks, process scan, patches, comparison, journal, then claims. On failure: put back,
-  release, and delete the folder only if every claim went back.
-- **Phase 2a:** move each dirty item to `to`, then rerun identity, refusals, process scan and comparison.
-  If any fails, roll everything back.
+- **Phase 1:** checks, process scan, patches, the token digest match, comparison, journal, then claims. On
+  failure: put back, release, and delete the folder only if every claim went back.
+- **Phase 2a:** move each dirty item to `to`, then rerun identity (`gitDir` and `head`), refusals, process
+  scan and comparison.
+- **Rollback, after any Phase 2a failure:**
+  1. move every moved tree back, in reverse order. `git worktree move` refuses an occupied destination,
+     and an occupied `from` is reported, not replaced;
+  2. check the identity at `from`;
+  3. put every claim back (dirty, clean, drop);
+  4. release the locks this confirmer took;
+  5. write `done` only if all of that succeeded. Otherwise leave the journal open and report each
+     outstanding item.
 - **Phase 2b:** `removing-<id>`, `remove --force`, `branch -d`, unlink the claim; then the clean items and
   drops; then `done`.
 
 **Recovery.** `acquireLock(journal folder)` first. The owner must be `gone`. Then `acquireLock(gitDir)`
-per item while it exists. The table:
+per item while it exists. `verified at X` means `checkWorktreeIdentity` with the journal's `gitDir` matches
+at X (marker, branch and common dir).
 
-| Item state on disk | Action |
-|---|---|
-| claim absent, record present | nothing |
-| tree at `from`, `to` absent | `putBackFile` |
-| tree at `to`, `from` absent | move back, check, `putBackFile` |
-| tree at `to`, `from` taken | report, keep the journal open |
-| `removing-<id>`, `to` exists or is listed | finish the removal (`remove --force`, or delete the matching `<common_dir>/worktrees/<name>`), unlink the claim |
-| `removing-<id>`, `to` absent and not listed | unlink the claim |
-| clean item, tree at `path` | `putBackFile` |
-| clean item, tree absent and not listed | unlink the claim |
-| drop item | unlink the claim |
-| anything else | report, keep the journal open |
+The rules are evaluated per item, in this order; the first that matches wins.
+
+1. **Claim absent and record present:** nothing to do.
+2. **`remove-dirty` item, `removing-<id>` present.** The patches were verified and fsynced before the
+   marker, so finishing the removal is safe:
+   - **a.** tree verified at `to` → `git worktree remove --force -- <to>`, then unlink the claim;
+   - **b.** `to` exists but isn't verified → report `unexpected folder at <to>`, keep the journal open.
+     Never delete it;
+   - **c.** `to` absent, and a folder under `<common_dir>/worktrees/` has a `gitdir` file naming `<to>/.git`
+     and a marker equal to the journal's → delete that folder, then unlink the claim;
+   - **d.** `to` absent, and no such registration → unlink the claim.
+3. **`remove-dirty` item, no marker:**
+   - **a.** tree verified at `from`, `to` absent → `putBackFile`;
+   - **b.** tree verified at `to`, `from` absent → `git worktree move <to> <from>`, verify at `from`, then
+     `putBackFile`;
+   - **c.** tree verified at `to`, `from` taken → report `original path taken; worktree kept at <to>`, keep
+     the journal open.
+4. **`remove` item:**
+   - tree verified at `path` → `putBackFile`;
+   - tree absent and not listed by git → unlink the claim.
+5. **Drop item:** unlink the claim.
+6. **Anything else:** report, keep the journal open.
+
+`left` from `putBackFile` keeps the journal open. `done` comes only when every item finished, and then the
+journal lock is released.
 
 `left` from `putBackFile` keeps the journal open. `done` comes only when every item finished.
 
@@ -142,7 +208,6 @@ per item while it exists. The table:
 | O5 Unsaveable trees are kept with a reason | worktree-patches, process-scan and worktrees refusal tests | pre-merge |
 | O6 A crash after the move never strands work, record or lock, and never overwrites a replacement | worktrees crash and recovery tests (kill points, table rows, lease takeover, lock race) | pre-merge |
 | O7 Tests cover O1-O6 with real git | `npm run check`, and the red runs on the #186 code | pre-merge |
-| O7 A real removal and restore on p620 matches the original | the manual check, recorded on #182 | post-merge |
 
 ## Steps
 
@@ -154,10 +219,15 @@ per item while it exists. The table:
    - `fsyncPublish(path, bytes)`, `fsyncDir(path)`;
    - `writeRestoreMd(patchDir, {head, branch, path})`.
 
-   Tests in temp repos with real git cover the O3 case matrix, O4 (the object listing and a partial clone),
-   the O5 refusals that depend on content (the list above, CRLF and filter cases with an observable
-   mismatch beside a clean round trip, a stubbed size cap), and the real index and tree left untouched when
-   a comparison fails.
+   Tests in temp repos with real git cover:
+   - the whole O3 case matrix in the summary;
+   - O4, through the helper: the object listing, and a partial clone missing an object, which refuses
+     without fetching. Step 4 repeats O4 through preview and confirm;
+   - every refusal rule, with its exact reason;
+   - CRLF under `core.autocrlf=true` and a clean filter, each with a case that fails the comparison beside
+     one that round-trips;
+   - a stubbed size cap;
+   - the real index bytes and the tree left untouched when a comparison fails.
 
    → verify by `node --test test/worktree-patches.test.ts`, and `npm run check`.
    Deps: #186 merged and rebased.
@@ -170,9 +240,15 @@ per item while it exists. The table:
    Skills: none.
 
 2. **`src/process-scan.ts` and `test/process-scan.test.ts`.**
-   `scanTree(realPath, {procRoot = "/proc", uid = process.getuid()})` returns `{ok}`,
-   `{refuse: "in use by a process"}` or `{refuse: "cannot check processes"}`:
-   - check the `/proc` mount in `<procRoot>/self/mountinfo`;
+   `scanTree(path, {procRoot = "/proc", uid})` returns `{ok}`, `{refuse: "in use by a process"}` or
+   `{refuse: "cannot check processes"}`:
+   - check the platform first: not Linux, or `process.getuid` undefined, refuses. Then
+     `uid ??= process.getuid()`, which is optional in @types/node;
+   - resolve `path` with `realpath`;
+   - `<procRoot>/self/mountinfo`: find the `/proc` mount; its options containing `hidepid=` with any
+     value but `0` or `off`, or `subset=pid`, refuse;
+   - a missing `<procRoot>` or `mountinfo` refuses (`cannot check processes`). That is distinct from a pid
+     that vanishes mid-scan;
    - for each pid owned by `uid`, read `cwd`, `root`, `fd/*`, and the writable lines of `maps`;
    - strip `" (deleted)"`, and match a path equal to the tree or inside it;
    - skip ENOENT and ESRCH; any other error refuses;
@@ -181,14 +257,16 @@ per item while it exists. The table:
    Tests:
    - real children: a cwd inside the tree, an open fd, and a writable `mmap` with its fd closed (through a
      small helper child script);
-   - a fake `procRoot` for `hidepid=2`, `subset=pid`, EACCES on a same-uid process, and a vanishing pid.
+   - a fake `procRoot` for `hidepid=2`, `hidepid=invisible`, `subset=pid`, an accepted `hidepid=0`, a
+     missing procfs, EACCES on a same-uid process, and a vanishing pid.
 
    → verify by `node --test test/process-scan.test.ts`, and `npm run check`.
    Deps: #186 merged and rebased. Not step 1, so it runs in parallel.
    Traps:
    - no native addons;
-   - the mmap child can use `node -e` with `fs.openSync` plus a writable `Buffer` mapping. If Node can't
-     `mmap`, use `python3 -c` with the `mmap` module, and skip the test with a message when it is missing.
+   - Node can't `mmap`, so the writable-mapping child is `python3 -c` with the `mmap` module. CI's
+     ubuntu runner and p620 both have python3, so the test must run there: skip only when `python3` is
+     absent, and fail if `CI` is set and it is absent.
    Skills: none.
 
 3. **Token kinds, the preview and the flag.**
@@ -197,11 +275,17 @@ per item while it exists. The table:
      `scanTree`, then `capture` into a temp folder and `compare`. It emits `would remove (dirty: n staged,
      m unstaged, k untracked)` and a `remove-dirty` item.
    - Open journals: emit only `recover` items.
-   - `src/cli.ts` and `src/commands.ts`: `--include-dirty`, a usage error with `--confirm`, and printing
-     `recover` items.
+   - `CleanEntry.outcome` gains `would remove (dirty)` and `would recover`.
+   - `src/cli.ts` and `src/commands.ts`:
+     - `--include-dirty`, and a usage error with `--confirm`;
+     - print the `recover` items and the `recover first, then preview again` line;
+     - `worktreeCommand`'s preview summary and confirm totals (#186 `src/commands.ts`, which counts only
+       `kind === "remove"`) count `remove-dirty` and `recover` items too.
 
-   → verify by worktrees and cli tests for O1 (default output byte-identical against a fixture captured on
-   the #186 code before this step), the O2 preview cases, and the usage error.
+   → verify by worktrees and cli tests for O1, the O2 preview cases, and the usage error. For O1, the test
+   builds a fixed set of trees, then compares the default preview's `entries` and the item fields with the
+   token uuid and timestamps masked. It checks them against expected values written in the test, which were
+   taken by running the #186 code once while writing this step.
    Deps: 1, 2.
    Traps:
    - keep the #178 token format and the printing for existing kinds;
@@ -217,18 +301,36 @@ per item while it exists. The table:
    - rollback follows the stated rules;
    - the output gains each patch folder.
 
-   Add hooks `afterJournal`, `afterClaim`, `afterMove` and `afterRemoving` to `CleanConfirmHooks` for the
-   tests. Tests:
+   - `CleanConfirmResult.removed` entries gain `patches?: string` (the patch folder), and `src/commands.ts`
+     prints it.
+
+   Add hooks to `CleanConfirmHooks` for the tests, each called with the item's `run_id`:
+   - `afterJournal`;
+   - `afterClaim`;
+   - `afterMove`;
+   - `duringMoveBack` (after the first moved-back item, before the next);
+   - `afterRemoving` (after the marker, before `remove --force`);
+   - `afterRemove` (after `remove --force`, before the claim unlink).
+
+   Tests:
    - O2: a changed byte; an edited item; a mixed batch whose last dirty item changed, so nothing is removed
      and the new folders are gone;
-   - O3 end to end: the folder modes, `restore.md`, and a restore into a fresh worktree equal to the
-     original;
+   - O3 end to end: the folder modes, `restore.md` holding the base `HEAD`, and a restore into a fresh
+     worktree equal to the original (index entries compared too, root `.git` excluded);
+   - O4 through preview and confirm, with untracked binaries;
+   - a `HEAD` change that leaves file bytes unchanged refuses;
+   - a state directory inside a tree in the batch refuses (reached through a symlink);
+   - a mixed batch with a drop whose repository is gone;
+   - a failure on the second move: the first moves back, every claim returns, and `done` is written;
+   - a failed put-back during rollback: the journal stays open;
+   - the post-move cwd and open-fd cases (a child started in the `afterMove` hook);
    - O5 after the move: an ignored file added in the `afterMove` hook refuses, and the tree moves back
      intact;
    - `runs prune` keeps `worktree-patches/`.
 
    → verify by `node --test test/worktrees.test.ts`, and `npm run check`.
    Deps: 3.
+   Files: `src/worktrees.ts`, `src/commands.ts`, `test/worktrees.test.ts`, `test/cli.test.ts`.
    Traps:
    - `git worktree move` refuses a locked worktree (`git worktree lock`): refuse with that reason;
    - every `rm` of a patch folder happens only after its claims went back;
@@ -237,8 +339,12 @@ per item while it exists. The table:
 
 5. **Recovery.** `recover` items run the summary's recovery: the journal lease with `acquireLock`, the
    owner check with `ownerState`, the per-item `acquireLock(gitDir)`, the table, and `done`. Tests:
-   - each kill point through the step 4 hooks (throw or `process.exit` in a child), then preview and
-     confirm recover it;
+   - each kill point through every step 4 hook (`process.exit` in a child), then preview and confirm recover
+     it;
+   - every rule of the recovery list from a seeded state on disk, 2a to 2d and 3a to 3c included;
+   - two recoverers started at once on the same journal: one works, the other skips;
+   - a mixed `recover` and `remove` token, refused before any change;
+   - an edited journal (sha mismatch), skipped while the other journals run;
    - a mixed batch killed after the first dirty move: every record comes back;
    - a seeded "folder gone, registration left after `removing`" state;
    - a recoverer killed after taking the lease, finished by a third process;
@@ -250,19 +356,21 @@ per item while it exists. The table:
 
    → verify by `node --test test/worktrees.test.ts`, and `npm run check`.
    Deps: 4.
+   Files: `src/worktrees.ts`, `src/commands.ts`, `test/worktrees.test.ts`.
    Traps: crash tests use child processes (`node --import` with the test helpers), not in-process throws
    alone, so the locks really have dead owners.
    Skills: none.
 
-6. **Docs and follow-up.**
+6. **Docs.** The manager first files the follow-up issue "worktree clean: ignored-only trees are removed by
+   default" (`gh` isn't available to delegated workers), and comments its number on #182. agy then does the
+   docs edits:
    - `docs/tools.md`: the flag, the refusal reasons, the patch folder layout, restoring with
      `git apply --index` and then `git apply`, and recovery.
    - `docs/security.md`: the process-scan limits (other uids, non-dumpable, the last window), the
      object-store guarantee, and what is not saved.
-   - `CHANGELOG.md`: an entry.
-   - File the follow-up issue "worktree clean: ignored-only trees are removed by default" and link it.
+   - `CHANGELOG.md`: an entry, linking the follow-up issue.
 
-   → verify by `npm run check` and `gh issue view <n>`.
+   → verify by `npm run check` and `grep` for the issue number (manager).
    Deps: 5.
    Traps: none.
    Skills: none.
@@ -273,9 +381,11 @@ per item while it exists. The table:
    1. copy it aside;
    2. `agent-mcp worktree clean --include-dirty`, then `--confirm <token>`;
    3. restore the patches into a fresh worktree at the same base, using the commands in `restore.md`;
-   4. `git diff --no-index` against the copy shows no difference.
+   4. the restored tree matches the copy: `git diff --no-index` on the working files, excluding the root
+      `.git` pointer, and `git ls-files -s` in both;
 
-   Record the result on #182, then close it.
+   This is the closure check for #182 (the spec's post-merge verification), on top of O7's automated
+   coverage. Record the result on #182, then close it.
 2. Deploy through nixos_config as usual (p510 only with the owner's OK).
 
 ## Tests
@@ -296,3 +406,24 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 11 findings
+- codex-plan r1 F1 the journal, patches and scratch weren't required to resolve outside the batch trees => fixed (Locations)
+- codex-plan r1 F2 Phase 1 didn't compare fresh patch digests with the token; identity at to lacked gitDir and head => fixed (summary)
+- codex-plan r1 F3 [blocker] overlapping recovery rows could force-delete an unverified folder at to => fixed (ordered rules 1-6, verified identity or registration required)
+- codex-plan r1 F4 the rollback was unspecified => fixed (five ordered steps)
+- codex-plan r1 F5 the journal required gitDir for drops => fixed (fields by kind; claim paths precomputed; journal only with a dirty item)
+- codex-plan r1 F6 the recover-token consumer was underspecified => fixed (mixed token refused, name regex, sha recheck, independent journals)
+- codex-plan r1 F7 the mountinfo predicate and the getuid guard were missing => fixed (step 2)
+- codex-plan r1 F8 the O3 case matrix and the comparison environment were missing; O4 needs the entry points => fixed (summary; steps 1 and 4)
+- codex-plan r1 F9 the hooks couldn't reach every crash point; the mmap test could be skipped silently => fixed (six hooks; python3 required in CI)
+- codex-plan r1 F10 O7 had two rows; the p620 check must compare index entries => fixed (one row; post-merge closure check)
+- codex-plan r1 F11 the O1 fixture, the step files, the commands.ts totals and step 6's tier => fixed (masked expected values; Files lines; totals; standard)
+- agy-plan r1: 7 findings
+- agy-plan r1 F1 the comparison omitted the capture environment and would write objects => fixed (summary)
+- agy-plan r1 F2 the state directory location check was missing => fixed (Locations)
+- agy-plan r1 F3 commands.ts totals, CleanEntry and CleanConfirmResult fields, and the recover message => fixed (steps 3 and 4)
+- agy-plan r1 F4 hooks and tests missing for move-back, post-removal, concurrent recoverers and the seeded table => fixed (steps 4 and 5)
+- agy-plan r1 F5 [blocker] the recovery table had no precedence and no registration check => fixed (ordered rules 2c)
+- agy-plan r1 F6 duplicate O7 row; optional getuid; mountinfo rule; ls-files -v and refusal texts; GIT_SAFE is an argument array => fixed
+- agy-plan r1 F7 agy can't file issues => fixed (the manager files the issue)
