@@ -1306,6 +1306,22 @@ test("runs why reads debug-only refusals and the latest entries without creating
   assert.ok(!existsSync(join(stateDir, "runs")), "why must not create the store");
 });
 
+test("runs prune lists the claims it leaves in place under one heading, before the token (#183)", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
+  const old = Date.now() - 60 * 86_400_000;
+  await mkdir(join(stateDir, "runs", "done"), { recursive: true });
+  await writeFile(join(stateDir, "runs", "done", "meta.json"), JSON.stringify({ run_id: "done", state: "succeeded", created_at: old, finished_at: old }));
+  const claims = [`.pruning-a-${randomUUID()}`, `.pruning-b-${randomUUID()}`].sort();
+  for (const claim of claims) await mkdir(join(stateDir, "runs", claim));
+  const preview = await prune();
+  assert.equal(preview.code, 0, preview.stderr);
+  const lines = claims.map((claim) => `  ${join(stateDir, "runs", claim)} (older claim without owner record)\n`);
+  assert.match(preview.stdout, new RegExp(`^would prune run done \\(finished .*Z\\)\nwould prune 1 runs, 0 batches, 0 previews\nleft in place:\n${
+    lines.map((line) => line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("")}token \\S+ \\(valid 10 minutes\\)\n`));
+  for (const claim of claims) assert.ok(existsSync(join(stateDir, "runs", claim)), "a preview keeps every claim");
+});
+
 test("runs prune previews with a token, removes only on --confirm, and never touches an orphaned record (#178)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
