@@ -18,9 +18,9 @@ export async function atomicMeta(dir: string, meta: Meta | BatchRecord, filename
 }
 
 /**
- * The index of active runs (#37): one empty file per accepted run, so a status line reads only these. It is a
- * best-effort index that `reconcile()` rebuilds from `runs/`. Markers are named by run id and removed by name, so they
- * assume run ids are never reused (#185).
+ * The index of active runs (#37): one empty file per accepted run, so a status line reads only these. A full
+ * reconcile scans `runs/` and still finds an unmarked run; the indexed pass reads only marked runs, and nothing
+ * re-creates a lost marker. Markers are named by run id and removed by name, so they assume ids are never reused (#185).
  */
 export async function markActive(stateDir: string, id: string): Promise<void> {
   const dir = join(stateDir, "active");

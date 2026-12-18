@@ -93,6 +93,11 @@ Revert the commit.
 ## Evidence
 
 - 1: `npm run check` → exit 0; 862 tests, 861 pass, 0 fail, 1 skipped
+- 1: `npm run check` after the diff review fixes → exit 0; 861 pass, 0 fail, 1 skipped
 - O1: `git diff main -- src/runs.ts src/run-store.ts` → comments only, on sweepActive, markActive and clearActive
 
 ## Review triage
+
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 [blocker] the run-store comment said reconcile() rebuilds the index; a full reconcile finds an unmarked run but never re-creates its marker => fixed (comment reworded; the plan's Why line is approved text and stays, corrected here)
+- codex-diff r1 F2 the runs.ts comment put randomUUID() in start; it is in prepareRun => fixed (comment)

@@ -2101,7 +2101,7 @@ export class RunManager {
   /**
    * Removes index entries whose run is final or gone: reaped orphans, hard kills, interrupted prunes (#37).
    * The check and the unlink are not atomic, and the unlink is by name. That is safe only because run ids are fresh
-   * random UUIDs (`randomUUID()` in start) and never reused: a new run with this id cannot appear in between. If ids
+   * random UUIDs (`randomUUID()` in prepareRun) and never reused: a new run with this id cannot appear in between. If ids
    * ever become caller-supplied or reused, give each run generation its own marker path first (#185).
    */
   private async sweepActive(): Promise<void> {
