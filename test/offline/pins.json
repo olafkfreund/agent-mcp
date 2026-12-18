@@ -1,0 +1,9 @@
+{
+  "codex": {
+    "version": "0.178.0",
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.178.0-linux-x64.tgz",
+    "sha256": "8e5bdc15a331b143e1c35863af855f29c1d420d97d5548906aa412a0ba3058ef",
+    "binary": "package/vendor/x86_64-unknown-linux-musl/bin/codex"
+  },
+  "image": "node@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31"
+}
