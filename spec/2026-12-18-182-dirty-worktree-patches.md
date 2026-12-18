@@ -34,7 +34,8 @@ code on that branch (`previewOne`, `cleanConfirmed`, `checkWorktreeIdentity`). L
 
 - **Saved:** the index entries (path, git mode, object bytes, stage 0), and every non-ignored file under the
   tree with its git type and mode (regular 100644, executable 100755, symlink 120000) and its bytes.
-- **Not saved, and documented:** permission bits beyond git's executable bit, ownership, timestamps.
+- **Not saved, and documented:** permission bits beyond git's executable bit, ownership, timestamps,
+  empty folders.
 - **Refused:** anything git cannot represent:
   - unmerged entries;
   - index entries flagged assume-unchanged or skip-worktree (`git ls-files -v`, lowercase tag or `S`);
@@ -48,7 +49,8 @@ code on that branch (`previewOne`, `cleanConfirmed`, `checkWorktreeIdentity`). L
 The new module `src/worktree-patches.ts` doesn't use `git()` from `src/policy.ts`, which decodes and trims
 its output. It spawns git and streams stdout to files. The environment for every call:
 
-- the existing git environment helper and `GIT_SAFE` config (`src/policy.ts`);
+- `gitEnv()` (`src/git-env.ts`), `GIT_SAFE`, `LC_ALL=C` and `GIT_OPTIONAL_LOCKS=0`, as `git()` adds them
+  (`src/policy.ts`);
 - `OFFLINE` (`GIT_NO_LAZY_FETCH=1`), so a partial clone fails instead of fetching. A failure refuses the
   removal;
 - `-c core.quotePath=false -c diff.noprefix=false -c diff.mnemonicPrefix=false -c color.ui=false
@@ -75,19 +77,21 @@ An empty half is an empty file, and restore skips it. Each patch over 64 MiB ref
 
 ### Comparison: the restore must equal the tree (O3, O5)
 
-This is done in a temp folder outside the tree:
+This is done in a scratch folder outside the tree, with `<scratch>/tree` and `<scratch>/index`. Every git
+call here uses the capture environment plus `GIT_DIR=<gitDir>`, `GIT_WORK_TREE=<scratch>/tree` and
+`GIT_INDEX_FILE=<scratch>/index`. The real index and tree are only read, through the copy and the walk.
 
-1. `git read-tree HEAD` into a fresh temp index, then `git checkout-index -a` into a temp tree.
+1. `git read-tree HEAD`, then `git checkout-index -a`, which writes into `<scratch>/tree`.
 2. `git apply --index --binary --whitespace=nowarn staged.patch` (skipped if empty), then
-   `git apply --binary --whitespace=nowarn worktree.patch` (skipped if empty). Both run with
-   `GIT_WORK_TREE` set to the temp tree and the temp store.
-3. **Index.** `git ls-files -s -z` of the restore equals that of the real index.
-4. **Files.** Walk the real tree and the restore. The real tree's walk skips only its root `.git` entry.
-   Every path must match in git type, executable bit, symlink target and bytes, and the two trees must hold
-   the same set of paths.
+   `git apply --binary --whitespace=nowarn worktree.patch` (skipped if empty).
+3. **Index.** `git ls-files -s -z` of `<scratch>/index` equals that of the real index copy.
+4. **Files.** Walk the real tree and `<scratch>/tree`; the real tree's walk skips only its root `.git` entry.
+   - Every file and symlink path must match in git type, executable bit, symlink target and bytes.
+   - The two trees must hold the same set of such paths. Folders are compared only through the paths they
+     contain.
 
 Any difference refuses the removal, whether a filter, end-of-line conversion, an ignored file or a new file
-caused it. The temp store is deleted afterwards.
+caused it. The scratch folder and the temp store are deleted afterwards.
 
 **O4 check.** A recursive listing of `<common_dir>/objects` (names and sizes) is the same before and after a
 preview and a confirm.
@@ -97,108 +101,137 @@ preview and a confirm.
 Linux only.
 
 1. Resolve the tree's real path.
-2. For every pid in `/proc` whose `/proc/<pid>` is owned by our uid, read `cwd`, `root` and every `fd/*`
-   with `readlink`. A target equal to the tree or inside it, with any `" (deleted)"` suffix stripped,
-   refuses the removal (`in use by a process`).
-3. ENOENT or ESRCH from a process that exited during the scan is skipped.
-4. Any other error on a same-uid process refuses (`cannot check processes`). So does a missing `/proc`, a
-   host that is not Linux, or `/proc` mounted with `hidepid`, detected by our own pid not being listed by
-   another of our processes' view. Simplest form: `/proc/self` must be readable, and `/proc` must list
-   more than one pid.
+2. Check the `/proc` mount in `/proc/self/mountinfo`. If it has `hidepid=` with any value but `0` or
+   `off`, or `subset=pid`, refuse (`cannot check processes`).
+3. For every pid in `/proc` whose `/proc/<pid>` is owned by our uid, read with `readlink`:
+   - `cwd`, `root` and every `fd/*`;
+   - the path column of every line in `maps` with write permission (`w` in the perms field), which covers
+     writable mappings whose fd was closed.
 
-**Owner decision needed.** An unprivileged process cannot read other users' `/proc/<pid>/fd`. So "refuse when
-`/proc` cannot tell", taken literally, would refuse on every normal host, because root's processes are always
-unreadable. This spec checks same-uid processes only, and documents that other users' processes are not
-seen. Agent worktrees are written by the owner's own agents. **The owner confirms this narrowing when
-approving the spec.**
+   A target equal to the tree or inside it, with any `" (deleted)"` suffix stripped, refuses the removal
+   (`in use by a process`).
+4. ENOENT or ESRCH from a process that exited during the scan is skipped. Any other error on a same-uid
+   process refuses (`cannot check processes`), as does a host that is not Linux or has no `/proc`.
+
+**Owner decision needed.** An unprivileged process cannot read other users' `/proc/<pid>`. The same is true
+of same-uid processes that made themselves non-dumpable (for example `ssh-agent`), whose `/proc/<pid>`
+belongs to root. So "refuse when `/proc` cannot tell", taken literally, refuses on every normal host. This
+spec checks same-uid, dumpable processes only and documents the rest as not seen. Agent worktrees are
+written by the owner's own agents. **The owner confirms this narrowing when approving the spec.**
 
 The check runs at preview, at confirm before the move, and at confirm after the move. A writer that opens
-by path after the move can no longer reach the original path. A writer holding an fd or a cwd from before
-the move is caught by the post-move scan. The remaining window is between the post-move check and
+by path after the move can no longer reach the original path. A writer holding an fd, a cwd or a writable
+mapping from before the move is caught by the post-move scan. The remaining window is between that scan and
 `remove --force`. It is documented.
 
 ### Token (O2)
 
-A new item kind:
+New item kinds:
 
 ```text
 { kind: "remove-dirty", run_id, path, sha256 (record), head, reason, staged_sha256, worktree_sha256 }
+{ kind: "recover", journal: "<folder name, validated as confirm-<uuid>>", sha256 (journal bytes) }
 ```
 
-- `worktreeCleanItemSchema` gains it. Only a preview with `--include-dirty` emits it.
-- A `remove` item still requires a clean tree at confirm. So a token from a clean preview refuses if the tree
+- `worktreeCleanItemSchema` gains both. Only a preview with `--include-dirty` emits `remove-dirty`.
+- A `remove` item still requires a clean tree at confirm. So a token from a clean preview refuses if its tree
   became dirty, as it does today.
+- **A preview that finds an open journal emits only `recover` items,** and says "recover first, then
+  preview again". So recovery never mixes with new removals.
+- Each `recover` item is independent. One that is skipped or fails is reported, and the others still run.
 
 ### Journal (O6)
 
-There is one journal per dirty item: `<stateDir>/worktree-patches/<run_id>-<iso>/move.json`.
-- It is written to a temp file, fsynced and renamed into place, so it is never partial.
-- The folder is fsynced.
-- The folder must resolve outside every tree in the token.
+There is one journal per confirm that has at least one `remove-dirty` item, in
+`<stateDir>/worktree-patches/confirm-<uuid>/`.
 
-The journal holds:
-- `from`, `to` (the sibling `<parent>/.agent-mcp-removing-<run_id>-<uuid>`), `common_dir`, `gitDir`,
-  `branch`, `marker`;
-- `recordPath`, `claimPath`;
-- the lock path and the exact lock content this confirm wrote (pid, start_time);
-- its own owner (pid, start_time).
+**`journal.json`** lists every item of the confirm: clean `remove` items and drops too, because #186
+claims all their records before removing anything. For each item it holds:
+- `kind`, `run_id`, `recordPath`, `claimPath`, `common_dir`, `gitDir`, `branch`, `marker`, `path`;
+- for `remove-dirty` items, also `to` (the sibling `<parent>/.agent-mcp-removing-<run_id>-<uuid>`) and its
+  patch subfolder `<run_id>/`, which holds `staged.patch`, `worktree.patch` and `restore.md`.
+
+It also holds the confirmer's owner (pid, start_time).
+
+**Durable publication.**
+- Every new folder (`worktree-patches/` on first use, `confirm-<uuid>/`, each `<run_id>/`) is fsynced after
+  it is created. So is its parent, which makes the new name durable.
+- Files are written to a temp name, fsynced, then renamed, and the folder is fsynced. So `journal.json` is
+  never partial.
+- The folder must resolve outside every tree in the confirm.
+
+**Progress markers** are empty files, published the same durable way:
+- `removing-<run_id>` before the removal of each dirty item;
+- `done` when the confirm, or its recovery, has finished.
 
 It doesn't use #183's `prune-owners`, whose cleanup deletes owners that no listed claim store references.
-Recovery checks the journal's owner with `ownerState` (`src/policy.ts`). `runs prune` never touches
-`worktree-patches/`.
-
-Progress markers are empty files in the folder: `removing`, then `done`.
+`runs prune` never touches `worktree-patches/`.
 
 ### Confirm (O2, O3, O6)
 
 Order, extending #186's phases (`cleanConfirmed`):
 
-1. **Phase 1, nothing destructive yet.** For every item, under its worktree lock and after today's record and
-   identity checks: run the refusal rules and the process check. For `remove-dirty` items:
-   - write the patches and `restore.md` (base `HEAD`, branch, original path, restore commands), fsync each
-     file and the folder, check the patch hashes against the token, and do the comparison;
-   - write the journal before the record claim. Then claim the record, as #186 does.
+1. **Phase 1, nothing destructive yet.** Under every item's worktree lock, after today's record and identity
+   checks, run the refusal rules and the process check. Then:
+   - for each `remove-dirty` item, write its patches and `restore.md`, check the patch hashes against the
+     token, and do the comparison;
+   - publish `journal.json`;
+   - only then claim the records, as #186 does.
 
-   Any failure refuses the whole confirm. Claims are put back, locks released, and this confirm's new patch
-   folders deleted, since nothing was removed.
+   **On any failure,** refuse the whole confirm:
+   1. put every claim back;
+   2. release the locks;
+   3. delete the confirm folder only if every claim went back. If a `putBackFile` returns `left`, keep the
+      journal open, so the next preview offers a `recover` item.
 2. **Phase 2a, move and check.** For each `remove-dirty` item:
    - `git worktree move <from> <to>`; git refuses an existing destination;
    - then at `to`: identity (the record with `path` set to `to`), `HEAD`, branch, every refusal rule, the
      process check, and the comparison against the saved patches.
 
-   If any item fails, every moved item is moved back (`R` below) and the confirm refuses. Nothing has been
-   removed yet.
+   **If any item fails,** roll back:
+   - every moved item moves back (`R` below);
+   - every claim (dirty, clean and drop) is put back, and the locks are released;
+   - nothing has been removed yet;
+   - write `done` only when all of that succeeded. Otherwise the journal stays open for recovery.
 3. **Phase 2b, remove.** Only after every item passed:
-   - for each dirty item: write `removing` (fsynced), `git worktree remove --force -- <to>`,
-     `git branch -d` (which keeps an unmerged branch), unlink the claim, write `done`;
-   - then the clean `remove` items and the drops, as in #186.
+   - for each dirty item: publish `removing-<run_id>`, `git worktree remove --force -- <to>`,
+     `git branch -d` (which keeps an unmerged branch), unlink its claim;
+   - then the clean `remove` items and the drops, as in #186;
+   - write `done`.
 
 The output prints each patch folder.
 
 ### Recovery (O6)
 
-- `worktree clean` (the preview) lists every journal without `done`, as a `recover` item in its token, with
-  what it found. So recovery works even when nothing else is removable.
-- Confirming the token runs recovery first.
-- A journal is taken by renaming `move.json` to `move.json.recovering-<uuid>`. That gives one recoverer at
-  a time. A failed recovery renames it back.
-- Recovery needs the journal's owner gone or abandoned, and the worktree lock free or held by the journal's
-  exact lock content.
+Confirming a `recover` item does this:
+
+1. **Take the journal.** `acquireLock(<journal folder>)`. That is the same lock primitive as a worktree lock
+   (`src/policy.ts`): it records pid and start_time, and a dead holder's lock is reaped. So a recoverer
+   that crashed is replaced by the next one, and two recoverers never run at once.
+2. **Check the owner.** The journal's owner must be `gone` by `ownerState`. If it is `alive` or `unknown`,
+   skip and report.
+3. **Recover each item,** in the journal's order. Before touching a tree, take its worktree lock with
+   `acquireLock(gitDir)` while `gitDir` exists. It reaps the dead confirmer's lock and holds the lock until
+   the item is finished. Release only locks this recoverer took.
 
 The decision comes from what is on disk. `at X` means `checkWorktreeIdentity` matches the journal's gitDir,
-marker and branch at path X.
+marker and branch at path X. `listed` means `git worktree list --porcelain -z` names the path.
 
-| State on disk | Action |
+| Item state on disk | Action |
 |---|---|
-| tree at `from`, `to` absent | never moved, or moved back. `putBackFile(claim, record)`; release the lock if it is ours; `done` |
-| tree at `to`, `from` absent | **R:** `git worktree move <to> <from>`, check the tree at `from`, then as the row above |
-| tree at `to`, `from` taken | report `original path taken; worktree kept at <to>`, keep |
-| tree at neither, `removing` present, git doesn't list `to` | removal finished. Unlink the claim if present; release the lock if ours and still there; `done` |
-| tree at neither, no `removing` | report `worktree missing, not removed by agent-mcp`, keep |
-| owner alive or unknown, or the lock held by someone else | skip and report |
+| claim absent, record present | nothing to do for this item |
+| tree at `from`, `to` absent | never moved, or moved back. `putBackFile(claim, record)` |
+| tree at `to`, `from` absent | **R:** `git worktree move <to> <from>`, check the tree at `from`, then `putBackFile` |
+| tree at `to`, `from` taken | report `original path taken; worktree kept at <to>`, keep the journal open |
+| `removing-<run_id>` present, `to` exists or is listed | finish the removal: its patches were verified and fsynced before the marker. `git worktree remove --force -- <to>` if the folder exists, else remove `<common_dir>/worktrees/<name>`, the folder whose `gitdir` points at `to` and whose marker matches. Then unlink the claim |
+| `removing-<run_id>` present, `to` absent and not listed | removal finished. Unlink the claim if present |
+| clean item, tree at `path` | not removed. `putBackFile` |
+| clean item, tree absent and not listed | removed. Unlink the claim if present |
+| drop item | unlink the claim if present (the record was stale) |
+| anything else (tree at neither, no marker) | report `worktree missing, not removed by agent-mcp`, keep the journal open |
 
-- A `putBackFile` that returns `left` (the record path is taken) leaves the journal open and reports it.
-- `done` is written only after every step of a row has succeeded.
+- A `putBackFile` that returns `left` keeps the journal open and is reported.
+- `done` is written only after every item finished, and then the journal lock is released.
 
 ### CLI and docs
 
@@ -254,7 +287,8 @@ Real git in temp repos, in `test/worktree-patches.test.ts` and `test/worktrees.t
   - non-ASCII and space-containing names;
   - a patch over 1 MiB.
 
-  Also: the patches are 0600 in a 0700 folder; `restore.md` holds the base `HEAD`; and `runs prune` leaves
+  Also: a preview whose restore fails leaves the real index and tree byte-identical; the patches are 0600
+  in a 0700 folder; `restore.md` holds the base `HEAD`; and `runs prune` leaves
   the folder intact.
 - **O4:** a listing of `<common_dir>/objects` is identical before and after a preview and a confirm with
   untracked binaries, and in a partial clone, which refuses without fetching.
@@ -268,7 +302,8 @@ Real git in temp repos, in `test/worktree-patches.test.ts` and `test/worktrees.t
     removed;
   - a clean filter that changes bytes, beside a no-op filter that is removed;
   - a child process with its cwd in the tree, and one holding an open fd (before and after the move);
-  - `/proc` unreadable (stubbed);
+  - `/proc` unreadable (stubbed), and `hidepid=2` in `mountinfo` (stubbed);
+  - a child holding only a writable `mmap` of a file in the tree, its fd closed;
   - a patch over the cap (stubbed cap).
 - **O6:**
   - a hook kills the operation at each point, and the next preview and confirm recover it:
@@ -278,6 +313,11 @@ Real git in temp repos, in `test/worktree-patches.test.ts` and `test/worktrees.t
     - in the middle of moving back;
     - after `removing`;
     - after the removal;
+    - a mixed clean/dirty batch killed after the first dirty move (every record comes back);
+    - a kill during `remove --force`, seeded as: the folder gone, the registration left;
+  - a recoverer killed after taking the journal, finished by a third process;
+  - an ordinary `acquireLock` caller racing recovery (one waits or refuses, and nothing is clobbered);
+  - a Phase 1 refusal where `putBackFile` returns `left` (the journal stays open);
   - each recovery table row from a seeded state;
   - two concurrent recoverers (one wins, one skips);
   - a replacement at `from`, never overwritten;
@@ -294,6 +334,17 @@ Real git in temp repos, in `test/worktree-patches.test.ts` and `test/worktrees.t
 
 ## Review history
 
+- r2: Codex `gpt-6.2-astra` (9 findings), agy `gemini-4-neon-medium` (6), both NOT READY. Changes:
+  - **Journal and recovery:** one journal per confirm, covering every claim; recovery takes a lock-based
+    lease, so a crashed recoverer is taken over; recovery holds each worktree lock; a recovery row for an
+    interrupted `remove --force`;
+  - **Rollback:** fully specified, keeping the journal open when a claim can't go back; `recover`-only
+    tokens with a schema;
+  - **Durability:** parent folders fsynced;
+  - **Process check:** writable mappings checked; `hidepid` read from `mountinfo`; the non-dumpable limit
+    disclosed;
+  - **Git environment:** explicit restore environment, plus `LC_ALL=C` and `GIT_OPTIONAL_LOCKS=0`;
+  - **Empty folders:** listed as not saved.
 - r1: Codex `gpt-6.2-astra` (10 findings), agy `gemini-4-neon-medium` (9), both NOT READY. Changes:
   - **Moved tree:** a direct comparison of the tree against the restore, at preview and after the move,
     replaces checking patch hashes after the move;
