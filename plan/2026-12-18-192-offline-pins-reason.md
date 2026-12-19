@@ -66,8 +66,14 @@ Revert the commit; only the test changes.
 
 ## Deviations
 
-None yet.
+- Step 1 also sets `LC_ALL=C` on the fetch subprocess (codex-diff r1 F1), so the stderr match does not depend on the locale.
 
 ## Evidence
 
+- `node --test test/offline-pins.test.ts`: 2 pass, also under `LC_ALL=fr_FR.UTF-8`.
+- Red run, `PATH` holding only node, sh, tar, sha256sum: fails with `offline-fetch.sh needs curl`.
+- `npm run check`: exit 0, 978 pass, 0 fail (run before the `LC_ALL` line; the test file was rerun after it).
+
 ## Review triage
+- codex-diff r1: 1 findings
+- codex-diff r1 F1 the `did NOT match` assertion reads sha256sum's locale-dependent text; pin `LC_ALL=C` for the fetch subprocess => fixed (test/offline-pins.test.ts:34; passes under `LC_ALL=fr_FR.UTF-8`)
