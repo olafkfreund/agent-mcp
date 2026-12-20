@@ -53,7 +53,7 @@ The gate in #188 passed on 2026-12-19 (recorded on the issue):
   the network. The CI runner has no such file; the container must not mount it.
 - Heavy tier, as for #177: a CI job that downloads and runs an external binary, with an egress detector as
   its critical invariant. Intent, spec and plan, each approved.
-- #193 (open) changes `test/offline-pins.test.ts`; this work starts from main after it merges.
+- #193 changed `test/offline-pins.test.ts` (merged); this branch includes it.
 
 ## Open questions
 
@@ -63,3 +63,11 @@ The gate in #188 passed on 2026-12-19 (recorded on the issue):
    should the spec look for a route that needs no credential at all (none found in the gate)?
 3. **Fault modes:** recommended the same set as Codex (`normal`, `stall`, `wrong-port`, `egress`), where
    `egress` leaves out `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and the detector must fire.
+
+## Decisions (owner, 2026-12-20, accepting the recommendations)
+
+1. A separate `offline-claude` job, sharing the fetch, container and driver with `offline-codex`.
+2. A fixed fake `CLAUDE_CODE_OAUTH_TOKEN`, named in test `extra_env`, is the credential.
+3. Fault modes as for Codex: `normal`, `stall`, `wrong-port`, `egress`; `egress` leaves out
+   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and the detector must fire.
+4. #193 has merged; this branch starts from it.
