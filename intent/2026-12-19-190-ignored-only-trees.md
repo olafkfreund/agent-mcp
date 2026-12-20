@@ -26,7 +26,7 @@ nothing. Keeping every tree with ignored files would stop `clean` from removing 
 
 ## Proposed outcome
 
-Written for option B below (recommended); the outcomes change if the owner picks A or C.
+Written for option B, which the owner chose (Decisions below).
 
 - **O1.** The default preview names, for each tree it would remove, the ignored files it would
   delete with it: a count and the first few paths. `worktrees.copy` and `worktrees.symlink` entries
@@ -64,3 +64,8 @@ The owner decides which of these the default does:
 - **C. Keep them.** A tree with ignored files beyond the copy and symlink entries is kept by default
   (`kept <path> (ignored files)`), and an opt-in flag removes it. Safest for data, but trees with
   build output (`dist/`, a local `node_modules`) would pile up until the owner passes the flag.
+
+## Decisions (owner, 2026-12-20)
+
+1. Option B: the preview lists the ignored files a removal would delete, without the configured copy and
+   symlink entries; what is removed does not change.
