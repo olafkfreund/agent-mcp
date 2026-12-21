@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 196
 tiers:
   1: "light — one test file, two changed lines, checked by node --test and npm run check"
