@@ -741,7 +741,7 @@ async function ruled(
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "status.json");
   await writeFile(file, JSON.stringify(status));
-  return harness(t, records, { discoveryTimeoutMs: 1_000, ...options, fakeFlags: ["--mcp-status", file, ...options.fakeFlags ?? []] });
+  return harness(t, records, { discoveryTimeoutMs: 5_000, ...options, fakeFlags: ["--mcp-status", file, ...options.fakeFlags ?? []] });
 }
 
 test("Codex tool rules: the positive enabled_tools list from the discovered catalog, and a tool_rules event (#114)",

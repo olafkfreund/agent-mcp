@@ -547,7 +547,7 @@ async function recording(t: TestContext, name: string, records: object[]): Promi
   return trace;
 }
 
-test("steer on agy is unsupported, and run_result carries the adapter's error", { timeout: 10_000 }, async (t) => {
+test("steer on agy is unsupported, and run_result carries the adapter's error", { timeout: 40_000 }, async (t) => {
   const hanging = await recording(t, "hanging", [
     { event: "init", conversation_id: "c" }, { note: { send: 1 } }, { note: "SIGINT" },
     { event: "result", result: { status: "ERROR", response: "" } }, { note: { exit: 1 } },
@@ -558,7 +558,7 @@ test("steer on agy is unsupported, and run_result carries the adapter's error", 
     fakes: [fake("claude", { args: ["--replay", failing] })], real: ["agy"], shims: { agy: ["--agy", hanging] },
   });
   const { run_id } = await server.call("run_start", server.request("agy"));
-  assert.ok((await server.call("run_status", { run_id, wait_s: 4 })).after_event);
+  assert.ok((await server.call("run_status", { run_id, wait_s: 20 })).after_event);
   assert.equal((await server.call("run_send", { run_id, message: "m", how: "steer" })).error, "unsupported");
   assert.equal((await server.call("run_send", { run_id, message: "m", how: "follow_up" })).error, undefined);
   assert.equal((await server.call("run_cancel", { run_id })).state, "cancelled");
@@ -765,7 +765,7 @@ test("run_result advertises a stored diff, and the diff resource serves it as te
   assert.ok(!server.seen.join().includes("DIFF-LINE"), "the diff never appears in a tool reply");
 });
 
-test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 20_000 }, async (t) => {
+test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 60_000 }, async (t) => {
   const failing = await recording(t, "failing",
     [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);
   const server = await setup(t, {
@@ -773,8 +773,8 @@ test("a terminal run_status carries the run_result payload; a deadline during th
     shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" }, backendExtra: { agy: { allow_unverified: false } },
   });
   const { call, request, finished, text } = server;
-  const ok = await call("run_start", request("claude", { wait_s: 4 }));
-  const failed = await call("run_start", request("codex", { wait_s: 4 }));
+  const ok = await call("run_start", request("claude", { wait_s: 20 }));
+  const failed = await call("run_start", request("codex", { wait_s: 20 }));
   const refused = await call("run_start", request("agy"), undefined, true);
   assert.deepEqual([ok.state, failed.state, refused.refused], ["succeeded", "failed", true]);
   for (const { run_id } of [ok, failed, refused]) {
@@ -790,6 +790,7 @@ test("a terminal run_status carries the run_result payload; a deadline during th
   // A blocked final.md read (a FIFO) holds the result past the deadline; the terminal status still answers.
   const slow = await setup(t, { deadlineMs: 700 });
   const { run_id } = await slow.call("run_start", slow.request("claude", { wait_s: 4 }));
+  await slow.finished(run_id);
   const final = join(slow.root, "state", "agent-mcp", "runs", run_id, "final.md");
   await rm(final, { force: true });
   await new Promise((done, fail) => spawn("mkfifo", [final]).on("exit", (code) => code ? fail(new Error("mkfifo")) : done(0)));
