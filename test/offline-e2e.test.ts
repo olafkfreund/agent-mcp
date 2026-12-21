@@ -45,10 +45,10 @@ test("the fake answers a Claude Messages turn: a Read of probe.txt, then FIXTURE
   const dir = mkdtempSync(join(tmpdir(), "fake-messages-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "requests.jsonl");
-  const port = 18000 + Math.floor(Math.random() * 1000);
-  const fake = fork(new URL("./offline/fake-provider.ts", import.meta.url), [String(port), log, dir], { execArgv: [] });
+  const fake = fork(new URL("./offline/fake-provider.ts", import.meta.url), ["0", log, dir], { execArgv: [] });
   t.after(() => { fake.kill(); });
-  assert.equal((await once(fake, "message"))[0], "ready");
+  const [{ ready, port }] = await once(fake, "message") as [{ ready: boolean; port: number }];
+  assert.equal(ready, true);
   const turn = async (messages: unknown[]) => {
     const response = await fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, { method: "POST",
       headers: { authorization: "Bearer offline-fake", "content-type": "application/json" },
@@ -65,6 +65,8 @@ test("the fake answers a Claude Messages turn: a Read of probe.txt, then FIXTURE
   assert.equal(tool[4].delta.stop_reason, "tool_use");
   const done = await turn([user, { role: "assistant", content: [tool[1].content_block] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [{ type: "text", text: "1\tPROBE-CONTENT" }] }] }]);
+  assert.deepEqual(done.map(event => event.type), tool.map(event => event.type));
+  assert.equal(done[1].content_block.type, "text");
   assert.equal(done[2].delta.text, "FIXTURE-DONE");
   assert.equal(done[4].delta.stop_reason, "end_turn");
   const rows = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));

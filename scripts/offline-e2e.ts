@@ -147,7 +147,7 @@ requires_openai_auth = false
     });
     const fakeExit = once(fake, "exit");
     const [ready] = await Promise.race([once(fake, "message"), fakeExit]);
-    assert.equal(ready, "ready", "fake failed to start");
+    assert.equal((ready as { ready?: boolean } | undefined)?.ready, true, "fake failed to start");
     const preflight = await selfTest(queries);
     // The downloaded binary's first run is watched too, and must not reach out (#188).
     assert.equal(parseVersion(execFileSync(binary, ["--version"], { env, encoding: "utf8" })), pins[backend].version);
@@ -189,8 +189,8 @@ requires_openai_auth = false
     if (fault === "wrong-port") {
       assert(rows.length > 0 && requests.length === 0 && state !== "succeeded", "expected only rejected connections");
     } else if (fault === "stall") {
-      assert(requests.some(row => row.method === "POST" && (row.url === "/v1/responses" || row.url?.split("?")[0] === "/v1/messages")),
-        "no stalled request");
+      const wire = backend === "claude" ? "/v1/messages" : "/v1/responses";
+      assert(requests.some(row => row.method === "POST" && row.url?.split("?")[0] === wire), "no stalled request");
       assert.equal(state, "timed_out");
     } else if (fault !== "egress") {
       if (backend === "claude") checkClaudeResult(state, result.final_text, requests);

@@ -100,7 +100,8 @@ async function main() {
     });
   });
   await once(server.listen(port + Number(wrongPort), "127.0.0.1"), "listening");
-  process.send?.("ready");
+  // The port it listens on, so a caller may pass 0 and let the OS pick a free one.
+  process.send?.({ ready: true, port: (server.address() as import("node:net").AddressInfo).port });
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) await main();

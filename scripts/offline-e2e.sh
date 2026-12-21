@@ -22,9 +22,11 @@ docker pull -q "$image" > /dev/null
 for mode in "$@"; do
   case $mode in normal) fault= ;; stall|wrong-port|egress) fault="--fault $mode" ;; *) echo "unknown mode: $mode" >&2; exit 2 ;; esac
   echo "== offline-e2e: $backend $mode"
-  # seccomp and apparmor are relaxed so Codex's bwrap can create its namespaces (#177 plan step 1).
+  # seccomp and apparmor are relaxed only for Codex, so its bwrap can create its namespaces (#177 plan step 1).
+  relax=
+  [ "$backend" = codex ] && relax="--security-opt seccomp=unconfined --security-opt apparmor=unconfined"
   # shellcheck disable=SC2086
-  docker run --rm --network none --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  docker run --rm --network none $relax \
     -v "$repo:/repo:ro" -v "$work/$backend:/$backend:ro" -v "$repo/test/offline/resolv.conf:/etc/resolv.conf:ro" \
     "$image" node /repo/scripts/offline-e2e.ts --sentinel "$sentinel" --backend "$backend" $fault
 done

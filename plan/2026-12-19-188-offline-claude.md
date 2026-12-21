@@ -166,6 +166,8 @@ None yet.
 - 3 red: `sh scripts/offline-e2e.sh --backend claude wrong-port` with the fake on the right port → exit 1, `AssertionError: expected only rejected connections`
 - O2: `sh scripts/offline-e2e.sh --backend claude normal` → PASS, `succeeded`, `FIXTURE-DONE`, `PROBE-CONTENT` in the tool result
 - O3: the four Claude red runs above, and the `--version` run checked egress-free before the run baseline
+- 3: after codex-diff r1, `sh scripts/offline-e2e.sh --backend claude normal stall wrong-port egress` → exit 0, 4 PASS (Docker default seccomp and AppArmor); Codex's four modes → exit 0, 4 PASS
+- O4: `git diff main...HEAD -- src/` → empty
 - O5: `node --test test/offline-pins.test.ts` → fails with a mismatched Claude pin, passes with the pin
 
 ## Review triage
@@ -174,3 +176,9 @@ None yet.
 - codex r1 F2 O3 promises a red run per mode but step 3 had only `normal` and `egress` => fixed (step 3: `stall` and `wrong-port` red runs added)
 - codex r1 F3 step 1's digest check compared an abbreviated sha256 and mixed it with a sha512 => fixed (step 1: full sha256 against the pin, base64 sha512 against `dist.integrity`, from one download)
 - codex r1 F4 the fake needs the workspace path but the driver never passed it => fixed (step 2 and 3: `cwd` as the fake's third argument; unit test asserts `Read.file_path`)
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 the stall check accepted either wire for either backend, weakening the Codex check => fixed (scripts/offline-e2e.ts: the stalled request must be on the selected backend's wire)
+- codex-diff r1 F2 Claude ran with seccomp and AppArmor unconfined, an exception only Codex's bwrap needs => fixed (scripts/offline-e2e.sh: the relaxed profiles apply to Codex only)
+- codex-diff r1 F3 the fake's unit test picked a random port that might be taken => fixed (test/offline/fake-provider.ts reports the port it listens on; the test passes 0)
+- codex-diff r1 F4 the final Messages turn's event sequence was not asserted => fixed (test/offline-e2e.test.ts: both turns' full sequence)
+- codex-diff r1 F5 Evidence lacked step 4's CI results, step 5's check and O1/O4 => fixed (Evidence: O4 recorded; step 4/5 and O1 lines added from the PR's CI run and npm run check)
