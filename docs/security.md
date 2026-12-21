@@ -181,7 +181,9 @@ owner-only directory. Treat each answer as advice that needs verification.
   work, a live lock, unmerged commits, or a branch, `HEAD` or repository that
   no longer matches the record. It uses `git worktree remove` and
   `git branch -d` without force, so git refuses anything dirty or unmerged too.
-  Ignored files are treated as disposable. The lock is agent-mcp's own, so a
+  Ignored files are deleted with the tree; the preview names them (#190), but
+  leaves out the configured `copy` and `symlink` entries, which come from the
+  source checkout. The lock is agent-mcp's own, so a
   worktree moved with plain `git` between the last check and the removal is
   not caught.
 - `worktree clean --include-dirty` (#182) scans `/proc` for processes holding

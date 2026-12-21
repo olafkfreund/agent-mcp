@@ -807,7 +807,7 @@ async function o1Fixture(t: TestContext) {
   return { ...context, mask };
 }
 
-// Taken once from the #186 code (main at 5e963ac), before #182 changed the preview.
+// Taken once from the #186 code (main at 5e963ac), before #182 changed the preview; #190 adds the ignored-files why.
 const O1_EXPECTED = {
   entries: [
     { path: "<root>/trees/myrepo/agent/implement-o1-merge", outcome: "would remove" },
@@ -815,7 +815,7 @@ const O1_EXPECTED = {
     { path: "<root>/trees/myrepo/agent/implement-o1-unmer", outcome: "kept", why: "unmerged commits" },
     { path: "<root>/trees/myrepo/agent/implement-o1-modif", outcome: "kept", why: "uncommitted changes" },
     { path: "<root>/trees/myrepo/agent/implement-o1-untra", outcome: "kept", why: "uncommitted changes" },
-    { path: "<root>/trees/myrepo/agent/implement-o1-ignor", outcome: "would remove" },
+    { path: "<root>/trees/myrepo/agent/implement-o1-ignor", outcome: "would remove", why: "1 ignored: build/" },
     { path: "<root>/trees/myrepo/agent/implement-o1-gone-", outcome: "would drop" },
   ],
   items: [
@@ -830,6 +830,69 @@ test("#182 O1: without --include-dirty the preview is what #186 printed", { skip
   const { stateDir, config, mask } = await o1Fixture(t);
   const preview = await cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY });
   assert.deepEqual(mask(preview), O1_EXPECTED);
+});
+
+/** One removable tree with extra ignore rules and the given files, previewed alone (#190). */
+async function ignoredPreview(t: TestContext, files: string[],
+  { exclude = [] as string[], worktrees = {}, arm = () => {} } = {}) {
+  const context = await cleaning(t, worktrees);
+  await writeFile(join(context.source, ".git", "info", "exclude"), exclude.join("\n") + "\n");
+  const made = await context.create();
+  const preview = () => cleanWorktrees({ stateDir: context.stateDir, config: context.config, now: Date.now() + 30 * DAY });
+  const { items: before } = await preview();
+  for (const file of files) {
+    await mkdir(dirname(join(made.path, file)), { recursive: true });
+    await writeFile(join(made.path, file), "x");
+  }
+  arm();
+  const after = await preview();
+  assert.equal(before.length, 1);
+  assert.deepEqual(after.items, before, "the token item is unchanged (#190 O3)");
+  assert.equal(after.entries[0]?.outcome, "would remove");
+  return after.entries[0]?.why;
+}
+
+const linked = { copy: [".env"], symlink: ["node_modules"] };
+
+test("#190 O1: the preview names ignored files, without configured copies and links", { skip: !linux }, async (t) => {
+  assert.equal(await ignoredPreview(t, ["build/out.bin", "notes.db", ".env", "node_modules/pkg/index.js"],
+    { exclude: ["notes.db"], worktrees: linked }), "2 ignored: build/, notes.db");
+});
+
+test("#190 O1: more than three ignored names show three and an ellipsis", { skip: !linux }, async (t) => {
+  assert.equal(await ignoredPreview(t, ["a.log", "b.log", "c.log", "d.log", "e.log"], { exclude: ["*.log"] }),
+    "5 ignored: a.log, b.log, c.log, …");
+});
+
+test("#190 O1: a configured copy inside an ignored folder is left out, its siblings are not", { skip: !linux }, async (t) => {
+  const options = { exclude: ["cache/"], worktrees: { copy: ["cache/.env"] } };
+  assert.equal(await ignoredPreview(t, ["cache/.env"], options), undefined);
+  assert.equal(await ignoredPreview(t, ["cache/.env", "cache/db"], options), "1 ignored: cache/db");
+});
+
+test("#190 O1: control characters in a name are escaped on one line", { skip: !linux }, async (t) => {
+  const why = await ignoredPreview(t, ["evil\x1b[31m\nx.log"], { exclude: ["*.log"] });
+  assert.equal(why, "1 ignored: evil\\u001b[31m\\u000ax.log");
+});
+
+test("#190 O2: a tree whose only ignored files are configured copies and links previews as before", { skip: !linux }, async (t) => {
+  assert.equal(await ignoredPreview(t, [".env", "node_modules/pkg/index.js"], { worktrees: linked }), undefined);
+  assert.equal(await ignoredPreview(t, []), undefined);
+});
+
+test("#190 O3: a failed listing keeps the tree removable and says the list is missing", { skip: !linux }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-git-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  await writeFile(join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = --directory ] && exit 1; done\nexec '${real}' "$@"\n`, { mode: 0o700 });
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; });
+  const arm = () => { process.env.PATH = `${bin}:${path}`; };
+  assert.equal(await ignoredPreview(t, ["build/out.bin"], { arm }), "ignored files not listed");
+});
+
+test("#190: a character above U+FFFF is escaped whole", { skip: !linux }, async (t) => {
+  assert.equal(await ignoredPreview(t, ["\u{e0001}.log"], { exclude: ["*.log"] }), "1 ignored: \\u{e0001}.log");
 });
 
 test("#182 O1: a clean-tree token refuses once the tree became dirty, and the work stays", { skip: !linux }, async (t) => {
