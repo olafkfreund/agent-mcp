@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 188
 intent: intent/2026-12-19-188-offline-claude.md
 ---
