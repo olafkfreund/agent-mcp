@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 198
 tiers:
   1: "light — test-only edits in test/server.test.ts (about 6 lines), checked by a CPU-throttled run that fails today"
