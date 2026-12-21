@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 188
 spec: spec/2026-12-19-188-offline-claude.md
 tiers:
