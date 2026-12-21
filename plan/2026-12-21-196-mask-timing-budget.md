@@ -86,4 +86,14 @@ None yet.
 
 ## Evidence
 
+- 1: 837e969
+- 1: `node --test test/secrets.test.ts` → pass 8, fail 0
+- 1: `npm run check` → exit 0; tests 996, pass 995, fail 0
+- O1: `node --test test/secrets.test.ts` → pass 8, fail 0; the four 5 MiB cases take 26-208 ms against the 2000 ms budget
+- O1: `node redos.mjs` (a naive `-----BEGIN ...-----[\s\S]*?-----END \1-----` regex on the test's private_key fixture) → 64/128/256/512 KiB take 9/34/134/526 ms, quadratic; about 53 s at 5 MiB, over 2000 ms from about 1 MiB
+
 ## Review triage
+
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 the plan does not show that 2000 ms still catches the super-linear regression the test guards => fixed (measured a naive BEGIN..END block regex on the test's fixture: quadratic, about 53 s at 5 MiB; recorded under Evidence O1)
+- codex-diff r1 F2 `npm run check` result not recorded => fixed (`npm run check` → exit 0, 996 tests, 0 failed; recorded under Evidence 1)
