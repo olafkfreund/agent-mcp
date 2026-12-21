@@ -103,7 +103,12 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- Step 1: both edited server setups also get `deadlineMs: 25_000` (lines 558 and 773). The per-call deadline
+  (default 5 s, `src/runs.ts:442` and `:1570`) caps `wait_s`, so `wait_s: 20` alone could not wait past 5 s
+  (codex-diff r1 F2). The FIFO setup keeps its 700 ms deadline.
+- Step 2: the inherit-mode case's thread-inventory delay goes from 1.5 s to 6 s (`test/codex.test.ts:947`), so
+  it still arrives after the 5 s discovery timeout and still proves inherit runs apply no deadline
+  (codex-diff r1 F1). That test grows from about 2.6 s to 7 s.
 
 ## Evidence
 

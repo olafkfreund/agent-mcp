@@ -555,7 +555,7 @@ test("steer on agy is unsupported, and run_result carries the adapter's error", 
   const failing = await recording(t, "failing",
     [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);
   const server = await setup(t, {
-    fakes: [fake("claude", { args: ["--replay", failing] })], real: ["agy"], shims: { agy: ["--agy", hanging] },
+    fakes: [fake("claude", { args: ["--replay", failing] })], real: ["agy"], shims: { agy: ["--agy", hanging] }, deadlineMs: 25_000,
   });
   const { run_id } = await server.call("run_start", server.request("agy"));
   assert.ok((await server.call("run_status", { run_id, wait_s: 20 })).after_event);
@@ -770,7 +770,7 @@ test("a terminal run_status carries the run_result payload; a deadline during th
     [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);
   const server = await setup(t, {
     fakes: [fake("claude"), fake("codex", { args: ["--replay", failing] })], real: ["agy"],
-    shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" }, backendExtra: { agy: { allow_unverified: false } },
+    shims: { agy: "[ \"$1\" = --version ] && echo 9.9.9" }, backendExtra: { agy: { allow_unverified: false } }, deadlineMs: 25_000,
   });
   const { call, request, finished, text } = server;
   const ok = await call("run_start", request("claude", { wait_s: 20 }));

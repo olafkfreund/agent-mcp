@@ -944,7 +944,7 @@ test("Codex inherit runs with tool rules keep the tool-rule check without allow-
 
     const slow = await ruled(t, {
       server: discovered,
-      thread: [{ ...page([row(["status"])]), delayMs: 1_500 }],
+      thread: [{ ...page([row(["status"])]), delayMs: 6_000 }],
     });
     assert.equal((await (await slow.start(spec)).done).status, "succeeded");
     assert.ok((await slow.messages()).some(({ method }) => method === "turn/start"));
