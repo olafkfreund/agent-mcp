@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 128
 tiers:
   1: "light — one line in one documentation file, checked by rendering the diagram"
