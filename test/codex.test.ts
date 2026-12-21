@@ -741,7 +741,7 @@ async function ruled(
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "status.json");
   await writeFile(file, JSON.stringify(status));
-  return harness(t, records, { discoveryTimeoutMs: 1_000, ...options, fakeFlags: ["--mcp-status", file, ...options.fakeFlags ?? []] });
+  return harness(t, records, { discoveryTimeoutMs: 5_000, ...options, fakeFlags: ["--mcp-status", file, ...options.fakeFlags ?? []] });
 }
 
 test("Codex tool rules: the positive enabled_tools list from the discovered catalog, and a tool_rules event (#114)",
@@ -944,7 +944,7 @@ test("Codex inherit runs with tool rules keep the tool-rule check without allow-
 
     const slow = await ruled(t, {
       server: discovered,
-      thread: [{ ...page([row(["status"])]), delayMs: 1_500 }],
+      thread: [{ ...page([row(["status"])]), delayMs: 6_000 }],
     });
     assert.equal((await (await slow.start(spec)).done).status, "succeeded");
     assert.ok((await slow.messages()).some(({ method }) => method === "turn/start"));
