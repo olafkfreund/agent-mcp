@@ -157,6 +157,15 @@ None yet.
 - 1: `node --test test/offline-pins.test.ts` → 5 pass, 0 fail
 - 1 red: the same with `pins.claude.version` set to `2.1.331` → 4 pass, 1 fail
 - 2: `node --test test/offline-e2e.test.ts` → 9 pass, 0 fail (new: the fake's Claude Messages turn)
+- 3: `node --test test/offline-e2e.test.ts` → 14 pass, 0 fail; `tsc --noEmit -p tsconfig.test.json` → clean
+- 3: `sh scripts/offline-e2e.sh --backend claude normal stall wrong-port egress` → exit 0, four PASS: normal `succeeded` 2 requests; stall `timed_out`; wrong-port `timed_out`, 0 requests, 7 rejected connections; egress `succeeded` with DNS queries for `api.anthropic.com` caught (p620, Docker)
+- 3: `sh scripts/offline-e2e.sh normal stall wrong-port egress` (Codex) → exit 0, four PASS
+- 3 red: `sh scripts/offline-e2e.sh --backend claude normal` with the fake answering `FIXTURE-WRONG` → exit 1, `AssertionError: Expected values to be strictly equal`
+- 3 red: `sh scripts/offline-e2e.sh --backend claude egress` with the traffic switch left on → exit 1, `AssertionError: {"baseline":[1,1],"end":[1,1],"queries":[]}`
+- 3 red: `sh scripts/offline-e2e.sh --backend claude stall` with the fake answering instead of stalling → exit 1, `AssertionError: Expected values to be strictly equal` (state)
+- 3 red: `sh scripts/offline-e2e.sh --backend claude wrong-port` with the fake on the right port → exit 1, `AssertionError: expected only rejected connections`
+- O2: `sh scripts/offline-e2e.sh --backend claude normal` → PASS, `succeeded`, `FIXTURE-DONE`, `PROBE-CONTENT` in the tool result
+- O3: the four Claude red runs above, and the `--version` run checked egress-free before the run baseline
 - O5: `node --test test/offline-pins.test.ts` → fails with a mismatched Claude pin, passes with the pin
 
 ## Review triage

@@ -5,12 +5,14 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { checkResult, parseVersion, readCounters } from "../scripts/offline-e2e.ts";
+import { checkClaudeResult, checkResult, parseVersion, readCounters } from "../scripts/offline-e2e.ts";
 
 test("version matches the pin and distinguishes mismatch and garbage", () => {
   assert.equal(parseVersion("codex-cli 0.178.0\n"), "0.178.0");
   assert.notEqual(parseVersion("codex-cli 0.177.0"), "0.178.0");
   assert.equal(parseVersion("garbage"), undefined);
+  assert.equal(parseVersion("2.1.332 (Claude Code)\n"), "2.1.332");
+  assert.equal(parseVersion("2.1.332 (Claude Code) extra"), undefined);
 });
 
 test("route counters are required and located by name", () => {
@@ -71,3 +73,20 @@ test("the fake answers a Claude Messages turn: a Read of probe.txt, then FIXTURE
     { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "m", user: "offline-probe", output: "1\tPROBE-CONTENT", tools: ["Read", "Bash"] },
   ]);
 });
+
+const claudeFirst = { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "sonnet", user: "offline-probe", output: null,
+  tools: ["Bash", "Glob", "Grep", "Read", "ToolSearch"] };
+const claudeSecond = { ...claudeFirst, output: "1\tPROBE-CONTENT" };
+test("a Claude ask with the Read result and only read tools passes (#188)", () => {
+  checkClaudeResult("succeeded", "FIXTURE-DONE", [claudeFirst, claudeSecond]);
+});
+for (const [name, rows, pattern] of [
+  ["a write tool", [claudeFirst, { ...claudeSecond, tools: [...claudeFirst.tools, "Write"] }], /write or MCP tool/],
+  ["an MCP tool", [{ ...claudeFirst, tools: [...claudeFirst.tools, "mcp__x__y"] }, claudeSecond], /write or MCP tool/],
+  ["missing auth", [claudeFirst, { ...claudeSecond, auth: false }], /authorization/],
+  ["missing PROBE-CONTENT", [claudeFirst, { ...claudeSecond, output: "1\tother" }], /PROBE-CONTENT/],
+] as const) {
+  test(`a Claude ask with ${name} fails (#188)`, () => {
+    assert.throws(() => checkClaudeResult("succeeded", "FIXTURE-DONE", rows as never), pattern);
+  });
+}

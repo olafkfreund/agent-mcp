@@ -14,7 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { FixtureRequest } from "../test/offline/fake-provider.ts";
 
 export function parseVersion(text: string) {
-  return /^codex-cli\s+(\S+)/.exec(text.trim())?.[1];
+  return (/^codex-cli\s+(\S+)$/.exec(text.trim()) ?? /^(\S+) \(Claude Code\)$/.exec(text.trim()))?.[1];
 }
 
 export function readCounters(snmp: string, snmp6: string) {
@@ -43,6 +43,25 @@ export function checkResult(state: unknown, finalText: unknown, requests: Fixtur
   assert.equal(written, false, "written.txt exists");
 }
 
+const WRITE_TOOLS = ["Edit", "Write", "NotebookEdit"];
+
+/** A Claude ask (#188): the Read of probe.txt came back, and Claude was offered no write or MCP tool. */
+export function checkClaudeResult(state: unknown, finalText: unknown, requests: FixtureRequest[]) {
+  assert.equal(state, "succeeded");
+  assert.equal(finalText, "FIXTURE-DONE");
+  assert.equal(requests.length, 2, "expected two requests");
+  for (const request of requests) {
+    assert.equal(request.method, "POST");
+    assert.equal(request.url?.split("?")[0], "/v1/messages");
+    assert.equal(request.auth, true, "no authorization header");
+    const offered = request.tools ?? [];
+    assert(offered.includes("Read"), "Read not offered");
+    assert(!offered.some(tool => WRITE_TOOLS.includes(tool) || tool.startsWith("mcp__")), `write or MCP tool offered: ${offered}`);
+  }
+  assert.equal(requests[0].output, null);
+  assert(requests[1].output?.includes("PROBE-CONTENT"), "missing PROBE-CONTENT");
+}
+
 async function counters() {
   return readCounters(await readFile("/proc/net/snmp", "utf8"), await readFile("/proc/net/snmp6", "utf8"));
 }
@@ -67,33 +86,39 @@ async function present(path: string) {
 }
 
 async function main() {
-  const { values: { fault, sentinel, codex } } = parseArgs({ options: {
-    fault: { type: "string" }, sentinel: { type: "string" }, codex: { type: "string", default: "/codex" },
+  const { values: { fault, sentinel, backend, codex, claude } } = parseArgs({ options: {
+    fault: { type: "string" }, sentinel: { type: "string" }, backend: { type: "string", default: "codex" },
+    codex: { type: "string", default: "/codex" }, claude: { type: "string", default: "/claude" },
   } });
   assert(fault === undefined || ["wrong-port", "stall", "egress"].includes(fault), "unknown fault");
+  assert(backend === "codex" || backend === "claude", "unknown backend");
   assert.deepEqual((await readFile("/proc/net/dev", "utf8")).split("\n").filter(line => line.includes(":"))
     .map(line => line.split(":")[0].trim()), ["lo"]);
   if (sentinel !== undefined) assert.equal(await present(sentinel), false, "host sentinel visible");
   const pins = JSON.parse(await readFile(new URL("../test/offline/pins.json", import.meta.url), "utf8"));
-  const binary = resolve(codex, pins.codex.binary);
+  const binary = resolve(backend === "claude" ? claude : codex, pins[backend].binary);
   // Codex declines to set up its helper binaries under /tmp, so the run's dirs live under HOME.
   const root = await mkdtemp(join(homedir(), "offline-e2e-"));
   const cwd = join(root, "work");
+  const port = 18431;
+  // Claude reaches the fake through these, passed only by the overlay's extra_env; childEnv still strips API keys.
+  const claudeEnv: Record<string, string> = backend !== "claude" ? {} : {
+    CLAUDE_CONFIG_DIR: join(root, "claude"), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, CLAUDE_CODE_OAUTH_TOKEN: "offline-fake",
+    ...(fault !== "egress" && { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }) };
   const env = { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: join(root, "home"), CODEX_HOME: join(root, "codex"),
-    XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), AGENT_MCP_CONFIG: join(root, "overlay.json") };
+    XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), AGENT_MCP_CONFIG: join(root, "overlay.json"),
+    ...claudeEnv };
   const sink = createSocket("udp4");
   const client = new Client({ name: "offline-e2e", version: "1" });
   let fake;
   try {
-    for (const dir of [cwd, env.HOME, env.CODEX_HOME, env.XDG_CONFIG_HOME, env.XDG_STATE_HOME]) await mkdir(dir);
-    assert.equal(parseVersion(execFileSync(binary, ["--version"], { env, encoding: "utf8" })), pins.codex.version);
+    for (const dir of [cwd, env.HOME, env.CODEX_HOME, env.XDG_CONFIG_HOME, env.XDG_STATE_HOME, ...(claudeEnv.CLAUDE_CONFIG_DIR ? [claudeEnv.CLAUDE_CONFIG_DIR] : [])]) await mkdir(dir);
     const git = (...args: string[]) => execFileSync("git", args, { cwd, env });
     git("init", "-q");
     await writeFile(join(cwd, "probe.txt"), "PROBE-CONTENT\n");
     git("add", "probe.txt");
     git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "probe");
-    const port = 18431;
-    await writeFile(join(env.CODEX_HOME, "config.toml"), `model = "fake-model"
+    if (backend === "codex") await writeFile(join(env.CODEX_HOME, "config.toml"), `model = "fake-model"
 model_provider = "fake"
 ${fault === "egress" ? "" : "[analytics]\nenabled = false\n[features]\nplugins = false"}
 [model_providers.fake]
@@ -103,8 +128,9 @@ wire_api = "responses"
 requires_openai_auth = false
 `);
     const roles = Object.fromEntries(["manager", "reviewer", "worker", "explorer"].map(role =>
-      [role, { codex: { model: "fake-model", effort: "low" } }]));
-    await writeFile(env.AGENT_MCP_CONFIG, JSON.stringify({ roles, backends: { codex: { binary } } }));
+      [role, backend === "codex" ? { codex: { model: "fake-model", effort: "low" } } : { claude: { model: "sonnet" } }]));
+    await writeFile(env.AGENT_MCP_CONFIG, JSON.stringify({ roles, backends: backend === "codex" ? { codex: { binary } }
+      : { claude: { binary, extra_env: Object.keys(claudeEnv).filter(key => key !== "CLAUDE_CONFIG_DIR") } } }));
     const queries: string[] = [];
     sink.on("message", packet => {
       const labels = [];
@@ -116,13 +142,17 @@ requires_openai_auth = false
     await once(sink, "listening");
     const log = join(root, "requests.jsonl");
     await writeFile(log, "");
-    fake = fork(new URL("../test/offline/fake-provider.ts", import.meta.url), [String(port), log], {
+    fake = fork(new URL("../test/offline/fake-provider.ts", import.meta.url), [String(port), log, cwd], {
       env: { ...env, FAKE_FAULT: fault }, execArgv: [],
     });
     const fakeExit = once(fake, "exit");
     const [ready] = await Promise.race([once(fake, "message"), fakeExit]);
     assert.equal(ready, "ready", "fake failed to start");
-    const baseline = await selfTest(queries);
+    const preflight = await selfTest(queries);
+    // The downloaded binary's first run is watched too, and must not reach out (#188).
+    assert.equal(parseVersion(execFileSync(binary, ["--version"], { env, encoding: "utf8" })), pins[backend].version);
+    assert.deepEqual({ counters: await counters(), queries }, { counters: preflight, queries: [] }, "egress during --version");
+    const baseline = await counters();
     console.log("Preflight passed for loopback isolation, pinned version and egress detector");
     // The SDK merges inherited variables into env. Clear them at the exec boundary.
     const transport = new StdioClientTransport({ command: "/usr/bin/env", args: ["-i",
@@ -137,7 +167,7 @@ requires_openai_auth = false
       assert(!result.isError && result.structuredContent, JSON.stringify(result.content));
       return result.structuredContent as Record<string, unknown>;
     }
-    const { run_id } = await call("run_start", { backend: "codex", kind: "ask", cwd,
+    const { run_id } = await call("run_start", { backend, kind: "ask", cwd,
       prompt: "offline-probe", timeout_s: fault === "stall" ? 15 : 60 });
     assert(typeof run_id === "string" && run_id, "run was not admitted");
     let state, after_event = 0;
@@ -159,10 +189,12 @@ requires_openai_auth = false
     if (fault === "wrong-port") {
       assert(rows.length > 0 && requests.length === 0 && state !== "succeeded", "expected only rejected connections");
     } else if (fault === "stall") {
-      assert(requests.some(row => row.method === "POST" && row.url === "/v1/responses"), "no stalled request");
+      assert(requests.some(row => row.method === "POST" && (row.url === "/v1/responses" || row.url?.split("?")[0] === "/v1/messages")),
+        "no stalled request");
       assert.equal(state, "timed_out");
     } else if (fault !== "egress") {
-      checkResult(state, result.final_text, requests, await present(join(cwd, "written.txt")));
+      if (backend === "claude") checkClaudeResult(state, result.final_text, requests);
+      else checkResult(state, result.final_text, requests, await present(join(cwd, "written.txt")));
     }
     console.log("PASS", { fault, state, requests: requests.length, connections: rows.length - requests.length, baseline, end, queries });
   } finally {
