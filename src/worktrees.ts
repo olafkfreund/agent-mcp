@@ -512,6 +512,44 @@ async function previewDirty(
   }
 }
 
+/** A child chooses these names: escape control and format characters so one can't drive the terminal or fake a line. */
+const terminalSafe = (text: string) =>
+  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => {
+    const code = char.codePointAt(0)!;
+    return code > 0xffff ? `\\u{${code.toString(16)}}` : "\\u" + code.toString(16).padStart(4, "0");
+  });
+
+/**
+ * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the configured copies
+ * and links, which come from the source checkout. Removal never depends on it: a failed listing says so instead.
+ */
+async function ignoredWhy(path: string, configured: string[]): Promise<string | undefined> {
+  const wanted = configured.map((entry) => entry.replace(/\/+$/, ""));
+  // git collapses a folder only when nothing in it is tracked, so everything below such a folder is ignored.
+  const keep = async (name: string): Promise<string[]> => {
+    const bare = name.replace(/\/$/, "");
+    // A name git could not give as UTF-8 never matches a configured path, so it is shown, not hidden.
+    if (wanted.includes(bare) && !bare.includes("\uFFFD")) return [];
+    if (!name.endsWith("/") || !wanted.some((entry) => entry.startsWith(name))) return [name];
+    // Read only a real folder of the tree, the same one before and after: a swap for a link fails the listing.
+    const dir = join(path, bare);
+    const before = await lstat(dir);
+    const children = before.isDirectory() ? await readdir(dir, { withFileTypes: true }) : undefined;
+    const after = await lstat(dir);
+    if (!children || !after.isDirectory() || after.ino !== before.ino || after.dev !== before.dev) throw new Error("changed");
+    return (await Promise.all(children.map((child) => keep(`${bare}/${child.name}${child.isDirectory() ? "/" : ""}`)))).flat();
+  };
+  let names: string[];
+  try {
+    const listed = (await probe(path, ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])).split("\0").filter(Boolean);
+    names = (await Promise.all(listed.map(keep))).flat();
+  } catch {
+    return "ignored files not listed";
+  }
+  if (!names.length) return undefined;
+  return `${names.length} ignored: ${names.slice(0, 3).map(terminalSafe).join(", ")}${names.length > 3 ? ", …" : ""}`;
+}
+
 async function previewOne(
   record: WorktreeRecord, hash: string, config: Config, now: number, dirtyStateDir?: string | false,
 ): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
@@ -560,8 +598,9 @@ async function previewOne(
     }
     const reason = await removalReason(record, config, now);
     if ("kept" in reason) return kept(reason.kept);
+    const why = await ignoredWhy(path, [...config.worktrees.copy, ...config.worktrees.symlink]);
     return {
-      entry: { path, outcome: "would remove" },
+      entry: { path, outcome: "would remove", ...(why && { why }) },
       item: {
         kind: "remove",
         run_id: record.run_id,

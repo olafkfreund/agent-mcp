@@ -16,6 +16,7 @@ import { doctor, type Probed } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
 import { childEnv, PolicyError } from "../src/policy.ts";
+import { createWorktree } from "../src/worktrees.ts";
 import { ACP_PROBE_KEY, guardFor, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
@@ -1506,6 +1507,36 @@ test("worktree clean: --include-dirty is preview-only, and an open journal is re
   const confirmed = await clean("clean", "--confirm", /--confirm (\S+)$/m.exec(preview.stdout)![1]);
   assert.equal(confirmed.code, 0);
   assert.equal(confirmed.stdout, "recovered confirm-00000000-0000-4000-8000-000000000001\n");
+});
+
+test("worktree clean names ignored files on the preview line, escaped onto one line (#190)", { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const git = (cwd: string, ...args: string[]) => new Promise<void>((resolve, reject) => execFile("git",
+    ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false", ...args],
+    (error) => error ? reject(error) : resolve()));
+  const source = join(root, "repo");
+  await mkdir(source);
+  await git(source, "init", "-q", "-b", "main");
+  await writeFile(join(source, "a.txt"), "a\n");
+  await git(source, "add", ".");
+  await git(source, "commit", "-qm", "base");
+  await writeFile(join(source, ".git", "info", "exclude"), "*.log\n");
+  const trees = join(root, "trees");
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ worktrees: { root: trees } }));
+  const made = await createWorktree({ source, runId: "ign00000-x", kind: "implement", base: "HEAD",
+    config: configSchema.parse({ worktrees: { root: trees } }), stateDir });
+  // A merged branch is removable at once, without waiting out retain_days.
+  await writeFile(join(made.path, "b.txt"), "b\n");
+  await git(made.path, "add", "b.txt");
+  await git(made.path, "commit", "-qm", "work");
+  await git(source, "merge", "-q", "--no-ff", "-m", "merge", made.branch);
+  await writeFile(join(made.path, "evil\x1b[31m\nx.log"), "x");
+  const preview = await exec([cli, "worktree", "clean"], env, root);
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.equal(preview.stdout.split("\n")[0], `would remove ${made.path} (1 ignored: evil\\u001b[31m\\u000ax.log)`);
+  assert.match(preview.stdout, /^would remove 1 worktrees$/m);
+  assert.ok(!preview.stdout.includes("\x1b"), "no raw escape reaches the terminal");
 });
 
 test("run without --backend uses the configured default, and its probe hint names that backend (#38)", { timeout: 30_000 }, async (t) => {
