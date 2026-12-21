@@ -148,6 +148,7 @@ Revert the commits. Removal and the token format never changed, so an older bina
 
 - 1: `node --test --test-name-pattern="#190|#182 O1" test/worktrees.test.ts` → 8 pass, 0 fail
 - 1 red: the same against `HEAD:src/worktrees.ts` → 2 pass, 6 fail
+- 1: after codex-diff r1, `node --test --test-name-pattern="#190|#182 O1" test/worktrees.test.ts` → 9 pass, 0 fail; `npm run lint`, both `tsc --noEmit` → clean
 - 2: `node --test --test-name-pattern="#190" test/cli.test.ts` → 1 pass, 0 fail
 - 3: `npm run check` → exit 0, 985 pass, 0 fail
 - O1: test/worktrees.test.ts
@@ -162,3 +163,8 @@ Revert the commits. Removal and the token format never changed, so an older bina
 - codex r1 F3 `printable` leaves LF unescaped, so a name could print a fake second line => fixed (Design: Rendering escapes all control and format characters at build time; O1 test (d) and step 2)
 - codex r1 F4 wrong line refs (`src/commands.ts:583`, `:591`, `docs/security.md:184`) and the fixture's ignore rules don't cover the new names => fixed (refs corrected; step 1 Traps)
 - codex r1 claim "`--include-dirty` already refuses a tree with ignored files" refuted: an ignored-only tree takes the clean path with the flag too => fixed (Design paragraph 1)
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 a folder swapped for a symlink between the listing and `readdir` would be followed, printing names from outside the tree => fixed (src/worktrees.ts: `lstat` before and after `readdir`, same `dev`/`ino` and a real folder, else the listing fails to `ignored files not listed`; the swap race itself has no test)
+- codex-diff r1 F2 a non-UTF-8 name decodes to U+FFFD and could match a configured path holding U+FFFD, hiding a file => fixed (src/worktrees.ts: a name with U+FFFD is never filtered)
+- codex-diff r1 F3 a format character above U+FFFF was escaped as its high surrogate only => fixed (src/worktrees.ts: `codePointAt`, printed as `\u{…}`; test "a character above U+FFFF is escaped whole")
+- codex-diff r1 F4 the O3 check compared only the item kind => fixed (test/worktrees.test.ts: the full token item equals a preview taken before the ignored files were added, and before the failure was armed)

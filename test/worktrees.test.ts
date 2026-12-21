@@ -833,18 +833,23 @@ test("#182 O1: without --include-dirty the preview is what #186 printed", { skip
 });
 
 /** One removable tree with extra ignore rules and the given files, previewed alone (#190). */
-async function ignoredPreview(t: TestContext, files: string[], { exclude = [] as string[], worktrees = {} } = {}) {
+async function ignoredPreview(t: TestContext, files: string[],
+  { exclude = [] as string[], worktrees = {}, arm = () => {} } = {}) {
   const context = await cleaning(t, worktrees);
   await writeFile(join(context.source, ".git", "info", "exclude"), exclude.join("\n") + "\n");
   const made = await context.create();
+  const preview = () => cleanWorktrees({ stateDir: context.stateDir, config: context.config, now: Date.now() + 30 * DAY });
+  const { items: before } = await preview();
   for (const file of files) {
     await mkdir(dirname(join(made.path, file)), { recursive: true });
     await writeFile(join(made.path, file), "x");
   }
-  const preview = await cleanWorktrees({ stateDir: context.stateDir, config: context.config, now: Date.now() + 30 * DAY });
-  assert.deepEqual(preview.items.map(({ kind }) => kind), ["remove"], "the tree stays removable (#190 O3)");
-  assert.equal(preview.entries[0]?.outcome, "would remove");
-  return preview.entries[0]?.why;
+  arm();
+  const after = await preview();
+  assert.equal(before.length, 1);
+  assert.deepEqual(after.items, before, "the token item is unchanged (#190 O3)");
+  assert.equal(after.entries[0]?.outcome, "would remove");
+  return after.entries[0]?.why;
 }
 
 const linked = { copy: [".env"], symlink: ["node_modules"] };
@@ -881,9 +886,13 @@ test("#190 O3: a failed listing keeps the tree removable and says the list is mi
   const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   await writeFile(join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = --directory ] && exit 1; done\nexec '${real}' "$@"\n`, { mode: 0o700 });
   const path = process.env.PATH;
-  process.env.PATH = `${bin}:${path}`;
   t.after(() => { process.env.PATH = path; });
-  assert.equal(await ignoredPreview(t, ["build/out.bin"]), "ignored files not listed");
+  const arm = () => { process.env.PATH = `${bin}:${path}`; };
+  assert.equal(await ignoredPreview(t, ["build/out.bin"], { arm }), "ignored files not listed");
+});
+
+test("#190: a character above U+FFFF is escaped whole", { skip: !linux }, async (t) => {
+  assert.equal(await ignoredPreview(t, ["\u{e0001}.log"], { exclude: ["*.log"] }), "1 ignored: \\u{e0001}.log");
 });
 
 test("#182 O1: a clean-tree token refuses once the tree became dirty, and the work stays", { skip: !linux }, async (t) => {

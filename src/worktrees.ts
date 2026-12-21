@@ -514,7 +514,10 @@ async function previewDirty(
 
 /** A child chooses these names: escape control and format characters so one can't drive the terminal or fake a line. */
 const terminalSafe = (text: string) =>
-  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => {
+    const code = char.codePointAt(0)!;
+    return code > 0xffff ? `\\u{${code.toString(16)}}` : "\\u" + code.toString(16).padStart(4, "0");
+  });
 
 /**
  * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the configured copies
@@ -525,9 +528,15 @@ async function ignoredWhy(path: string, configured: string[]): Promise<string | 
   // git collapses a folder only when nothing in it is tracked, so everything below such a folder is ignored.
   const keep = async (name: string): Promise<string[]> => {
     const bare = name.replace(/\/$/, "");
-    if (wanted.includes(bare)) return [];
+    // A name git could not give as UTF-8 never matches a configured path, so it is shown, not hidden.
+    if (wanted.includes(bare) && !bare.includes("\uFFFD")) return [];
     if (!name.endsWith("/") || !wanted.some((entry) => entry.startsWith(name))) return [name];
-    const children = await readdir(join(path, bare), { withFileTypes: true });
+    // Read only a real folder of the tree, the same one before and after: a swap for a link fails the listing.
+    const dir = join(path, bare);
+    const before = await lstat(dir);
+    const children = before.isDirectory() ? await readdir(dir, { withFileTypes: true }) : undefined;
+    const after = await lstat(dir);
+    if (!children || !after.isDirectory() || after.ino !== before.ino || after.dev !== before.dev) throw new Error("changed");
     return (await Promise.all(children.map((child) => keep(`${bare}/${child.name}${child.isDirectory() ? "/" : ""}`)))).flat();
   };
   let names: string[];
