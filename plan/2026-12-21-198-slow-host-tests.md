@@ -112,4 +112,18 @@ Revert the commit.
 
 ## Evidence
 
+- 1: e5b362f
+- 1: ab4b864
+- 1 red: `systemd-run --user --wait --pipe --same-dir -p CPUQuota=15% node --test --test-name-pattern="steer on agy is unsupported|a terminal run_status carries" test/server.test.ts` (before step 1) → fail: the steer test timed out after 10000 ms; the run_result test `'running' !== 'succeeded'` at line 797
+- 1: `systemd-run --user --wait --pipe --same-dir -p CPUQuota=15% node --test --test-name-pattern="steer on agy is unsupported|a terminal run_status carries" test/server.test.ts` → pass 2, fail 0 (13.2 s and 22.4 s)
+- 2: e5b362f
+- 2: `node --test test/codex.test.ts` → pass 82, fail 0; the #146 inventory test 14.1 s, the inherit case 7.0 s with the 6 s delay
+- 2: `npm run check` → exit 0; tests 996, pass 995, fail 0
+- O1: `systemd-run --user --wait --pipe --same-dir -p CPUQuota=15% node --test --test-name-pattern="steer on agy is unsupported|a terminal run_status carries" test/server.test.ts` → pass 2, fail 0
+- O2: `npm run check` → exit 0; `test/codex.test.ts:744` reads `discoveryTimeoutMs: 5_000`
+
 ## Review triage
+
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 the 5 s discovery timeout exceeds the inherit case's 1.5 s delay, so that case no longer proves inherit runs apply no deadline => fixed (ab4b864: delay 6 s, `test/codex.test.ts:947`)
+- codex-diff r1 F2 the 5 s per-call deadline caps `wait_s: 20`, so the server waits cannot exceed 5 s => fixed (ab4b864: `deadlineMs: 25_000` on both setups)
