@@ -167,6 +167,9 @@ None yet.
 - O2: `sh scripts/offline-e2e.sh --backend claude normal` → PASS, `succeeded`, `FIXTURE-DONE`, `PROBE-CONTENT` in the tool result
 - O3: the four Claude red runs above, and the `--version` run checked egress-free before the run baseline
 - 3: after codex-diff r1, `sh scripts/offline-e2e.sh --backend claude normal stall wrong-port egress` → exit 0, 4 PASS (Docker default seccomp and AppArmor); Codex's four modes → exit 0, 4 PASS
+- 4: PR #195 CI run 50770467185 → `offline-claude`, `offline-codex`, `node`, `nix`, `secrets` all pass
+- 5: `npm run check` → exit 0, 995 pass, 0 fail
+- O1: CI `offline-claude` (job 156671626075) → wrong-digest step prints `sha256sum: WARNING: 1 computed checksum did NOT match`; each of the four modes prints `Preflight passed for loopback isolation, pinned version and egress detector` and `PASS`
 - O4: `git diff main...HEAD -- src/` → empty
 - O5: `node --test test/offline-pins.test.ts` → fails with a mismatched Claude pin, passes with the pin
 
