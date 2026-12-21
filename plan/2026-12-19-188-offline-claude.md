@@ -153,6 +153,11 @@ None yet.
 
 ## Evidence
 
+- 1: `curl -fsSL <url> | sha256sum` → `1c89f2f1e0bee93742cff8de9181fc07c702ce0651f1492bb3b97487d3a84af1` (equals the pin); base64 sha512 equals `npm view … dist.integrity` (`sha512-f4JWhzwY…zLcw==`)
+- 1: `node --test test/offline-pins.test.ts` → 5 pass, 0 fail
+- 1 red: the same with `pins.claude.version` set to `2.1.331` → 4 pass, 1 fail
+- O5: `node --test test/offline-pins.test.ts` → fails with a mismatched Claude pin, passes with the pin
+
 ## Review triage
 - codex r1: 4 findings
 - codex r1 F1 the driver runs the downloaded binary (`--version`) before the DNS sink and counter baseline exist, so egress then goes unseen, and egress mode could pass on the version probe alone => fixed (step 3: detector first, `--version` asserted egress-free, the run measured from its own baseline)
