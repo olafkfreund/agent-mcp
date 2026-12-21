@@ -3,9 +3,11 @@ set -eu
 
 pins=$1
 dest=${2:?missing destination}
+backend=${3:-codex}
+case "$backend" in codex|claude) ;; *) echo "unknown backend: $backend" >&2; exit 2 ;; esac
 field() {
     node -e 'const p = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-        process.stdout.write(p.codex[process.argv[2]])' -- "$pins" "$1"
+        process.stdout.write(p[process.argv[2]][process.argv[3]])' -- "$pins" "$backend" "$1"
 }
 binary=$(field binary)
 case "/$binary/" in *'/../'*|*'//'*|*'/./'*) exit 1 ;; esac
