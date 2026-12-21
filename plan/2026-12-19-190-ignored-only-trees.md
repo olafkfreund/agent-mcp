@@ -151,6 +151,7 @@ Revert the commits. Removal and the token format never changed, so an older bina
 - 1: after codex-diff r1, `node --test --test-name-pattern="#190|#182 O1" test/worktrees.test.ts` → 9 pass, 0 fail; `npm run lint`, both `tsc --noEmit` → clean
 - 2: `node --test --test-name-pattern="#190" test/cli.test.ts` → 1 pass, 0 fail
 - 3: `npm run check` → exit 0, 985 pass, 0 fail
+- 3: after codex-diff r1, `npm run check` → exit 0, 986 pass, 0 fail
 - O1: test/worktrees.test.ts
 - O2: test/worktrees.test.ts
 - O3: test/worktrees.test.ts
