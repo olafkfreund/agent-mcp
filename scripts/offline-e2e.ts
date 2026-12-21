@@ -56,7 +56,7 @@ export function checkClaudeResult(state: unknown, finalText: unknown, requests: 
     assert.equal(request.auth, true, "no authorization header");
     const offered = request.tools ?? [];
     assert(offered.includes("Read"), "Read not offered");
-    assert(!offered.some(tool => WRITE_TOOLS.includes(tool) || tool.startsWith("mcp__")), `write or MCP tool offered: ${offered}`);
+    assert(!offered.some(tool => WRITE_TOOLS.includes(tool) || tool.startsWith("mcp__")), `write or MCP tool offered: ${offered.join(", ")}`);
   }
   assert.equal(requests[0].output, null);
   assert(requests[1].output?.includes("PROBE-CONTENT"), "missing PROBE-CONTENT");
