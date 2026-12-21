@@ -46,7 +46,7 @@ offline on 2026-12-20); the write check is that the tool list Claude sends holds
 |---|---|---|
 | O1 CI runs the exact pinned Claude CLI, digest-checked, in a no-network container with no host credentials | the `offline-claude` job on the PR: fetch with `claude`, the preflight lines (only `lo`, sentinel invisible) in its log | pre-merge |
 | O2 One agent-mcp claude ask runs end to end against the fake and returns the fixture answer | `offline-claude` `normal` mode prints `PASS` with `succeeded`, `FIXTURE-DONE`, a tool result holding `PROBE-CONTENT` | pre-merge |
-| O3 The job fails on a wrong digest, a version mismatch, egress, a timeout or missing traffic | the job's wrong-digest step and `stall`, `wrong-port`, `egress` modes pass; each mode fails once by hand when its fault is absent (step 3 red runs) | pre-merge |
+| O3 The job fails on a wrong digest, a version mismatch, egress, a timeout or missing traffic | the job's wrong-digest step and `stall`, `wrong-port`, `egress` modes pass; the detector covers the `--version` run too; each of the four modes fails once by hand when its fault is removed (step 3 red runs) | pre-merge |
 | O4 Production code is unchanged | `git diff origin/main -- src/` is empty | pre-merge |
 | O5 Bumping claudeTestedVersion without the pin fails a unit test | `node --test test/offline-pins.test.ts`, and a red run with the pin's version edited | pre-merge |
 
@@ -54,10 +54,11 @@ offline on 2026-12-20); the write check is that the tool list Claude sends holds
 
 1. test/offline/pins.json: add `"claude": { "version": "2.1.332", "url":
    "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.332.tgz",
-   "sha256": <re-taken>, "binary": "package/claude" }`. Re-take the sha256 with
-   `curl -fsSL <url> | sha256sum` and compare it with the gate's `1c89f2f1…a84af1` and with the registry's
-   `dist.integrity` (`npm view @anthropic-ai/claude-code-linux-x64@2.1.332 dist.integrity`, sha512 of the same
-   bytes); stop and report if any differ. scripts/offline-fetch.sh: take the backend as `$3`, default `codex`,
+   "sha256": "1c89f2f1e0bee93742cff8de9181fc07c702ce0651f1492bb3b97487d3a84af1", "binary": "package/claude" }`.
+   Before pinning, download the url once to a file; its full SHA-256 (`sha256sum <file>`) must equal those 64
+   characters, and its SHA-512 in base64 (`openssl dgst -sha512 -binary <file> | base64 -w0`) must equal the
+   part after `sha512-` of `npm view @anthropic-ai/claude-code-linux-x64@2.1.332 dist.integrity`. Stop and
+   report if either differs. scripts/offline-fetch.sh: take the backend as `$3`, default `codex`,
    accept only `codex` or `claude`, and read `p[backend]` in `field()` (line 7). test/offline-pins.test.ts:
    assert `pins.claude.version === claudeTestedVersion` (import from `src/backends/claude.ts`), the url
    names `claude-code-linux-x64-<version>.tgz`, the sha256 shape; run the wrong-digest test for both
@@ -70,16 +71,22 @@ offline on 2026-12-20); the write check is that the tool list Claude sends holds
    Skills: none
 2. test/offline/fake-provider.ts: serve `POST /v1/messages` (any query string) beside `/v1/responses`.
    Stream SSE: `message_start`; for a request whose last message holds no `tool_result`, a `tool_use` block
-   (`id` `toolu_1`, `name` `Read`, `input` via one `input_json_delta` of `{"file_path": "probe.txt"}` resolved
-   by the fake against the `cwd` it is given as a third argument) and `message_delta` `stop_reason: tool_use`;
-   for one that holds a `tool_result`, a text block `FIXTURE-DONE` and `stop_reason: end_turn`; then
-   `message_stop`. Log a `FixtureRequest` row: `url`, `auth` (an `authorization` or `x-api-key` header),
+   at index 0 (`content_block_start` with `{type: "tool_use", id: "toolu_1", name: "Read", input: {}}`, one
+   `content_block_delta` `input_json_delta` whose `partial_json` is `{"file_path": "<cwd>/probe.txt"}`, where
+   `<cwd>` is the absolute fixture workspace the fake gets as its third argument, then `content_block_stop`)
+   and `message_delta` with `stop_reason: tool_use`; for one that holds a `tool_result`, a text block at
+   index 0 (`content_block_start` `{type: "text", text: ""}`, one `text_delta` `FIXTURE-DONE`,
+   `content_block_stop`) and `message_delta` with `stop_reason: end_turn`; both end with `message_stop`.
+   `message_start` carries `{id, type: "message", role: "assistant", model, content: [], stop_reason: null,
+   usage: {input_tokens: 1, output_tokens: 1}}`. Log a `FixtureRequest` row: `url`, `auth` (an `authorization` or `x-api-key` header),
    `model`, `user` (the first user text), `output` (the tool result as text), and a new `tools` field (the
    tool names). `stall` and `wrong-port` behave as today for both wires. test/offline-e2e.test.ts: start the
-   fake on a free port, post the two Messages requests in order, and check the event sequence and the log
-   rows → verify by `node --test test/offline-e2e.test.ts`.
+   fake on a free port with a temp `cwd`, post the two Messages requests to `/v1/messages?beta=true`, and
+   check the event sequence of both turns, that `Read.file_path` equals `<cwd>/probe.txt`, and the log rows
+   (url with its query string, auth, tools, output) → verify by `node --test test/offline-e2e.test.ts`.
    Deps: none
-   Traps: the Codex path must not change (its rows feed `checkResult`). Reference: the gate's `fake2.mjs`.
+   Traps: the Codex path must not change (its rows feed `checkResult`). The fake keeps working when no third
+   argument is given (Codex).
    Skills: none
 3. scripts/offline-e2e.ts: add `--backend codex|claude` (default `codex`) and `--claude` (default
    `/claude`), and for claude: `parseVersion` also reads `^(\S+) \(Claude Code\)`; `env` gains
@@ -89,17 +96,24 @@ offline on 2026-12-20); the write check is that the tool list Claude sends holds
    [the three names] }`; the run is `run_start` `backend: "claude"`. Add `checkClaudeResult(state, finalText,
    requests)`: `succeeded`, `FIXTURE-DONE`, two `POST` requests to `/v1/messages`, `auth` true, the first
    with no output, the second's output holding `PROBE-CONTENT`, and no `Edit`, `Write`, `NotebookEdit` or
-   `mcp__*` name in any request's `tools`. The stall check accepts the Messages url. The preflight, DNS
-   sink, counters and sentinel stay shared and unchanged. scripts/offline-e2e.sh: accept `--backend <b>`
+   `mcp__*` name in any request's `tools`. The stall check accepts the Messages url. The driver forks the
+   fake with `cwd` as its third argument. Detector order, for both backends: bind the DNS sink and take the
+   counter baseline (`selfTest`) before the first run of the downloaded binary; then run `--version` and
+   assert it caused no egress (no DNS query, counters equal to the baseline); then take the run's baseline
+   and run `run_start`, so `egress` mode is decided by the run alone. Otherwise the preflight, DNS sink,
+   counters and sentinel stay as they are. scripts/offline-e2e.sh: accept `--backend <b>`
    first (default `codex`), fetch with that backend into `$work/<b>`, mount it at `/<b>`, pass
    `--backend <b>` to the driver. test/offline-e2e.test.ts: unit cases for `checkClaudeResult` (passes on
    good rows; fails on a write tool, an `mcp__` tool, missing auth, missing `PROBE-CONTENT`) and the Claude
    `parseVersion` → verify by `node --test test/offline-e2e.test.ts`, then `sh scripts/offline-e2e.sh
    --backend claude normal stall wrong-port egress` and `sh scripts/offline-e2e.sh normal stall wrong-port
-   egress` (both pass, Docker on p620); red runs, by hand, recorded as `3 red:` lines: `normal` with the fake
-   answering `FIXTURE-WRONG`, and `egress` with the traffic switch left on, each must fail.
+   egress` (both pass, Docker on p620); red runs for Claude, by hand with a local edit that is then reverted,
+   recorded as `3 red:` lines, each must fail: `normal` with the fake answering `FIXTURE-WRONG`; `egress`
+   with the traffic switch left on; `stall` with the driver in stall mode but the fake answering normally;
+   `wrong-port` with the driver in wrong-port mode but the fake listening on the right port.
    Deps: 1, 2
-   Traps: the container must not mount `/etc/claude-code` or `~/.claude`; the driver clears the env at the
+   Traps: the container must not mount `/etc/claude-code` or `~/.claude`; it does mount the checkout
+   read-only, so a local run assumes the checkout holds no credentials (in CI the `secrets` job scans it); the driver clears the env at the
    exec boundary (`/usr/bin/env -i`), keep that. On p620 the host's leaked processes slow `/proc` scans
    (session note), not this job. Claude's state dirs live under the run root, as Codex's do.
    Skills: none
@@ -140,3 +154,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex r1: 4 findings
+- codex r1 F1 the driver runs the downloaded binary (`--version`) before the DNS sink and counter baseline exist, so egress then goes unseen, and egress mode could pass on the version probe alone => fixed (step 3: detector first, `--version` asserted egress-free, the run measured from its own baseline)
+- codex r1 F2 O3 promises a red run per mode but step 3 had only `normal` and `egress` => fixed (step 3: `stall` and `wrong-port` red runs added)
+- codex r1 F3 step 1's digest check compared an abbreviated sha256 and mixed it with a sha512 => fixed (step 1: full sha256 against the pin, base64 sha512 against `dist.integrity`, from one download)
+- codex r1 F4 the fake needs the workspace path but the driver never passed it => fixed (step 2 and 3: `cwd` as the fake's third argument; unit test asserts `Read.file_path`)
