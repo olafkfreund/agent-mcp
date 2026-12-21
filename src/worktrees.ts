@@ -512,6 +512,35 @@ async function previewDirty(
   }
 }
 
+/** A child chooses these names: escape control and format characters so one can't drive the terminal or fake a line. */
+const terminalSafe = (text: string) =>
+  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+
+/**
+ * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the configured copies
+ * and links, which come from the source checkout. Removal never depends on it: a failed listing says so instead.
+ */
+async function ignoredWhy(path: string, configured: string[]): Promise<string | undefined> {
+  const wanted = configured.map((entry) => entry.replace(/\/+$/, ""));
+  // git collapses a folder only when nothing in it is tracked, so everything below such a folder is ignored.
+  const keep = async (name: string): Promise<string[]> => {
+    const bare = name.replace(/\/$/, "");
+    if (wanted.includes(bare)) return [];
+    if (!name.endsWith("/") || !wanted.some((entry) => entry.startsWith(name))) return [name];
+    const children = await readdir(join(path, bare), { withFileTypes: true });
+    return (await Promise.all(children.map((child) => keep(`${bare}/${child.name}${child.isDirectory() ? "/" : ""}`)))).flat();
+  };
+  let names: string[];
+  try {
+    const listed = (await probe(path, ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])).split("\0").filter(Boolean);
+    names = (await Promise.all(listed.map(keep))).flat();
+  } catch {
+    return "ignored files not listed";
+  }
+  if (!names.length) return undefined;
+  return `${names.length} ignored: ${names.slice(0, 3).map(terminalSafe).join(", ")}${names.length > 3 ? ", …" : ""}`;
+}
+
 async function previewOne(
   record: WorktreeRecord, hash: string, config: Config, now: number, dirtyStateDir?: string | false,
 ): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
@@ -560,8 +589,9 @@ async function previewOne(
     }
     const reason = await removalReason(record, config, now);
     if ("kept" in reason) return kept(reason.kept);
+    const why = await ignoredWhy(path, [...config.worktrees.copy, ...config.worktrees.symlink]);
     return {
-      entry: { path, outcome: "would remove" },
+      entry: { path, outcome: "would remove", ...(why && { why }) },
       item: {
         kind: "remove",
         run_id: record.run_id,

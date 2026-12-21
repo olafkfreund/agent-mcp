@@ -138,9 +138,16 @@ Revert the commits. Removal and the token format never changed, so an older bina
 
 ## Deviations
 
-None yet.
+- Step 1: a folder git collapses that holds a configured path is read with `readdir`, not re-listed with git.
+  `git ls-files -o -i --exclude-standard --directory -- cache/` (also `cache/*`, `:(literal)cache/`) still
+  prints `cache/`, so the planned re-listing would never end. git collapses a folder only when nothing in
+  it is tracked (with one tracked file it lists the entries), so everything below it is ignored and
+  `readdir` gives the same names. The recursion ends at the leaves.
 
 ## Evidence
+
+- 1: `node --test --test-name-pattern="#190|#182 O1" test/worktrees.test.ts` → 8 pass, 0 fail
+- 1 red: the same against `HEAD:src/worktrees.ts` → 2 pass, 6 fail
 
 ## Review triage
 - codex r1: 4 findings
