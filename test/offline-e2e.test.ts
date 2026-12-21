@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { checkResult, parseVersion, readCounters } from "../scripts/offline-e2e.ts";
 
@@ -33,3 +38,36 @@ for (const missing of second.output.split("\n")) {
       [first, { ...second, output: second.output.replace(missing, "") }], false), { message: `missing ${missing}` });
   });
 }
+
+test("the fake answers a Claude Messages turn: a Read of probe.txt, then FIXTURE-DONE (#188)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fake-messages-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "requests.jsonl");
+  const port = 18000 + Math.floor(Math.random() * 1000);
+  const fake = fork(new URL("./offline/fake-provider.ts", import.meta.url), [String(port), log, dir], { execArgv: [] });
+  t.after(() => { fake.kill(); });
+  assert.equal((await once(fake, "message"))[0], "ready");
+  const turn = async (messages: unknown[]) => {
+    const response = await fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, { method: "POST",
+      headers: { authorization: "Bearer offline-fake", "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", stream: true, tools: [{ name: "Read" }, { name: "Bash" }], messages }) });
+    const events = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    return events;
+  };
+  const user = { role: "user", content: [{ type: "text", text: "offline-probe" }] };
+  const tool = await turn([user]);
+  assert.deepEqual(tool.map(event => event.type), ["message_start", "content_block_start", "content_block_delta",
+    "content_block_stop", "message_delta", "message_stop"]);
+  assert.equal(tool[1].content_block.name, "Read");
+  assert.equal(JSON.parse(tool[2].delta.partial_json).file_path, join(dir, "probe.txt"));
+  assert.equal(tool[4].delta.stop_reason, "tool_use");
+  const done = await turn([user, { role: "assistant", content: [tool[1].content_block] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [{ type: "text", text: "1\tPROBE-CONTENT" }] }] }]);
+  assert.equal(done[2].delta.text, "FIXTURE-DONE");
+  assert.equal(done[4].delta.stop_reason, "end_turn");
+  const rows = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows, [
+    { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "m", user: "offline-probe", output: null, tools: ["Read", "Bash"] },
+    { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "m", user: "offline-probe", output: "1\tPROBE-CONTENT", tools: ["Read", "Bash"] },
+  ]);
+});

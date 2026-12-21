@@ -2,6 +2,7 @@ import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as tcpServer } from "node:net";
 import { once } from "node:events";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export interface FixtureRequest {
@@ -11,6 +12,33 @@ export interface FixtureRequest {
   model?: string;
   user?: string;
   output: string | null;
+  /** Tool names a Messages request offered (Claude); absent for Codex. */
+  tools?: string[];
+}
+
+type Block = { type?: string; text?: string; content?: unknown };
+type Message = { role?: string; content?: string | Block[] };
+const text = (content: unknown) => typeof content === "string" ? content
+  : Array.isArray(content) ? content.map((block: Block) => block.text ?? "").join("") : JSON.stringify(content);
+
+/** One Messages turn (#188): a Read of probe.txt first, then FIXTURE-DONE once the tool result comes back. */
+function messages(res: import("node:http").ServerResponse, model: string | undefined, result: boolean, cwd: string) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  const event = (type: string, fields: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+  event("message_start", { message: { id: "m", type: "message", role: "assistant", model, content: [], stop_reason: null,
+    usage: { input_tokens: 1, output_tokens: 1 } } });
+  if (result) {
+    event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+    event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "FIXTURE-DONE" } });
+  } else {
+    event("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "Read", input: {} } });
+    event("content_block_delta", { index: 0, delta: { type: "input_json_delta",
+      partial_json: JSON.stringify({ file_path: join(cwd, "probe.txt") }) } });
+  }
+  event("content_block_stop", { index: 0 });
+  event("message_delta", { delta: { stop_reason: result ? "end_turn" : "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } });
+  event("message_stop", {});
+  res.end();
 }
 
 async function main() {
@@ -26,6 +54,21 @@ async function main() {
     let body = "";
     req.setEncoding("utf8").on("data", chunk => { body += chunk; });
     req.on("end", () => {
+      const path = req.url?.split("?")[0];
+      if (path === "/v1/messages") {
+        const payload = JSON.parse(body || "{}") as { model?: string; messages?: Message[]; tools?: { name?: string }[] };
+        const last = payload.messages?.at(-1);
+        const result = Array.isArray(last?.content) ? last.content.find(block => block.type === "tool_result") : undefined;
+        const first = payload.messages?.find(message => message.role === "user")?.content;
+        log({ method: req.method, url: req.url,
+          auth: req.headers.authorization !== undefined || req.headers["x-api-key"] !== undefined, model: payload.model,
+          user: Array.isArray(first) ? first.findLast(block => block.type === "text")?.text : first,
+          output: result ? text(result.content) : null, tools: (payload.tools ?? []).map(tool => String(tool.name)) });
+        if (req.method !== "POST") { res.writeHead(404).end(); return; }
+        if (process.env.FAKE_FAULT === "stall") return;
+        messages(res, payload.model, result !== undefined, process.argv[4] ?? process.cwd());
+        return;
+      }
       type Item = { type?: string; role?: string; output?: unknown; content?: { text?: string }[] };
       const payload = JSON.parse(body || "{}") as { model?: string; input?: Item[] };
       const input = payload.input ?? [];
