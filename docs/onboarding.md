@@ -494,7 +494,10 @@ would remove 0 worktrees
 Both commands only preview. When they list something, they print a token.
 Run the printed `--confirm <token>` command within 10 minutes to remove
 exactly what was listed. `worktree clean` never removes a worktree with
-uncommitted changes.
+uncommitted changes. Git-ignored files (build output, a local `.env`) go with
+the tree: the preview line names them, as in
+`would remove <path> (2 ignored: dist/, notes.db)`, without the files that
+`worktrees.copy` and `worktrees.symlink` put there.
 
 **Upgrades.** After `agent-mcp` is upgraded, a running server reports
 `"stale": true` in `agents_list`. Reconnect your client to load the new

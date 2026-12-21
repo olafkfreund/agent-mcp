@@ -148,6 +148,12 @@ Revert the commits. Removal and the token format never changed, so an older bina
 
 - 1: `node --test --test-name-pattern="#190|#182 O1" test/worktrees.test.ts` → 8 pass, 0 fail
 - 1 red: the same against `HEAD:src/worktrees.ts` → 2 pass, 6 fail
+- 2: `node --test --test-name-pattern="#190" test/cli.test.ts` → 1 pass, 0 fail
+- 3: `npm run check` → exit 0, 985 pass, 0 fail
+- O1: test/worktrees.test.ts
+- O2: test/worktrees.test.ts
+- O3: test/worktrees.test.ts
+- O4: docs/security.md
 
 ## Review triage
 - codex r1: 4 findings
