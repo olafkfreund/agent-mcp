@@ -235,8 +235,10 @@ Delegation goes through agent-mcp runs.
 #### `web`
 
 `roles.<role>.claude.web` and `roles.<role>.codex.web` (#204) turn the
-provider's own web tools on (`true`) or off (`false`). Left out, nothing
-changes: Codex searches the web by default, Claude does not.
+provider's own web tools on (`true`) or off (`false`). Left out, your existing
+tool and permission settings decide: Codex searches the web by default. Claude
+does not, except with `lean.tools: false` or a list that names the tools, when
+your permissions allow them. Set `false` where a role must not use them.
 
 - Claude: `true` adds `WebSearch` and `WebFetch` and allows them; `false`
   removes and denies them, even when `lean.tools` lists them.
