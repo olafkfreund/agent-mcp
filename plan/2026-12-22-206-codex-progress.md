@@ -1,0 +1,83 @@
+---
+status: approved
+issue: 206
+coders:
+  1: codex  # the owner named Codex for Codex work; independent of the other issues' branches
+tiers:
+  1: "standard — two notifications mapped to one event and a status field, with regression tests"
+reviewers:
+  - codex-plan  # plan review (team policy)
+  - claude-diff  # diff review by a provider other than the implementer
+files:
+  - plan/2026-12-22-206-codex-progress.md
+  - src/**
+  - test/**
+  - schema/**
+  - docs/**
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: live plan and changed files from Codex
+
+Approval: the owner approved this batch's plans in advance on 2026-12-22 ("I preapprove all intent/specs and plans").
+
+## Why
+
+During a turn Codex sends its step list (`turn/plan/updated`) and the diff so far (`turn/diff/updated`). agent-mcp ignores
+both, so a caller sees only a tool count and cannot tell early that a job goes the wrong way.
+
+## Proposed outcome
+
+- **O1.** `run_status` of a running Codex run shows its latest step list, each step with its state.
+- **O2.** It also shows how many files the turn has changed so far.
+- **O3.** A long or hostile plan cannot flood the event log, a status reply or a progress line.
+
+## Design
+
+- New run event `{ t, type: "plan", steps: { step: string; status: "pending" | "in_progress" | "completed" }[] }`, sent by
+  the app-server path in `src/backends/codex.ts` for `turn/plan/updated` of the active thread and turn only. Codex's
+  `inProgress` becomes `in_progress`; an entry with another status or a non-string step is dropped. At most 20 steps, each cut to 200
+  characters. An event equal to the last one is not sent again.
+- New run event `{ t, type: "diff", files: number }` for `turn/diff/updated`: the number of `diff --git ` lines at line starts, sent
+  only when it changes. The diff text itself is never stored: the verdict's own snapshot stays the only source of changed files.
+- `progress()` in `src/report.ts` keeps the last of each; `Progress` and the strict status shape in `src/server.ts` get optional `plan`
+  and `files_changed`. The one-line progress notification (`src/runs.ts`, "One line for a progress notification") gets at most fixed words and
+  counts, such as `step 2 of 5`, never step text.
+- Step text is model output: it goes through the same secret masking as other events (`maskEvent` in `src/secrets.ts`).
+- The exec path sends neither. `docs/tools.md` says the fields are Codex app-server only.
+
+Rejected: storing the diff text (large, repeated, and it can disagree with the verdict). Risk: more events per run; the equality checks keep
+them few.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 The step list is in run_status | codex test on the notification; server or runs test on the status; a live run | pre-merge |
+| O2 The file count is in run_status | the same tests | pre-merge |
+| O3 Limits, masking and duplicates hold | codex and secrets tests; `npm run check` | pre-merge |
+
+## Steps
+
+1. Implement the design with tests, docs and `CHANGELOG.md` → verify by the new tests and `npm run check`.
+   Deps: none.
+   Traps: do not touch lines 1-12 of `src/runs.ts` (a downstream patch changes them). Vendored protocol types go in
+   `src/backends/codex-protocol/0.178/v2/`, only those needed.
+   Skills: none.
+
+## Tests
+
+- The codex, report, secrets, runs and server tests, `npm run check` → exit 0.
+
+## Rollback
+
+Revert the commit.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
