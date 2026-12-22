@@ -36,15 +36,21 @@ both, so a caller sees only a tool count and cannot tell early that a job goes t
 ## Design
 
 - New run event `{ t, type: "plan", steps: { step: string; status: "pending" | "in_progress" | "completed" }[] }`, sent by
-  the app-server path in `src/backends/codex.ts` for `turn/plan/updated` of the active thread and turn only. Codex's
-  `inProgress` becomes `in_progress`; an entry with another status or a non-string step is dropped. At most 20 steps, each cut to 200
-  characters. An event equal to the last one is not sent again.
+  the app-server path in `src/backends/codex.ts` for `turn/plan/updated` only when its thread id and turn id are both present and equal the
+  active ones; anything else, a late one from an earlier turn included, is dropped. Codex's
+  `inProgress` becomes `in_progress`; an entry with another status or a non-string step is dropped. At most 20 steps. Each step is masked with
+  `maskSecrets` first and cut to 200 characters after, so a cut never hides a credential from the detector. An event equal to the last one is
+  not sent again.
+- Plan and diff events are each sent at most once per 5 s of a run: a newer value replaces the waiting one, which goes out when the 5 s are over or
+  the turn ends. So alternating plans cannot flood the log.
+- When a new turn starts after one that sent a plan or a diff, the adapter sends an empty plan and a zero count, so status never shows the last
+  turn's values.
 - New run event `{ t, type: "diff", files: number }` for `turn/diff/updated`: the number of `diff --git ` lines at line starts, sent
   only when it changes. The diff text itself is never stored: the verdict's own snapshot stays the only source of changed files.
 - `progress()` in `src/report.ts` keeps the last of each; `Progress` and the strict status shape in `src/server.ts` get optional `plan`
   and `files_changed`. The one-line progress notification (`src/runs.ts`, "One line for a progress notification") gets at most fixed words and
   counts, such as `step 2 of 5`, never step text.
-- Step text is model output: it goes through the same secret masking as other events (`maskEvent` in `src/secrets.ts`).
+- Step text is model output: the event also goes through `maskEvent` in `src/secrets.ts` like every other event.
 - The exec path sends neither. `docs/tools.md` says the fields are Codex app-server only.
 
 Rejected: storing the diff text (large, repeated, and it can disagree with the verdict). Risk: more events per run; the equality checks keep
@@ -56,7 +62,7 @@ them few.
 |---|---|---|
 | O1 The step list is in run_status | codex test on the notification; server or runs test on the status; a live run | pre-merge |
 | O2 The file count is in run_status | the same tests | pre-merge |
-| O3 Limits, masking and duplicates hold | codex and secrets tests; `npm run check` | pre-merge |
+| O3 Limits, masking and duplicates hold | codex tests: an alternating burst, a credential across character 200, a second turn without updates, a late notification; `npm run check` | pre-merge |
 
 ## Steps
 
@@ -81,3 +87,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 3 findings
+- codex-plan r1 F1 [blocker] alternating plans still flood the log => fixed (plan/2026-12-22-206-codex-progress.md)
+- codex-plan r1 F2 [blocker] cutting before masking can keep part of a credential => fixed (plan/2026-12-22-206-codex-progress.md)
+- codex-plan r1 F3 status can show the last turn's values => fixed (plan/2026-12-22-206-codex-progress.md)
