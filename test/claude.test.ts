@@ -61,6 +61,15 @@ async function harness(
     },
   };
 }
+const uuidShape = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/** `seen` resolves at the first event that matches; `on` is the event callback. */
+function gate(match: (event: RunEvent) => boolean) {
+  let open!: () => void;
+  const seen = new Promise<void>((resolve) => { open = resolve; });
+  return { seen, on: (event: RunEvent) => { if (match(event)) open(); } };
+}
+const isInit = (event: RunEvent) => event.type === "status";
+const used = { usage: { input_tokens: 1, output_tokens: 1 } };
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
 const readTools = "Bash,Read,Glob,Grep,ToolSearch";
@@ -119,10 +128,12 @@ test("Claude ask maps argv and stdin, writes private files and closes stdin", { 
   assert.equal(handle.sessionId(), result.session_id);
   assert.deepEqual(result.usage, { input_tokens: 38010, output_tokens: 288, total_tokens: 38298 });
   assert.equal(await fake.read("eof"), "stdin closed\n");
-  assert.deepEqual(await fake.input(), [{ type: "user", message: { role: "user", content: "Test prompt" } }]);
+  const [{ uuid, ...prompt }, ...rest] = await fake.input();
+  assert.deepEqual([prompt, ...rest], [{ type: "user", message: { role: "user", content: "Test prompt" } }]);
+  assert.match(uuid, uuidShape);
   assert.deepEqual((await fake.runs())[0], [
     "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", "haiku",
-    "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"),
+    "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"), "--replay-user-messages",
     "--strict-mcp-config", "--mcp-config", join(fake.cwd, "mcp.json"), "--effort", "low",
     "--append-system-prompt", "Answer only.", "--system-prompt-snapshot", "off",
     "--exclude-dynamic-system-prompt-sections", "--tools", readTools, "--disable-slash-commands",
@@ -321,7 +332,7 @@ test("Claude maps tools and denials, and logs noise", { timeout: 20_000 }, async
   assert.ok(!JSON.stringify(fake.events).includes("warning: not JSON"));
 });
 
-test("Claude queues a follow-up until the result, and refuses steer", { timeout: 20_000 }, async (t) => {
+test("Claude queues a follow-up until the result, and refuses steer without an echo", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { send: 1 } }, init(), answer("one"), { note: { send: 2 } }, init(), answer("two"),
   ]);
@@ -332,6 +343,103 @@ test("Claude queues a follow-up until the result, and refuses steer", { timeout:
   assert.equal(result.status, "succeeded");
   assert.equal(result.final_text, "two");
   assert.deepEqual((await fake.input()).map(({ message }) => message.content), ["Test prompt", "again"]);
+});
+
+test("Claude steers the turn at its next tool result", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(),
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] } },
+    { note: { send: 2 } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } },
+    { note: { echo: 1 } }, answer("steered"),
+  ]);
+  const init1 = gate(isInit);
+  const handle = await fake.start({}, init1.on);
+  await init1.seen;
+  await handle.send("stop at five", "steer");
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "steered");
+  const { uuid, ...steer } = (await fake.input())[1];
+  assert.deepEqual(steer, { type: "user", message: { role: "user", content: "stop at five" }, priority: "next" });
+  assert.match(uuid, uuidShape);
+  // Neither echo is run output.
+  assert.deepEqual(fake.events.map(({ type }) => type), ["status", "tool_call", "tool_result"]);
+  assert.equal(fake.adapter.capabilities(fake.spec).steer, true);
+  await assert.rejects(handle.send("too late", "steer"), /not accepting input/);
+});
+
+test("Claude runs a late steer as the next turn, before queued follow-ups", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
+    { note: { echo: 1 } }, answer("two"), { note: { send: 3 } }, answer("three"), { note: { send: 4 } }, answer("four"),
+  ]);
+  const init1 = gate(isInit);
+  let handle!: RunHandle;
+  let gap: Promise<void> | undefined;
+  handle = await fake.start({}, (event) => {
+    init1.on(event);
+    // Between the first result and the steer's echo the run is still busy.
+    if (event.type === "usage") gap ??= handle.send("in the gap", "follow_up");
+  });
+  await init1.seen;
+  await handle.send("before", "follow_up");
+  await handle.send("steer", "steer");
+  const result = await handle.done;
+  await gap;
+  assert.equal(result.status, "succeeded");
+  // A follow-up written before the steer's turn would end the run one result early.
+  assert.equal(result.final_text, "four");
+  assert.deepEqual((await fake.input()).map(({ message }) => message.content),
+    ["Test prompt", "steer", "before", "in the gap"]);
+  assert.ok(!fake.events.some((event) => event.type === "warning"));
+});
+
+test("Claude drops an open steer on cancel and on a child that exits", { timeout: 20_000 }, async (t) => {
+  const open = [{ note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used)];
+  const interrupted = await harness(t, [
+    ...open, { note: { send: 3 } }, answer("", { subtype: "error_during_execution", is_error: true }),
+  ]);
+  const result1 = gate((event) => event.type === "usage");
+  const init1 = gate(isInit);
+  const handle = await interrupted.start({}, (event) => { init1.on(event); result1.on(event); });
+  await init1.seen;
+  await handle.send("steer", "steer");
+  await result1.seen;
+  await handle.cancel();
+  assert.equal((await handle.done).status, "cancelled");
+  assert.equal((await interrupted.input()).at(-1).request.subtype, "interrupt");
+
+  const gone = await harness(t, [...open, { note: { exit: 0, now: true } }]);
+  const init2 = gate(isInit);
+  const exiting = await gone.start({}, init2.on);
+  await init2.seen;
+  await exiting.send("steer", "steer");
+  const result = await exiting.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "one");
+});
+
+test("Claude closes the run when a steer is never echoed", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
+  ]);
+  const init1 = gate(isInit);
+  const result1 = gate((event) => event.type === "usage");
+  const handle = await fake.start({}, (event) => { init1.on(event); result1.on(event); });
+  await init1.seen;
+  await handle.send("steer", "steer");
+  // Only the wait for the echo runs on the mocked clock.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await result1.seen;
+  assert.equal(fake.exists("eof"), false);
+  t.mock.timers.tick(30_000);
+  t.mock.timers.reset();
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "one");
+  assert.deepEqual(fake.events.flatMap((event) => event.type === "warning" ? [event.text] : []),
+    ["Claude did not take a steer"]);
 });
 
 test("Claude interrupts through the protocol and reports cancelled", { timeout: 20_000 }, async (t) => {

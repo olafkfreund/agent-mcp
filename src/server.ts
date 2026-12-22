@@ -644,7 +644,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     },
     failedRun);
 
-  tool("run_send", "Send a message to a running run: steer the turn (Codex only) or queue a follow_up.",
+  tool("run_send", "Send a message to a running run: steer the turn (Codex, Claude) or queue a follow_up.",
     z.object({ run_id: runId, message: z.string().min(1), how: z.enum(["steer", "follow_up"]) }),
     async ({ run_id, message, how }, at) =>
       await manager.send(run_id, message, how, { deadlineAt: at }) ?? unknown(run_id),

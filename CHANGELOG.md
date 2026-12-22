@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `run_send` with `how: "steer"` works on Claude. The steer is taken at the turn's next tool result; one that
+  arrives later runs as the next turn, before queued follow-ups. `agents_list` reports `steer: true` for Claude (#205).
 - Added: `agents_list` shows each Codex and agy quota window, and a run whose quota is used up is refused with
   `quota_exhausted` before it starts. `policy.quota_check: false` turns the refusal off (#201).
 - Added: `roles.<role>.claude.fallback_models` lists up to 3 models Claude Code tries when the role's model is
