@@ -333,3 +333,86 @@ test("#158 agy print: a child that exits 143 by itself, with no SIGTERM, still f
   assert.equal(result.status, "failed");
   assert.equal(result.exit_code, 143);
 });
+
+test("agy quota parses known windows, skips unknown ids and invalid fractions, and drops invalid reset times", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-agy-quota-"));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const binary = join(dir, "agy");
+  const payload = {
+    status: "SUCCESS",
+    response: "...",
+    command: {
+      name: "usage",
+      data: {
+        description: "...",
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.978, reset_time: "2026-12-28T09:16:06Z" },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0, reset_time: "not-a-date" },
+              { id: "gemini-user@example.invalid", window: "weekly", remaining_fraction: 0.5 },
+              { id: "gemini-weekly", remaining_fraction: 1.5 },
+              { id: "gemini-5h", remaining_fraction: -0.1 },
+              { id: "gemini-5h", remaining_fraction: "0.5" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+              { id: "3p-5h", window: "5h", remaining_fraction: 0.25, reset_time: "2026-12-22T04:03:33Z" },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  await writeFile(binary, `#!/bin/sh\nif [ "$1" = "usage" ] && [ "$2" = "--json" ]; then\n  printf '%s\\n' ${quote(JSON.stringify(payload))}\n  exit 0\nfi\nexit 1\n`, { mode: 0o700 });
+  const adapter = agyAdapter(configSchema.parse({ backends: { agy: { binary } } }));
+  const windows = await adapter.quota!();
+  assert.deepEqual(windows, [
+    { name: "gemini-weekly", used_percent: (1 - 0.978) * 100, resets_at: Date.parse("2026-12-28T09:16:06Z"), models: ["gemini-"] },
+    { name: "gemini-5h", used_percent: 100, models: ["gemini-"] },
+    { name: "3p-weekly", used_percent: 0, models: ["claude-", "gpt-"] },
+    { name: "3p-5h", used_percent: 75, resets_at: Date.parse("2026-12-22T04:03:33Z"), models: ["claude-", "gpt-"] },
+  ]);
+});
+
+test("agy quota uses launch binary, env and cwd", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-agy-quota-launch-"));
+  const launchCwd = join(dir, "launch-cwd");
+  await mkdir(launchCwd, { recursive: true });
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const configBinary = join(dir, "agy-config");
+  const launchBinary = join(dir, "agy-launch");
+  await writeFile(configBinary, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  await writeFile(
+    launchBinary,
+    `#!/bin/sh\npwd > ${quote(join(dir, "seen-cwd"))}\nprintf '%s' "$AGY_QUOTA_MARKER" > ${quote(join(dir, "seen-env"))}\nprintf '%s\\n' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0}]}]}}}'\n`,
+    { mode: 0o700 },
+  );
+  const adapter = agyAdapter(configSchema.parse({ backends: { agy: { binary: configBinary } } }));
+  const windows = await adapter.quota!({
+    binary: launchBinary,
+    cwd: launchCwd,
+    env: { PATH: process.env.PATH ?? "", AGY_QUOTA_MARKER: "launch-env-ok" },
+  });
+  assert.deepEqual(windows, [{ name: "gemini-5h", used_percent: 100, models: ["gemini-"] }]);
+  assert.equal((await readFile(join(dir, "seen-cwd"), "utf8")).trim(), launchCwd);
+  assert.equal(await readFile(join(dir, "seen-env"), "utf8"), "launch-env-ok");
+});
+
+test("agy quota rejects bad JSON or failing command without leaking child output", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-agy-quota-err-"));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const badJsonBinary = join(dir, "agy-bad-json");
+  await writeFile(badJsonBinary, "#!/bin/sh\necho SENTINEL_STDOUT\nexit 0\n", { mode: 0o700 });
+  const badJsonAdapter = agyAdapter(configSchema.parse({ backends: { agy: { binary: badJsonBinary } } }));
+  await assert.rejects(badJsonAdapter.quota!(), (error: Error) => !error.message.includes("SENTINEL_STDOUT"));
+
+  const failBinary = join(dir, "agy-fail");
+  await writeFile(failBinary, "#!/bin/sh\necho SENTINEL_STDERR >&2\nexit 1\n", { mode: 0o700 });
+  const failAdapter = agyAdapter(configSchema.parse({ backends: { agy: { binary: failBinary } } }));
+  await assert.rejects(failAdapter.quota!(), (error: Error) => !error.message.includes("SENTINEL_STDERR"));
+});
