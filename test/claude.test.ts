@@ -136,6 +136,39 @@ test("Claude ask maps argv and stdin, writes private files and closes stdin", { 
   await assert.rejects(handle.send("late", "follow_up"), /not accepting input/);
 });
 
+test("Claude forks a session and reports only the new id", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [init({ session_id: "new" }), answer("ok", { session_id: "new" })]);
+  assert.equal(fake.adapter.capabilities().fork, true);
+  const handle = await fake.start({ resume_session: "source", fork: true });
+  assert.equal(handle.sessionId(), undefined);
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.session_id, "new");
+  assert.equal(handle.sessionId(), "new");
+  assert.deepEqual((await fake.runs())[0].slice(-3), ["--resume", "source", "--fork-session"]);
+  await (await fake.start({ resume_session: "source" })).done;
+  assert.ok(!(await fake.runs())[1].includes("--fork-session"));
+
+  // An init or a result naming the source means nothing was copied.
+  for (const records of [[init({ session_id: "source" }), answer("ok", { session_id: "source" })], [answer("ok", { session_id: "source" })]]) {
+    const same = await harness(t, records);
+    const run = await same.start({ resume_session: "source", fork: true });
+    const failed = await run.done;
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.error, "claude did not fork the session");
+    assert.equal(failed.session_id, undefined);
+    assert.equal(run.sessionId(), undefined);
+    assert.ok(!same.events.some((event) => event.type === "status"));
+  }
+
+  const dead = await harness(t, [{ note: { exit: 1, now: true } }]);
+  const run = await dead.start({ resume_session: "source", fork: true });
+  const died = await run.done;
+  assert.equal(died.status, "failed");
+  assert.equal(died.session_id, undefined);
+  assert.equal(run.sessionId(), undefined);
+});
+
 test("Claude applies the capped permission mode to every kind and to resume", { timeout: 10_000 }, async (t) => {
   const fake = await harness(t);
   const role = { permission_mode: "acceptEdits" };
