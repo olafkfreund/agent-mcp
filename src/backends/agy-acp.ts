@@ -466,6 +466,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let sessionId = spec.fork ? undefined : spec.resume_session;
   let next = 1;
   let cancelled = false;
+  let childExited = false;
   let closing = false;
   let compacting = false;
   let answered = false;
@@ -538,7 +539,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         const { answer, allowed, name, ruleDenied, reason } = live ? decided
           : { answer: { outcome: { outcome: "cancelled" } } as PermissionAnswer, allowed: false, name: decided.name, ruleDenied: undefined,
             reason: undefined };
-        if (!allowed && !cancelled) {
+        if (!allowed && !cancelled && !compacting) {
           denied.push(name);
           sink({ t, type: "warning", text: `denied ${name}` });
           if (ruleDenied) sink({ t, type: "tool_denied", name: ruleDenied });
@@ -644,7 +645,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   }
 
   async function compactSession(session: string) {
-    if (!commandsBySession.has(session) && !cancelled) {
+    if (!commandsBySession.has(session) && !cancelled && !childExited) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
           commandWaiters.delete(session);
@@ -656,7 +657,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         });
       });
     }
-    if (cancelled) return;
+    if (cancelled || childExited) return;
     if (!commandsBySession.get(session)?.has("compact")) {
       throw new Error("unsupported: agy acp cannot compact");
     }
@@ -813,6 +814,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   });
   // A child that exits mid-request must not leave the flow waiting forever.
   void child.closed.then(() => {
+    childExited = true;
+    for (const wake of commandWaiters.values()) wake();
+    commandWaiters.clear();
     for (const [, waiter] of pending) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
     pending.clear();
   });
@@ -828,6 +832,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     async cancel() {
       if (!cancelled) {
         cancelled = true;
+        for (const wake of commandWaiters.values()) wake();
+        commandWaiters.clear();
         stopTurn();
       }
       await done;
