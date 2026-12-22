@@ -1658,6 +1658,13 @@ test("run --dry-run exits 0 when admitted, 1 when refused, 2 on a usage error (#
   assert.equal((await exec([cli, "run"], env, root)).code, 1);
 });
 
+test("run --service-tier reaches Codex-only admission", { timeout: 30_000 }, async (t) => {
+  const { dry } = await dryHome(t);
+  const refused = await dry("--service-tier", "priority");
+  assert.equal(refused.code, 1, refused.stdout + refused.stderr);
+  assert.equal(JSON.parse(refused.stdout).reason, "service_tier_unsupported");
+});
+
 test("run --route reaches routing admission: without a routing block it is refused (#118)", { timeout: 30_000 }, async (t) => {
   const { dry } = await dryHome(t);
   const refused = await dry("--route", "ask/docs");

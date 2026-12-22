@@ -213,6 +213,13 @@
                 "profile": {
                   "type": "string",
                   "minLength": 1
+                },
+                "service_tier": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "priority"
+                  ]
                 }
               },
               "required": [
@@ -506,6 +513,13 @@
                 "profile": {
                   "type": "string",
                   "minLength": 1
+                },
+                "service_tier": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "priority"
+                  ]
                 }
               },
               "required": [
@@ -799,6 +813,13 @@
                 "profile": {
                   "type": "string",
                   "minLength": 1
+                },
+                "service_tier": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "priority"
+                  ]
                 }
               },
               "required": [
@@ -1092,6 +1113,13 @@
                 "profile": {
                   "type": "string",
                   "minLength": 1
+                },
+                "service_tier": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "priority"
+                  ]
                 }
               },
               "required": [

@@ -266,6 +266,17 @@ test("Codex queues a follow-up during a turn and keeps the last final answer", {
   assert.deepEqual(turns[1].params?.input, [{ type: "text", text: "Follow-up", text_elements: [] }]);
 });
 
+test("Codex requests a service tier and warns once if the thread uses another tier", { timeout: 20_000 }, async (t) => {
+  for (const serviceTier of ["priority", "default"]) {
+    const fake = await harness(t, [...setup, ...first], { reply: async () => ({ serviceTier }) });
+    const result = await (await fake.start({ service_tier: "priority" })).done;
+    assert.equal(result.status, "succeeded");
+    assert.equal((await fake.messages()).find(({ method }) => method === "thread/start")?.params?.serviceTier, "priority");
+    assert.deepEqual(fake.events.flatMap((event) => event.type === "warning" ? [event.text] : []),
+      serviceTier === "priority" ? [] : ["Codex service tier differs from the requested tier"]);
+  }
+});
+
 test("Codex resumes with the current sandbox and warns about malformed structured output", { timeout: 20_000 }, async (t) => {
   const lines = [...setup, ...second].map((record) => {
     if (record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start") {
@@ -277,6 +288,7 @@ test("Codex resumes with the current sandbox and warns about malformed structure
   const session = "01a22c96-5d43-7732-b8f8-e96864819707";
   const result = await (await fake.start({
     kind: "implement", resume_session: session, sandbox: "workspace-write", instructions: "Current role.", output_schema: schema,
+    service_tier: "default",
   })).done;
   assert.equal(result.status, "succeeded");
   assert.equal(result.session_id, session);
@@ -286,7 +298,7 @@ test("Codex resumes with the current sandbox and warns about malformed structure
   const resume = messages.find(({ method }) => method === "thread/resume")!;
   assert.deepEqual(resume.params, {
     threadId: session, cwd: fake.cwd, sandbox: "workspace-write", approvalPolicy: "never",
-    model: "gpt-6-luna", developerInstructions: "Current role.", config: {}, excludeTurns: true,
+    model: "gpt-6-luna", serviceTier: "default", developerInstructions: "Current role.", config: {}, excludeTurns: true,
   });
   assert.equal(messages.find(({ method }) => method === "turn/start")?.params?.effort, "low");
 });
@@ -436,7 +448,7 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   assert.equal(ask.structured_output, undefined);
   assert.equal(await fake.read("stdin.ndjson"), "Test prompt\n");
   assert.ok(!fake.exists("schema.json"));
-  const resumed = await fake.start({ resume_session: ask.session_id, profile: "test" });
+  const resumed = await fake.start({ resume_session: ask.session_id, profile: "test", service_tier: "priority" });
   assert.equal((await resumed.done).status, "succeeded");
   const reviewed = await fake.start({ kind: "review", review_target: "base:main", profile: "test" });
   assert.equal((await reviewed.done).status, "succeeded");
@@ -453,6 +465,10 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   assert.equal(third[third.indexOf('review_model="gpt-6-luna"') - 1], "-c");
   assert.ok(!first.some((arg) => arg.startsWith("review_model=")));
   assert.ok(!second.some((arg) => arg.startsWith("review_model=")));
+  assert.ok(!first.some((arg) => arg.startsWith("service_tier=")));
+  const override = second.indexOf('service_tier="priority"');
+  assert.ok(override > 0);
+  assert.equal(second[override - 1], "-c");
   for (const argv of [first, second, third]) {
     assert.deepEqual(argv.slice(0, 2), ["-c", "forced_login_method=chatgpt"]);
     assert.equal(argv[argv.indexOf('model_reasoning_effort="low"') - 1], "-c");
@@ -526,6 +542,7 @@ test("Codex probe initializes and describe reads the model catalog without start
   const description = await fake.adapter.describe();
   assert.ok(description.models.includes("gpt-6-luna"));
   assert.ok(description.efforts.includes("low"));
+  assert.deepEqual(description.model_tiers?.["gpt-6-luna"], ["priority"]);
   assert.deepEqual(description.model_efforts?.["gpt-6.2-sol"], {
     supported: ["low", "medium", "high", "xhigh", "max", "ultra"],
     default: "low",

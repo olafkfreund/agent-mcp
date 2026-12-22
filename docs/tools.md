@@ -68,7 +68,7 @@ Input: `backend` (optional).
 
 Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `version?`, `problems`, `models`, `efforts`, `model_efforts` (each model's
-`supported` efforts and `default?`), `modes`, `agents`,
+`supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `modes`, `agents`,
 `capabilities` (`steer`, `follow_up`, `resume`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and
@@ -110,6 +110,7 @@ Listing entries that aren't plain names are dropped.
 | `cwd` | yes | absolute path; `implement` needs a linked git worktree, unless `worktree` is set |
 | `role` | no | `manager`, `reviewer`, `worker`, `explorer`; default `worker`, `reviewer` or `explorer` by kind |
 | `model`, `effort` | no | override the role; `model` must be in `allowed_models` when that is set |
+| `service_tier` | no | Codex only. `default` or `priority` overrides the role's tier. If neither the run nor the role sets a tier, Codex uses its configured tier |
 | `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
 | `route` | no | `"<work_class>"` or `"<work_class>/<domain>"`, each part like `tier`. Without `model` and `effort` it asks for the [automatic pick](#routing); with either it only labels the run and sets its floors |
 | `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names |
@@ -227,7 +228,7 @@ worktree lock. The answer has no `run_id` and no `state`, and isn't a tool
 error:
 
 - admitted: `{dry_run: true, admitted: true, backend, kind, role, model,
-  effort?, timeout_s, caps, would_queue, project_policy?, worktree?: "new",
+  effort?, service_tier?, timeout_s, caps, would_queue, project_policy?, worktree?: "new",
   review_by?}`, the settings the run would get;
 - refused: `{dry_run: true, admitted: false, reason, gate?,
   project_policy?}`, with the reason a real run would be refused with.
@@ -313,7 +314,8 @@ change up to 250 ms after it happens.
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
 `events` (time and type, at most 100 per call; tool events add a validated
 `name` of at most 64 characters), `elapsed_s`, `review?` (`run_id` of a
-chained review, once it exists), `waiting_on?`, `progress?` and `result?`.
+chained review, once it exists), `service_tier?` (the requested Codex tier),
+`waiting_on?`, `progress?` and `result?`.
 
 - `waiting_on` (#66), on a `queued` run only, names the limit it waits on,
   the first that applies in this order: `global` (the server is at
@@ -440,7 +442,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
-`review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`,
+`review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`,
 `project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
