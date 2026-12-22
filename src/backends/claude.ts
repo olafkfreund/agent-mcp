@@ -182,7 +182,11 @@ export function claudeAdapter(config: Config): Adapter {
     const parts = leanParts(spec.kind, spec.lean, spec.allow_delegate);
     const rules = spec.child_mcp_tools;
     const nonce = rules && Object.keys(rules).length ? randomUUID() : undefined;
-    const runSettings = { ...settings(spec, nonce), ...parts.settings };
+    const runSettings = {
+      ...settings(spec, nonce), ...parts.settings,
+      // Leaving the flag out is not enough: the owner's settings may name a fallback of their own (#208).
+      ...(spec.fallback_models?.length === 0 && { fallbackModel: [] }),
+    };
     const settingsArg = nonce ? JSON.stringify(runSettings) : await writeJson(join(spec.runDir, "settings.json"), runSettings);
     const argv = [
       "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,

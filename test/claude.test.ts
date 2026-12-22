@@ -582,9 +582,13 @@ test("Claude passes the fallback models as one comma-joined flag, and none witho
   const fake = await harness(t);
   await (await fake.start({ fallback_models: ["sonnet", "haiku"] })).done;
   await (await fake.start()).done;
-  const [withList, without] = await fake.runs();
+  assert.ok(!("fallbackModel" in JSON.parse(await fake.read("settings.json"))));
+  // An empty list also turns off a fallback from the owner's own settings.
+  await (await fake.start({ fallback_models: [] })).done;
+  assert.deepEqual(JSON.parse(await fake.read("settings.json")).fallbackModel, []);
+  const [withList, without, off] = await fake.runs();
   assert.equal(valueOf(withList, "--fallback-model"), "sonnet,haiku");
-  assert.ok(!without.includes("--fallback-model"));
+  assert.ok(!without.includes("--fallback-model") && !off.includes("--fallback-model"));
 });
 
 test("Claude reports the model of the turn's last main-thread assistant message (#208)", { timeout: 30_000 }, async (t) => {

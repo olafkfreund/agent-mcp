@@ -77,9 +77,17 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- Step 1: `RunSpec.fallback_models` is an empty list on a routed Claude run, not absent, and the adapter then sends
+  `fallbackModel: []` in the run's settings. Leaving out the flag kept a `fallbackModel` from the owner's own Claude
+  settings active; both cases were measured on 2.1.354 (diff review F1).
 
 ## Evidence
+
+- 1: 7ed7ed1
+- 1: `npm run lint, both tsc checks and the full suite in 4 shards` → exit 0; 1002 tests, 1001 pass, 0 fail, 1 skipped (before the review fixes; CI runs the final commit)
+- O1: `agent-mcp run on Claude Code 2.1.354 with model claude-nonexistent-9 and fallback haiku` → succeeded, model_used claude-haiku-5-5
+- O2: `claude -p with a project fallbackModel, without and with fallbackModel [] in --settings` → without: haiku answers; with: the run fails on the missing model
+- O3: `agent-mcp run with model haiku in plan mode` → model_used claude-sonnet-5-6, a swap by Claude Code itself (#210)
 
 ## Review triage
 
@@ -89,3 +97,7 @@ None yet.
 - codex-plan r1 F3 the server's strict result shape rejects model_used => fixed (plan/2026-12-22-208-fallback-model.md)
 - codex-plan r1 F4 the new config key needs a row in test/configure.test.ts => fixed (plan/2026-12-22-208-fallback-model.md)
 - codex-plan r1 F5 CHANGELOG.md is not in files => fixed (plan/2026-12-22-208-fallback-model.md)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 [blocker] a fallback from the owner's settings still applies to routed runs => fixed (src/backends/claude.ts)
+- codex-diff r1 F2 the agy test would pass without the backend guard => fixed (test/runs.test.ts)
+- codex-diff r1 F3 the documented name pattern differs from the parser => fixed (docs/config.md)

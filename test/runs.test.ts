@@ -5283,16 +5283,20 @@ test("only an unrouted Claude run gets the role's fallback models, and its resul
   };
   const plain = await run({});
   assert.deepEqual(plain.spec.fallback_models, ["mid", "cheap"]);
-  assert.equal((await run({ route: "ask" })).spec.fallback_models, undefined, "a route");
-  assert.equal((await run({ tier: "heavy" })).spec.fallback_models, undefined, "a tier");
+  assert.deepEqual((await run({ route: "ask" })).spec.fallback_models, [], "a route");
+  assert.deepEqual((await run({ tier: "heavy" })).spec.fallback_models, [], "a tier");
   // A plain review under the reviewer floor: no route, no tier, no labels.
   const review = await run({ kind: "review", role: "reviewer" });
-  assert.deepEqual([review.spec.model, review.spec.fallback_models], ["big", undefined]);
+  assert.deepEqual([review.spec.model, review.spec.fallback_models], ["big", []]);
   assert.equal(specs.length, 4);
-  // Another backend never gets a list.
+  // Another backend never gets a list, not even from a role that has one.
+  const other = adapters.get("agy")!;
+  const start = other.start.bind(other);
+  let agySpec: RunSpec | undefined;
+  adapters.set("agy", { ...other, start: (spec, sink) => { agySpec = spec; return start(spec, sink); } });
   const agy = idOf(await manager.start(context.request, deadline()));
   await statusIs(manager, agy, "succeeded");
-  assert.equal((await manager.result(agy, deadline()))?.model_used, undefined);
+  assert.ok(agySpec && !("fallback_models" in agySpec));
 
   const result = await manager.result(plain.id, deadline());
   assert.deepEqual([result?.model_used, (await manager.get(plain.id, deadline()))?.model], ["answering-model", "fake-model"]);
@@ -5311,7 +5315,7 @@ test("a chained Claude review gets no fallback models; a direct review of that r
   }), adapters);
   const id = idOf(await manager.start({ ...input, review_by: "claude" }, deadline()));
   await statusIs(manager, id, "succeeded");
-  assert.deepEqual(specs.map((spec) => [spec.kind, spec.fallback_models]), [["review", undefined]]);
+  assert.deepEqual(specs.map((spec) => [spec.kind, spec.fallback_models]), [["review", []]]);
   const direct = idOf(await manager.start({ ...input, backend: "claude", kind: "review", review_by: undefined }, deadline()));
   await statusIs(manager, direct, "succeeded");
   assert.deepEqual(specs[1]!.fallback_models, ["mid"]);

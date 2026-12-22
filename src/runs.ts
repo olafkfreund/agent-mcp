@@ -799,8 +799,8 @@ export class RunManager {
         ...(skills && { skill_dirs: skills.dirs }),
         ...(backend === "claude" && { lean: roleSettings.claude?.lean }),
         // A routed run keeps its model: a fallback could answer below the floor or under another rung's label (#208).
-        ...(backend === "claude" && !request.route && !request.tier && !labels && !floor
-          && roleSettings.claude?.fallback_models && { fallback_models: roleSettings.claude.fallback_models }),
+        ...(backend === "claude" && (request.route || request.tier || labels || floor ? { fallback_models: [] }
+          : roleSettings.claude?.fallback_models && { fallback_models: roleSettings.claude.fallback_models })),
         allow_delegate: roleSettings.allow_delegate,
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist, rules);
