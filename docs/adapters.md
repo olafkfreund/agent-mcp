@@ -49,6 +49,12 @@ that a server left off the list is unreachable. Otherwise report
 `child_mcp: "inherit"`. If an enforcing adapter can't build the list for one
 run, `start()` must reject.
 
+Claude steers with a `priority: "next"` user message and `--replay-user-messages`:
+the CLI echoes each message it takes, with the `uuid` the adapter gave it. The
+adapter accepts a steer only after the echo of the run's first prompt, and keeps
+stdin open after a result while a steer has no echo yet (for at most 30 s), because
+the CLI then runs that steer as its next turn. Echoes are never run events.
+
 ## Wiring
 
 - Add the adapter to `backendAdapters` in `src/server.ts`.

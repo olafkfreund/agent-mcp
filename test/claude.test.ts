@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { claudeAdapter, claudeDenial, leanParts } from "../src/backends/claude.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
@@ -61,6 +62,17 @@ async function harness(
     },
   };
 }
+const uuidShape = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/** `seen` resolves at the first event that matches; `on` is the event callback. */
+function gate(match: (event: RunEvent) => boolean) {
+  let open!: () => void;
+  const seen = new Promise<void>((resolve) => { open = resolve; });
+  return { seen, on: (event: RunEvent) => { if (match(event)) open(); } };
+}
+const isInit = (event: RunEvent) => event.type === "status";
+const used = { usage: { input_tokens: 1, output_tokens: 1 } };
+const isUsage = (event: RunEvent) => event.type === "usage";
+const warnings = (events: RunEvent[]) => events.flatMap((event) => event.type === "warning" ? [event.text] : []);
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
 const readTools = "Bash,Read,Glob,Grep,ToolSearch";
@@ -119,10 +131,12 @@ test("Claude ask maps argv and stdin, writes private files and closes stdin", { 
   assert.equal(handle.sessionId(), result.session_id);
   assert.deepEqual(result.usage, { input_tokens: 38010, output_tokens: 288, total_tokens: 38298 });
   assert.equal(await fake.read("eof"), "stdin closed\n");
-  assert.deepEqual(await fake.input(), [{ type: "user", message: { role: "user", content: "Test prompt" } }]);
+  const [{ uuid, ...prompt }, ...rest] = await fake.input();
+  assert.deepEqual([prompt, ...rest], [{ type: "user", message: { role: "user", content: "Test prompt" } }]);
+  assert.match(uuid, uuidShape);
   assert.deepEqual((await fake.runs())[0], [
     "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", "haiku",
-    "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"),
+    "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"), "--replay-user-messages",
     "--strict-mcp-config", "--mcp-config", join(fake.cwd, "mcp.json"), "--effort", "low",
     "--append-system-prompt", "Answer only.", "--system-prompt-snapshot", "off",
     "--exclude-dynamic-system-prompt-sections", "--tools", readTools, "--disable-slash-commands",
@@ -358,7 +372,7 @@ test("Claude maps tools and denials, and logs noise", { timeout: 20_000 }, async
   assert.ok(!JSON.stringify(fake.events).includes("warning: not JSON"));
 });
 
-test("Claude queues a follow-up until the result, and refuses steer", { timeout: 20_000 }, async (t) => {
+test("Claude queues a follow-up until the result, and refuses steer without an echo", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { send: 1 } }, init(), answer("one"), { note: { send: 2 } }, init(), answer("two"),
   ]);
@@ -369,6 +383,174 @@ test("Claude queues a follow-up until the result, and refuses steer", { timeout:
   assert.equal(result.status, "succeeded");
   assert.equal(result.final_text, "two");
   assert.deepEqual((await fake.input()).map(({ message }) => message.content), ["Test prompt", "again"]);
+});
+
+test("Claude steers the turn at its next tool result", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(),
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] } },
+    { note: { send: 2 } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } },
+    { note: { echo: 1 } }, answer("steered"),
+  ]);
+  const init1 = gate(isInit);
+  const handle = await fake.start({}, init1.on);
+  await init1.seen;
+  await handle.send("stop at five", "steer");
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "steered");
+  const { uuid, ...steer } = (await fake.input())[1];
+  assert.deepEqual(steer, { type: "user", message: { role: "user", content: "stop at five" }, priority: "next" });
+  assert.match(uuid, uuidShape);
+  // Neither echo is run output.
+  assert.deepEqual(fake.events.map(({ type }) => type), ["status", "tool_call", "tool_result"]);
+  assert.equal(fake.adapter.capabilities(fake.spec).steer, true);
+  await assert.rejects(handle.send("too late", "steer"), /not accepting input/);
+});
+
+test("Claude runs a late steer as the next turn, before queued follow-ups", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
+    // The echo waits for the test, which first looks at stdin.
+    { note: "SIGINT" }, { note: { echo: 1 } }, answer("two"), { note: { send: 3 } }, answer("three"), { note: { send: 4 } }, answer("four"),
+  ]);
+  const init1 = gate(isInit);
+  const result1 = gate(isUsage);
+  let handle!: RunHandle;
+  let gap: Promise<void> | undefined;
+  handle = await fake.start({}, (event) => {
+    init1.on(event);
+    result1.on(event);
+    // Between the first result and the steer's echo the run is still busy.
+    if (event.type === "usage") gap ??= handle.send("in the gap", "follow_up");
+  });
+  await init1.seen;
+  await handle.send("before", "follow_up");
+  await handle.send("steer", "steer");
+  await result1.seen;
+  // shortcut: absence is checked after a fixed wait, so a slow pipe could hide an early follow-up; gate on a
+  // round trip through the fake if this ever passes wrongly.
+  await sleep(300);
+  assert.deepEqual((await fake.input()).map(({ message }) => message.content), ["Test prompt", "steer"]);
+  process.kill(handle.pid!, "SIGINT");
+  const result = await handle.done;
+  await gap;
+  assert.equal(result.status, "succeeded");
+  // A follow-up written before the steer's turn would end the run one result early.
+  assert.equal(result.final_text, "four");
+  assert.deepEqual((await fake.input()).map(({ message }) => message.content),
+    ["Test prompt", "steer", "before", "in the gap"]);
+  assert.ok(!fake.events.some((event) => event.type === "warning"));
+});
+
+test("Claude drops an open steer on cancel and on a child that exits", { timeout: 20_000 }, async (t) => {
+  const open = [{ note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used)];
+  const interrupted = await harness(t, [
+    ...open, { note: { send: 3 } }, answer("", { subtype: "error_during_execution", is_error: true }),
+  ]);
+  const result1 = gate(isUsage);
+  const init1 = gate(isInit);
+  const handle = await interrupted.start({}, (event) => { init1.on(event); result1.on(event); });
+  await init1.seen;
+  await handle.send("steer", "steer");
+  await result1.seen;
+  await handle.cancel();
+  assert.equal((await handle.done).status, "cancelled");
+  assert.equal((await interrupted.input()).at(-1).request.subtype, "interrupt");
+  assert.deepEqual(warnings(interrupted.events), []);
+
+  const gone = await harness(t, [...open, { note: { exit: 0, now: true } }]);
+  const init2 = gate(isInit);
+  const exiting = await gone.start({}, init2.on);
+  await init2.seen;
+  await exiting.send("steer", "steer");
+  const result = await exiting.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "one");
+  assert.deepEqual(warnings(gone.events), ["Claude did not take a steer"]);
+
+  const failing = await harness(t, [
+    ...open.slice(0, -1), answer("", { subtype: "error_during_execution", is_error: true }),
+  ]);
+  const init3 = gate(isInit);
+  const failed = await failing.start({}, init3.on);
+  await init3.seen;
+  await failed.send("steer", "steer");
+  assert.equal((await failed.done).status, "failed");
+  assert.deepEqual(warnings(failing.events), ["Claude did not take a steer"]);
+});
+
+test("Claude closes the run when a steer is never echoed", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
+  ]);
+  const init1 = gate(isInit);
+  const result1 = gate(isUsage);
+  const handle = await fake.start({}, (event) => { init1.on(event); result1.on(event); });
+  await init1.seen;
+  await handle.send("steer", "steer");
+  // Only the wait for the echo runs on the mocked clock.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await result1.seen;
+  assert.equal(fake.exists("eof"), false);
+  t.mock.timers.tick(30_000);
+  t.mock.timers.reset();
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "one");
+  assert.deepEqual(warnings(fake.events), ["Claude did not take a steer"]);
+});
+
+test("Claude ends the run at the echo timeout without writing a queued follow-up", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
+    // Reached only if the follow-up is written.
+    { note: { send: 3 } }, answer("two"),
+  ]);
+  const init1 = gate(isInit);
+  const result1 = gate(isUsage);
+  const handle = await fake.start({}, (event) => { init1.on(event); result1.on(event); });
+  await init1.seen;
+  await handle.send("steer", "steer");
+  await handle.send("after", "follow_up");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await result1.seen;
+  t.mock.timers.tick(30_000);
+  t.mock.timers.reset();
+  const result = await handle.done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "claude ended before a queued follow-up ran");
+  assert.equal(result.final_text, "one");
+  assert.deepEqual((await fake.input()).map(({ message }) => message.content), ["Test prompt", "steer"]);
+  assert.deepEqual(warnings(fake.events), ["Claude did not take a steer"]);
+});
+
+test("Claude keeps one echo timer over two results", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
+    { note: "SIGINT" }, answer("again", used),
+  ]);
+  const init1 = gate(isInit);
+  const result1 = gate(isUsage);
+  const result2 = gate((event) => event.type === "usage" && event.usage.total_tokens === 4);
+  const handle = await fake.start({}, (event) => { init1.on(event); result1.on(event); result2.on(event); });
+  await init1.seen;
+  await handle.send("steer", "steer");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await result1.seen;
+  t.mock.timers.tick(20_000);
+  process.kill(handle.pid!, "SIGINT");
+  await result2.seen;
+  // A first timer left running would fire here, 40 s after the first result.
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(warnings(fake.events), []);
+  t.mock.timers.tick(10_000);
+  t.mock.timers.reset();
+  const result = await handle.done;
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.final_text, "again");
+  assert.deepEqual(warnings(fake.events), ["Claude did not take a steer"]);
 });
 
 test("Claude interrupts through the protocol and reports cancelled", { timeout: 20_000 }, async (t) => {
@@ -647,4 +829,42 @@ test("Claude reports the model of the turn's last main-thread assistant message 
     { note: { send: 2 } }, init(), assistant(), answer("two")], true), undefined);
   assert.equal(await used([{ note: { send: 1 } }, init(), assistant("claude-opus-4-5"), answer("one"),
     { note: { send: 2 } }, init(), assistant("claude-sonnet-4-5"), answer("two")], true), "claude-sonnet-4-5");
+});
+
+test("Claude web tools follow the role's setting: allowed, denied by name, or untouched (#204)", async (t) => {
+  const web = "WebSearch,WebFetch";
+  const named = ["Read", "WebSearch"];
+  // [kind, lean.tools, delegate, then for web true / false / unset: --tools, --disallowedTools]
+  const cases: [("implement" | "ask"), string[] | false | undefined, boolean, (string | undefined)[][]][] = [
+    ["ask", undefined, false, [[`${readTools},${web}`, undefined], [readTools, web], [readTools, undefined]]],
+    ["implement", undefined, false, [[`${writeTools},${web}`, undefined], [writeTools, web], [writeTools, undefined]]],
+    ["implement", named, false, [[`Read,${web}`, undefined], ["Read", web], ["Read,WebSearch", undefined]]],
+    ["implement", false, false, [[undefined, "Task,Agent"], [undefined, `Task,Agent,${web}`], [undefined, "Task,Agent"]]],
+    ["implement", false, true, [[undefined, undefined], [undefined, web], [undefined, undefined]]],
+  ];
+  const flag = (flags: string[], name: string) => {
+    assert.ok(flags.filter((value) => value === name).length <= 1, `one ${name}`);
+    return flags.includes(name) ? valueOf(flags, name) : undefined;
+  };
+  for (const [kind, tools, delegate, expected] of cases) {
+    const lean = tools === undefined ? {} : { tools };
+    for (const [i, setting] of [true, false, undefined].entries()) {
+      const flags = leanParts(kind, lean, delegate, setting).flags;
+      const label = JSON.stringify([kind, tools, delegate, setting]);
+      assert.deepEqual([flag(flags, "--tools"), flag(flags, "--disallowedTools")], expected[i], label);
+      assert.equal(flag(flags, "--allowedTools"), setting ? web : undefined, label);
+      if (setting === undefined) assert.deepEqual(flags, leanParts(kind, lean, delegate).flags, label);
+    }
+  }
+
+  // A run sends the flags of its spec.
+  for (const setting of [true, false, undefined]) {
+    const fake = await harness(t);
+    await (await fake.start({ web: setting })).done;
+    const [argv] = await fake.runs();
+    const flags = leanParts("ask", {}, false, setting).flags;
+    assert.deepEqual(argv!.slice(argv!.indexOf(flags[0]!), argv!.indexOf(flags[0]!) + flags.length), flags);
+    assert.equal(argv!.includes("--allowedTools"), setting === true);
+    assert.equal(argv!.includes("--disallowedTools"), setting === false);
+  }
 });

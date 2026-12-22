@@ -39,6 +39,7 @@ import type { ThreadStartResponse } from "./codex-protocol/0.178/v2/ThreadStartR
 import type { ThreadTokenUsageUpdatedNotification } from "./codex-protocol/0.178/v2/ThreadTokenUsageUpdatedNotification.ts";
 import type { TokenUsageBreakdown } from "./codex-protocol/0.178/v2/TokenUsageBreakdown.ts";
 import type { TurnCompletedNotification } from "./codex-protocol/0.178/v2/TurnCompletedNotification.ts";
+import type { TurnDiffUpdatedNotification } from "./codex-protocol/0.178/v2/TurnDiffUpdatedNotification.ts";
 import type { TurnInterruptParams } from "./codex-protocol/0.178/v2/TurnInterruptParams.ts";
 import type { TurnStartParams } from "./codex-protocol/0.178/v2/TurnStartParams.ts";
 import type { TurnStartResponse } from "./codex-protocol/0.178/v2/TurnStartResponse.ts";
@@ -485,6 +486,10 @@ async function startAppServer(
   const approvalTimers = new Set<NodeJS.Timeout>();
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
   let reviewDone = false;
+  let lastFiles: number | undefined;
+  let pendingFiles: number | undefined;
+  let nextDiffAt = 0;
+  let diffTimer: NodeJS.Timeout | undefined;
   let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
     ? undefined
     : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
@@ -506,9 +511,24 @@ async function startAppServer(
     }
   });
 
+  function sendDiff(files: number) {
+    lastFiles = files;
+    nextDiffAt = performance.now() + 5_000;
+    sink({ t: Date.now(), type: "diff", files });
+  }
+
+  function flushDiff() {
+    clearTimeout(diffTimer);
+    diffTimer = undefined;
+    const files = pendingFiles;
+    pendingFiles = undefined;
+    if (files !== undefined && files !== lastFiles) sendDiff(files);
+  }
+
   function finish(status: BackendOutcome["status"], error?: string, failure?: Failure) {
     if (terminal) return;
     terminal = true;
+    flushDiff();
     if (status === "failed" && failure) outcome.failure = failure;
     clearTimeout(interruptTimer);
     for (const timer of approvalTimers) clearTimeout(timer);
@@ -572,6 +592,16 @@ async function startAppServer(
     if (!active || (active.id && params.turnId && params.turnId !== active.id)) return;
     const t = Date.now();
     switch (method) {
+      case "turn/diff/updated": {
+        if (!active.id || params.turnId !== active.id || completedTurn) return;
+        const { diff } = msg.params as TurnDiffUpdatedNotification;
+        if (typeof diff !== "string") return;
+        pendingFiles = diff.match(/(?:^|\n)diff --git /g)?.length ?? 0;
+        const delay = Math.ceil(nextDiffAt - performance.now());
+        if (delay <= 0) flushDiff();
+        else diffTimer ??= setTimeout(flushDiff, delay).unref();
+        break;
+      }
       case "turn/started": {
         const { turn } = msg.params as TurnCompletedNotification;
         // A review's turn/started names another turn; its id comes from the review/start reply.
@@ -610,6 +640,7 @@ async function startAppServer(
       case "turn/completed": {
         const { turn } = msg.params as TurnCompletedNotification;
         if (active.id && turn.id !== active.id) return;
+        flushDiff();
         // Completed before its start reply was handled (same stdout chunk): the completion names this run's turn.
         if (!active.id) ownTurn(active, turn.id);
         if (approvalTimers.size && !cancelled) completedTurn = turn;
@@ -660,6 +691,7 @@ async function startAppServer(
     if (terminal || cancelled || !sessionId) return;
     const turn: ActiveTurn = { review };
     active = turn;
+    if (lastFiles !== undefined && lastFiles !== 0) sendDiff(0);
     reviewDone = false;
     outcome.final_text = "";
     const params: TurnStartParams = {
@@ -684,6 +716,7 @@ async function startAppServer(
       ...(spec.service_tier && { serviceTier: spec.service_tier }),
       model: spec.model, cwd: spec.cwd, ...(!profile && { sandbox }), approvalPolicy: "never", developerInstructions: spec.instructions,
       config: {
+        ...(spec.web !== undefined && { web_search: spec.web ? "live" : "disabled" }),
         ...(spec.role === "reviewer" && { "memories.use_memories": false, "memories.generate_memories": false }),
         ...(profile && { default_permissions: "agent-mcp", permissions: { "agent-mcp": profile } }),
         ...(native && { review_model: spec.model, ...(spec.effort && { model_reasoning_effort: spec.effort }) }),
@@ -799,6 +832,7 @@ async function startExec(
   const argv = [...login, ...overrides, ...(permissions ?? []), "-c", 'approval_policy="never"'];
   if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);
   if (spec.effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(spec.effort)}`);
+  if (spec.web !== undefined) argv.push("-c", spec.web ? 'web_search="live"' : 'web_search="disabled"');
   if (spec.service_tier) argv.push("-c", `service_tier=${JSON.stringify(spec.service_tier)}`);
   if (native) argv.push("-c", `review_model=${JSON.stringify(spec.model)}`);
   if (spec.role === "reviewer") argv.push("-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");

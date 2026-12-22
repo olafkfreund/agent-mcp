@@ -1662,8 +1662,9 @@ export class RunManager {
     if (!ACTIVE.has(meta.state)) return meta.state;
     const activity = progress();
     for (const line of await this.log(id)) activity.add(line);
-    const { tool_calls, last_tool } = activity.value();
-    return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}`;
+    const { tool_calls, last_tool, files_changed } = activity.value();
+    const files = files_changed === undefined ? "" : `, ${files_changed} file${files_changed === 1 ? "" : "s"} changed`;
+    return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}${files}`;
   }
 
   private async poll(id: string, after: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {

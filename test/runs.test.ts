@@ -3803,11 +3803,13 @@ test("progress summarises a running run from its log (#66)", async (t) => {
     { t: t0 + 2, type: "subagent", name: "x", status: "tool_call" },
     { t: t0 + 3, type: "message_delta", text: "SENTINEL-TEXT" },
     { t: t0 + 4, type: "tool_call", name: "bad name!" },
+    { t: t0 + 4, type: "diff", files: 0 },
+    { t: t0 + 4, type: "diff", files: 2 },
     { t: t0 + 5, type: "status", status: "busy" },
   ];
   const logOf = (id: string) => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => "");
   const id = idOf(await manager.start(request, deadline()));
-  const lines = await until(async () => (await logOf(id)).split("\n").filter(Boolean), (found) => found.length === 6);
+  const lines = await until(async () => (await logOf(id)).split("\n").filter(Boolean), (found) => found.length === script.length);
   const parsed = lines.map((line) => JSON.parse(line) as Wire);
   const named = parsed.filter((event) => ["tool_call", "tool_result"].includes(String(event.type))
     && /^[\w.:@/-]{1,64}$/.test(String(event.name)));
@@ -3816,9 +3818,10 @@ test("progress summarises a running run from its log (#66)", async (t) => {
     last_event: parsed.at(-1)!.type, last_event_at: parsed.at(-1)!.t, last_tool: named.at(-1)?.name,
   };
   assert.deepEqual(full, { tool_calls: 2, last_event: "status", last_event_at: t0 + 5, last_tool: "unknown" });
-  const status = wire(await manager.status(id, { ...deadline(), after_event: 6 }));
+  const status = wire(await manager.status(id, { ...deadline(), after_event: lines.length }));
   assert.equal(status.state, "running");
-  assert.deepEqual(status.progress, full);
+  assert.deepEqual(status.progress, { ...full, files_changed: 2 });
+  assert.equal(await manager.describe(id), "running, 2 tool calls, last unknown, 2 files changed");
   const text = JSON.stringify(status);
   assert.ok(!text.includes("SENTINEL") && !text.includes("bad name"), text);
 
