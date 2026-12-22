@@ -19,6 +19,7 @@ export interface FakeOptions {
   describeDelayMs?: number;
   versionDelayMs?: number;
   models?: string[];
+  modelTiers?: Record<string, string[]>;
   modelEfforts?: Record<string, { supported: string[]; default?: string }>;
   killAfterMs?: number;
   /** A tool_call event with this name, sent when the run starts (#66). */
@@ -53,6 +54,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
         efforts: ["low"],
         modes: [],
         agents: [],
+        ...(options.modelTiers !== undefined && { model_tiers: options.modelTiers }),
         ...(options.modelEfforts !== undefined && { model_efforts: options.modelEfforts }),
       };
     },

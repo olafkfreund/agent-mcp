@@ -142,6 +142,13 @@ Optional reasoning effort. agy model names usually carry it. On agy's ACP
 transport (the default) it is `low`, `medium`, `high` or `xhigh`; `max` is
 print-only. Changing it in an existing binding, including removing it, is **safe**.
 
+#### `service_tier`
+
+Optional under `roles.<role>.codex`. Set it to `default` or `priority`.
+A run can override it with `service_tier` in `run_start` or `--service-tier`
+on the CLI. If both are omitted, Codex uses its configured tier. Priority can
+use quota faster. Changing this setting requires confirmation.
+
 #### `mode`
 
 agy's `--mode` for `implement`, defaulting to `accept-edits`. On ACP it is

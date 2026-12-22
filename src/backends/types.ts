@@ -1,6 +1,7 @@
 // The contract between the run manager and a backend. Policy and the verdict live outside adapters.
 import type { ClaudeLean } from "../config.ts";
 import type { Denial } from "../denials.ts";
+import type { ServiceTier } from "../run-schemas.ts";
 
 export type RunKind = "implement" | "review" | "ask";
 export type ReviewTarget = "uncommitted" | `base:${string}` | `commit:${string}`;
@@ -56,6 +57,7 @@ export interface RunSpec {
   instructions?: string;
   model: string;
   effort?: string;
+  service_tier?: ServiceTier;
   mode?: string;
   sandbox?: string | boolean;
   permission_mode?: string;
@@ -120,6 +122,7 @@ export interface BackendInfo {
   efforts: string[];
   modes: string[];
   agents: string[];
+  model_tiers?: Record<string, string[]>;
   model_efforts?: Record<string, { supported: string[]; default?: string }>;
 }
 

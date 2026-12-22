@@ -56,6 +56,7 @@ test("the loosening table covers every config schema path", () => {
       add(binding, undefined, { model: "a" });
       add(`${binding}.model`, "a", "b");
       add(`${binding}.effort`, "low", "high", true);
+      if (backend === "codex") add(`${binding}.service_tier`, "default", "priority");
       add(`${binding}.mode`, "a", "b");
       add(`${binding}.sandbox`, undefined, backend === "agy" ? false : "danger-full-access");
       add(`${binding}.permission_mode`, "acceptEdits", "bypassPermissions");

@@ -4644,6 +4644,39 @@ async function routed(t: TestContext, routing: Record<string, unknown> = {}, rol
   return { ...context, starts: () => starts };
 }
 
+test("Codex service tier follows request, role and omission through automatic routing", async (t) => {
+  const roles = { explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model", service_tier: "priority" } } };
+  const { manager, adapters, request, stateDir } = await routed(t, {}, roles);
+  const base = adapters.get("codex")!;
+  const specs: RunSpec[] = [];
+  adapters.set("codex", { ...base, start: (spec, sink) => { specs.push(spec); return base.start(spec, sink); } });
+  const input = { ...request, backend: "codex", route: "ask", tier: "light" } as const;
+  for (const [extra, expected] of [
+    [{ service_tier: "default" }, "default"],
+    [{}, "priority"],
+    [{ role: "reviewer" }, undefined],
+  ] as const) {
+    const dry = await dryStart(manager, { ...input, ...extra });
+    assert.deepEqual([dry.admitted, dry.model, dry.service_tier], [true, "cheap", expected]);
+
+    const id = idOf(await manager.start({ ...input, ...extra }, deadline()));
+    assert.equal((await statusIs(manager, id, "succeeded"))?.service_tier, expected);
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as Meta;
+    const spec = specs.at(-1)!;
+    assert.equal(spec.model, "cheap");
+    assert.equal(meta.service_tier, expected);
+    assert.equal(spec.service_tier, expected);
+    assert.equal(Object.hasOwn(meta, "service_tier"), expected !== undefined);
+    assert.equal(Object.hasOwn(spec, "service_tier"), expected !== undefined);
+  }
+});
+
+test("a requested service tier refuses another backend before starting it", async (t) => {
+  const { manager, request, starts } = await routed(t);
+  await sameRefusal(manager, { ...request, service_tier: "priority" }, "service_tier_unsupported");
+  assert.equal(starts(), 0);
+});
+
 /** A route-memory line, as runs label writes it. */
 async function remember(stateDir: string, run_id: string, fields: Record<string, unknown>) {
   await appendFile(join(stateDir, "route-memory.ndjson"), `\n${JSON.stringify({

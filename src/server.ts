@@ -21,7 +21,7 @@ import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
-import { validSessionId, waitSeconds } from "./run-schemas.ts";
+import { serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
@@ -117,7 +117,7 @@ const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "r
   "waiting_on", "floor"];
 /** Why a queued run waits (#66). */
 const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
-const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "timeout_s", "caps",
+const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "service_tier", "timeout_s", "caps",
   "would_queue", "project_policy", "worktree", "review_by", "child_mcp", "child_mcp_tools", "rung", "floor", "reasons"];
 const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy", "floor"];
 
@@ -130,6 +130,7 @@ export const outputSchemas = {
     backends: z.array(z.strictObject({
       id: text, available: z.boolean(), version: maybe, problems: names,
       models: names, efforts: names, modes: names, agents: names,
+      model_tiers: z.record(z.string(), names),
       model_efforts: z.record(z.string(), z.strictObject({ supported: names, default: z.string().optional() })),
       delegation_allowed: z.boolean(), mcp_allowlist: z.enum(["enforced", "unenforced"]),
       doctor: z.enum(["verified", "unverified", "failed"]),
@@ -156,7 +157,7 @@ export const outputSchemas = {
     waiting_on: waitingOn,
     // A dry run (#65).
     dry_run: z.literal(true).optional(), admitted: z.boolean().optional(), backend: maybe, kind: maybe, role: maybe, model: maybe,
-    effort: maybe, timeout_s: count, caps: z.record(z.string(), z.unknown()).optional(), would_queue: z.boolean().optional(),
+    effort: maybe, service_tier: serviceTier.optional(), timeout_s: count, caps: z.record(z.string(), z.unknown()).optional(), would_queue: z.boolean().optional(),
     review_by: maybe,
     // Routing (#118): the rung, the floor and why the pick chose it; a refusal names the floor it missed.
     rung: maybe, floor: routeFloor, reasons: z.array(text).optional(),
@@ -178,7 +179,7 @@ export const outputSchemas = {
     },
   ] }),
   run_status: z.strictObject({ ...ignoredInput,
-    run_id: text, state, reason: maybe, after_event: count,
+    run_id: text, state, reason: maybe, after_event: count, service_tier: serviceTier.optional(),
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
     review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy, waiting_on: waitingOn,
     // What a running run is doing, from its events log (#66).
@@ -216,10 +217,11 @@ const startInput = z.object({
   ...runRequestSchema.shape,
   // A refine, not a regex: agy compiles a published pattern as Go RE2, which rejects \0 (#10).
   review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
-  cwd: z.string().min(1),
+  cwd: z.string(),
+  service_tier: z.string().optional(),
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
-  read_dirs: z.array(z.string().min(1)).min(1).max(8).optional(),
+  read_dirs: z.array(z.string()).min(1).max(8).optional(),
   review_by: z.string().optional(),
   skills: z.array(z.string()).optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
@@ -339,6 +341,7 @@ type Context = {
 async function describeBackend(id: string, adapter: Adapter, enabled: boolean, at: number) {
   const none = {
     models: [] as string[], efforts: [] as string[], modes: [] as string[], agents: [] as string[],
+    model_tiers: {} as Record<string, string[]>,
     model_efforts: {} as Record<string, { supported: string[]; default?: string }>,
   };
   const base = { id, capabilities: adapter.capabilities() };
@@ -349,7 +352,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
     within(Promise.resolve().then(() => adapter.probe()).catch(() => late), at, () => late),
     within(Promise.resolve().then(() => adapter.describe()).catch(() => undefined), at, () => undefined),
   ]);
-  const { models, efforts, modes, agents, model_efforts: rawModelEfforts } = info ?? none;
+  const { models, efforts, modes, agents, model_efforts: rawModelEfforts, model_tiers: rawModelTiers } = info ?? none;
   // Listings come from CLI output, so anything that is not shaped like a name is dropped.
   const safe = (list: string[]) => list.filter((item) => safeName.test(item));
   const model_efforts: Record<string, { supported: string[]; default?: string }> = Object.create(null);
@@ -360,11 +363,15 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
       ...(entry.default && safeName.test(entry.default) ? { default: entry.default } : {}),
     };
   }
+  const model_tiers: Record<string, string[]> = Object.create(null);
+  for (const [model, tiers] of Object.entries(rawModelTiers ?? {})) {
+    if (safeName.test(model)) model_tiers[model] = safe(tiers);
+  }
   return {
     ...base, available: probe.available, version: probe.version,
     problems: [...probe.problems, ...(info ? [] : ["model and agent discovery failed or timed out"])],
     models: safe(models), efforts: safe(efforts), modes: safe(modes), agents: safe(agents),
-    model_efforts,
+    model_efforts, model_tiers,
   };
 }
 
