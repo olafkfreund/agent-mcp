@@ -384,8 +384,16 @@ Output: `run_id`, `state`, `error?`, `reason?`. `error` is one of
 `unsupported`, `run_finished`, `not_running`, `run_not_owned`,
 `not_accepting_input` or `deadline_exceeded`.
 
-`steer` works on Codex (app-server mode). agy and Claude queue a `follow_up`
-as the next turn. Codex in exec mode supports neither.
+`steer` works on Codex (app-server mode) and on Claude. Codex takes it into the
+turn at once. Claude takes it at the turn's next tool result; a steer that
+arrives after the last tool call runs as a turn of its own, before any queued
+`follow_up`, and the run waits for it. If Claude Code does not confirm the steer
+within 30 s of the turn's result, the run ends with that result and a
+`warning` event; a `follow_up` still queued then does not run, and the run is
+`failed`. A run that ends for any other reason except a cancel, with a steer
+unconfirmed, gets the same warning. A steer is `unsupported` when no turn is active, or when the
+installed Claude Code does not echo input messages. agy and Claude queue a
+`follow_up` as the next turn. Codex in exec mode supports neither.
 
 ### run_cancel
 
