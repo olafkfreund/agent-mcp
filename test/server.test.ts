@@ -765,6 +765,21 @@ test("run_result advertises a stored diff, and the diff resource serves it as te
   assert.ok(!server.seen.join().includes("DIFF-LINE"), "the diff never appears in a tool reply");
 });
 
+test("a finished run read from disk names the model that answered on run_result and run_status (#208)", { timeout: 20_000 }, async (t) => {
+  const { call, root } = await setup(t);
+  const dir = join(root, "state", "agent-mcp", "runs", "fell-back");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: "fell-back", state: "succeeded", verdict: { status: "succeeded", workspace_unverified: false },
+    // Recent, so the server's start-up prune leaves it.
+    created_at: Date.now(), finished_at: Date.now(),
+    model: "m", request: { backend: "claude", kind: "ask", cwd: "/x", timeout_s: 60 }, result: { changed_files: [], model_used: "other-model" },
+  }));
+  await writeFile(join(dir, "final.md"), "done");
+  assert.equal((await call("run_result", { run_id: "fell-back" })).model_used, "other-model");
+  assert.equal((await call("run_status", { run_id: "fell-back" })).result.model_used, "other-model");
+});
+
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 60_000 }, async (t) => {
   const failing = await recording(t, "failing",
     [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);
@@ -844,7 +859,7 @@ test("agents_list reports delegation and drops listings that are not names", { t
   assert.equal((await deep.call("agents_list")).backends[0].delegation_allowed, false);
 });
 
-test("agents_list reports per-model efforts and filters unsafe model or effort names", { timeout: 20_000 }, async (t) => {
+test("agents_list reports per-model efforts and tiers and filters unsafe names", { timeout: 20_000 }, async (t) => {
   const fakes = [
     fake("claude", {
       modelEfforts: {
@@ -853,7 +868,7 @@ test("agents_list reports per-model efforts and filters unsafe model or effort n
         "BAD MODEL": { supported: ["low"], default: "low" },
       },
     }),
-    fake("codex"),
+    fake("codex", { modelTiers: { "m-a": ["priority", "BAD TIER"], "BAD MODEL": ["priority"] } }),
   ];
   const server = await setup(t, { fakes });
   const listed = await server.call("agents_list");
@@ -862,6 +877,8 @@ test("agents_list reports per-model efforts and filters unsafe model or effort n
     "m-b": { supported: ["low", "medium"], default: "medium" },
   });
   assert.deepEqual(listed.backends[1].model_efforts, {});
+  assert.deepEqual(listed.backends[0].model_tiers, {});
+  assert.deepEqual(listed.backends[1].model_tiers, { "m-a": ["priority"] });
 });
 
 test("agents_list reports quota windows, and none for a backend without them", { timeout: 20_000 }, async (t) => {
@@ -1380,6 +1397,20 @@ test("a dry run_start is not an error and has no run_id (#65)", { timeout: 10_00
   assert.deepEqual([refused.dry_run, refused.admitted, refused.reason, refused.run_id], [true, false, "backend_unavailable", undefined]);
   assert.ok(server.text().startsWith("refused: backend_unavailable"), server.text());
   assert.equal((await server.call("runs_list")).runs.length, 0);
+});
+
+test("run_start and run_status report the requested Codex service tier", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("codex")] });
+  const request = server.request("codex", { service_tier: "priority" });
+  const dry = await server.call("run_start", { ...request, dry_run: true });
+  assert.equal(dry.admitted, true);
+  assert.equal(dry.service_tier, "priority");
+  const bad = await server.call("run_start", { ...request, service_tier: "unknown" }, undefined, true);
+  assert.equal(bad.reason, "invalid_request");
+  const started = await server.call("run_start", request);
+  const status = await server.call("run_status", { run_id: started.run_id, until: "terminal", wait_s: 3 });
+  assert.equal(status.state, "succeeded");
+  assert.equal(status.service_tier, "priority");
 });
 
 test("the published run_start output schema rejects malformed dry replies (#65)", { timeout: 10_000 }, async (t) => {

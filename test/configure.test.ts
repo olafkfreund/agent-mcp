@@ -56,6 +56,7 @@ test("the loosening table covers every config schema path", () => {
       add(binding, undefined, { model: "a" });
       add(`${binding}.model`, "a", "b");
       add(`${binding}.effort`, "low", "high", true);
+      if (backend === "codex") add(`${binding}.service_tier`, "default", "priority");
       add(`${binding}.mode`, "a", "b");
       add(`${binding}.sandbox`, undefined, backend === "agy" ? false : "danger-full-access");
       add(`${binding}.permission_mode`, "acceptEdits", "bypassPermissions");
@@ -69,6 +70,7 @@ test("the loosening table covers every config schema path", () => {
     add(`${lean}.skill_budget`, 1500, 0);
     add(`${lean}.tools`, ["Read"], ["Read", "Edit"]);
     add(`${lean}.slash_commands`, false, true);
+    add(`${prefix}.claude.fallback_models`, ["a", "b"], ["a"]);
   }
   add("skills", { folders: ["/a"] }, undefined);
   add("skills.folders", ["/a", "/b", "/c"], ["/a", "/b"], true);

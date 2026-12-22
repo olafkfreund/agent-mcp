@@ -1,6 +1,7 @@
 // The contract between the run manager and a backend. Policy and the verdict live outside adapters.
 import type { ClaudeLean } from "../config.ts";
 import type { Denial } from "../denials.ts";
+import type { ServiceTier } from "../run-schemas.ts";
 
 export type RunKind = "implement" | "review" | "ask";
 export type ReviewTarget = "uncommitted" | `base:${string}` | `commit:${string}`;
@@ -58,6 +59,7 @@ export interface RunSpec {
   instructions?: string;
   model: string;
   effort?: string;
+  service_tier?: ServiceTier;
   mode?: string;
   sandbox?: string | boolean;
   permission_mode?: string;
@@ -88,6 +90,9 @@ export interface RunSpec {
   skill_dirs?: string[];
   /** Claude only: the role's lean start settings (#106), from config, never from the request. */
   lean?: ClaudeLean;
+  /** Claude only: the role's fallback models, from config only and never on a routed run (#208).
+   *  Empty turns off a fallback from the owner's own Claude settings; absent leaves it. */
+  fallback_models?: string[];
   /** The role's allow_delegate, from config only. Every backend reads it: Claude keeps its subagent tool out (#106),
    * Codex disables its multi-agent features and agy ACP stops on its delegation tools (#145). */
   allow_delegate?: boolean;
@@ -119,6 +124,7 @@ export interface BackendInfo {
   efforts: string[];
   modes: string[];
   agents: string[];
+  model_tiers?: Record<string, string[]>;
   model_efforts?: Record<string, { supported: string[]; default?: string }>;
 }
 
@@ -175,6 +181,8 @@ export interface BackendOutcome {
   denied_actions: string[];
   usage?: Usage;
   session_id?: string;
+  /** The model that answered the last turn, when the backend names it (#208). */
+  model_used?: string;
   /** Matched against `transient_errors` for the one retry. */
   error?: string;
   /** Private detail written to debug.log by the manager; never part of a result or event (#146). */

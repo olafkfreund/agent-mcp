@@ -125,7 +125,7 @@ async function runOnce(args: string[]): Promise<number> {
   const text = { type: "string" } as const;
   const { values } = parse(args, {
     backend: text, kind: text, prompt: text, "prompt-file": text, cwd: text, role: text, model: text, effort: text,
-    tier: text, route: text, "escalated-from": text,
+    "service-tier": text, tier: text, route: text, "escalated-from": text,
     mode: text, agent: text, "review-target": text, "resume-session": text, "output-schema": text,
     "timeout-s": text, "wait-s": text, "dry-run": { type: "boolean" }, skill: { type: "string", multiple: true },
   });
@@ -144,7 +144,7 @@ async function runOnce(args: string[]): Promise<number> {
   const request = {
     backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
     role: values.role, model: values.model, effort: values.effort, mode: values.mode, agent: values.agent,
-    tier: values.tier, route: values.route, escalated_from: values["escalated-from"], skills: values.skill,
+    service_tier: values["service-tier"], tier: values.tier, route: values.route, escalated_from: values["escalated-from"], skills: values.skill,
     review_target: values["review-target"], resume_session: values["resume-session"], output_schema: schema,
     timeout_s: integer(values["timeout-s"], "timeout-s"),
     // Omitted: the manager uses config.defaults.wait_s, as for an MCP call (#38).

@@ -142,6 +142,13 @@ Optional reasoning effort. agy model names usually carry it. On agy's ACP
 transport (the default) it is `low`, `medium`, `high` or `xhigh`; `max` is
 print-only. Changing it in an existing binding, including removing it, is **safe**.
 
+#### `service_tier`
+
+Optional under `roles.<role>.codex`. Set it to `default` or `priority`.
+A run can override it with `service_tier` in `run_start` or `--service-tier`
+on the CLI. If both are omitted, Codex uses its configured tier. Priority can
+use quota faster. Changing this setting requires confirmation.
+
 #### `mode`
 
 agy's `--mode` for `implement`, defaulting to `accept-edits`. On ACP it is
@@ -226,6 +233,21 @@ Delegation goes through agent-mcp runs.
 it, for example `"tools": ["Bash", "Read", "Glob", "Grep", "ToolSearch",
 "WebSearch"]`. `Skill` is in no default list either: assign skills with the run's
 `skills` field, allowed by the role's `skills` list.
+
+#### `fallback_models`
+
+Claude only: 1 to 3 models Claude Code tries in order when the role's model
+is overloaded (`--fallback-model a,b`, #208). Each name must match
+`^\w[\w.:@/-]{0,63}$` (no comma: Claude Code splits the flag on commas) and,
+when the role has `allowed_models`, be in that list. Config only: a run
+request cannot ask for one. Any change is **loosening**.
+
+Only an unrouted run gets the list. A run with a `route`, a `tier`, a
+routing floor (from its role, kind or domain) or a chained review's
+inherited labels passes no fallback, and turns off a `fallbackModel` from your
+own Claude settings, so floors and the routing history
+stay true to the model that ran. The result's `model_used` names the model
+that answered.
 
 ## `backends`
 

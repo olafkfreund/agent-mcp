@@ -19,6 +19,7 @@ export interface FakeOptions {
   describeDelayMs?: number;
   versionDelayMs?: number;
   models?: string[];
+  modelTiers?: Record<string, string[]>;
   modelEfforts?: Record<string, { supported: string[]; default?: string }>;
   killAfterMs?: number;
   /** Windows as data, or a function where the test shares the process. */
@@ -55,6 +56,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
         efforts: ["low"],
         modes: [],
         agents: [],
+        ...(options.modelTiers !== undefined && { model_tiers: options.modelTiers }),
         ...(options.modelEfforts !== undefined && { model_efforts: options.modelEfforts }),
       };
     },

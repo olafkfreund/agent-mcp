@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { skillName, waitSeconds } from "./run-schemas.ts";
+import { serviceTier, skillName, waitSeconds } from "./run-schemas.ts";
 
 const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
@@ -61,14 +61,25 @@ const role = z
     allowed_models: z.array(name).optional(),
     // The skills runs of this role may be given (#110); ["*"] is any skill in the trusted folders.
     skills: z.union([z.tuple([z.literal("*")]), z.array(skillName)]).optional(),
-    claude: roleBackend.extend({ sandbox: z.never().optional(), lean: claudeLean.optional() }).optional(),
+    claude: roleBackend.extend({
+      sandbox: z.never().optional(),
+      lean: claudeLean.optional(),
+      // Tried in order when the model is overloaded, on unrouted runs only (#208). Claude Code splits the flag on commas.
+      fallback_models: z.array(z.string().regex(/^\w[\w.:@/-]{0,63}$/)).min(1).max(3).optional(),
+    }).optional(),
     codex: roleBackend
-      .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional() })
+      .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(), service_tier: serviceTier.optional() })
       .optional(),
     agy: roleBackend.extend({ sandbox: z.boolean().optional() }).optional(),
   })
   .catchall(roleBackend)
   .superRefine((value, ctx) => {
+    // A fallback is a model the role may run: it must not step around allowed_models (#208).
+    for (const [at, model] of (value.claude?.fallback_models ?? []).entries()) {
+      if (value.allowed_models && !value.allowed_models.includes(model)) {
+        ctx.addIssue({ code: "custom", path: ["claude", "fallback_models", at], message: "is not in allowed_models" });
+      }
+    }
     // A rule can never add a server: under a list, it may name only listed servers.
     if (value.child_mcp === "inherit" || !value.child_mcp_tools) return;
     for (const server of Object.keys(value.child_mcp_tools)) {

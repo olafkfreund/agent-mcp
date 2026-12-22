@@ -661,6 +661,9 @@ export class RunManager {
       timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
       backend = request.backend ?? config.defaults.roles[role] ?? config.defaults.kinds[kind] ?? "";
       if (!backend) throw new PolicyError("backend_required", "no backend given and no default configured");
+      if (request.service_tier !== undefined && backend !== "codex") {
+        throw new PolicyError("service_tier_unsupported", "service_tier is only supported by Codex");
+      }
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
       const depth = checkDepth(process.env, config);
       await this.ready;
@@ -784,6 +787,8 @@ export class RunManager {
       const skills = request.skills && await resolveSkills(config, role, request.skills, skillFolders(config, process.env));
       const roleSettings = config.roles[role]!;
       const settings = roleSettings[backend];
+      const service_tier = backend === "codex" ? request.service_tier ?? roleSettings.codex?.service_tier : undefined;
+      const service = service_tier === undefined ? {} : { service_tier };
       const caps = capFor(kind, backend, settings, request);
       const note = request.resume_session && !dry
         ? await within(Promise.resolve().then(() => this.repoNote(cwd)).catch(() => undefined), Date.now() + REPO_NOTE_MS, () => undefined)
@@ -792,7 +797,7 @@ export class RunManager {
       const spec: RunSpec = {
         // A dry run has no prompt; its spec only feeds the checks below and never reaches an adapter's start.
         kind, prompt: note ? `${note}\n\n${originalPrompt}` : originalPrompt, cwd, role,
-        instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...caps, agent: request.agent ?? settings.agent,
+        instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...service, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         ...(this.acpProbe && { acp_probe: true as const }),
@@ -802,6 +807,9 @@ export class RunManager {
         ...(readDirs?.length && { read_dirs: readDirs }),
         ...(skills && { skill_dirs: skills.dirs }),
         ...(backend === "claude" && { lean: roleSettings.claude?.lean }),
+        // A routed run keeps its model: a fallback could answer below the floor or under another rung's label (#208).
+        ...(backend === "claude" && (request.route || request.tier || labels || floor ? { fallback_models: [] }
+          : roleSettings.claude?.fallback_models && { fallback_models: roleSettings.claude.fallback_models })),
         allow_delegate: roleSettings.allow_delegate,
       };
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist, rules);
@@ -820,7 +828,7 @@ export class RunManager {
         if (expired()) return;
         if (this.closed) return { reason: "server_exiting" };
         return {
-          dry_run: true, admitted: true, backend, kind, role, ...model, timeout_s, caps, would_queue: this.wouldQueue(backend, role, project),
+          dry_run: true, admitted: true, backend, kind, role, ...model, ...service, timeout_s, caps, would_queue: this.wouldQueue(backend, role, project),
           ...(project_policy && { project_policy }), ...(request.worktree !== undefined && { worktree: "new" as const }),
           ...(review_by && { review_by }), child_mcp: spec.child_mcp, ...(rules && { child_mcp_tools: rules }),
           ...(routed.rung && { rung: routed.rung }), ...(floor && { floor }), ...(routed.reasons && { reasons: routed.reasons }),
@@ -831,7 +839,7 @@ export class RunManager {
       const before = await snapshot(cwd, exclude);
       if (expired()) return;
       const meta: Meta = {
-        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model,
+        run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model, ...service,
         tier: request.tier, escalated_from: request.escalated_from, ...(labels), ...(routed.root && { root: routed.root }),
         ...(routed.rung && { rung: routed.rung }), ...(routed.picked && { picked: routed.picked }),
         ...(skills && { skills: skills.record }),
@@ -1254,6 +1262,7 @@ export class RunManager {
       changed_files: files,
       tool_calls: run.toolCalls,
       ...(run.denials.length && { denials: run.denials }),
+      ...(outcome.model_used && { model_used: outcome.model_used }),
     };
     const meta: Meta = {
       ...run.meta,
@@ -1648,6 +1657,7 @@ export class RunManager {
       if (!meta) return;
       const status: Status = {
         run_id: id, state: meta.state, reason: meta.reason, after_event: after, events: [],
+        ...(meta.service_tier && { service_tier: meta.service_tier }),
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
         ...(meta.review?.run_id && { review: { run_id: meta.review.run_id } }),
         ...(meta.project_policy && { project_policy: meta.project_policy }),

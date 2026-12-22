@@ -394,3 +394,15 @@ test("routing: unknown and duplicate ids, a rung with no backend and a bad ladde
   issues({ ladder: [routing.ladder[0]] });
   issues({ ladder: Array.from({ length: 17 }, (_, i) => ({ id: `r${i}`, claude: { model: "x" } })) });
 });
+
+test("a Claude role's fallback models: 1 to 3 plain names, each in allowed_models when the role has one (#208)", () => {
+  const parse = (fallback_models: unknown, allowed_models?: string[]) =>
+    configSchema.safeParse({ roles: { worker: { allowed_models, claude: { model: "opus", fallback_models } } } }).success;
+  for (const list of [["sonnet"], ["a", "b", "c"], ["claude-sonnet-4-5", "us.vendor/model:1"]]) assert.equal(parse(list), true, JSON.stringify(list));
+  for (const list of [[], ["a", "b", "c", "d"], ["--x"], ["a,b"], [""], ["a b"], ["x".repeat(65)], "sonnet"]) {
+    assert.equal(parse(list), false, JSON.stringify(list));
+  }
+  assert.equal(parse(["sonnet", "haiku"], ["opus", "sonnet", "haiku"]), true);
+  assert.equal(parse(["sonnet", "haiku"], ["opus", "sonnet"]), false);
+  assert.equal(configSchema.safeParse({ roles: { worker: { codex: { model: "m", fallback_models: ["a"] } } } }).success, false);
+});

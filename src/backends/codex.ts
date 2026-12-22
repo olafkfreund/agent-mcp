@@ -671,6 +671,7 @@ async function startAppServer(
     if (terminal) return;
     const native = spec.kind === "review" && !spec.output_schema;
     const params: ThreadStartParams = {
+      ...(spec.service_tier && { serviceTier: spec.service_tier }),
       model: spec.model, cwd: spec.cwd, ...(!profile && { sandbox }), approvalPolicy: "never", developerInstructions: spec.instructions,
       config: {
         ...(spec.role === "reviewer" && { "memories.use_memories": false, "memories.generate_memories": false }),
@@ -692,6 +693,9 @@ async function startAppServer(
     sessionId = thread.id;
     const field = settingsMismatch(reply, spec, sandbox);
     if (field) throw new Error(`effective_settings_mismatch: ${field}`);
+    if (spec.service_tier && reply.serviceTier !== spec.service_tier) {
+      sink({ t: Date.now(), type: "warning", text: "Codex service tier differs from the requested tier" });
+    }
     if (spec.child_mcp !== "inherit" || enabled.size) {
       const allowed = spec.child_mcp === "inherit" ? undefined : spec.child_mcp;
       if (allowed !== undefined) inventoryCheck = true;
@@ -776,6 +780,7 @@ async function startExec(
   const argv = [...login, ...overrides, ...(permissions ?? []), "-c", 'approval_policy="never"'];
   if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);
   if (spec.effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(spec.effort)}`);
+  if (spec.service_tier) argv.push("-c", `service_tier=${JSON.stringify(spec.service_tier)}`);
   if (native) argv.push("-c", `review_model=${JSON.stringify(spec.model)}`);
   if (spec.role === "reviewer") argv.push("-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");
   argv.push("exec");
@@ -980,12 +985,14 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       return inspect(probeEnv(), async (rpc) => {
         const models = new Set<string>();
         const efforts = new Set<string>();
+        const model_tiers: Record<string, string[]> = Object.create(null);
         const model_efforts: Record<string, { supported: string[]; default?: string }> = Object.create(null);
         let cursor: string | null = null;
         do {
           const page: ModelListResponse = await rpc.request("model/list", cursor ? { cursor } : {});
           for (const model of page.data) {
             models.add(model.model);
+            model_tiers[model.model] = (model.serviceTiers ?? []).map((tier) => tier.id);
             for (const choice of model.supportedReasoningEfforts) efforts.add(choice.reasoningEffort);
             const def: string | null | undefined = model.defaultReasoningEffort;
             model_efforts[model.model] = {
@@ -995,7 +1002,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
           }
           cursor = page.nextCursor;
         } while (cursor);
-        return { models: [...models], efforts: [...efforts], modes: [], agents: [], model_efforts };
+        return { models: [...models], efforts: [...efforts], modes: [], agents: [], model_efforts, model_tiers };
       });
     },
     async quota(launch) {

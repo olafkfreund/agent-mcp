@@ -4644,6 +4644,39 @@ async function routed(t: TestContext, routing: Record<string, unknown> = {}, rol
   return { ...context, starts: () => starts };
 }
 
+test("Codex service tier follows request, role and omission through automatic routing", async (t) => {
+  const roles = { explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model", service_tier: "priority" } } };
+  const { manager, adapters, request, stateDir } = await routed(t, {}, roles);
+  const base = adapters.get("codex")!;
+  const specs: RunSpec[] = [];
+  adapters.set("codex", { ...base, start: (spec, sink) => { specs.push(spec); return base.start(spec, sink); } });
+  const input = { ...request, backend: "codex", route: "ask", tier: "light" } as const;
+  for (const [extra, expected] of [
+    [{ service_tier: "default" }, "default"],
+    [{}, "priority"],
+    [{ role: "reviewer" }, undefined],
+  ] as const) {
+    const dry = await dryStart(manager, { ...input, ...extra });
+    assert.deepEqual([dry.admitted, dry.model, dry.service_tier], [true, "cheap", expected]);
+
+    const id = idOf(await manager.start({ ...input, ...extra }, deadline()));
+    assert.equal((await statusIs(manager, id, "succeeded"))?.service_tier, expected);
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as Meta;
+    const spec = specs.at(-1)!;
+    assert.equal(spec.model, "cheap");
+    assert.equal(meta.service_tier, expected);
+    assert.equal(spec.service_tier, expected);
+    assert.equal(Object.hasOwn(meta, "service_tier"), expected !== undefined);
+    assert.equal(Object.hasOwn(spec, "service_tier"), expected !== undefined);
+  }
+});
+
+test("a requested service tier refuses another backend before starting it", async (t) => {
+  const { manager, request, starts } = await routed(t);
+  await sameRefusal(manager, { ...request, service_tier: "priority" }, "service_tier_unsupported");
+  assert.equal(starts(), 0);
+});
+
 /** A route-memory line, as runs label writes it. */
 async function remember(stateDir: string, run_id: string, fields: Record<string, unknown>) {
   await appendFile(join(stateDir, "route-memory.ndjson"), `\n${JSON.stringify({
@@ -5317,4 +5350,82 @@ test("the listing, an ask and an implement run each read their own account's quo
   assert.equal((await dryStart(other, { ...request, kind: "ask" })).admitted, true);
   const refused = await dryStart(other, implement);
   assert.deepEqual([refused.admitted, refused.reason], [false, "quota_exhausted"]);
+});
+
+// ---- Claude fallback models (#208) ----
+
+/** A fake Claude that records its specs and names the model that answered. */
+function fallbackClaude(specs: RunSpec[]) {
+  const adapter = fakeAdapter({ id: "claude", args: ["--replay", replay] });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => {
+    specs.push(spec);
+    const handle = await start(spec, sink);
+    return { ...handle, done: handle.done.then((outcome) => ({ ...outcome, model_used: "answering-model" })) };
+  };
+  return adapter;
+}
+
+test("only an unrouted Claude run gets the role's fallback models, and its result names the model that answered (#208)", async (t) => {
+  const specs: RunSpec[] = [];
+  const context = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const { manager, adapters, stateDir } = context;
+  adapters.set("claude", fallbackClaude(specs));
+  const pair = (model: string) => ({ claude: { model }, agy: { model } });
+  manager.useConfig(configSchema.parse({
+    backends: { agy: { enabled: true }, claude: { enabled: true } },
+    roles: {
+      explorer: { agy: { model: "fake-model" }, claude: { model: "fake-model", fallback_models: ["mid", "cheap"] } },
+      reviewer: { claude: { model: "big", fallback_models: ["fake-model"] } },
+    },
+    routing: {
+      ladder: [{ id: "r0", ...pair("cheap") }, { id: "r1", ...pair("mid") }, { id: "r2", ...pair("fake-model") }, { id: "r3", ...pair("big") }],
+      start: { light: "r0", standard: "r1", heavy: "r2" },
+      floors: { roles: { reviewer: "r3" } },
+    },
+  }), adapters);
+  const request = { ...context.request, backend: "claude" };
+  const run = async (extra: Record<string, unknown>) => {
+    const id = idOf(await manager.start({ ...request, ...extra } as RunRequest, deadline()));
+    await statusIs(manager, id, "succeeded");
+    return { id, spec: specs.at(-1)! };
+  };
+  const plain = await run({});
+  assert.deepEqual(plain.spec.fallback_models, ["mid", "cheap"]);
+  assert.deepEqual((await run({ route: "ask" })).spec.fallback_models, [], "a route");
+  assert.deepEqual((await run({ tier: "heavy" })).spec.fallback_models, [], "a tier");
+  // A plain review under the reviewer floor: no route, no tier, no labels.
+  const review = await run({ kind: "review", role: "reviewer" });
+  assert.deepEqual([review.spec.model, review.spec.fallback_models], ["big", []]);
+  assert.equal(specs.length, 4);
+  // Another backend never gets a list, not even from a role that has one.
+  const other = adapters.get("agy")!;
+  const start = other.start.bind(other);
+  let agySpec: RunSpec | undefined;
+  adapters.set("agy", { ...other, start: (spec, sink) => { agySpec = spec; return start(spec, sink); } });
+  const agy = idOf(await manager.start(context.request, deadline()));
+  await statusIs(manager, agy, "succeeded");
+  assert.ok(agySpec && !("fallback_models" in agySpec));
+
+  const result = await manager.result(plain.id, deadline());
+  assert.deepEqual([result?.model_used, (await manager.get(plain.id, deadline()))?.model], ["answering-model", "fake-model"]);
+  // A finished run read from disk by another server.
+  const later = new RunManager({ config, adapters, stateDir, serverId: "second", killAfterMs: 250 });
+  assert.equal((await later.result(plain.id, deadline()))?.model_used, "answering-model");
+});
+
+test("a chained Claude review gets no fallback models; a direct review of that role does (#208)", { skip: !linux }, async (t) => {
+  const { manager, adapters, input, policy } = await chained(t);
+  const specs: RunSpec[] = [];
+  adapters.set("claude", fallbackClaude(specs));
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, claude: { enabled: true } }, policy,
+    roles: { ...config.roles, reviewer: { claude: { model: "fake-model", fallback_models: ["mid"] } } },
+  }), adapters);
+  const id = idOf(await manager.start({ ...input, review_by: "claude" }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual(specs.map((spec) => [spec.kind, spec.fallback_models]), [["review", []]]);
+  const direct = idOf(await manager.start({ ...input, backend: "claude", kind: "review", review_by: undefined }, deadline()));
+  await statusIs(manager, direct, "succeeded");
+  assert.deepEqual(specs[1]!.fallback_models, ["mid"]);
 });
