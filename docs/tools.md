@@ -329,9 +329,12 @@ chained review, once it exists), `service_tier?` (the requested Codex tier),
   counts what the server itself is busy with.
 - `progress` (#66), on a `running`, `cancelling` or `reviewing` run, is read
   from the events log: `{tool_calls, last_event_at?, last_event?,
-  last_tool?}`. `last_event` is the type of the last event (`?` when it
+  last_tool?, files_changed?}`. `last_event` is the type of the last event (`?` when it
   isn't a valid type) and `last_event_at` its time in epoch ms;
-  `last_tool` is the newest tool name that passes the name check. A run with
+  `last_tool` is the newest tool name that passes the name check. Codex
+  app-server runs can also show the current turn's `files_changed`. This
+  counts files edited with Codex's edit tool and excludes files written by
+  shell commands. A run with
   no events yet has `{tool_calls: 0}`. With `until: "terminal"` it comes with
   the final read. A terminal run carries
 `result`: the same fields as `run_result` minus `run_id` and `state`. It is

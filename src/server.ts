@@ -21,7 +21,7 @@ import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
-import { serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
+import { progressFiles, serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
@@ -186,7 +186,10 @@ export const outputSchemas = {
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
     review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy, waiting_on: waitingOn,
     // What a running run is doing, from its events log (#66).
-    progress: z.strictObject({ tool_calls: z.int().nonnegative(), last_event_at: count, last_event: maybe, last_tool: maybe }).optional(),
+    progress: z.strictObject({
+      tool_calls: z.int().nonnegative(), last_event_at: count, last_event: maybe, last_tool: maybe,
+      files_changed: progressFiles.optional(),
+    }).optional(),
     result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
   run_result: z.strictObject({ ...ignoredInput, ...fullResult }),
@@ -876,7 +879,8 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const waiting = ["global", "backend", "role", "project"].includes(output.waiting_on) && `waiting on ${output.waiting_on}`;
   const { progress } = output;
   const doing = Number.isInteger(progress?.tool_calls) && `${progress.tool_calls} tool calls`
-    + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "");
+    + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "")
+    + (Number.isInteger(progress.files_changed) ? `, files changed: ${progress.files_changed}` : "");
   const head = [state, waiting, doing, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   // A classified failure's hint is fixed text from failureHint (#89).
