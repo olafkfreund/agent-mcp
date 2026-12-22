@@ -72,6 +72,8 @@ export interface RunSpec {
   resume_session?: string;
   /** Work in a copy of `resume_session`, which stays as it was; `sessionId()` then names only the new one (#202). */
   fork?: true;
+  /** Compact the resumed (or forked) session before the first turn (#209). */
+  compact?: true;
   /** Checked image files to show with the first prompt (#207), in memory only: never write them to disk or a log. */
   images?: RunImage[];
   read_dirs?: string[];
@@ -115,6 +117,8 @@ export interface Capabilities {
   fork: boolean;
   /** Takes image files with the prompt (#207). */
   images: boolean;
+  /** Can compact a session before the prompt (#209). */
+  compact: boolean;
   native_review: boolean;
   output_schema: boolean;
   /** Can stop a turn through the protocol rather than only by signal. */

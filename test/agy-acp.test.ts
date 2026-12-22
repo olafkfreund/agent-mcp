@@ -1640,6 +1640,202 @@ test("agy capabilities report fork true for acp and false for print (#202)", () 
   assert.equal(print.capabilities().fork, false);
 });
 
+test("agy acp compacts loaded session after mode and effort, before prompt, and isolates its output, tools, usage, and permissions (#209)", async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+    availableCommands: ["/compact", "other"],
+    thoughtLevels: ["low", "high"],
+    turns: [
+      {
+        chunks: ["compacting..."],
+        usage: { inputTokens: 500, outputTokens: 50, totalTokens: 550 },
+        permissions: [{ name: "run_command", kind: "execute" }],
+        stopReason: "end_turn",
+      },
+      {
+        chunks: ["real answer"],
+        usage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 },
+        stopReason: "end_turn",
+      },
+    ],
+  });
+  const events: Array<{ type: string; status?: string; text?: string; name?: string }> = [];
+  const handle = await fake.start(
+    { resume_session: "old-session", compact: true, effort: "high", prompt: "do the thing" },
+    (event) => events.push(event),
+  );
+  const out = await handle.done;
+  assert.equal(out.status, "succeeded");
+  assert.equal(out.final_text, "real answer");
+  assert.deepEqual(out.usage, { input_tokens: 100, output_tokens: 10, total_tokens: 110 });
+  assert.deepEqual(out.denied_actions, []);
+  assert.ok(!events.some((e) => e.type === "permission_denied"));
+
+  const transcript = await fake.transcript();
+  const permReply = transcript.find((line) => line.permission === "run_command")?.reply;
+  assert.deepEqual(permReply?.result, { outcome: { outcome: "cancelled" } });
+  const methods = transcript.map((line) => line.method).filter(Boolean);
+  const setEffortIdx = methods.indexOf("session/set_config_option");
+  const prompts = transcript.filter((line) => line.method === "session/prompt");
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].params.sessionId, "old-session");
+  assert.equal(prompts[0].params.prompt[0].text, "/compact");
+  assert.equal(prompts[1].params.sessionId, "old-session");
+  assert.ok(prompts[1].params.prompt[0].text.endsWith("do the thing"));
+  assert.ok(setEffortIdx < methods.indexOf("session/prompt"));
+
+  assert.ok(events.some((e) => e.type === "status" && e.status === "compacted"));
+  assert.ok(!events.some((e) => e.type === "message_delta" && e.text === "compacting..."));
+  assert.ok(!events.some((e) => e.type === "tool_call"));
+});
+
+test("agy acp compacts forked session on the new id, even when commands arrive before fork reply (#209)", async (t) => {
+  const fake = await harness(t, {
+    capabilities: { sessionCapabilities: { fork: {} } },
+    forkSessionId: "new-forked-id",
+    availableCommands: ["compact"],
+    availableCommandsBeforeReply: true,
+    turns: [
+      { chunks: ["compacted"], stopReason: "end_turn" },
+      { chunks: ["ok"], stopReason: "end_turn" },
+    ],
+  });
+  const handle = await fake.start({ resume_session: "old-session", fork: true, compact: true, prompt: "hello" });
+  const out = await handle.done;
+  assert.equal(out.status, "succeeded");
+  const prompts = (await fake.transcript()).filter((line) => line.method === "session/prompt");
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].params.sessionId, "new-forked-id");
+  assert.equal(prompts[0].params.prompt[0].text, "/compact");
+  assert.equal(prompts[1].params.sessionId, "new-forked-id");
+});
+
+test("agy acp fails with unsupported when available_commands_update omits compact (#209)", async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+    availableCommands: ["other"],
+  });
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  const out = await handle.done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "unsupported: agy acp cannot compact");
+  assert.equal((await fake.transcript()).filter((line) => line.method === "session/prompt").length, 0);
+});
+
+test("agy acp fails with unsupported when no available_commands_update arrives within 5 s (#209)", { timeout: 10_000 }, async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+  });
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  const out = await handle.done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "unsupported: agy acp cannot compact");
+  assert.equal((await fake.transcript()).filter((line) => line.method === "session/prompt").length, 0);
+});
+
+test("agy acp fails with session compaction failed on non-end_turn stopReason (#209)", async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+    availableCommands: ["compact"],
+    turns: [{ chunks: ["partial"], stopReason: "max_tokens" }],
+  });
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  const out = await handle.done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "session compaction failed");
+  assert.equal((await fake.transcript()).filter((line) => line.method === "session/prompt").length, 1);
+});
+
+test("agy acp fails with session compaction failed on RPC error (#209)", async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+    availableCommands: ["compact"],
+    turns: [{ promptError: true }],
+  });
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  const out = await handle.done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "session compaction failed");
+  assert.equal((await fake.transcript()).filter((line) => line.method === "session/prompt").length, 1);
+});
+
+test("agy acp cancel during compaction sends session/cancel and no real prompt follows (#209)", { timeout: 10_000 }, async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+    availableCommands: ["compact"],
+    turns: [{ stall: true }],
+  });
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  while (!(await fake.transcript()).some((line) => line.method === "session/prompt")) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await handle.cancel();
+  const out = await handle.done;
+  assert.equal(out.status, "cancelled");
+  const transcript = await fake.transcript();
+  assert.ok(transcript.some((line) => line.method === "session/cancel"));
+  assert.equal(transcript.filter((line) => line.method === "session/prompt").length, 1);
+});
+
+test("agy acp cancel during command-list wait ends promptly and sends no prompt (#209)", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+  });
+  const started = Date.now();
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  while (!(await fake.transcript()).some((line) => line.method === "session/load")) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await handle.cancel();
+  const out = await handle.done;
+  assert.equal(out.status, "cancelled");
+  assert.ok(Date.now() - started < 2_000);
+  assert.equal((await fake.transcript()).filter((line) => line.method === "session/prompt").length, 0);
+});
+
+test("agy acp child exit during command-list wait ends promptly and sends no prompt (#209)", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+  });
+  const started = Date.now();
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  while (!(await fake.transcript()).some((line) => line.method === "session/load")) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(handle.pid);
+  process.kill(handle.pid, "SIGKILL");
+  const out = await handle.done;
+  assert.equal(out.status, "failed");
+  assert.ok(Date.now() - started < 2_000);
+  assert.equal((await fake.transcript()).filter((line) => line.method === "session/prompt").length, 0);
+});
+
+test("agy acp waits for late available_commands_update before compacting and prompting (#209)", { timeout: 5_000 }, async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true },
+    availableCommands: ["compact"],
+    availableCommandsDelayMs: 200,
+    turns: [
+      { chunks: ["compacted"], stopReason: "end_turn" },
+      { chunks: ["ok"], stopReason: "end_turn" },
+    ],
+  });
+  const handle = await fake.start({ resume_session: "old-session", compact: true, prompt: "hello" });
+  const out = await handle.done;
+  assert.equal(out.status, "succeeded");
+  const prompts = (await fake.transcript()).filter((line) => line.method === "session/prompt");
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].params.prompt[0].text, "/compact");
+  assert.ok(prompts[1].params.prompt[0].text.endsWith("hello"));
+});
+
+test("agy capabilities report compact true for acp and false for print (#209)", () => {
+  const acp = agyAdapter(configSchema.parse({ backends: { agy: { transport: "acp" } } }));
+  const print = agyAdapter(configSchema.parse({ backends: { agy: { transport: "print" } } }));
+  assert.equal(acp.capabilities().compact, true);
+  assert.equal(print.capabilities().compact, false);
+});
+
 test("agy acp sends images on first prompt only and omits them on follow-up (#207)", async (t) => {
   const fake = await harness(t, { capabilities: { loadSession: true, promptCapabilities: { image: true } } });
   const handle = await fake.start({

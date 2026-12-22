@@ -1281,8 +1281,10 @@ test("only transient failures retry, at most once", async (t) => {
   }
 });
 
-test("a fork that got its session is not retried, one that never did is (#202)", async (t) => {
-  for (const [session, expected] of [["copy", 1], [undefined, 2]] as const) {
+test("a fork that got its session is not retried, one that never did is (#202), a compacting run never is (#209)", async (t) => {
+  for (const [session, expected, extra] of [
+    ["copy", 1, { fork: true }], [undefined, 2, { fork: true }], [undefined, 1, { compact: true }],
+  ] as const) {
     const adapter = fakeAdapter();
     let starts = 0;
     adapter.start = async () => {
@@ -1295,7 +1297,7 @@ test("a fork that got its session is not retried, one that never did is (#202)",
     };
     const { manager, adapters, request } = await setup(t, adapter);
     manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["old pattern"] } }, adapters);
-    const id = idOf(await manager.start({ ...request, resume_session: "source", fork: true }, deadline()));
+    const id = idOf(await manager.start({ ...request, resume_session: "source", ...extra }, deadline()));
     await statusIs(manager, id, "failed");
     assert.equal(starts, expected);
   }
@@ -5597,4 +5599,25 @@ test("runs waiting with images hold a bounded amount of memory (#207)", async (t
   await statusIs(manager, ids[3], "cancelled");
   ids[3] = idOf(await manager.start({ ...request, images: files }, deadline()));
   await Promise.all(ids.map((id) => manager.cancel(id, deadline())));
+});
+
+test("compact needs a session and a backend that can, and reaches the adapter and the record (#209)", async (t) => {
+  const specs: RunSpec[] = [];
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start.bind(adapter);
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const { manager, adapters, stateDir, request } = await setup(t, adapter);
+  const compact = { ...request, resume_session: "source-1", compact: true };
+  assert.equal((wire(await manager.start({ ...request, compact: true }, deadline()))).reason, "invalid_request");
+  const id = idOf(await manager.start(compact, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.equal(specs[0].compact, true);
+  assert.equal(JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")).compact, true);
+  await statusIs(manager, idOf(await manager.start({ ...compact, compact: false }, deadline())), "succeeded");
+  assert.ok(!("compact" in specs[1]));
+
+  adapters.set("agy", fakeAdapter({ capabilities: { compact: false } }));
+  const dry = await manager.start({ ...compact, dry_run: true }, deadline());
+  assert.ok("admitted" in dry);
+  assert.deepEqual([dry.admitted, dry.reason], [false, "compact_unsupported"]);
 });

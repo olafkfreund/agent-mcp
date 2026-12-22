@@ -71,7 +71,7 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `quota?` (one entry per quota window: `name`,
 `used_percent`, `resets_at?` in Unix milliseconds, and `models?`, the model name
 prefixes it covers; absent when the backend cannot tell) (#201), `modes`, `agents`,
-`capabilities` (`steer`, `follow_up`, `resume`, `fork`, `images`, `native_review`,
+`capabilities` (`steer`, `follow_up`, `resume`, `fork`, `images`, `compact`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and
 `probes`. `probes` gives the recorded probe results for the installed
@@ -121,6 +121,7 @@ Listing entries that aren't plain names are dropped.
 | `output_schema` | no | JSON Schema for `structured_output` |
 | `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). |
 | `fork` | no | with `resume_session`: work in a copy of that session. The source stays as it was, and the result has a new `session_id`. Works from another worktree. An agy CLI that cannot fork fails the run before any prompt; a dry run cannot see that. Start reviewers fresh instead, so they do not share the implementer's view (#202) |
+| `compact` | no | with `resume_session`: compact the session before the prompt runs, so this and later follow-ups send less history. Worth it on a long session with much tool output (measured: about half the tokens on Codex and agy); a short one, or one that is mostly your own text, hardly shrinks, and the next turn loses most of its prompt cache. It drops detail for good; with `fork`, only in the copy. If compaction fails, the run fails before the prompt, and such a run is never retried. An agent that cannot gives `compact_unsupported` (Claude, Codex `exec`, agy `print`) (#209) |
 | `images` | no | 1–8 absolute paths of PNG, JPEG, GIF or WebP files to show with the prompt (CLI `--image`, repeatable), at most 5 MB each and 10 MB together. They go to the provider, so a file at a protected path or credential location, or with a second hard link, is refused. An agent that cannot take them gives `images_unsupported`: Claude (it can open image files itself), Codex `exec`, a Codex review without `output_schema`, and agy `print`. Follow-ups and a chained review do not get them. `images_busy`: unfinished runs hold 40 MB of images; try again when one ends (#207) |
 | `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
 | `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
@@ -458,7 +459,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
-`review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`, `fork_unsupported`, `images_unsupported`, `images_busy`,
+`review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`, `fork_unsupported`, `images_unsupported`, `images_busy`, `compact_unsupported`,
 `project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
 [`quota_check`](config.md#quota_check)), `delegation_unenforced`,
