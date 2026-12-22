@@ -864,6 +864,19 @@ test("agents_list reports per-model efforts and filters unsafe model or effort n
   assert.deepEqual(listed.backends[1].model_efforts, {});
 });
 
+test("agents_list reports quota windows, and none for a backend without them", { timeout: 20_000 }, async (t) => {
+  const quota = [
+    { name: "weekly", used_percent: 12, resets_at: 1_798_388_598_000, models: ["gemini-"] },
+    { name: "BAD NAME", used_percent: 1 }, { name: "5h", used_percent: Number.NaN },
+  ];
+  const server = await setup(t, {
+    fakes: [fake("codex", { quota }), fake("claude")],
+  });
+  const listed = await server.call("agents_list");
+  assert.deepEqual(listed.backends.map((b: { quota?: unknown }) => b.quota),
+    [[{ name: "weekly", used_percent: 12, resets_at: 1_798_388_598_000, models: ["gemini-"] }], undefined]);
+});
+
 test("agents_list reports the doctor state from the version gate and the probes file", { timeout: 20_000 }, async (t) => {
   // The shim answers 9.9.9, which agy was not tested on.
   const server = await setup(t, {

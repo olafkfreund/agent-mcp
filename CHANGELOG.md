@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `agents_list` shows each Codex and agy quota window, and a run whose quota is used up is refused with
+  `quota_exhausted` before it starts. `policy.quota_check: false` turns the refusal off (#201).
 - Added: `worktree clean --include-dirty` previews dirty agent worktrees and, on `--confirm`, saves their staged, unstaged and untracked work as patches before removing them; after an interrupted confirm, the next preview offers only its recovery, which `--confirm` then runs (#182). Ignored-only trees are unchanged ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)).
 
 - Added: an offline CI job runs the pinned Codex CLI against a fake local provider with no network (#177).

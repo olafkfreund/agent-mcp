@@ -5242,3 +5242,54 @@ test("a second automatic prune leaves a paused prune's batch claim alone", async
   assert.ok(seen);
   assert.ok(!existsSync(batch));
 });
+
+test("a used-up quota refuses the run before it starts, for the covered models only", async (t) => {
+  let windows: unknown = [];
+  let reads = 0;
+  const seen: unknown[] = [];
+  const adapter = fakeAdapter({ args: ["--replay", replay], quota: async (launch) => { reads++; seen.push(launch); return windows as never; } });
+  const cases: [string, unknown, boolean][] = [
+    ["under the limit", [{ name: "weekly", used_percent: 99.9 }], true],
+    ["used up", [{ name: "weekly", used_percent: 100, resets_at: Date.now() + 60_000 }], false],
+    ["already reset", [{ name: "weekly", used_percent: 100, resets_at: Date.now() - 1 }], true],
+    ["another model group", [{ name: "weekly", used_percent: 100, models: ["other-"] }], true],
+    ["this model group", [{ name: "5h", used_percent: 3 }, { name: "weekly", used_percent: 100, models: ["other-", "te"] }], false],
+  ];
+  for (const [name, value, admitted] of cases) {
+    windows = value;
+    const { manager, adapters, stateDir, cwd } = await setup(t, adapter);
+    const input = { backend: "agy", kind: "ask", prompt: "inspect", cwd, model: "test" };
+    const dry = await manager.start({ ...input, dry_run: true }, deadline());
+    assert.ok("admitted" in dry, name);
+    assert.deepEqual([dry.admitted, dry.reason], [admitted, admitted ? undefined : "quota_exhausted"], name);
+    const real = await manager.start({ ...input, wait_s: 4 }, deadline());
+    assert.equal("reason" in real ? real.reason : undefined, admitted ? undefined : "quota_exhausted", name);
+    if (admitted) continue;
+    // The switch turns the refusal off.
+    const off = configSchema.parse({ policy: { quota_check: false }, roles: config.roles });
+    const open = new RunManager({ config: off, adapters, stateDir });
+    const allowed = await open.start({ ...input, dry_run: true }, deadline());
+    assert.ok("admitted" in allowed && allowed.admitted, name);
+  }
+  assert.ok(reads > 0);
+  assert.ok(seen.every((launch) => (launch as { binary?: string }).binary === process.execPath));
+});
+
+test("quota reads are shared, kept apart by environment, and unknown on failure", { timeout: 20_000 }, async (t) => {
+  const { manager, cwd } = await setup(t, fakeAdapter());
+  let reads = 0;
+  const adapter = fakeAdapter({ quota: async (launch) => { reads++; return [{ name: "weekly", used_percent: launch?.env.CODEX_HOME === "/b" ? 100 : 1 }]; } });
+  const launch = (home: string, depth = "1") => ({ binary: process.execPath, cwd, env: { CODEX_HOME: home, AGENT_MCP_DEPTH: depth } });
+  const [a, again, b] = await Promise.all([
+    manager.quota(adapter, launch("/a")), manager.quota(adapter, launch("/a", "2")), manager.quota(adapter, launch("/b")),
+  ]);
+  assert.deepEqual([a?.[0].used_percent, again?.[0].used_percent, b?.[0].used_percent, reads], [1, 1, 100, 2]);
+
+  assert.equal(await manager.quota(fakeAdapter()), undefined);
+  assert.equal(await manager.quota(fakeAdapter({ quota: () => Promise.reject(new Error("SENTINEL")) })), undefined);
+  const keepAlive = sleep(5_500);
+  const started = Date.now();
+  assert.equal(await manager.quota(fakeAdapter({ quota: () => new Promise(() => {}) })), undefined);
+  assert.ok(Date.now() - started < 10_000);
+  await keepAlive;
+});

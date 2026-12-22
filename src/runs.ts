@@ -26,6 +26,7 @@ import { ACP_PROBE_KEY, gateState, probeFor, readProbesOrEmpty, type BackendProb
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 import { within } from "./deadline.ts";
+import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
 import { maskEvent, maskSecrets } from "./secrets.ts";
 import { captureDiff, changedFiles } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
@@ -229,6 +230,8 @@ type Run = {
 };
 const STATES = new Set<unknown>(RUN_STATES);
 const VERSION_TTL_MS = 30_000;
+const QUOTA_TTL_MS = 60_000;
+const QUOTA_READ_MS = 5_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
 const BATCH_GRACE_MS = 5_000;
 
@@ -345,6 +348,7 @@ export class RunManager {
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
   private readonly stateDir: string;
+  private readonly quotas = new WeakMap<Adapter, Map<string, { until: number; value: Promise<QuotaWindow[] | undefined> }>>();
   private readonly versions = new WeakMap<Adapter, { key?: string; until: number; value: Promise<string | undefined> }>();
 
   constructor(options: {
@@ -803,6 +807,13 @@ export class RunManager {
       spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
+      if (config.policy.quota_check) {
+        const windows = await this.within(this.quota(adapter, { binary: path, env: spec.env, cwd }), at, () => undefined);
+        if (windows?.some((window) => window.used_percent >= 100 && (window.resets_at === undefined || window.resets_at > this.now())
+          && (!window.models || window.models.some((prefix) => model.model.startsWith(prefix))))) {
+          throw new PolicyError("quota_exhausted", "the backend's quota is used up");
+        }
+      }
       if (dry) {
         if (expired()) return;
         if (this.closed) return { reason: "server_exiting" };
@@ -904,6 +915,24 @@ export class RunManager {
       await rm(runDir, { recursive: true, force: true });
       throw error;
     }
+  }
+
+  /** The quota windows of the account a launch would use, cached for a short time; undefined when they cannot be read (#201). */
+  quota(adapter: Adapter, launch?: QuotaLaunch): Promise<QuotaWindow[] | undefined> {
+    if (!adapter.quota) return Promise.resolve(undefined);
+    const { AGENT_MCP_DEPTH: _depth, ...env } = launch?.env ?? {};
+    const key = JSON.stringify(launch ? [launch.binary, fileIdentity(launch.binary), launch.cwd, env] : []);
+    const cache = this.quotas.get(adapter) ?? new Map();
+    this.quotas.set(adapter, cache);
+    for (const [old, { until }] of cache) if (this.now() >= until) cache.delete(old);
+    let cached = cache.get(key);
+    if (!cached) {
+      const read = Promise.resolve().then(() => adapter.quota!(launch)).catch(() => undefined);
+      // A failed or slow read counts as unknown for the same time, so a broken CLI costs one wait, not one per run.
+      cached = { until: this.now() + QUOTA_TTL_MS, value: within(read, Date.now() + QUOTA_READ_MS, () => undefined) };
+      cache.set(key, cached);
+    }
+    return cached.value;
   }
 
   /** The installed version, cached for a short time so that each run does not spawn the CLI for it. */

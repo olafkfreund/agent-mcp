@@ -130,6 +130,9 @@ export const outputSchemas = {
       id: text, available: z.boolean(), version: maybe, problems: names,
       models: names, efforts: names, modes: names, agents: names,
       model_efforts: z.record(z.string(), z.strictObject({ supported: names, default: z.string().optional() })),
+      quota: z.array(z.strictObject({
+        name: text, used_percent: z.number(), resets_at: z.number().optional(), models: names.optional(),
+      })).optional(),
       delegation_allowed: z.boolean(), mcp_allowlist: z.enum(["enforced", "unenforced"]),
       doctor: z.enum(["verified", "unverified", "failed"]),
       probes: z.strictObject({ model: probeStatus, guard: probeStatus, acp: probeStatus.optional() }),
@@ -536,12 +539,17 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       }
       const backends = await Promise.all(chosen.map(async ([id, adapter]) => {
         const enabled = config.backends[id]?.enabled !== false;
-        const described = await describeBackend(id, adapter, enabled, at);
+        const [described, windows] = await Promise.all([
+          describeBackend(id, adapter, enabled, at),
+          enabled ? within(manager.quota(adapter), at, () => undefined) : undefined,
+        ]);
+        const quota = windows?.filter((window) => safeName.test(window.name) && Number.isFinite(window.used_percent));
         const installed = described.version;
         const record = records[id] as BackendProbe | undefined;
         const guard = guardFor(record, installed);
         return {
           ...described,
+          ...(quota && { quota }),
           probes: {
             model: adapter.handshake || installed === adapter.testedVersion
               ? "not_needed" as const : recordedStatus(probeFor(record, installed)?.ok),

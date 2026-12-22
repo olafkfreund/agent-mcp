@@ -94,6 +94,7 @@ test("the loosening table covers every config schema path", () => {
   add("policy.max_concurrent_runs", 4, 2);
   add("policy.retain_days", 30, 7);
   add("policy.max_result_chars", 20000, 10000);
+  add("policy.quota_check", true, false);
   const guard = { path: "/guard", kind: "file" };
   add("policy.required_guards", { claude: [guard] }, undefined);
   add("policy.required_guards.*", [guard], [{ path: "/more", kind: "executable" }, guard], true);

@@ -122,6 +122,7 @@ const policy = z.strictObject({
   max_concurrent_runs: z.int().positive().default(4),
   retain_days: z.int().nonnegative().default(30), // 0 keeps runs forever (#33)
   max_result_chars: z.int().positive().default(20000),
+  quota_check: z.boolean().default(true), // refuse a run whose quota is used up (#201)
   required_guards: z
     .record(name, z.array(z.strictObject({ path: absolutePath, kind: z.enum(["executable", "file"]) })))
     .default({}),
