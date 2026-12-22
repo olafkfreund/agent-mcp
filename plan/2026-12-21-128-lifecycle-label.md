@@ -74,4 +74,10 @@ None yet.
 
 ## Evidence
 
+- 1: 5a4a609
+- 1: `npm run check` → exit 0; tests 996, pass 995, fail 0
+- O1: `mmdc -i final.mmd -o final.svg` (mermaid-cli 12.0.0, the edited block) → `.edgeLabel .label text{fill:#f8fafc;}`; PNG renders on white and on `#0d1117` viewed, the label is light on slate in both; `#f8fafc` on `#334155` is 9.9:1 (before: 2.2:1)
+
 ## Review triage
+
+- codex-diff r1: 0 findings
