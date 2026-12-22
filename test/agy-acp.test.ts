@@ -1639,3 +1639,41 @@ test("agy capabilities report fork true for acp and false for print (#202)", () 
   assert.equal(acp.capabilities().fork, true);
   assert.equal(print.capabilities().fork, false);
 });
+
+test("agy acp sends images on first prompt only and omits them on follow-up (#207)", async (t) => {
+  const fake = await harness(t, { capabilities: { loadSession: true, promptCapabilities: { image: true } } });
+  const handle = await fake.start({
+    images: [
+      { mime: "image/png", data: "aGVsbG8=" },
+      { mime: "image/jpeg", data: "d29ybGQ=" },
+    ],
+  });
+  await handle.send("follow-up text", "follow_up");
+  const out = await handle.done;
+  assert.equal(out.status, "succeeded");
+  const prompts = (await fake.transcript()).filter(line => line.method === "session/prompt");
+  assert.equal(prompts.length, 2);
+  const firstPromptBlocks = prompts[0]?.params?.prompt as Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
+  assert.equal(firstPromptBlocks.length, 3);
+  assert.equal(firstPromptBlocks[0]?.type, "text");
+  assert.ok(firstPromptBlocks[0]?.text?.endsWith("Test prompt"));
+  assert.deepEqual(firstPromptBlocks.slice(1), [
+    { type: "image", mimeType: "image/png", data: "aGVsbG8=" },
+    { type: "image", mimeType: "image/jpeg", data: "d29ybGQ=" },
+  ]);
+  assert.deepEqual(prompts[1]?.params?.prompt, [{ type: "text", text: "follow-up text" }]);
+});
+
+test("agy acp refuses images without promptCapabilities.image and sends no prompt (#207)", async (t) => {
+  const fake = await harness(t, { capabilities: { loadSession: true } });
+  const out = await (await fake.start({ images: [{ mime: "image/png", data: "aGVsbG8=" }] })).done;
+  assert.equal(out.error, "unsupported: agy acp takes no images");
+  assert.ok(!(await fake.transcript()).some(line => line.method === "session/prompt"));
+});
+
+test("agy capabilities report images true for acp and false for print (#207)", () => {
+  const acp = agyAdapter(configSchema.parse({ backends: { agy: { transport: "acp" } } }));
+  const print = agyAdapter(configSchema.parse({ backends: { agy: { transport: "print" } } }));
+  assert.equal(acp.capabilities().images, true);
+  assert.equal(print.capabilities().images, false);
+});
