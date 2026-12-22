@@ -135,7 +135,7 @@ test("Claude ask maps argv and stdin, writes private files and closes stdin", { 
   assert.deepEqual([prompt, ...rest], [{ type: "user", message: { role: "user", content: "Test prompt" } }]);
   assert.match(uuid, uuidShape);
   assert.deepEqual((await fake.runs())[0], [
-    "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", "haiku",
+    "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", "claude-haiku-5-5",
     "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"), "--replay-user-messages",
     "--strict-mcp-config", "--mcp-config", join(fake.cwd, "mcp.json"), "--effort", "low",
     "--append-system-prompt", "Answer only.", "--system-prompt-snapshot", "off",
@@ -796,6 +796,16 @@ for (const [code, status] of [[143, "succeeded"], [1, "failed"]] as const) {
     assert.equal(result.exit_code, code === 143 ? 0 : 1);
   });
 }
+
+test("Claude gets Haiku's full name in plan mode only, and every other model name unchanged (#210)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  await (await fake.start({ permission_mode: undefined })).done;
+  await (await fake.start({ model: "sonnet" })).done;
+  await (await fake.start({ kind: "implement", permission_mode: "acceptEdits" })).done;
+  assert.deepEqual((await fake.runs()).map((argv) => [valueOf(argv, "--permission-mode"), valueOf(argv, "--model")]), [
+    ["plan", "claude-haiku-5-5"], ["plan", "sonnet"], ["acceptEdits", "haiku"],
+  ]);
+});
 
 test("Claude passes the fallback models as one comma-joined flag, and none without a list (#208)", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
