@@ -765,6 +765,21 @@ test("run_result advertises a stored diff, and the diff resource serves it as te
   assert.ok(!server.seen.join().includes("DIFF-LINE"), "the diff never appears in a tool reply");
 });
 
+test("a finished run read from disk names the model that answered on run_result and run_status (#208)", { timeout: 20_000 }, async (t) => {
+  const { call, root } = await setup(t);
+  const dir = join(root, "state", "agent-mcp", "runs", "fell-back");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: "fell-back", state: "succeeded", verdict: { status: "succeeded", workspace_unverified: false },
+    // Recent, so the server's start-up prune leaves it.
+    created_at: Date.now(), finished_at: Date.now(),
+    model: "m", request: { backend: "claude", kind: "ask", cwd: "/x", timeout_s: 60 }, result: { changed_files: [], model_used: "other-model" },
+  }));
+  await writeFile(join(dir, "final.md"), "done");
+  assert.equal((await call("run_result", { run_id: "fell-back" })).model_used, "other-model");
+  assert.equal((await call("run_status", { run_id: "fell-back" })).result.model_used, "other-model");
+});
+
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 60_000 }, async (t) => {
   const failing = await recording(t, "failing",
     [{ event: "result", result: { status: "ERROR", response: "", error: "quota_exhausted" } }]);

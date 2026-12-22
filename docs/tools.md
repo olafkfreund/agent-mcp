@@ -341,7 +341,8 @@ Input: `run_id`.
 
 Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `verdict` (`status`, `reason?`, `workspace_unverified`), `error?`, `usage?`,
-`session_id?`, `tier?`, `escalated_from?`, `truncated?` and `final?` (the answer
+`session_id?`, `model_used?` (Claude only: the model that answered the last turn, which differs from the
+requested `model` after a fallback, #208), `tier?`, `escalated_from?`, `truncated?` and `final?` (the answer
 was cut at `policy.max_result_chars`; `final` is the resource with all of it),
 `diff?` (the resource with the run's diff), `worktree?` (`path` and `branch`
 of the worktree agent-mcp created), `review?` (the chained review), `prompt_ignored?` (a Codex native

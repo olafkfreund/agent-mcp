@@ -123,6 +123,8 @@ export type ResultFields = {
   error?: string;
   /** Fixed text for a classified failure (#89); never backend text. */
   hint?: string;
+  /** The model that answered, when the backend names it (#208); `model` stays the requested one. */
+  model_used?: string;
 };
 type TokenTotal = { sum: number | null; observed_runs: number };
 export type UsageGroup = {

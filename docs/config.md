@@ -234,6 +234,21 @@ it, for example `"tools": ["Bash", "Read", "Glob", "Grep", "ToolSearch",
 "WebSearch"]`. `Skill` is in no default list either: assign skills with the run's
 `skills` field, allowed by the role's `skills` list.
 
+#### `fallback_models`
+
+Claude only: 1 to 3 models Claude Code tries in order when the role's model
+is overloaded (`--fallback-model a,b`, #208). Each name must match
+`^\w[\w.:@/-]{0,63}$` (no comma: Claude Code splits the flag on commas) and,
+when the role has `allowed_models`, be in that list. Config only: a run
+request cannot ask for one. Any change is **loosening**.
+
+Only an unrouted run gets the list. A run with a `route`, a `tier`, a
+routing floor (from its role, kind or domain) or a chained review's
+inherited labels passes no fallback, and turns off a `fallbackModel` from your
+own Claude settings, so floors and the routing history
+stay true to the model that ran. The result's `model_used` names the model
+that answered.
+
 ## `backends`
 
 Settings for `claude`, `codex`, `agy` and any other backend name the
