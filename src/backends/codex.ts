@@ -579,6 +579,9 @@ async function startAppServer(
         const { turn } = msg.params as TurnCompletedNotification;
         compactedTurnId = turn.id;
         active.compact(turn);
+      } else if (method === "error") {
+        const { error, willRetry } = msg.params as ErrorNotification;
+        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
       }
       return;
     }
@@ -697,7 +700,11 @@ async function startAppServer(
       active = { compact(turn) {
         if (cancelled) finish("cancelled");
         if (turn.status === "completed" && !turn.error) resolve();
-        else reject(new Error("session compaction failed"));
+        else {
+          // Settled here to keep the sign-in or quota class (#89); finish sets the error text.
+          finish("failed", undefined, failureOf(turn.error?.codexErrorInfo));
+          reject(new Error("session compaction failed"));
+        }
       } };
     });
     const params: ThreadCompactStartParams = { threadId };

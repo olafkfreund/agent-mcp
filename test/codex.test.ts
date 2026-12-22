@@ -444,6 +444,18 @@ test("Codex compacts before the first turn (#209)", { timeout: 30_000 }, async (
     });
   }
 
+  for (const how of ["turn/completed", "error"]) {
+    await t.test(`quota used up during compaction, told by ${how}`, async (st) => {
+      const error = { message: "SECRET-TEXT", codexErrorInfo: "usageLimitExceeded", additionalDetails: null };
+      const end = how === "error" ? line("in", { method: how, params: { threadId, turnId, willRetry: false, error } })
+        : line("in", { method: how, params: { threadId, turn: { id: turnId, items: [], status: "failed", error } } });
+      const fake = await harness(st, [...sessionSetup(), start, reply, started, end, first[0]]);
+      const result = await (await fake.start(spec)).done;
+      assert.deepEqual([result.status, result.error, result.failure], ["failed", "session compaction failed", "quota_exhausted"]);
+      assert.deepEqual((await turnRequests(fake)).map(({ method }) => method), ["thread/resume", "thread/compact/start"]);
+    });
+  }
+
   await t.test("app-server exits during compaction", async (st) => {
     const fake = await harness(st, [...sessionSetup(), start, reply, started, first[0]]);
     const handle = await fake.start(spec);
