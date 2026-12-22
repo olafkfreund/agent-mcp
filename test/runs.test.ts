@@ -5548,6 +5548,9 @@ test("an image file that may not leave the machine is refused before anything st
   await writeFile(at("ok.png"), PNG);
   await symlink(join(at("protected"), "a.png"), at("link.png"));
   await link(at("ok.png"), at("hard.png"));
+  // A link inside a protected folder is a protected name, wherever it points.
+  await writeFile(at("free.png"), PNG);
+  await symlink(at("free.png"), join(at("protected"), "out.png"));
   await writeFile(at("text.png"), "-----BEGIN KEY-----");
   await writeFile(at("big.png"), Buffer.concat([PNG, Buffer.alloc(5 * 1024 * 1024)]));
   for (const name of ["one", "two", "three"]) await writeFile(at(name), Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024)]));
@@ -5562,6 +5565,7 @@ test("an image file that may not leave the machine is refused before anything st
     [[at("one"), at("two"), at("three")], "invalid_request"], [[], "invalid_request"],
     [[join(at("login"), "a.png")], "invalid_request"],
     [[join(at("protected"), "a.png")], "protected_path"], [[at("link.png")], "protected_path"],
+    [[join(at("protected"), "out.png")], "protected_path"],
   ] as const) {
     const reply = wire(await manager.start({ ...request, images: [...images] }, deadline()));
     assert.equal(reply.reason, reason, images.join());
@@ -5580,7 +5584,11 @@ test("runs waiting with images hold a bounded amount of memory (#207)", async (t
     return path;
   }));
   const ids: string[] = [];
-  for (let n = 0; n < 4; n++) ids.push(idOf(await manager.start({ ...request, images: files }, deadline())));
+  // Images being read count as well: of six requests at once, the memory bound lets four in.
+  const burst = await Promise.all(Array.from({ length: 6 }, () => manager.start({ ...request, images: files }, deadline())));
+  for (const reply of burst) if (reply.state !== "failed") ids.push(idOf(reply));
+  assert.equal(ids.length, 4);
+  assert.deepEqual(burst.filter((reply) => reply.state === "failed").map((reply) => wire(reply).reason), ["images_busy", "images_busy"]);
   assert.equal((wire(await manager.start({ ...request, images: files }, deadline()))).reason, "images_busy");
   await manager.cancel(ids[3], deadline());
   await statusIs(manager, ids[3], "cancelled");
