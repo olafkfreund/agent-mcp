@@ -34,6 +34,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     follow_up: true,
     resume: true,
     fork: true,
+    images: true,
     native_review: false,
     output_schema: true,
     interrupt: false,

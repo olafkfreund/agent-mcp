@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `images` (CLI `--image`) shows PNG, JPEG, GIF or WebP files to Codex (app server) and agy (ACP) with the prompt.
+  `run_start` no longer publishes the role names or the limits of `timeout_s` and `wait_s`; they still hold (#207).
 - Added: `roles.<role>.claude.web` and `roles.<role>.codex.web` turn the provider's own web tools on or off. Left out,
   your existing tool and permission settings still decide (#204).
 - Added: `run_status` shows the current Codex app-server turn's changed-file count (#206).

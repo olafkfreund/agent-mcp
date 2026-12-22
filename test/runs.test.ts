@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -5498,4 +5498,103 @@ test("fork needs a session and a backend that can, and reaches the adapter and t
   assert.ok("admitted" in dry);
   assert.deepEqual([dry.admitted, dry.reason], [false, "fork_unsupported"]);
   assert.equal((wire(await manager.start(fork, deadline()))).reason, "fork_unsupported");
+});
+
+const PNG = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(600, 7)]);
+
+test("images are read once, checked, sent and never stored (#207)", async (t) => {
+  const specs: RunSpec[] = [];
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start.bind(adapter);
+  adapter.start = (spec, sink) => {
+    specs.push(spec);
+    if (spec.prompt.includes("echo")) throw new Error(`provider said ${spec.images![0].data}`);
+    sink({ t: 1, type: "warning", text: `bad input ${spec.images?.[0].data}` });
+    return start(spec, sink);
+  };
+  const { root, manager, adapters, stateDir, request } = await setup(t, adapter);
+  const image = join(root, "shot.txt");
+  await writeFile(image, PNG);
+  const ask = { ...request, images: [image] };
+  const id = idOf(await manager.start(ask, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual(specs[0].images, [{ mime: "image/png", data: PNG.toString("base64") }]);
+  const failed = idOf(await manager.start({ ...ask, prompt: "echo" }, deadline()));
+  await statusIs(manager, failed, "failed");
+
+  // Nothing agent-mcp writes holds the content: record, events, debug log.
+  const secret = PNG.toString("base64").slice(0, 40);
+  const { stdout } = await promisify(execFile)("grep", ["-rlF", secret, stateDir]).catch((error) => {
+    assert.equal(error.code, 1);
+    return { stdout: "" };
+  });
+  assert.equal(stdout, "");
+  assert.match(await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8"), /it repeats image data/);
+  assert.equal(JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")).images, 1);
+
+  adapters.set("agy", fakeAdapter({ capabilities: { images: false } }));
+  const dry = await manager.start({ ...ask, dry_run: true }, deadline());
+  assert.ok("admitted" in dry);
+  assert.deepEqual([dry.admitted, dry.reason], [false, "images_unsupported"]);
+});
+
+test("an image file that may not leave the machine is refused before anything starts (#207)", async (t) => {
+  let starts = 0;
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  adapter.start = async () => { starts++; throw new Error("started"); };
+  const { root, manager, adapters, request } = await setup(t, adapter);
+  const at = (name: string) => join(root, name);
+  for (const name of ["protected", "login"]) {
+    await mkdir(at(name));
+    await writeFile(join(at(name), "a.png"), PNG);
+  }
+  await writeFile(at("ok.png"), PNG);
+  await symlink(join(at("protected"), "a.png"), at("link.png"));
+  await link(at("ok.png"), at("hard.png"));
+  // A link inside a protected folder is a protected name, wherever it points.
+  await writeFile(at("free.png"), PNG);
+  await symlink(at("free.png"), join(at("protected"), "out.png"));
+  await writeFile(at("text.png"), "-----BEGIN KEY-----");
+  await writeFile(at("big.png"), Buffer.concat([PNG, Buffer.alloc(5 * 1024 * 1024)]));
+  for (const name of ["one", "two", "three"]) await writeFile(at(name), Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024)]));
+  await promisify(execFile)("mkfifo", [at("pipe.png")]);
+  manager.useConfig({ ...config, policy: {
+    ...config.policy, protected_paths: [at("protected")], extra_credential_paths: [at("login")],
+  } }, adapters);
+  for (const [images, reason] of [
+    [["ok.png"], "invalid_request"], [[at("missing.png")], "invalid_request"], [[root], "invalid_request"],
+    [[at("pipe.png")], "invalid_request"], [[at("text.png")], "invalid_request"], [[at("big.png")], "invalid_request"],
+    [[at("ok.png")], "invalid_request"], [[at("hard.png")], "invalid_request"],
+    [[at("one"), at("two"), at("three")], "invalid_request"], [[], "invalid_request"],
+    [[join(at("login"), "a.png")], "invalid_request"],
+    [[join(at("protected"), "a.png")], "protected_path"], [[at("link.png")], "protected_path"],
+    [[join(at("protected"), "out.png")], "protected_path"],
+  ] as const) {
+    const reply = wire(await manager.start({ ...request, images: [...images] }, deadline()));
+    assert.equal(reply.reason, reason, images.join());
+    assert.ok(!JSON.stringify(reply).includes(root));
+  }
+  assert.equal(starts, 0);
+});
+
+test("runs waiting with images hold a bounded amount of memory (#207)", async (t) => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const { root, manager, adapters, request } = await setup(t, adapter);
+  manager.useConfig({ ...config, policy: { ...config.policy, max_concurrent_runs: 1 } }, adapters);
+  const files = await Promise.all([0, 1].map(async (n) => {
+    const path = join(root, `${n}.png`);
+    await writeFile(path, Buffer.concat([PNG, Buffer.alloc(5 * 1024 * 1024 - PNG.length)]));
+    return path;
+  }));
+  const ids: string[] = [];
+  // Images being read count as well: of six requests at once, the memory bound lets four in.
+  const burst = await Promise.all(Array.from({ length: 6 }, () => manager.start({ ...request, images: files }, deadline())));
+  for (const reply of burst) if (reply.state !== "failed") ids.push(idOf(reply));
+  assert.equal(ids.length, 4);
+  assert.deepEqual(burst.filter((reply) => reply.state === "failed").map((reply) => wire(reply).reason), ["images_busy", "images_busy"]);
+  assert.equal((wire(await manager.start({ ...request, images: files }, deadline()))).reason, "images_busy");
+  await manager.cancel(ids[3], deadline());
+  await statusIs(manager, ids[3], "cancelled");
+  ids[3] = idOf(await manager.start({ ...request, images: files }, deadline()));
+  await Promise.all(ids.map((id) => manager.cancel(id, deadline())));
 });

@@ -605,10 +605,14 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     }
   }
 
-  async function prompt(text: string) {
+  async function prompt(text: string, images?: RunSpec["images"]) {
     turnText = "";
+    const blocks: Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }> = [
+      { type: "text", text },
+      ...(images ?? []).map(({ mime, data }) => ({ type: "image" as const, mimeType: mime, data })),
+    ];
     const result = await request<{ stopReason?: unknown; usage?: Record<string, unknown> }>("session/prompt",
-      { sessionId, prompt: [{ type: "text", text }] });
+      { sessionId, prompt: blocks });
     const finite = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
     const figures = result?.usage;
     const inputTokens = finite(figures?.inputTokens);
@@ -626,7 +630,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     return ACP_STOP_REASONS.find((reason) => reason === result?.stopReason) ?? "other";
   }
 
-  async function runTurn(text: string, session: string) {
+  async function runTurn(text: string, session: string, images?: RunSpec["images"]) {
     let lock: string | undefined;
     const validSession = /^[0-9a-f-]{36}$/.test(session) && !!spec.env.HOME;
     if (implement && validSession) {
@@ -647,7 +651,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       imageCompleted = false;
       prompting = true;
       const since = Date.now();
-      const stop = await prompt(text);
+      const stop = await prompt(text, images);
       if (policyStopped) return;
       if (imageCompleted && !cancelled) {
         if (lock) await copyImages(spec, session, since, cwd, warn).catch(() => warn("image copy unavailable (check session, worktree and /proc/self/fd)"));
@@ -667,12 +671,16 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       request<{
         agentCapabilities?: {
           loadSession?: unknown; load_session?: unknown; sessionCapabilities?: { fork?: unknown };
+          promptCapabilities?: { image?: unknown };
         };
       }>("initialize", INITIALIZE_PARAMS),
       discovery]);
     servers = names;
     if (!handshakeOf(init)) throw new Error("agy acp handshake failed");
     const caps = init.agentCapabilities;
+    if (spec.images?.length && caps?.promptCapabilities?.image !== true) {
+      throw new Error("unsupported: agy acp takes no images");
+    }
     if (spec.fork) {
       const forkCap = caps?.sessionCapabilities?.fork;
       if (!forkCap || typeof forkCap !== "object" || Array.isArray(forkCap)) {
@@ -717,7 +725,11 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     // A cancel during startup sends no prompt.
     if (cancelled) return;
     queued.unshift(firstPrompt(spec, diff));
-    while (!cancelled && !policyStopped && queued.length) await runTurn(queued.shift()!, sessionId!);
+    let first = true;
+    while (!cancelled && !policyStopped && queued.length) {
+      await runTurn(queued.shift()!, sessionId!, first ? spec.images : undefined);
+      first = false;
+    }
     answered = !cancelled;
   })().catch((error: unknown) => {
     failure = error instanceof Error ? error.message : "agy acp failed";

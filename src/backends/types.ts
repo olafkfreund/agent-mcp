@@ -49,6 +49,9 @@ export interface RunHandle {
 }
 
 /** A validated, policy-capped request. The adapter maps it and never widens it. */
+/** An image's type and its base64 content. */
+export type RunImage = { mime: "image/png" | "image/jpeg" | "image/gif" | "image/webp"; data: string };
+
 export interface RunSpec {
   kind: RunKind;
   prompt: string;
@@ -69,6 +72,8 @@ export interface RunSpec {
   resume_session?: string;
   /** Work in a copy of `resume_session`, which stays as it was; `sessionId()` then names only the new one (#202). */
   fork?: true;
+  /** Checked image files to show with the first prompt (#207), in memory only: never write them to disk or a log. */
+  images?: RunImage[];
   read_dirs?: string[];
   review_target?: ReviewTarget;
   /** Set only for doctor's ACP probe run (#136). */
@@ -108,6 +113,8 @@ export interface Capabilities {
   resume: boolean;
   /** Can start a run from a copy of an earlier session (#202). */
   fork: boolean;
+  /** Takes image files with the prompt (#207). */
+  images: boolean;
   native_review: boolean;
   output_schema: boolean;
   /** Can stop a turn through the protocol rather than only by signal. */

@@ -29,13 +29,7 @@
         "type": "string"
       },
       "role": {
-        "type": "string",
-        "enum": [
-          "manager",
-          "reviewer",
-          "worker",
-          "explorer"
-        ]
+        "type": "string"
       },
       "model": {
         "type": "string"
@@ -75,6 +69,12 @@
       "fork": {
         "type": "boolean"
       },
+      "images": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
       "read_dirs": {
         "type": "array",
         "items": {
@@ -85,9 +85,7 @@
         "type": "string"
       },
       "timeout_s": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 2147483
+        "type": "integer"
       },
       "worktree": {
         "type": "string"
@@ -96,9 +94,7 @@
         "type": "string"
       },
       "wait_s": {
-        "type": "number",
-        "minimum": 0,
-        "maximum": 50
+        "type": "number"
       },
       "dry_run": {
         "type": "boolean"

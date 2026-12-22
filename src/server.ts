@@ -139,7 +139,7 @@ export const outputSchemas = {
       doctor: z.enum(["verified", "unverified", "failed"]),
       probes: z.strictObject({ model: probeStatus, guard: probeStatus, acp: probeStatus.optional() }),
       capabilities: z.strictObject({
-        steer: capability, follow_up: capability, resume: capability, fork: capability, native_review: capability,
+        steer: capability, follow_up: capability, resume: capability, fork: capability, images: capability, native_review: capability,
         output_schema: capability, interrupt: capability, mcp_allowlist: z.enum(["enforced", "unenforced"]),
         credential_paths: z.enum(["enforced", "partial", "unenforced"]),
       }),
@@ -228,13 +228,17 @@ const startInput = z.object({
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
   fork: z.boolean().optional(),
+  images: z.array(z.string()).optional(),
   read_dirs: z.array(z.string()).optional(),
   review_by: z.string().optional(),
   skills: z.array(z.string()).optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
   // Extra keys are kept, but not published: agy rejects `additionalProperties: {}` (#12).
   output_schema: z.looseObject({ type: z.string().optional() }).meta({ additionalProperties: undefined }).optional(),
-  wait_s: waitSeconds.optional(),
+  // Limits and role names still hold; only the published copy leaves them out, for the same budget (#207).
+  role: runRequestSchema.shape.role.meta({ enum: undefined }),
+  timeout_s: runRequestSchema.shape.timeout_s.meta({ minimum: undefined, maximum: undefined }),
+  wait_s: waitSeconds.optional().meta({ minimum: undefined, maximum: undefined }),
 });
 
 const local = (readOnly: boolean) => ({
