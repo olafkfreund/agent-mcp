@@ -11,7 +11,7 @@ import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from ".
 import { configSchema } from "../src/config.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
-type Message = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown };
+type Message = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message: string } };
 type RecordLine = { t: number; dir: string; msg: Message | string };
 const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const fixture = (name: string) => ndjson<RecordLine>(readFileSync(new URL(`fixtures/codex/${name}.ndjson`, import.meta.url), "utf8"));
@@ -368,6 +368,143 @@ test("Codex forks into the current worktree and reports only the new thread", { 
   });
 });
 
+test("Codex compacts before the first turn (#209)", { timeout: 30_000 }, async (t) => {
+  const threadId = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const source = "01a22c96-0000-7000-8000-000000000000";
+  const turnId = "compact-turn";
+  const spec = { compact: true, resume_session: threadId } as const;
+  const line = (dir: string, msg: Message): RecordLine => ({ t: 0, dir, msg });
+  const notify = (method: string, params: object) => line("in", { method, params: { threadId, ...params } });
+  const turn = (method: string, status: string) => notify(method, { turn: { id: turnId, status } });
+  const usage = (inputTokens: number, outputTokens: number) => notify("thread/tokenUsage/updated", {
+    turnId, tokenUsage: { total: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } },
+  });
+  const start = line("out", { id: 100, method: "thread/compact/start" });
+  const reply = line("in", { id: 100, result: {} });
+  const started = turn("turn/started", "inProgress");
+  const compacted = notify("item/completed", { turnId, item: { id: "compact-item", type: "contextCompaction" } });
+  const completed = turn("turn/completed", "completed");
+  const sessionSetup = (fork = false) => setup.map((record) => record.dir === "out" && typeof record.msg === "object"
+    && record.msg.method === "thread/start" ? { ...record, msg: { ...record.msg, method: fork ? "thread/fork" : "thread/resume" } } : record);
+  const turnRequests = async (fake: Awaited<ReturnType<typeof harness>>) => (await fake.messages())
+    .filter(({ method }) => method && /^(thread\/(resume|fork|compact\/start)|turn\/start|review\/start)$/.test(method));
+
+  await t.test("early completion, late usage, and compaction output", async (st) => {
+    const fake = await harness(st, [...sessionSetup(), start, started, usage(1_000, 10), compacted,
+      notify("item/agentMessage/delta", { turnId, delta: "compaction text" }),
+      notify("item/completed", { turnId, item: { id: "message", type: "agentMessage", text: "compaction text" } }),
+      notify("item/started", { turnId, item: { id: "tool", type: "commandExecution" } }),
+      line("in", { id: "compact-approval", method: "item/commandExecution/requestApproval" }),
+      line("out", { id: "compact-approval" }), completed, reply,
+      first[0], usage(2_000, 12),
+      notify("item/agentMessage/delta", { turnId, delta: "late compaction text" }), ...first.slice(1, -1),
+      usage(2_000, 12), first.at(-1)!,
+    ]);
+    assert.equal(fake.adapter.capabilities().compact, true);
+    assert.equal(fake.adapter.capabilities({ ...fake.spec, profile: "test" }).compact, false);
+    const result = await (await fake.start(spec)).done;
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.final_text, '{"answer":"ok"}');
+    assert.deepEqual(result.denied_actions, []);
+    assert.deepEqual(result.usage, { input_tokens: 25_088, output_tokens: 3, total_tokens: 25_091 });
+    assert.deepEqual(fake.events.flatMap((event) => event.type === "usage" ? [event.usage] : []), [result.usage]);
+    assert.equal(fake.events.filter((event) => event.type === "status" && event.status === "compacted").length, 1);
+    assert.ok(!JSON.stringify(fake.events).includes("compaction text"));
+    assert.ok(!fake.events.some((event) => event.type === "tool_call" || event.type === "permission_denied"));
+    const requests = await turnRequests(fake);
+    assert.deepEqual(requests.map(({ method }) => method), ["thread/resume", "thread/compact/start", "turn/start"]);
+    assert.deepEqual(requests[1].params, { threadId });
+    assert.deepEqual((await fake.messages()).find(({ id }) => id === "compact-approval")?.result, { decision: "decline" });
+  });
+
+  await t.test("native review on the fork", async (st) => {
+    const fake = await harness(st, [...sessionSetup(true), start, reply,
+      line("in", { method: "turn/completed", params: { threadId: source, turn: { id: "source-turn", status: "failed" } } }),
+      started, compacted, completed, ...recorded.slice(review)]);
+    const result = await (await fake.start({ ...spec, resume_session: source, fork: true, kind: "review" })).done;
+    assert.equal(result.status, "succeeded");
+    const requests = await turnRequests(fake);
+    assert.deepEqual(requests.map(({ method }) => method), ["thread/fork", "thread/compact/start", "review/start"]);
+    assert.equal(requests[0].params?.threadId, source);
+    assert.deepEqual(requests[1].params, { threadId });
+    assert.equal(requests[2].params?.threadId, threadId);
+  });
+
+  for (const status of ["failed", "interrupted", "request rejected"]) {
+    await t.test(status, async (st) => {
+      const end = status === "request rejected"
+        ? [line("in", { id: 100, error: { message: "refused" } })]
+        : [reply, started, turn("turn/completed", status)];
+      const fake = await harness(st, [...sessionSetup(), start, ...end, first[0]]);
+      const result = await (await fake.start(spec)).done;
+      assert.equal(result.status, "failed");
+      assert.equal(result.error, "session compaction failed");
+      assert.deepEqual((await turnRequests(fake)).map(({ method }) => method), ["thread/resume", "thread/compact/start"]);
+      assert.ok(!fake.events.some((event) => event.type === "status" && event.status === "compacted"));
+    });
+  }
+
+  await t.test("app-server exits during compaction", async (st) => {
+    const fake = await harness(st, [...sessionSetup(), start, reply, started, first[0]]);
+    const handle = await fake.start(spec);
+    while (!(fake.exists("stdin.ndjson") && (await fake.messages()).some(({ method }) => method === "thread/compact/start"))) {
+      await sleep(10, undefined, { signal: st.signal });
+    }
+    assert.ok(handle.pid);
+    process.kill(handle.pid, "SIGTERM");
+    const result = await handle.done;
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, "session compaction failed");
+    assert.deepEqual((await turnRequests(fake)).map(({ method }) => method), ["thread/resume", "thread/compact/start"]);
+  });
+
+  // The replay prints a warning immediately before each inbound line. Act on either side of turn/started.
+  const beforeStarted = sessionSetup().filter(({ dir }) => dir === "in").length + 2;
+  for (const afterStarted of [false, true]) {
+    await t.test(`cancel ${afterStarted ? "after" : "before"} the compaction turn id`, async (st) => {
+      const fake = await harness(st, [...sessionSetup(), start, reply, started, compacted,
+        line("out", { id: 101, method: "turn/interrupt" }), line("in", { id: 101, result: {} }),
+        turn("turn/completed", "interrupted"), first[0],
+      ], { fakeFlags: ["--noise"] });
+      let warnings = 0;
+      let cancellation: Promise<void> | undefined;
+      const handle = await fake.start(spec, (event) => {
+        if (event.type === "warning" && ++warnings === beforeStarted + Number(afterStarted)) cancellation = handle.cancel();
+      });
+      const result = await handle.done;
+      assert.equal(result.status, "cancelled");
+      assert.equal(result.error, undefined);
+      assert.ok(cancellation);
+      await cancellation;
+      const messages = await fake.messages();
+      assert.deepEqual(messages.filter(({ method }) => method === "turn/interrupt").map(({ params }) => params),
+        [{ threadId, turnId }]);
+      assert.deepEqual((await turnRequests(fake)).map(({ method }) => method), ["thread/resume", "thread/compact/start"]);
+    });
+  }
+
+  await t.test("refuses steer and queues follow-up during compaction", async (st) => {
+    const fake = await harness(st, [...sessionSetup(), start, reply, started, compacted, completed, ...first, ...second],
+      { fakeFlags: ["--noise"] });
+    let warnings = 0;
+    let steer: Promise<unknown> | undefined;
+    let followUp: Promise<void> | undefined;
+    const handle = await fake.start(spec, (event) => {
+      if (event.type !== "warning" || ++warnings !== beforeStarted + 1) return;
+      steer = handle.send("Steer", "steer").catch((error: unknown) => error);
+      followUp = handle.send("Follow-up", "follow_up");
+    });
+    assert.equal((await handle.done).status, "succeeded");
+    assert.ok((await steer) instanceof UnsupportedError);
+    assert.ok(followUp);
+    await followUp;
+    const requests = await turnRequests(fake);
+    assert.deepEqual(requests.map(({ method }) => method), ["thread/resume", "thread/compact/start", "turn/start", "turn/start"]);
+    assert.deepEqual(requests.slice(2).map(({ params }) => (params?.input as { text: string }[] | undefined)?.[0].text),
+      ["Test prompt", "Follow-up"]);
+  });
+});
+
 test("Codex resumes a native review with the current model and effort", { timeout: 20_000 }, async (t) => {
   const lines = [...setup, ...recorded.slice(review)].map((record) => {
     if (record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start") {
@@ -506,6 +643,7 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   assert.equal(fake.adapter.capabilities().steer, false);
   assert.equal(fake.adapter.capabilities().interrupt, false);
   assert.equal(fake.adapter.capabilities().fork, false);
+  assert.equal(fake.adapter.capabilities().compact, false);
   await assert.rejects(fake.start({ resume_session: "source", fork: true }), UnsupportedError);
   const handle = await fake.start({ profile: "test" });
   await assert.rejects(handle.send("steer", "steer"), UnsupportedError);

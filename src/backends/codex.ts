@@ -30,6 +30,8 @@ import type { PermissionsRequestApprovalResponse } from "./codex-protocol/0.178/
 import type { ReviewStartParams } from "./codex-protocol/0.178/v2/ReviewStartParams.ts";
 import type { ReviewStartResponse } from "./codex-protocol/0.178/v2/ReviewStartResponse.ts";
 import type { SandboxPolicy } from "./codex-protocol/0.178/v2/SandboxPolicy.ts";
+import type { ThreadCompactStartParams } from "./codex-protocol/0.178/v2/ThreadCompactStartParams.ts";
+import type { ThreadCompactStartResponse } from "./codex-protocol/0.178/v2/ThreadCompactStartResponse.ts";
 import type { ThreadForkParams } from "./codex-protocol/0.178/v2/ThreadForkParams.ts";
 import type { ThreadForkResponse } from "./codex-protocol/0.178/v2/ThreadForkResponse.ts";
 import type { ThreadResumeParams } from "./codex-protocol/0.178/v2/ThreadResumeParams.ts";
@@ -151,7 +153,7 @@ type RpcMessage = {
   error?: { message: string };
   result?: unknown;
 };
-type ActiveTurn = { id?: string; review?: boolean };
+type ActiveTurn = { id?: string; review?: boolean; compact?: (turn: TurnCompletedNotification["turn"]) => void };
 
 function sandboxFor(spec: RunSpec): NonNullable<ThreadStartParams["sandbox"]> {
   if (spec.kind !== "implement") return "read-only";
@@ -472,6 +474,7 @@ async function startAppServer(
   const { sandbox, profile } = permissionsFor(spec);
   let sessionId: string | undefined;
   let active: ActiveTurn | undefined;
+  let compactedTurnId: string | undefined;
   let cancelled = false;
   let interruptTimer: NodeJS.Timeout | undefined;
   let interruptSent = false;
@@ -506,6 +509,7 @@ async function startAppServer(
   function finish(status: BackendOutcome["status"], error?: string, failure?: Failure) {
     if (terminal) return;
     terminal = true;
+    if (status === "failed" && active?.compact) error = "session compaction failed";
     if (status === "failed" && failure) outcome.failure = failure;
     clearTimeout(interruptTimer);
     for (const timer of approvalTimers) clearTimeout(timer);
@@ -520,7 +524,7 @@ async function startAppServer(
     const reply = result ? { id, result } : { id, error: { code: -32601, message: "Method not supported" } };
     const timer = setTimeout(() => finish("failed", "approval_unanswered"), approvalTimeoutMs).unref();
     approvalTimers.add(timer);
-    if (result) {
+    if (result && !active?.compact) {
       outcome.denied_actions.push(method);
       sink({ t: Date.now(), type: "permission_denied", name: method, kind: declineKinds.get(method)! });
     }
@@ -562,10 +566,25 @@ async function startAppServer(
     }
     if (method === "thread/tokenUsage/updated") {
       const update = msg.params as ThreadTokenUsageUpdatedNotification;
-      if (!ownTurns.has(update.turnId) && active && !active.id) pendingUsage.push(update);
-      else usageUpdate(update);
+      if (!ownTurns.has(update.turnId) && active && !active.id && !active.compact && update.turnId !== compactedTurnId) {
+        pendingUsage.push(update);
+      } else usageUpdate(update);
       return;
     }
+    if (active?.compact) {
+      if (method === "turn/started" && !active.id) {
+        active.id = (msg.params as TurnCompletedNotification).turn.id;
+        if (cancelled) interrupt();
+      } else if (method === "turn/completed" && !compactedTurnId) {
+        const { turn } = msg.params as TurnCompletedNotification;
+        compactedTurnId = turn.id;
+        active.compact(turn);
+      }
+      return;
+    }
+    if (compactedTurnId && (params.turnId === compactedTurnId
+      || ((method === "turn/started" || method === "turn/completed")
+        && (msg.params as TurnCompletedNotification).turn.id === compactedTurnId))) return;
     if (!active || (active.id && params.turnId && params.turnId !== active.id)) return;
     const t = Date.now();
     switch (method) {
@@ -673,6 +692,24 @@ async function startAppServer(
     }).catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
   }
 
+  async function compact(threadId: string) {
+    const completion = new Promise<void>((resolve, reject) => {
+      active = { compact(turn) {
+        if (cancelled) finish("cancelled");
+        if (turn.status === "completed" && !turn.error) resolve();
+        else reject(new Error("session compaction failed"));
+      } };
+    });
+    const params: ThreadCompactStartParams = { threadId };
+    await Promise.race([
+      Promise.all([rpc.request<ThreadCompactStartResponse>("thread/compact/start", params), completion]),
+      rpc.closed.then(() => { throw new Error("session compaction failed"); }),
+    ]);
+    if (terminal || cancelled) return;
+    active = undefined;
+    sink({ t: Date.now(), type: "status", status: "compacted" });
+  }
+
   void (async () => {
     await rpc.initialize();
     if (terminal) return;
@@ -728,7 +765,8 @@ async function startAppServer(
         return;
       }
     }
-    if (terminal) return;
+    if (terminal || cancelled) return;
+    if (spec.compact) await compact(id);
     // A review with a schema runs as an ordinary read-only turn: review/start takes no output schema.
     startTurn(spec.prompt, native);
   })().catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
@@ -751,14 +789,16 @@ async function startAppServer(
         queued.push(message);
         return;
       }
-      if (!active?.id || !sessionId || completedTurn) throw new UnsupportedError("steer requires an active Codex turn");
+      if (!active?.id || active.compact || !sessionId || completedTurn) {
+        throw new UnsupportedError("steer requires an active Codex turn");
+      }
       const params: TurnSteerParams = { threadId: sessionId, expectedTurnId: active.id, input: input(message) };
       await rpc.request("turn/steer", params);
     },
     async cancel() {
       if (!terminal && !cancelled) {
         cancelled = true;
-        if (active && !completedTurn) {
+        if (active && !completedTurn && !(active.compact && compactedTurnId)) {
           interrupt();
           interruptTimer = setTimeout(() => finish("cancelled"), 5_000).unref();
         } else {
@@ -980,7 +1020,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     capabilities(spec) {
       const app = !useExec(spec);
       return {
-        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, images: false, compact: false, native_review: true, output_schema: true,
+        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, images: false, compact: app, native_review: true, output_schema: true,
         // Exec mode has no thread to check, so it cannot enforce tool rules (#114).
         mcp_allowlist: !app && Object.keys(spec?.child_mcp_tools ?? {}).length ? "unenforced" : "enforced",
         // Full access can't carry the deny profile; every other run is blocked but unsignalled.
@@ -1048,6 +1088,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       if (spec.review_target && spec.output_schema) throw new UnsupportedError("Codex review does not support an output schema with a review target");
       const execMode = useExec(spec);
       if (execMode && spec.fork) throw new UnsupportedError("Codex exec does not support forking a session");
+      if (execMode && spec.compact) throw new UnsupportedError("Codex exec does not support compacting a session");
       // With a schema the review is an ordinary turn, which exec can resume (#62).
       if (execMode && spec.kind === "review" && spec.resume_session && !spec.output_schema) {
         throw new UnsupportedError("Codex exec review does not support resuming a session");
