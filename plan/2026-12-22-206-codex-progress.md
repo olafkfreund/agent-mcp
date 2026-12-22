@@ -82,7 +82,9 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The plan half is dropped. In a live check on Codex 0.179.0, gpt-6-luna, gpt-6.2-sol, gpt-6.2-astra and
+  gpt-6.1-sol offered no `update_plan` tool and sent no `turn/plan/updated`, so `progress.plan` would never be
+  filled. Only the changed-file count ships. It covers Codex's edit tool, not files written by shell commands.
 
 ## Evidence
 

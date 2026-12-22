@@ -3760,9 +3760,7 @@ test("progress summarises a running run from its log (#66)", async (t) => {
     { t: t0 + 2, type: "subagent", name: "x", status: "tool_call" },
     { t: t0 + 3, type: "message_delta", text: "SENTINEL-TEXT" },
     { t: t0 + 4, type: "tool_call", name: "bad name!" },
-    { t: t0 + 4, type: "plan", steps: [{ step: "old step", status: "pending" }] },
     { t: t0 + 4, type: "diff", files: 0 },
-    { t: t0 + 4, type: "plan", steps: [{ step: "private step", status: "in_progress" }] },
     { t: t0 + 4, type: "diff", files: 2 },
     { t: t0 + 5, type: "status", status: "busy" },
   ];
@@ -3779,8 +3777,8 @@ test("progress summarises a running run from its log (#66)", async (t) => {
   assert.deepEqual(full, { tool_calls: 2, last_event: "status", last_event_at: t0 + 5, last_tool: "unknown" });
   const status = wire(await manager.status(id, { ...deadline(), after_event: lines.length }));
   assert.equal(status.state, "running");
-  assert.deepEqual(status.progress, { ...full, plan: [{ step: "private step", status: "in_progress" }], files_changed: 2 });
-  assert.equal(await manager.describe(id), "running, 2 tool calls, last unknown, step 1 of 1, 2 files changed");
+  assert.deepEqual(status.progress, { ...full, files_changed: 2 });
+  assert.equal(await manager.describe(id), "running, 2 tool calls, last unknown, 2 files changed");
   const text = JSON.stringify(status);
   assert.ok(!text.includes("SENTINEL") && !text.includes("bad name"), text);
 

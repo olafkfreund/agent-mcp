@@ -1,11 +1,10 @@
-import type { PlanStep } from "./backends/types.ts";
-import { progressFiles, progressPlan, tokenFields, validTier, type Meta, type UsageGroup } from "./run-schemas.ts";
+import { progressFiles, tokenFields, validTier, type Meta, type UsageGroup } from "./run-schemas.ts";
 import { eventType, FINAL_STATES, terminal, toolName, validId } from "./states.ts";
 
 /** What a running run is doing, from its events log (#66). */
 export type Progress = {
   tool_calls: number; last_event_at?: number; last_event?: string; last_tool?: string;
-  plan?: PlanStep[]; files_changed?: number;
+  files_changed?: number;
 };
 const parsed = (line: string): Record<string, unknown> | undefined => {
   try {
@@ -20,18 +19,13 @@ export function progress() {
   let tool_calls = 0;
   let last_tool: string | undefined;
   let lastLine: string | undefined;
-  let plan: PlanStep[] | undefined;
   let files_changed: number | undefined;
   return {
     add(line: string) {
       lastLine = line;
       // Event types can also be written with JSON unicode escapes.
-      if (!line.includes('"tool_') && !line.includes('"plan"') && !line.includes('"diff"') && !line.includes("\\u")) return;
+      if (!line.includes('"tool_') && !line.includes('"diff"') && !line.includes("\\u")) return;
       const event = parsed(line);
-      if (event?.type === "plan") {
-        const steps = progressPlan.safeParse(event.steps);
-        if (steps.success) plan = steps.data;
-      }
       if (event?.type === "diff") {
         const files = progressFiles.safeParse(event.files);
         if (files.success) files_changed = files.data;
@@ -48,7 +42,6 @@ export function progress() {
         ...(last && typeof last.t === "number" && Number.isFinite(last.t) && { last_event_at: last.t }),
         ...(last && { last_event: typeof last.type === "string" && eventType.test(last.type) ? last.type : "?" }),
         ...(last_tool && { last_tool }),
-        ...(plan !== undefined && { plan }),
         ...(files_changed !== undefined && { files_changed }),
       };
     },

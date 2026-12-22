@@ -10,9 +10,8 @@ import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
 import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
-import { maskSecrets } from "../secrets.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type PlanStep, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
 import { toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
@@ -40,7 +39,6 @@ import type { TokenUsageBreakdown } from "./codex-protocol/0.178/v2/TokenUsageBr
 import type { TurnCompletedNotification } from "./codex-protocol/0.178/v2/TurnCompletedNotification.ts";
 import type { TurnDiffUpdatedNotification } from "./codex-protocol/0.178/v2/TurnDiffUpdatedNotification.ts";
 import type { TurnInterruptParams } from "./codex-protocol/0.178/v2/TurnInterruptParams.ts";
-import type { TurnPlanUpdatedNotification } from "./codex-protocol/0.178/v2/TurnPlanUpdatedNotification.ts";
 import type { TurnStartParams } from "./codex-protocol/0.178/v2/TurnStartParams.ts";
 import type { TurnStartResponse } from "./codex-protocol/0.178/v2/TurnStartResponse.ts";
 import type { TurnSteerParams } from "./codex-protocol/0.178/v2/TurnSteerParams.ts";
@@ -483,9 +481,10 @@ async function startAppServer(
   const approvalTimers = new Set<NodeJS.Timeout>();
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
   let reviewDone = false;
-  let sentProgress = false;
-  const plans = turnProgress<PlanStep[]>((steps) => sink({ t: Date.now(), type: "plan", steps }));
-  const diffs = turnProgress<number>((files) => sink({ t: Date.now(), type: "diff", files }));
+  let lastFiles: number | undefined;
+  let pendingFiles: number | undefined;
+  let nextDiffAt = 0;
+  let diffTimer: NodeJS.Timeout | undefined;
   let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
     ? undefined
     : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
@@ -507,41 +506,24 @@ async function startAppServer(
     }
   });
 
-  function turnProgress<T>(emit: (value: T) => void) {
-    let last: string | undefined;
-    let nextAt = 0;
-    let pending: T | undefined;
-    let timer: NodeJS.Timeout | undefined;
-    function send(value: T) {
-      last = JSON.stringify(value);
-      nextAt = performance.now() + 5_000;
-      sentProgress = true;
-      emit(value);
-    }
-    function flush() {
-      clearTimeout(timer);
-      timer = undefined;
-      const value = pending;
-      pending = undefined;
-      if (value !== undefined && JSON.stringify(value) !== last) send(value);
-    }
-    return {
-      update(value: T) {
-        pending = value;
-        const delay = Math.ceil(nextAt - performance.now());
-        if (delay <= 0) flush();
-        else timer ??= setTimeout(flush, delay).unref();
-      },
-      flush,
-      reset: send,
-    };
+  function sendDiff(files: number) {
+    lastFiles = files;
+    nextDiffAt = performance.now() + 5_000;
+    sink({ t: Date.now(), type: "diff", files });
+  }
+
+  function flushDiff() {
+    clearTimeout(diffTimer);
+    diffTimer = undefined;
+    const files = pendingFiles;
+    pendingFiles = undefined;
+    if (files !== undefined && files !== lastFiles) sendDiff(files);
   }
 
   function finish(status: BackendOutcome["status"], error?: string, failure?: Failure) {
     if (terminal) return;
     terminal = true;
-    plans.flush();
-    diffs.flush();
+    flushDiff();
     if (status === "failed" && failure) outcome.failure = failure;
     clearTimeout(interruptTimer);
     for (const timer of approvalTimers) clearTimeout(timer);
@@ -600,25 +582,14 @@ async function startAppServer(
     if (!active || (active.id && params.turnId && params.turnId !== active.id)) return;
     const t = Date.now();
     switch (method) {
-      case "turn/plan/updated": {
-        if (!active.id || params.turnId !== active.id || completedTurn) return;
-        const { plan } = msg.params as TurnPlanUpdatedNotification;
-        if (!Array.isArray(plan)) return;
-        const steps: PlanStep[] = [];
-        for (const entry of plan) {
-          if (typeof entry?.step !== "string") continue;
-          const status = entry.status === "inProgress" ? "in_progress" : entry.status;
-          if (status !== "pending" && status !== "in_progress" && status !== "completed") continue;
-          steps.push({ step: maskSecrets(entry.step).text.slice(0, 200), status });
-          if (steps.length === 20) break;
-        }
-        plans.update(steps);
-        break;
-      }
       case "turn/diff/updated": {
         if (!active.id || params.turnId !== active.id || completedTurn) return;
         const { diff } = msg.params as TurnDiffUpdatedNotification;
-        if (typeof diff === "string") diffs.update(diff.match(/(?:^|\n)diff --git /g)?.length ?? 0);
+        if (typeof diff !== "string") return;
+        pendingFiles = diff.match(/(?:^|\n)diff --git /g)?.length ?? 0;
+        const delay = Math.ceil(nextDiffAt - performance.now());
+        if (delay <= 0) flushDiff();
+        else diffTimer ??= setTimeout(flushDiff, delay).unref();
         break;
       }
       case "turn/started": {
@@ -659,8 +630,7 @@ async function startAppServer(
       case "turn/completed": {
         const { turn } = msg.params as TurnCompletedNotification;
         if (active.id && turn.id !== active.id) return;
-        plans.flush();
-        diffs.flush();
+        flushDiff();
         // Completed before its start reply was handled (same stdout chunk): the completion names this run's turn.
         if (!active.id) ownTurn(active, turn.id);
         if (approvalTimers.size && !cancelled) completedTurn = turn;
@@ -711,11 +681,7 @@ async function startAppServer(
     if (terminal || cancelled || !sessionId) return;
     const turn: ActiveTurn = { review };
     active = turn;
-    if (sentProgress) {
-      plans.reset([]);
-      diffs.reset(0);
-      sentProgress = false;
-    }
+    if (lastFiles !== undefined && lastFiles !== 0) sendDiff(0);
     reviewDone = false;
     outcome.final_text = "";
     const params: TurnStartParams = {

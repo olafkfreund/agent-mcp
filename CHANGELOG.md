@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added: `run_status` shows the current Codex app-server turn's plan steps and changed-file count (#206).
+- Added: `run_status` shows the current Codex app-server turn's changed-file count (#206).
 - Added: `agents_list` shows each Codex and agy quota window, and a run whose quota is used up is refused with
   `quota_exhausted` before it starts. `policy.quota_check: false` turns the refusal off (#201).
 - Added: `roles.<role>.claude.fallback_models` lists up to 3 models Claude Code tries when the role's model is

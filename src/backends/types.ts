@@ -150,8 +150,6 @@ export interface Usage {
   output_tokens?: number;
   total_tokens?: number;
 }
-export type PlanStep = { step: string; status: "pending" | "in_progress" | "completed" };
-
 /** A backend event in common form; `t` is Unix time in milliseconds. */
 export type RunEvent = { t: number } & (
   | { type: "message_delta" | "message" | "warning" | "error"; text: string }
@@ -159,7 +157,6 @@ export type RunEvent = { t: number } & (
   | { type: "tool_result"; name: string; id?: string; ok: boolean; output?: string }
   | { type: "subagent"; name: string; status: string }
   | { type: "usage"; usage: Usage }
-  | { type: "plan"; steps: PlanStep[] }
   | { type: "diff"; files: number }
   | { type: "status"; status: string; model?: string; provider?: string }
   // A tool call refused by child_mcp_tools, named server/tool (#114).

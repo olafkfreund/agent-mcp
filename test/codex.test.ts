@@ -1088,44 +1088,33 @@ test("Codex records each declined approval by method and kind, and never its par
   assert.ok(!JSON.stringify(fake.events).includes("printf example"));
 });
 
-test("Codex coalesces bounded progress and clears it on a follow-up (#206)", { timeout: 20_000 }, async (t) => {
+test("Codex throttles and deduplicates file counts, flushes on completion and resets on follow-up (#206)", { timeout: 20_000 }, async (t) => {
   const started = (record: RecordLine) => (record.msg as Message).method === "turn/started";
   const index = first.findIndex(started);
+  const followUpIndex = second.findIndex(started);
   const params = (first[index].msg as Message).params!;
+  const followUp = (second[followUpIndex].msg as Message).params!.turn as { id: string };
   const ids = { threadId: params.threadId, turnId: (params.turn as { id: string }).id };
-  const notification = (method: string, fields: object): RecordLine => ({
-    t: 0, dir: "in", msg: { method, params: { ...ids, ...fields } },
+  const diff = (text: string, extra: object = {}): RecordLine => ({
+    t: 0, dir: "in", msg: { method: "turn/diff/updated", params: { ...ids, diff: text, ...extra } },
   });
-  const prefix = "x".repeat(185) + " ";
-  const token = "gh" + "p_" + "a".repeat(36);
-  const bounded = [
-    null, { step: 12, status: "pending" }, { step: "invalid", status: "busy" },
-    { step: prefix + token, status: "inProgress" },
-    ...Array.from({ length: 25 }, (_, i) => ({ step: `Step ${i}`, status: "pending" })),
-  ];
-  const plan = (steps: unknown, extra: object = {}) => notification("turn/plan/updated", { plan: steps, ...extra });
-  const diff = (text: string, extra: object = {}) => notification("turn/diff/updated", { diff: text, ...extra });
-  const step = (text: string) => [{ step: text, status: "completed" }];
   const header = "diff --git a/f b/f";
-  const stale = [plan(step("late")), diff(`${header}\n${header}`)];
   const fake = await harness(t, [
     ...setup, ...first.slice(0, index + 1),
-    plan(step("missing turn"), { turnId: undefined }), plan(step("missing thread"), { threadId: undefined }),
     diff(header, { threadId: "wrong" }), diff(header, { turnId: undefined }),
-    plan(bounded, { explanation: "ignored explanation" }), diff(`${header}\n+diff --git ignored\r\ndiff --git a/g b/g`),
-    plan(bounded), diff(`${header}\n${header}\nnew body`),
-    ...Array.from({ length: 12 }, (_, i) => [plan(step(String(i % 2))), diff(i % 2 ? header : "")]).flat(),
-    plan(step("latest while running")), diff(`${header}\n${header}\n${header}`),
+    diff(`${header}\n+diff --git ignored\r\ndiff --git a/g b/g`),
+    ...Array.from({ length: 12 }, (_, i) => diff(i % 2 ? header : "")),
+    diff(`${header}\n${header}\n${header}`),
     { t: 0, dir: "out", msg: { method: "turn/steer", id: 90 } },
     { t: 0, dir: "in", msg: { id: 90, result: { turnId: ids.turnId } } },
-    plan(step("latest at completion")), diff(header),
+    diff(header),
     ...first.slice(index + 1),
-    ...second.slice(0, second.findIndex(started) + 1), ...stale, ...second.slice(second.findIndex(started) + 1),
+    ...second.slice(0, followUpIndex + 1),
+    diff("", { turnId: followUp.id }), diff(`${header}\n${header}`),
+    ...second.slice(followUpIndex + 1),
   ]);
   let proceed: Promise<void> | undefined;
-  let firstPlanAt: number | undefined;
   const handle = await fake.start({}, (event) => {
-    if (event.type === "plan") firstPlanAt ??= event.t;
     if (event.type === "diff" && event.files === 3) {
       proceed = handle.send("Follow-up", "follow_up").then(() => handle.send("Continue", "steer"));
     }
@@ -1133,15 +1122,11 @@ test("Codex coalesces bounded progress and clears it on a follow-up (#206)", { t
   assert.equal((await handle.done).status, "succeeded");
   assert.ok(proceed);
   await proceed;
-  const plans = fake.events.filter((event) => event.type === "plan");
-  assert.deepEqual(plans.map((event) => event.steps), [
-    [{ step: (prefix + "[redacted:github]").slice(0, 200), status: "in_progress" },
-      ...bounded.slice(4, 23)],
-    step("latest while running"), step("latest at completion"), [],
-  ]);
-  assert.ok(plans[1].t - firstPlanAt! >= 4_950);
-  assert.deepEqual(fake.events.filter((event) => event.type === "diff").map((event) => event.files), [2, 3, 1, 0]);
-  assert.doesNotMatch(JSON.stringify(fake.events), /ignored explanation|diff --git/);
+  const diffs = fake.events.filter((event) => event.type === "diff");
+  assert.deepEqual(diffs.map((event) => event.files), [2, 3, 1, 0]);
+  assert.ok(diffs[1].t - diffs[0].t >= 4_950);
+  assert.ok(fake.events.indexOf(diffs[3]) < fake.events.findLastIndex((event) => event.type === "message"));
+  assert.doesNotMatch(JSON.stringify(fake.events), /diff --git/);
 });
 
 test("Codex native review takes final_text from exitedReviewMode and preserves follow-up answers (#141)", { timeout: 20_000 }, async (t) => {
