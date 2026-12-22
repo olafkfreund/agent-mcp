@@ -64,11 +64,12 @@ const role = z
     claude: roleBackend.extend({
       sandbox: z.never().optional(),
       lean: claudeLean.optional(),
+      web: z.boolean().optional(),
       // Tried in order when the model is overloaded, on unrouted runs only (#208). Claude Code splits the flag on commas.
       fallback_models: z.array(z.string().regex(/^\w[\w.:@/-]{0,63}$/)).min(1).max(3).optional(),
     }).optional(),
     codex: roleBackend
-      .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(), service_tier: serviceTier.optional() })
+      .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(), service_tier: serviceTier.optional(), web: z.boolean().optional() })
       .optional(),
     agy: roleBackend.extend({ sandbox: z.boolean().optional() }).optional(),
   })

@@ -21,8 +21,10 @@ export const READ_TOOLS = "Bash,Read,Glob,Grep,ToolSearch";
 // In-process subagents would bypass agent-mcp's depth, concurrency, model and run-log controls (#106).
 const SUBAGENT_TOOLS = ["Task", "Agent"];
 const WRITE_ONLY = ["Edit", "Write", "NotebookEdit"];
+// The provider's own web tools, switched per role (#204).
+const WEB_TOOLS = ["WebSearch", "WebFetch"];
 
-export function leanParts(kind: RunKind, lean: ClaudeLean = {}, allowDelegate = false) {
+export function leanParts(kind: RunKind, lean: ClaudeLean = {}, allowDelegate = false, web?: boolean) {
   const readOnly = kind !== "implement";
   const delegate = allowDelegate && !readOnly;
   const budget = lean.skill_budget ?? 1500;
@@ -34,15 +36,23 @@ export function leanParts(kind: RunKind, lean: ClaudeLean = {}, allowDelegate = 
 
   const flags: string[] = [];
   if (lean.exclude_dynamic ?? true) flags.push("--exclude-dynamic-system-prompt-sections");
+  let tools: string[] | undefined;
+  const deny: string[] = [];
   if (Array.isArray(lean.tools)) {
-    const tools = lean.tools.filter((tool) => !(readOnly && WRITE_ONLY.includes(tool)) && (delegate || !SUBAGENT_TOOLS.includes(tool)));
-    flags.push("--tools", tools.join(","));
+    tools = lean.tools.filter((tool) => !(readOnly && WRITE_ONLY.includes(tool)) && (delegate || !SUBAGENT_TOOLS.includes(tool)));
   } else if (readOnly || lean.tools !== false) {
-    flags.push("--tools", readOnly ? READ_TOOLS : WRITE_TOOLS);
+    tools = (readOnly ? READ_TOOLS : WRITE_TOOLS).split(",");
   } else if (!delegate) {
     // No --tools means every tool, so the subagent tool is denied by name instead.
-    flags.push("--disallowedTools", SUBAGENT_TOOLS.join(","));
+    deny.push(...SUBAGENT_TOOLS);
   }
+  if (web !== undefined) tools = tools?.filter((tool) => !WEB_TOOLS.includes(tool));
+  if (web) tools?.push(...WEB_TOOLS);
+  if (web === false) deny.push(...WEB_TOOLS);
+  if (tools) flags.push("--tools", tools.join(","));
+  if (deny.length) flags.push("--disallowedTools", deny.join(","));
+  // Headless Claude denies the web tools outside plan mode unless a rule allows them.
+  if (web) flags.push("--allowedTools", WEB_TOOLS.join(","));
   if (!(lean.slash_commands ?? !readOnly)) flags.push("--disable-slash-commands");
   return { env, flags, settings };
 }
@@ -182,7 +192,7 @@ export function claudeAdapter(config: Config): Adapter {
     const removeMcp = () => rm(mcpPath, { force: true });
     // A5: without a capped mode, fall back to read-only.
     const mode = spec.permission_mode ?? "plan";
-    const parts = leanParts(spec.kind, spec.lean, spec.allow_delegate);
+    const parts = leanParts(spec.kind, spec.lean, spec.allow_delegate, spec.web);
     const rules = spec.child_mcp_tools;
     const nonce = rules && Object.keys(rules).length ? randomUUID() : undefined;
     const runSettings = {

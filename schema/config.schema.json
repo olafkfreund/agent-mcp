@@ -173,6 +173,9 @@
                   },
                   "additionalProperties": false
                 },
+                "web": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -229,6 +232,9 @@
                     "default",
                     "priority"
                   ]
+                },
+                "web": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -482,6 +488,9 @@
                   },
                   "additionalProperties": false
                 },
+                "web": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -538,6 +547,9 @@
                     "default",
                     "priority"
                   ]
+                },
+                "web": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -791,6 +803,9 @@
                   },
                   "additionalProperties": false
                 },
+                "web": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -847,6 +862,9 @@
                     "default",
                     "priority"
                   ]
+                },
+                "web": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -1100,6 +1118,9 @@
                   },
                   "additionalProperties": false
                 },
+                "web": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -1156,6 +1177,9 @@
                     "default",
                     "priority"
                   ]
+                },
+                "web": {
+                  "type": "boolean"
                 }
               },
               "required": [

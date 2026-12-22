@@ -95,6 +95,8 @@ export interface RunSpec {
   /** Claude only: the role's fallback models, from config only and never on a routed run (#208).
    *  Empty turns off a fallback from the owner's own Claude settings; absent leaves it. */
   fallback_models?: string[];
+  /** The provider's own web tools on or off, from the role (#204). Unset leaves the backend's default. */
+  web?: boolean;
   /** The role's allow_delegate, from config only. Every backend reads it: Claude keeps its subagent tool out (#106),
    * Codex disables its multi-agent features and agy ACP stops on its delegation tools (#145). */
   allow_delegate?: boolean;

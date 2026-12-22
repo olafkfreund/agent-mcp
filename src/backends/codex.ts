@@ -713,6 +713,7 @@ async function startAppServer(
       ...(spec.service_tier && { serviceTier: spec.service_tier }),
       model: spec.model, cwd: spec.cwd, ...(!profile && { sandbox }), approvalPolicy: "never", developerInstructions: spec.instructions,
       config: {
+        ...(spec.web !== undefined && { web_search: spec.web ? "live" : "disabled" }),
         ...(spec.role === "reviewer" && { "memories.use_memories": false, "memories.generate_memories": false }),
         ...(profile && { default_permissions: "agent-mcp", permissions: { "agent-mcp": profile } }),
         ...(native && { review_model: spec.model, ...(spec.effort && { model_reasoning_effort: spec.effort }) }),
@@ -828,6 +829,7 @@ async function startExec(
   const argv = [...login, ...overrides, ...(permissions ?? []), "-c", 'approval_policy="never"'];
   if (spec.instructions) argv.push("-c", `developer_instructions=${JSON.stringify(spec.instructions)}`);
   if (spec.effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(spec.effort)}`);
+  if (spec.web !== undefined) argv.push("-c", spec.web ? 'web_search="live"' : 'web_search="disabled"');
   if (spec.service_tier) argv.push("-c", `service_tier=${JSON.stringify(spec.service_tier)}`);
   if (native) argv.push("-c", `review_model=${JSON.stringify(spec.model)}`);
   if (spec.role === "reviewer") argv.push("-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");

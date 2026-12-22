@@ -332,6 +332,20 @@ enforce it is refused with `tool_rules_unenforced`.
   carry a per-run nonce, so a tool could forge one only by returning that
   nonce.
 
+### Web access (#204)
+
+`roles.<role>.claude.web` and `roles.<role>.codex.web` turn the provider's
+own web tools on or off. A run with web access can send what it reads to
+outside servers, for example inside a search or a URL, and a web page can
+carry instructions aimed at the agent. Set it to `false` for roles that read
+private code and do not need the web: Codex searches it by default.
+
+- Only your config sets it, never a run request or a project file. A caller
+  picks the role, so it picks among the access you gave your roles.
+- It covers the provider's web tools only: Codex `web_search`, and Claude
+  `WebSearch` and `WebFetch`. Connectors, child MCP servers and a shell with
+  network access have their own settings.
+
 ### 6. Delegation depth
 
 Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is

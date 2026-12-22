@@ -790,6 +790,7 @@ export class RunManager {
       const settings = roleSettings[backend];
       const service_tier = backend === "codex" ? request.service_tier ?? roleSettings.codex?.service_tier : undefined;
       const service = service_tier === undefined ? {} : { service_tier };
+      const web = backend === "claude" || backend === "codex" ? roleSettings[backend]?.web : undefined;
       const caps = capFor(kind, backend, settings, request);
       const note = request.resume_session && !dry
         ? await within(Promise.resolve().then(() => this.repoNote(cwd)).catch(() => undefined), Date.now() + REPO_NOTE_MS, () => undefined)
@@ -809,6 +810,7 @@ export class RunManager {
         ...(readDirs?.length && { read_dirs: readDirs }),
         ...(skills && { skill_dirs: skills.dirs }),
         ...(backend === "claude" && { lean: roleSettings.claude?.lean }),
+        ...(web !== undefined && { web }),
         // A routed run keeps its model: a fallback could answer below the floor or under another rung's label (#208).
         ...(backend === "claude" && (request.route || request.tier || labels || floor ? { fallback_models: [] }
           : roleSettings.claude?.fallback_models && { fallback_models: roleSettings.claude.fallback_models })),

@@ -180,9 +180,25 @@ test("Codex runs native review and refuses a review target with a schema before 
   assert.ok(fake.events.some((event) => event.type === "tool_result" && event.ok));
 });
 
+for (const method of ["thread/start", "thread/resume", "thread/fork"]) {
+  for (const [web, web_search] of [[true, "live"], [false, "disabled"]] as const) {
+    test(`Codex sends web_search=${web_search} on ${method}`, async (t) => {
+      const lines = setup.map((record) => record.dir === "out" && typeof record.msg === "object"
+        && record.msg.method === "thread/start" ? { ...record, msg: { ...record.msg, method } } : record);
+      const fake = await harness(t, [...lines, ...first]);
+      const session = method === "thread/fork" ? "01a22c96-0000-7000-8000-000000000000" : "01a22c96-5d43-7732-b8f8-e96864819707";
+      const result = await (await fake.start({
+        web, ...(method !== "thread/start" && { resume_session: session }), ...(method === "thread/fork" && { fork: true }),
+      })).done;
+      assert.equal(result.status, "succeeded");
+      assert.deepEqual((await fake.messages()).find((message) => message.method === method)?.params?.config, { web_search });
+    });
+  }
+}
+
 test("Codex runs a native review with a custom target and no effort", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [...setup, ...recorded.slice(review)]);
-  assert.equal((await (await fake.start({ kind: "review", effort: undefined })).done).status, "succeeded");
+  assert.equal((await (await fake.start({ kind: "review", effort: undefined, web: false })).done).status, "succeeded");
   const messages = await fake.messages();
   assert.deepEqual(messages.find(({ method }) => method === "review/start")?.params?.target, {
     type: "custom", instructions: fake.spec.prompt,
@@ -190,6 +206,7 @@ test("Codex runs a native review with a custom target and no effort", { timeout:
   const config = messages.find(({ method }) => method === "thread/start")?.params?.config;
   assert.ok(config && typeof config === "object" && "review_model" in config);
   assert.equal(config.review_model, "gpt-6-luna");
+  assert.equal("web_search" in config && config.web_search, "disabled");
   assert.equal(Object.hasOwn(config, "model_reasoning_effort"), false);
 });
 
@@ -515,9 +532,9 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   assert.equal(ask.structured_output, undefined);
   assert.equal(await fake.read("stdin.ndjson"), "Test prompt\n");
   assert.ok(!fake.exists("schema.json"));
-  const resumed = await fake.start({ resume_session: ask.session_id, profile: "test", service_tier: "priority" });
+  const resumed = await fake.start({ resume_session: ask.session_id, profile: "test", service_tier: "priority", web: true });
   assert.equal((await resumed.done).status, "succeeded");
-  const reviewed = await fake.start({ kind: "review", review_target: "base:main", profile: "test" });
+  const reviewed = await fake.start({ kind: "review", review_target: "base:main", profile: "test", web: false });
   assert.equal((await reviewed.done).status, "succeeded");
   const calls = await fake.argv();
   const [discovery, first, second, third] = [calls[0], ...calls.filter((args) => !args.includes("list"))];
@@ -533,6 +550,9 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   assert.ok(!first.some((arg) => arg.startsWith("review_model=")));
   assert.ok(!second.some((arg) => arg.startsWith("review_model=")));
   assert.ok(!first.some((arg) => arg.startsWith("service_tier=")));
+  assert.ok(!first.some((arg) => arg.startsWith("web_search=")));
+  assert.equal(second[second.indexOf('web_search="live"') - 1], "-c");
+  assert.equal(third[third.indexOf('web_search="disabled"') - 1], "-c");
   const override = second.indexOf('service_tier="priority"');
   assert.ok(override > 0);
   assert.equal(second[override - 1], "-c");
