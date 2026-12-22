@@ -141,10 +141,17 @@ if (typeof values.jsonrpc === "string") {
   }
 }
 
-// agy and Claude replay: a {note} waits for an input line or a SIGINT, writes stderr, or sets the exit code.
+// agy and Claude replay: a {note} waits for an input line or a SIGINT, echoes an input line, writes stderr, or sets
+// the exit code.
 const stream = values.agy ?? values.claude;
 if (typeof stream === "string") {
-  const lines = stdin[Symbol.asyncIterator]();
+  const input = stdin[Symbol.asyncIterator]();
+  const got: object[] = [];
+  const lines = { next: async () => {
+    const line = await input.next();
+    if (!line.done) got.push(JSON.parse(line.value));
+    return line;
+  } };
   const interrupted = new Promise<void>((resolve) => process.once("SIGINT", () => resolve()));
   const records = readFileSync(stream, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   // Recordings without send notes hold a single turn.
@@ -156,6 +163,10 @@ if (typeof stream === "string") {
       if (values.noise) process.stdout.write("warning: not JSON {\n");
       process.stdout.write(`${JSON.stringify(record.ev ?? record)}\n`);
     } else if (note.send !== undefined) await lines.next();
+    // The CLI's echo of the input line with this index (--replay-user-messages).
+    else if (note.echo !== undefined) {
+      process.stdout.write(`${JSON.stringify({ ...got[note.echo], isReplay: true })}\n`);
+    }
     else if (note === "SIGINT") await interrupted;
     else if (note.stderr) process.stderr.write(note.stderr);
     else if (note.exit !== undefined) {

@@ -223,7 +223,7 @@ async function credentialLocations(config: Config): Promise<string[]> {
 }
 
 /** The file opened must still be the one checked: Linux names it in /proc, elsewhere its identity must match. */
-async function openedIs(handle: FileHandle, opened: Stats, real: string): Promise<boolean> {
+export async function openedIs(handle: FileHandle, opened: Stats, real: string): Promise<boolean> {
   const fdPath = await readlink(`/proc/self/fd/${handle.fd}`).catch(() => undefined);
   return fdPath === undefined
     ? stat(real).then((now) => now.dev === opened.dev && now.ino === opened.ino, () => false)
@@ -231,7 +231,7 @@ async function openedIs(handle: FileHandle, opened: Stats, real: string): Promis
 }
 
 /** Reads up to `limit` bytes; a full result means the file may hold more. */
-async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer> {
+export async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer> {
   const buffer = Buffer.alloc(limit);
   let offset = 0;
   while (offset < buffer.length) {
@@ -243,7 +243,7 @@ async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer> {
 }
 
 const IMAGE_LIMIT = 5 * 1024 * 1024;
-const IMAGES_LIMIT = 10 * 1024 * 1024;
+export const IMAGES_LIMIT = 10 * 1024 * 1024;
 
 function imageMime(data: Buffer): RunImage["mime"] | undefined {
   const head = data.toString("latin1", 0, 12);
@@ -265,17 +265,20 @@ export async function resolveImages(paths: string[], config: Config): Promise<Ru
   for (const path of paths) {
     if (!isAbsolute(path)) throw bad("be absolute");
     const real = await realpath(path).catch(() => { throw bad("resolve"); });
-    await checkProtected(real, config);
-    if (locations.some((location) => [path, real].some((file) => atOrUnder(location, file)))) {
-      throw bad("not be in a credential location");
-    }
     const handle = await open(real, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
       .catch(() => { throw bad("be readable"); });
     try {
       const opened = await handle.stat();
       // A second hard link could be a protected file under another name.
       if (!opened.isFile() || opened.nlink !== 1) throw bad("be regular files with one hard link");
-      if (!await openedIs(handle, opened, real)) throw bad("not change while they are read");
+      // First that this name, with no link left in it, is the open file; only then whether that name may be sent.
+      if (!await openedIs(handle, opened, real) || await realpath(real).catch(() => undefined) !== real) {
+        throw bad("not change while they are read");
+      }
+      for (const file of [path, real]) {
+        await checkProtected(file, config);
+        if (locations.some((location) => atOrUnder(location, file))) throw bad("not be in a credential location");
+      }
       if (opened.size > IMAGE_LIMIT) throw bad("be at most 5 MB");
       const data = await readUpTo(handle, IMAGE_LIMIT + 1);
       total += data.length;

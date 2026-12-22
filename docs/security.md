@@ -354,7 +354,8 @@ Protected paths and credential locations are refused, as for `read_dirs`, and
 so is a file with a second hard link, which could be a protected file under
 another name. The first bytes must be those of an image: that stops a mistake,
 such as naming a key file, not a file made to look like an image. The content
-stays in memory and is not written to the run's record, events or debug log.
+stays in memory: agent-mcp does not write it to the run's record, events or
+debug log. What the agent answers is kept as always, also if it repeats it.
 Text inside an image can carry instructions aimed at the agent.
 
 ### 6. Delegation depth

@@ -3805,11 +3805,13 @@ test("progress summarises a running run from its log (#66)", async (t) => {
     { t: t0 + 2, type: "subagent", name: "x", status: "tool_call" },
     { t: t0 + 3, type: "message_delta", text: "SENTINEL-TEXT" },
     { t: t0 + 4, type: "tool_call", name: "bad name!" },
+    { t: t0 + 4, type: "diff", files: 0 },
+    { t: t0 + 4, type: "diff", files: 2 },
     { t: t0 + 5, type: "status", status: "busy" },
   ];
   const logOf = (id: string) => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => "");
   const id = idOf(await manager.start(request, deadline()));
-  const lines = await until(async () => (await logOf(id)).split("\n").filter(Boolean), (found) => found.length === 6);
+  const lines = await until(async () => (await logOf(id)).split("\n").filter(Boolean), (found) => found.length === script.length);
   const parsed = lines.map((line) => JSON.parse(line) as Wire);
   const named = parsed.filter((event) => ["tool_call", "tool_result"].includes(String(event.type))
     && /^[\w.:@/-]{1,64}$/.test(String(event.name)));
@@ -3818,9 +3820,10 @@ test("progress summarises a running run from its log (#66)", async (t) => {
     last_event: parsed.at(-1)!.type, last_event_at: parsed.at(-1)!.t, last_tool: named.at(-1)?.name,
   };
   assert.deepEqual(full, { tool_calls: 2, last_event: "status", last_event_at: t0 + 5, last_tool: "unknown" });
-  const status = wire(await manager.status(id, { ...deadline(), after_event: 6 }));
+  const status = wire(await manager.status(id, { ...deadline(), after_event: lines.length }));
   assert.equal(status.state, "running");
-  assert.deepEqual(status.progress, full);
+  assert.deepEqual(status.progress, { ...full, files_changed: 2 });
+  assert.equal(await manager.describe(id), "running, 2 tool calls, last unknown, 2 files changed");
   const text = JSON.stringify(status);
   assert.ok(!text.includes("SENTINEL") && !text.includes("bad name"), text);
 
@@ -5550,6 +5553,9 @@ test("an image file that may not leave the machine is refused before anything st
   await writeFile(at("ok.png"), PNG);
   await symlink(join(at("protected"), "a.png"), at("link.png"));
   await link(at("ok.png"), at("hard.png"));
+  // A link inside a protected folder is a protected name, wherever it points.
+  await writeFile(at("free.png"), PNG);
+  await symlink(at("free.png"), join(at("protected"), "out.png"));
   await writeFile(at("text.png"), "-----BEGIN KEY-----");
   await writeFile(at("big.png"), Buffer.concat([PNG, Buffer.alloc(5 * 1024 * 1024)]));
   for (const name of ["one", "two", "three"]) await writeFile(at(name), Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024)]));
@@ -5564,6 +5570,7 @@ test("an image file that may not leave the machine is refused before anything st
     [[at("one"), at("two"), at("three")], "invalid_request"], [[], "invalid_request"],
     [[join(at("login"), "a.png")], "invalid_request"],
     [[join(at("protected"), "a.png")], "protected_path"], [[at("link.png")], "protected_path"],
+    [[join(at("protected"), "out.png")], "protected_path"],
   ] as const) {
     const reply = wire(await manager.start({ ...request, images: [...images] }, deadline()));
     assert.equal(reply.reason, reason, images.join());
@@ -5582,7 +5589,11 @@ test("runs waiting with images hold a bounded amount of memory (#207)", async (t
     return path;
   }));
   const ids: string[] = [];
-  for (let n = 0; n < 4; n++) ids.push(idOf(await manager.start({ ...request, images: files }, deadline())));
+  // Images being read count as well: of six requests at once, the memory bound lets four in.
+  const burst = await Promise.all(Array.from({ length: 6 }, () => manager.start({ ...request, images: files }, deadline())));
+  for (const reply of burst) if (reply.state !== "failed") ids.push(idOf(reply));
+  assert.equal(ids.length, 4);
+  assert.deepEqual(burst.filter((reply) => reply.state === "failed").map((reply) => wire(reply).reason), ["images_busy", "images_busy"]);
   assert.equal((wire(await manager.start({ ...request, images: files }, deadline()))).reason, "images_busy");
   await manager.cancel(ids[3], deadline());
   await statusIs(manager, ids[3], "cancelled");

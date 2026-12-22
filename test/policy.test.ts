@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -13,6 +13,7 @@ import { configSchema } from "../src/config.ts";
 import {
   capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
   verdict,
+  openedIs, readUpTo,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
 
@@ -485,4 +486,20 @@ test("toolAllowed matches whole names with * as any run of characters (#114)", a
   const started = Date.now();
   assert.equal(toolAllowed({ s: { allow: [`${"a*".repeat(30)}b`] } }, "s", "a".repeat(200)), false);
   assert.ok(Date.now() - started < 200);
+});
+
+test("a file swapped after the open is noticed, and a growing one is read only up to the limit (#207)", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-mcp-open-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "a");
+  await writeFile(path, "first");
+  const handle = await open(path);
+  t.after(() => handle.close());
+  const opened = await handle.stat();
+  assert.equal(await openedIs(handle, opened, path), true);
+  await appendFile(path, "-more");
+  assert.equal((await readUpTo(handle, 6)).toString(), "first-");
+  await rename(path, join(root, "b"));
+  await writeFile(path, "other");
+  assert.equal(await openedIs(handle, opened, path), false);
 });

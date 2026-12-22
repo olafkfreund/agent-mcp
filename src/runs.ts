@@ -13,7 +13,7 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, ownerGone, PolicyError, versionAtLeast,
-  processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
+  IMAGES_LIMIT, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -351,6 +351,8 @@ export class RunManager {
   private reaping?: Promise<void>;
   private queuedReap?: { scope: ReconcileScope; promise: Promise<void> };
   private closed = false;
+  /** Bytes held back for image sets being read (#207). */
+  private imageRoom = 0;
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
   private readonly stateDir: string;
@@ -635,6 +637,7 @@ export class RunManager {
     let created = false;
     let marked = false;
     let accepted = false;
+    let imageRoom = 0;
     try {
       if (this.closed) return { reason: "server_exiting" };
       if (request.fork && request.resume_session === undefined) throw new PolicyError("invalid_request", "fork needs resume_session");
@@ -666,6 +669,13 @@ export class RunManager {
       const unresolved = config;
       config = await withCodexLogins(unresolved, resolved);
       const readDirs = request.read_dirs && await resolveReadDirs(request.read_dirs, resolved, config);
+      if (request.images) {
+        // Unfinished runs keep their images in memory (#207): room for the largest set is held while this one is read.
+        const held = [...this.active.values()].reduce((sum, run) => sum + imageBytes(run.spec), this.imageRoom);
+        if (held + IMAGES_LIMIT > IMAGES_HELD) throw new PolicyError("images_busy", "other runs hold too many images; try again when one ends");
+        this.imageRoom += IMAGES_LIMIT;
+        imageRoom = IMAGES_LIMIT;
+      }
       const images = request.images && await resolveImages(request.images, config);
       timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
       backend = request.backend ?? config.defaults.roles[role] ?? config.defaults.kinds[kind] ?? "";
@@ -884,10 +894,6 @@ export class RunManager {
       let resolveStopStarted!: () => void;
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
-      // Queued runs keep their images in memory, so together they are bounded (#207).
-      if (images && [...this.active.values()].reduce((sum, run) => sum + imageBytes(run.spec), imageBytes(spec)) > IMAGES_HELD) {
-        throw new PolicyError("images_busy", "other runs hold too many images; try again when one ends");
-      }
       const run: Run = {
         meta, adapter, spec, originalPrompt, before, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, denials: [], policy, project,
         writes: Promise.resolve(), pending: [], pendingDenials: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
@@ -908,6 +914,7 @@ export class RunManager {
       reason = error.reason;
       floor = error.detail?.floor;
     } finally {
+      this.imageRoom -= imageRoom;
       if (!accepted) {
         if (marked) await clearActive(this.stateDir, run_id).catch(() => {});
         // Remove a created worktree while its lock is still held, so no run can start in it meanwhile.
@@ -1661,8 +1668,9 @@ export class RunManager {
     if (!ACTIVE.has(meta.state)) return meta.state;
     const activity = progress();
     for (const line of await this.log(id)) activity.add(line);
-    const { tool_calls, last_tool } = activity.value();
-    return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}`;
+    const { tool_calls, last_tool, files_changed } = activity.value();
+    const files = files_changed === undefined ? "" : `, ${files_changed} file${files_changed === 1 ? "" : "s"} changed`;
+    return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}${files}`;
   }
 
   private async poll(id: string, after: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
