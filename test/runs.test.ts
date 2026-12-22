@@ -5293,3 +5293,28 @@ test("quota reads are shared, kept apart by environment, and unknown on failure"
   assert.ok(Date.now() - started < 10_000);
   await keepAlive;
 });
+
+test("a hanging quota read leaves time to admit the run", { timeout: 20_000 }, async (t) => {
+  const { manager, cwd } = await setup(t, fakeAdapter({ quota: () => new Promise(() => {}) }));
+  const keepAlive = sleep(2_500);
+  const dry = await manager.start({ backend: "agy", kind: "ask", prompt: "inspect", cwd, dry_run: true }, deadline(2_000));
+  assert.ok("admitted" in dry && dry.admitted, JSON.stringify(dry));
+  await keepAlive;
+});
+
+test("the listing, an ask and an implement run each read their own account's quota", { skip: !linux }, async (t) => {
+  // The markers can point an implement run at another login, whose quota is the one that counts.
+  const adapter = fakeAdapter({
+    args: ["--replay", replay], quota: async (launch) => [{ name: "weekly", used_percent: launch?.env.CODER_LOGIN === "b" ? 100 : 1 }],
+  });
+  const { manager, adapters, stateDir, request } = await mainCheckout(t, adapter);
+  const other = new RunManager({
+    config: configSchema.parse({ roles: config.roles, policy: { coder_markers: { agy: { CODER_LOGIN: "b" } } } }), adapters, stateDir,
+  });
+  const implement = { ...request, kind: "implement", worktree: "HEAD" };
+  assert.equal((await manager.quota(adapter))?.[0].used_percent, 1);
+  assert.equal((await dryStart(manager, implement)).admitted, true);
+  assert.equal((await dryStart(other, { ...request, kind: "ask" })).admitted, true);
+  const refused = await dryStart(other, implement);
+  assert.deepEqual([refused.admitted, refused.reason], [false, "quota_exhausted"]);
+});

@@ -808,7 +808,9 @@ export class RunManager {
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
       if (config.policy.quota_check) {
-        const windows = await this.within(this.quota(adapter, { binary: path, env: spec.env, cwd }), at, () => undefined);
+        // At most half the time left, so a slow quota read never turns into a missed admission deadline.
+        const left = this.now() + (at - this.now()) / 2;
+        const windows = await this.within(this.quota(adapter, { binary: path, env: spec.env, cwd }), left, () => undefined);
         if (windows?.some((window) => window.used_percent >= 100 && (window.resets_at === undefined || window.resets_at > this.now())
           && (!window.models || window.models.some((prefix) => model.model.startsWith(prefix))))) {
           throw new PolicyError("quota_exhausted", "the backend's quota is used up");
@@ -921,7 +923,13 @@ export class RunManager {
   quota(adapter: Adapter, launch?: QuotaLaunch): Promise<QuotaWindow[] | undefined> {
     if (!adapter.quota) return Promise.resolve(undefined);
     const { AGENT_MCP_DEPTH: _depth, ...env } = launch?.env ?? {};
-    const key = JSON.stringify(launch ? [launch.binary, fileIdentity(launch.binary), launch.cwd, env] : []);
+    let binary = launch?.binary;
+    try {
+      binary ??= adapter.binary();
+    } catch {
+      return Promise.resolve(undefined);
+    }
+    const key = JSON.stringify([binary, fileIdentity(binary), launch?.cwd, launch && env]);
     const cache = this.quotas.get(adapter) ?? new Map();
     this.quotas.set(adapter, cache);
     for (const [old, { until }] of cache) if (this.now() >= until) cache.delete(old);

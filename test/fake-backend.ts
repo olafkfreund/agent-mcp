@@ -76,6 +76,7 @@ if (typeof values.agy === "string") {
     process.exit(0);
   };
   if (argv[0] === "--version") print("1.5.18\n");
+  if (argv[0] === "usage") process.exit(1); // no quota known
   if (argv[0] === "agents") print("known-agent\nupdate\n");
   if (argv[0] === "models") print("Fetching available models...\nfake-model\tFake Model\n");
   if (argv[0] === "mcp") {

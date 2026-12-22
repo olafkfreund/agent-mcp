@@ -416,3 +416,13 @@ test("agy quota rejects bad JSON or failing command without leaking child output
   const failAdapter = agyAdapter(configSchema.parse({ backends: { agy: { binary: failBinary } } }));
   await assert.rejects(failAdapter.quota!(), (error: Error) => !error.message.includes("SENTINEL_STDERR"));
 });
+
+test("agy quota never rounds a small rest up to used up", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-agy-quota-"));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const binary = join(dir, "agy");
+  const reply = { command: { data: { groups: [{ buckets: [{ id: "gemini-5h", remaining_fraction: 1e-18 }] }] } } };
+  await writeFile(binary, `#!/bin/sh\necho '${JSON.stringify(reply)}'\n`, { mode: 0o755 });
+  const adapter = agyAdapter(configSchema.parse({ backends: { agy: { binary } } }));
+  assert.equal((await adapter.quota!())[0].used_percent, 99.99);
+});

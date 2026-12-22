@@ -34,8 +34,8 @@ type AgyEvent = {
   };
 };
 
-async function run(binary: () => string, argv: string[], options: Launch): Promise<string> {
-  const { stdout } = await exec(binary(), argv, { ...options, timeout: 30_000 });
+async function run(binary: () => string, argv: string[], options: Launch, timeout = 30_000): Promise<string> {
+  const { stdout } = await exec(binary(), argv, { ...options, timeout });
   return stdout;
 }
 
@@ -68,7 +68,8 @@ function parseQuota(raw: string): QuotaWindow[] {
       const resetsAt = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
       windows.push({
         name: id,
-        used_percent: (1 - frac) * 100,
+        // Rounding must not turn a small rest into 100, which refuses runs.
+        used_percent: frac === 0 ? 100 : Math.min(99.99, (1 - frac) * 100),
         ...(Number.isFinite(resetsAt) && { resets_at: resetsAt }),
         models,
       });
@@ -349,6 +350,7 @@ export function agyAdapter(config: Config): Adapter {
           () => launch?.binary ?? binary(),
           ["usage", "--json"],
           launch ? { cwd: launch.cwd, env: launch.env } : probeOptions(),
+          5_000,
         );
         return parseQuota(raw);
       } catch {
