@@ -72,9 +72,10 @@
       "resume_session": {
         "type": "string"
       },
+      "fork": {
+        "type": "boolean"
+      },
       "read_dirs": {
-        "minItems": 1,
-        "maxItems": 8,
         "type": "array",
         "items": {
           "type": "string"

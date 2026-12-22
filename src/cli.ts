@@ -21,7 +21,7 @@ Commands:
   run     [--backend X] --kind implement|review|ask (--prompt P | --prompt-file F)
           [--cwd D] [--role R] [--model M] [--effort E] [--mode M] [--agent A]
           [--service-tier default|priority] [--tier T] [--route C[/D]] [--escalated-from ID] [--skill NAME]...
-          [--review-target T] [--resume-session S] [--output-schema F]
+          [--review-target T] [--resume-session S [--fork]] [--output-schema F]
           [--timeout-s N] [--wait-s N]
   run     --dry-run [--backend X] --kind K [the run options above]: admission
           only, no prompt needed; exit 0 admitted, 1 refused, 2 usage

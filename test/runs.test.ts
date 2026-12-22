@@ -5429,3 +5429,27 @@ test("a chained Claude review gets no fallback models; a direct review of that r
   await statusIs(manager, direct, "succeeded");
   assert.deepEqual(specs[1]!.fallback_models, ["mid"]);
 });
+
+test("fork needs a session and a backend that can, and reaches the adapter and the record (#202)", async (t) => {
+  const specs: RunSpec[] = [];
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start.bind(adapter);
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const { manager, adapters, stateDir, request } = await setup(t, adapter);
+  const fork = { ...request, resume_session: "source-1", fork: true };
+  assert.equal((wire(await manager.start({ ...request, fork: true }, deadline()))).reason, "invalid_request");
+
+  const id = idOf(await manager.start(fork, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual([specs[0].resume_session, specs[0].fork], ["source-1", true]);
+  assert.equal(JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")).forked_from, "source-1");
+  const resumed = idOf(await manager.start({ ...fork, fork: false }, deadline()));
+  await statusIs(manager, resumed, "succeeded");
+  assert.ok(!("fork" in specs[1]));
+
+  adapters.set("agy", fakeAdapter({ capabilities: { fork: false } }));
+  const dry = await manager.start({ ...fork, dry_run: true }, deadline());
+  assert.ok("admitted" in dry);
+  assert.deepEqual([dry.admitted, dry.reason], [false, "fork_unsupported"]);
+  assert.equal((wire(await manager.start(fork, deadline()))).reason, "fork_unsupported");
+});
