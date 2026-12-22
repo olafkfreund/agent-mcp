@@ -205,8 +205,10 @@ export function claudeAdapter(config: Config): Adapter {
     if (spec.output_schema) argv.push("--json-schema", JSON.stringify(spec.output_schema));
     argv.push(...parts.flags);
     if (spec.resume_session) argv.push("--resume", spec.resume_session);
+    if (spec.fork) argv.push("--fork-session");
 
-    let sessionId = spec.resume_session;
+    // A fork's source is only a request parameter: the session is unknown until the child names a new one (#202).
+    let sessionId = spec.fork ? undefined : spec.resume_session;
     let result: Result | undefined;
     let modelUsed: string | undefined;
     let pending = false;
@@ -296,6 +298,9 @@ export function claudeAdapter(config: Config): Adapter {
       if (fatal) return;
       const t = Date.now();
       const content = Array.isArray(event.message?.content) ? event.message.content : [];
+      if (spec.fork && event.session_id === spec.resume_session && (event.type === "system" || event.type === "result")) {
+        return abort("claude did not fork the session");
+      }
       if (event.type === "system" && event.subtype === "init") {
         sessionId = event.session_id ?? sessionId;
         // The CLI downgrades an unaccepted bypass instead of refusing, and ignores an unknown agent.
@@ -401,6 +406,8 @@ export function claudeAdapter(config: Config): Adapter {
       clearTimeout(echoTimer);
       dropSteers();
       const removed = await removeMcp().then(() => true, () => false);
+      // A fork nobody can name cannot be resumed (#202).
+      if (spec.fork && !sessionId && result?.subtype === "success") fatal ??= "claude did not fork the session";
       const answered = !fatal && !pending && !queued.length && result?.subtype === "success" && !result.is_error;
       // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
       const exit_code = answered && running.stoppedByUs(exit) ? 0 : exit.exit_code;
@@ -478,7 +485,7 @@ export function claudeAdapter(config: Config): Adapter {
     binary,
     version,
     capabilities: () => ({
-      steer: true, follow_up: true, resume: true, native_review: false, output_schema: true, interrupt: true,
+      steer: true, follow_up: true, resume: true, fork: true, native_review: false, output_schema: true, interrupt: true,
       mcp_allowlist: "enforced", credential_paths: "partial",
     }),
     async probe() {

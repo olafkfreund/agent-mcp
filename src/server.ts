@@ -139,7 +139,7 @@ export const outputSchemas = {
       doctor: z.enum(["verified", "unverified", "failed"]),
       probes: z.strictObject({ model: probeStatus, guard: probeStatus, acp: probeStatus.optional() }),
       capabilities: z.strictObject({
-        steer: capability, follow_up: capability, resume: capability, native_review: capability,
+        steer: capability, follow_up: capability, resume: capability, fork: capability, native_review: capability,
         output_schema: capability, interrupt: capability, mcp_allowlist: z.enum(["enforced", "unenforced"]),
         credential_paths: z.enum(["enforced", "partial", "unenforced"]),
       }),
@@ -224,7 +224,8 @@ const startInput = z.object({
   service_tier: z.string().optional(),
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
-  read_dirs: z.array(z.string()).min(1).max(8).optional(),
+  fork: z.boolean().optional(),
+  read_dirs: z.array(z.string()).optional(),
   review_by: z.string().optional(),
   skills: z.array(z.string()).optional(),
   // Gemini (agy) rejects an object with no properties and then hides the whole tool.
