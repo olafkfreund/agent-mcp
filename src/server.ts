@@ -21,7 +21,7 @@ import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
-import { serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
+import { progressFiles, progressPlan, serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
@@ -186,7 +186,10 @@ export const outputSchemas = {
     events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
     review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy, waiting_on: waitingOn,
     // What a running run is doing, from its events log (#66).
-    progress: z.strictObject({ tool_calls: z.int().nonnegative(), last_event_at: count, last_event: maybe, last_tool: maybe }).optional(),
+    progress: z.strictObject({
+      tool_calls: z.int().nonnegative(), last_event_at: count, last_event: maybe, last_tool: maybe,
+      plan: progressPlan.optional(), files_changed: progressFiles.optional(),
+    }).optional(),
     result: z.strictObject({ reason: maybe, refused, gate, ...runResult }).optional(),
   }),
   run_result: z.strictObject({ ...ignoredInput, ...fullResult }),

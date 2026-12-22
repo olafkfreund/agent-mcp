@@ -1066,6 +1066,9 @@ export class RunManager {
           event = { ...event, name: safeToolName(event.name) };
         }
         event = maskEvent(event);
+        if (event.type === "plan") {
+          event = { ...event, steps: event.steps.map(({ step, status }) => ({ step: step.slice(0, 200), status })) };
+        }
         if (event.type === "tool_call") run.toolCalls++;
         run.pending.push(JSON.stringify(event) + "\n");
         if (event.type === "permission_denied") {
@@ -1630,8 +1633,11 @@ export class RunManager {
     if (!ACTIVE.has(meta.state)) return meta.state;
     const activity = progress();
     for (const line of await this.log(id)) activity.add(line);
-    const { tool_calls, last_tool } = activity.value();
-    return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}`;
+    const { tool_calls, last_tool, plan, files_changed } = activity.value();
+    const currentStep = plan?.findIndex((step) => step.status === "in_progress") ?? -1;
+    const step = plan && currentStep >= 0 ? `, step ${currentStep + 1} of ${plan.length}` : "";
+    const files = files_changed === undefined ? "" : `, ${files_changed} files changed`;
+    return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}${step}${files}`;
   }
 
   private async poll(id: string, after: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {

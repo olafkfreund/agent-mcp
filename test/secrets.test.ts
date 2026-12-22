@@ -43,6 +43,8 @@ test("events preserve keys, type strings, clean event identity, and deep and wid
   assert.equal(maskEvent(clean), clean);
   // Only the event's own `type` is exempt; a nested `type` value is masked (agy-diff r1 F1).
   assert.deepEqual(maskEvent({ type: "tool_call", input: { type: github } }), { type: "tool_call", input: { type: "[redacted:github]" } });
+  assert.deepEqual(maskEvent({ type: "plan", steps: [{ step: github, status: "pending" }] }),
+    { type: "plan", steps: [{ step: "[redacted:github]", status: "pending" }] });
   const input = github;
   const expected = "[redacted:github]";
   const nest = (leaf: string) => {

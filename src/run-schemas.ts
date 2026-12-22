@@ -13,6 +13,11 @@ export const serviceTier = z.enum(["default", "priority"]);
 export type ServiceTier = z.infer<typeof serviceTier>;
 
 export const waitSeconds = z.number().min(0).max(50);
+export const progressPlan = z.array(z.strictObject({
+  step: z.string().max(200),
+  status: z.enum(["pending", "in_progress", "completed"]),
+})).max(20);
+export const progressFiles = z.int().nonnegative();
 
 // Enforce nonempty names without repeating minLength in agy's size-limited tool declaration.
 const name = z.string().min(1).meta({ minLength: undefined });
