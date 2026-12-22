@@ -47,6 +47,8 @@ export const runRequestSchema = z.strictObject({
   agent: name.optional(),
   output_schema: z.record(z.string(), z.unknown()).refine((schema) => schemaCheck(schema) !== undefined).optional(),
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
+  // Start from a copy of resume_session, which it needs (#202): checked in start, so .pick() keeps working.
+  fork: z.boolean().optional(),
   read_dirs: z.array(z.string().min(1)).min(1).max(8).optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
@@ -205,6 +207,8 @@ export type Meta = RunLabels & Refusal & {
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
   model: string;
   effort?: string;
+  /** The session this run copied (#202). */
+  forked_from?: string;
   service_tier?: ServiceTier;
   caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
   state: RunState;

@@ -463,7 +463,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   if (spec.agent) argv.push("--agent", spec.agent);
   if (spec.sandbox === true) argv.push("--sandbox");
 
-  let sessionId = spec.resume_session;
+  let sessionId = spec.fork ? undefined : spec.resume_session;
   let next = 1;
   let cancelled = false;
   let closing = false;
@@ -664,19 +664,34 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   const discovery = configuredServers(binary, spec.cwd, env);
   const flow = (async () => {
     const [init, names] = await Promise.all([
-      request<{ agentCapabilities?: { loadSession?: unknown; load_session?: unknown } }>("initialize", INITIALIZE_PARAMS),
+      request<{
+        agentCapabilities?: {
+          loadSession?: unknown; load_session?: unknown; sessionCapabilities?: { fork?: unknown };
+        };
+      }>("initialize", INITIALIZE_PARAMS),
       discovery]);
     servers = names;
     if (!handshakeOf(init)) throw new Error("agy acp handshake failed");
     const caps = init.agentCapabilities;
-    if (spec.resume_session && caps?.loadSession !== true && caps?.load_session !== true) {
+    if (spec.fork) {
+      const forkCap = caps?.sessionCapabilities?.fork;
+      if (!forkCap || typeof forkCap !== "object" || Array.isArray(forkCap)) {
+        throw new Error("unsupported: agy acp cannot fork");
+      }
+    } else if (spec.resume_session && caps?.loadSession !== true && caps?.load_session !== true) {
       throw new Error("unsupported: agy acp cannot resume");
     }
     const session = await request<{ sessionId?: unknown; modes?: { availableModes?: unknown }; configOptions?: unknown }>(
-      spec.resume_session ? "session/load" : "session/new",
+      spec.fork ? "session/fork" : spec.resume_session ? "session/load" : "session/new",
       { ...(spec.resume_session && { sessionId: spec.resume_session }), cwd: spec.cwd, mcpServers: [],
         ...(spec.read_dirs?.length && { additionalDirectories: spec.read_dirs }) });
-    if (!spec.resume_session) {
+    if (spec.fork) {
+      if (cancelled) return;
+      if (typeof session?.sessionId !== "string" || !session.sessionId || session.sessionId === spec.resume_session) {
+        throw new Error("agy acp request failed: session/fork");
+      }
+      sessionId = session.sessionId;
+    } else if (!spec.resume_session) {
       if (typeof session?.sessionId !== "string") throw new Error("agy acp request failed: session/new");
       sessionId = session.sessionId;
     }

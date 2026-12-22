@@ -71,7 +71,7 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `quota?` (one entry per quota window: `name`,
 `used_percent`, `resets_at?` in Unix milliseconds, and `models?`, the model name
 prefixes it covers; absent when the backend cannot tell) (#201), `modes`, `agents`,
-`capabilities` (`steer`, `follow_up`, `resume`, `native_review`,
+`capabilities` (`steer`, `follow_up`, `resume`, `fork`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and
 `probes`. `probes` gives the recorded probe results for the installed
@@ -120,6 +120,7 @@ Listing entries that aren't plain names are dropped.
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
 | `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). |
+| `fork` | no | with `resume_session`: work in a copy of that session. The source stays as it was, and the result has a new `session_id`. Works from another worktree. An agy CLI that cannot fork fails the run before any prompt; a dry run cannot see that. Start reviewers fresh instead, so they do not share the implementer's view (#202) |
 | `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
 | `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
@@ -445,7 +446,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_path_unresolved`, `linked_worktree_required`, `detached_head`,
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
-`review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`,
+`review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`, `fork_unsupported`,
 `project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
 [`quota_check`](config.md#quota_check)), `delegation_unenforced`,

@@ -1592,8 +1592,9 @@ test("read_dirs tool input accepts one entry and rejects empty and oversized arr
   assert.equal(valid.state, "succeeded");
   for (const read_dirs of [[], Array<string>(9).fill(server.cwd)]) {
     const reply = await server.client.callTool({ name: "run_start", arguments: server.request("claude", { read_dirs }) });
-    assert.equal(reply.isError, true);
-    assert.equal(reply.structuredContent, undefined);
+    // The published schema leaves the limits out to save bytes; admission still holds them.
+    const { state, reason } = reply.structuredContent as { state?: string; reason?: string };
+    assert.deepEqual([state, reason], ["failed", "invalid_request"]);
   }
 });
 

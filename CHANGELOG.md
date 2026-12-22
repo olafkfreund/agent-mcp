@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `fork: true` with `resume_session` (CLI `--fork`) starts a run from a copy of an earlier session, also in another
+  worktree. `agents_list` shows `fork` per backend (#202).
 - Added: `agents_list` shows each Codex and agy quota window, and a run whose quota is used up is refused with
   `quota_exhausted` before it starts. `policy.quota_check: false` turns the refusal off (#201).
 - Added: `roles.<role>.claude.fallback_models` lists up to 3 models Claude Code tries when the role's model is

@@ -30,6 +30,8 @@ import type { PermissionsRequestApprovalResponse } from "./codex-protocol/0.178/
 import type { ReviewStartParams } from "./codex-protocol/0.178/v2/ReviewStartParams.ts";
 import type { ReviewStartResponse } from "./codex-protocol/0.178/v2/ReviewStartResponse.ts";
 import type { SandboxPolicy } from "./codex-protocol/0.178/v2/SandboxPolicy.ts";
+import type { ThreadForkParams } from "./codex-protocol/0.178/v2/ThreadForkParams.ts";
+import type { ThreadForkResponse } from "./codex-protocol/0.178/v2/ThreadForkResponse.ts";
 import type { ThreadResumeParams } from "./codex-protocol/0.178/v2/ThreadResumeParams.ts";
 import type { ThreadResumeResponse } from "./codex-protocol/0.178/v2/ThreadResumeResponse.ts";
 import type { ThreadStartParams } from "./codex-protocol/0.178/v2/ThreadStartParams.ts";
@@ -241,7 +243,7 @@ function nativeTarget(path: string): string | undefined {
   }
 }
 
-/** First mismatched or malformed effective setting from a Codex thread/start or thread/resume reply (#147). */
+/** First mismatched or malformed effective setting from a Codex thread reply (#147). */
 function settingsMismatch(
   reply: Partial<Pick<ThreadStartResponse, "cwd" | "approvalPolicy" | "sandbox">>,
   spec: RunSpec,
@@ -484,8 +486,8 @@ async function startAppServer(
     ? undefined
     : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   // Usage belongs to a turn by id (#141): this run's own ids come from the start replies; an update for a turn
-  // not yet known waits until the reply names it. A resumed run's baseline is the last earlier turn's total seen
-  // before its first own update, then frozen.
+  // not yet known waits until the reply names it. A resumed or forked run's baseline is the highest earlier turn
+  // total seen before its first own update, then frozen.
   const ownTurns = new Set<string>();
   let pendingUsage: ThreadTokenUsageUpdatedNotification[] = [];
   let ownUsageSeen = false;
@@ -549,10 +551,15 @@ async function startAppServer(
       if (!terminal) answer(msg.id, method);
       return;
     }
-    const threadId = sessionId ?? spec.resume_session;
-    if (terminal || !threadId || !msg.params || typeof msg.params !== "object") return;
+    const threadId = sessionId ?? (spec.fork ? undefined : spec.resume_session);
+    if (terminal || !msg.params || typeof msg.params !== "object") return;
     const params = msg.params as { threadId?: string; turnId?: string };
-    if (params.threadId !== threadId) return;
+    if (!threadId || params.threadId !== threadId) {
+      if (spec.fork && !sessionId && params.threadId && method === "thread/tokenUsage/updated") {
+        pendingUsage.push(msg.params as ThreadTokenUsageUpdatedNotification);
+      }
+      return;
+    }
     if (method === "thread/tokenUsage/updated") {
       const update = msg.params as ThreadTokenUsageUpdatedNotification;
       if (!ownTurns.has(update.turnId) && active && !active.id) pendingUsage.push(update);
@@ -681,16 +688,25 @@ async function startAppServer(
     };
     const resume: ThreadResumeParams | undefined = spec.resume_session
       ? { ...params, threadId: spec.resume_session, excludeTurns: true } : undefined;
-    const reply = resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
+    const reply = resume && spec.fork
+      ? await rpc.request<ThreadForkResponse>("thread/fork", { ...resume, ephemeral: false } satisfies ThreadForkParams)
+      : resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
       : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
+    if (terminal) return;
     const { thread } = reply;
     const safeName = (value: unknown) => typeof value === "string" && toolName.test(value) ? value : undefined;
     const model = safeName(reply.model);
     const provider = safeName(reply.modelProvider);
     sink({ t: Date.now(), type: "status", status: "init", ...(model && { model }), ...(provider && { provider }) });
     const id: unknown = thread?.id;
-    if (typeof id !== "string" || !id || (resume && id !== resume.threadId)) throw new Error("effective_settings_mismatch: thread");
-    sessionId = thread.id;
+    if (typeof id !== "string" || !id || (resume && (spec.fork ? id === resume.threadId : id !== resume.threadId))) {
+      throw new Error("effective_settings_mismatch: thread");
+    }
+    sessionId = id;
+    for (const update of pendingUsage) {
+      if (update.threadId === id) usageUpdate(update);
+    }
+    pendingUsage = [];
     const field = settingsMismatch(reply, spec, sandbox);
     if (field) throw new Error(`effective_settings_mismatch: ${field}`);
     if (spec.service_tier && reply.serviceTier !== spec.service_tier) {
@@ -964,7 +980,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     capabilities(spec) {
       const app = !useExec(spec);
       return {
-        steer: app, interrupt: app, follow_up: app, resume: true, native_review: true, output_schema: true,
+        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, native_review: true, output_schema: true,
         // Exec mode has no thread to check, so it cannot enforce tool rules (#114).
         mcp_allowlist: !app && Object.keys(spec?.child_mcp_tools ?? {}).length ? "unenforced" : "enforced",
         // Full access can't carry the deny profile; every other run is blocked but unsignalled.
@@ -1030,8 +1046,10 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     },
     async start(spec, sink) {
       if (spec.review_target && spec.output_schema) throw new UnsupportedError("Codex review does not support an output schema with a review target");
+      const execMode = useExec(spec);
+      if (execMode && spec.fork) throw new UnsupportedError("Codex exec does not support forking a session");
       // With a schema the review is an ordinary turn, which exec can resume (#62).
-      if (useExec(spec) && spec.kind === "review" && spec.resume_session && !spec.output_schema) {
+      if (execMode && spec.kind === "review" && spec.resume_session && !spec.output_schema) {
         throw new UnsupportedError("Codex exec review does not support resuming a session");
       }
       const { overrides, enabled, disabled } = await mcpOverrides(spec);
@@ -1041,7 +1059,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       for (const [name, tools] of enabled) sink({ t: Date.now(), type: "tool_rules", name, tools });
       const herdr = { config, label: "codex" };
       const path = spec.binary ?? binary();
-      return useExec(spec) ? startExec(path, overrides, spec, sink, herdr)
+      return execMode ? startExec(path, overrides, spec, sink, herdr)
         : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr, enabled,
           options.discoveryTimeoutMs ?? 15_000, disabled);
     },
