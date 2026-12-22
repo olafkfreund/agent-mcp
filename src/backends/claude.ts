@@ -103,6 +103,9 @@ type ClaudeEvent = Partial<Result> & {
   message?: { content?: Block[] | string; model?: unknown };
   /** Set on a subagent's messages. */
   parent_tool_use_id?: unknown;
+  /** On a user message: the CLI's echo of one we wrote, with the `uuid` we gave it (`--replay-user-messages`). */
+  isReplay?: boolean;
+  uuid?: unknown;
 };
 
 /** Sign-in and quota failures, from the assistant message's structured `error` only (#89). */
@@ -200,7 +203,8 @@ export function claudeAdapter(config: Config): Adapter {
     const settingsArg = nonce ? JSON.stringify(runSettings) : await writeJson(join(spec.runDir, "settings.json"), runSettings);
     const argv = [
       "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,
-      "--permission-mode", mode, "--settings", settingsArg,
+      // The echo of a message tells when a steer was taken (#205).
+      "--permission-mode", mode, "--settings", settingsArg, "--replay-user-messages",
     ];
     if (servers) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
     if (spec.effort) argv.push("--effort", spec.effort);
@@ -226,6 +230,12 @@ export function claudeAdapter(config: Config): Adapter {
     let usage: Usage | undefined;
     let apiError: Failure | undefined;
     let interruptTimer: NodeJS.Timeout | undefined;
+    let echoTimer: NodeJS.Timeout | undefined;
+    // A steer is accepted only once the CLI has echoed the first prompt: an echo is how a late steer is noticed (#205).
+    let echoes = false;
+    const promptId = randomUUID();
+    /** Steers the CLI has not echoed yet. */
+    const steers = new Set<string>();
     const denied: string[] = [];
     const queued: string[] = [];
     const tools = new Map<string, string>();
@@ -263,13 +273,29 @@ export function claudeAdapter(config: Config): Adapter {
       child!.stdin.write(`${JSON.stringify(message)}\n`);
     }
 
-    function write(content: string) {
+    function turn() {
       pending = true;
       // A turn that never answers must not report the previous turn's answer.
       result = undefined;
       modelUsed = undefined;
       apiError = undefined;
-      send({ type: "user", message: { role: "user", content } });
+    }
+
+    function write(content: string, uuid?: string) {
+      turn();
+      send({ type: "user", message: { role: "user", content }, ...(uuid && { uuid }) });
+    }
+
+    function next(ok: boolean) {
+      if (ok && queued.length) return write(queued.shift()!);
+      closing = true;
+      child!.shutdown();
+    }
+
+    /** Accepted steers that will not run are said once; a cancel drops them silently. */
+    function dropSteers() {
+      if (steers.size && !cancelled) sink({ t: Date.now(), type: "warning", text: "Claude did not take a steer" });
+      steers.clear();
     }
 
     function abort(reason: string) {
@@ -306,6 +332,16 @@ export function claudeAdapter(config: Config): Adapter {
           }
         }
       } else if (event.type === "user") {
+        if (event.isReplay) {
+          // An echo of our own message is never run output.
+          if (event.uuid === promptId) echoes = true;
+          else if (typeof event.uuid === "string" && steers.delete(event.uuid) && !pending) {
+            // Taken after the turn's result: the CLI now runs the steer as a turn of its own.
+            clearTimeout(echoTimer);
+            turn();
+          }
+          return;
+        }
         for (const block of content) {
           if (block.type !== "tool_result" || !block.tool_use_id) continue;
           const id = block.tool_use_id;
@@ -331,6 +367,8 @@ export function claudeAdapter(config: Config): Adapter {
           }
         }
       } else if (event.type === "result") {
+        // After the run's last result, another one (an untaken steer the CLI ran anyway) is not its answer.
+        if (closing && !pending) return;
         result = event as Result;
         pending = false;
         sessionId = event.session_id ?? sessionId;
@@ -352,21 +390,31 @@ export function claudeAdapter(config: Config): Adapter {
         }
         clearTimeout(interruptTimer);
         if (closing) return;
-        if (!cancelled && result.subtype === "success" && !result.is_error && queued.length) {
-          write(queued.shift()!);
+        const ok = !cancelled && result.subtype === "success" && !result.is_error;
+        if (ok && steers.size) {
+          // An untaken steer runs before the queue, as the CLI's next turn; stdin stays open until its echo.
+          clearTimeout(echoTimer);
+          echoTimer = setTimeout(() => {
+            if (closing) return;
+            dropSteers();
+            // The run ends here: a follow-up written now could get the late steer's result as its own.
+            next(false);
+          }, 30_000).unref();
         } else {
-          closing = true;
-          child!.shutdown();
+          dropSteers();
+          next(ok);
         }
       }
     }
 
     // Claude has no native review.
     write([spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`, spec.prompt]
-      .filter(Boolean).join("\n\n"));
+      .filter(Boolean).join("\n\n"), promptId);
 
     const done = running.closed.then(async (exit): Promise<BackendOutcome> => {
       clearTimeout(interruptTimer);
+      clearTimeout(echoTimer);
+      dropSteers();
       const removed = await removeMcp().then(() => true, () => false);
       // A fork nobody can name cannot be resumed (#202).
       if (spec.fork && !sessionId && result?.subtype === "success") fatal ??= "claude did not fork the session";
@@ -388,7 +436,9 @@ export function claudeAdapter(config: Config): Adapter {
       // Credentials left on disk outrank every other failure, and are never retried.
       const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? transient
         ?? (answered ? "claude exited with an error"
-          : result ? `claude result: ${result.subtype}` : "claude exited before the turn completed");
+          : !result ? "claude exited before the turn completed"
+          : queued.length && result.subtype === "success" && !result.is_error ? "claude ended before a queued follow-up ran"
+          : `claude result: ${result.subtype}`);
       if (error) sink({ t: Date.now(), type: "error", text: error });
       // cleanup_failed and our own aborts outrank the backend's class.
       const failure = status === "failed" && removed && !fatal ? apiError : undefined;
@@ -401,14 +451,23 @@ export function claudeAdapter(config: Config): Adapter {
     return {
       pid: running.pid, sessionId: () => sessionId, done,
       async send(message: string, how: "steer" | "follow_up") {
-        if (how === "steer") throw new UnsupportedError("steer is not supported by Claude");
         if (closing || cancelled || !running.stdin.writable) throw new Error("run is not accepting input");
-        if (pending) queued.push(message);
+        if (how === "steer") {
+          if (!echoes) throw new UnsupportedError("steer needs a Claude Code that echoes its input");
+          if (!pending) throw new UnsupportedError("steer requires an active Claude turn");
+          const uuid = randomUUID();
+          steers.add(uuid);
+          // "next" is taken at the turn's next tool result; "now" would end the turn and lose its work.
+          send({ type: "user", message: { role: "user", content: message }, priority: "next", uuid });
+          // A turn waiting for a steer's echo is busy too.
+        } else if (pending || steers.size) queued.push(message);
         else write(message);
       },
       async cancel() {
         if (!cancelled) {
           cancelled = true;
+          steers.clear();
+          clearTimeout(echoTimer);
           if (!closing) {
             send({ type: "control_request", request_id: randomUUID(), request: { subtype: "interrupt" } });
             interruptTimer = setTimeout(() => {
@@ -436,7 +495,7 @@ export function claudeAdapter(config: Config): Adapter {
     binary,
     version,
     capabilities: () => ({
-      steer: false, follow_up: true, resume: true, fork: true, native_review: false, output_schema: true, interrupt: true,
+      steer: true, follow_up: true, resume: true, fork: true, native_review: false, output_schema: true, interrupt: true,
       mcp_allowlist: "enforced", credential_paths: "partial",
     }),
     async probe() {

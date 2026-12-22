@@ -329,9 +329,12 @@ chained review, once it exists), `service_tier?` (the requested Codex tier),
   counts what the server itself is busy with.
 - `progress` (#66), on a `running`, `cancelling` or `reviewing` run, is read
   from the events log: `{tool_calls, last_event_at?, last_event?,
-  last_tool?}`. `last_event` is the type of the last event (`?` when it
+  last_tool?, files_changed?}`. `last_event` is the type of the last event (`?` when it
   isn't a valid type) and `last_event_at` its time in epoch ms;
-  `last_tool` is the newest tool name that passes the name check. A run with
+  `last_tool` is the newest tool name that passes the name check. Codex
+  app-server runs can also show the current turn's `files_changed`. This
+  counts files edited with Codex's edit tool and excludes files written by
+  shell commands. A run with
   no events yet has `{tool_calls: 0}`. With `until: "terminal"` it comes with
   the final read. A terminal run carries
 `result`: the same fields as `run_result` minus `run_id` and `state`. It is
@@ -384,8 +387,16 @@ Output: `run_id`, `state`, `error?`, `reason?`. `error` is one of
 `unsupported`, `run_finished`, `not_running`, `run_not_owned`,
 `not_accepting_input` or `deadline_exceeded`.
 
-`steer` works on Codex (app-server mode). agy and Claude queue a `follow_up`
-as the next turn. Codex in exec mode supports neither.
+`steer` works on Codex (app-server mode) and on Claude. Codex takes it into the
+turn at once. Claude takes it at the turn's next tool result; a steer that
+arrives after the last tool call runs as a turn of its own, before any queued
+`follow_up`, and the run waits for it. If Claude Code does not confirm the steer
+within 30 s of the turn's result, the run ends with that result and a
+`warning` event; a `follow_up` still queued then does not run, and the run is
+`failed`. A run that ends for any other reason except a cancel, with a steer
+unconfirmed, gets the same warning. A steer is `unsupported` when no turn is active, or when the
+installed Claude Code does not echo input messages. agy and Claude queue a
+`follow_up` as the next turn. Codex in exec mode supports neither.
 
 ### run_cancel
 

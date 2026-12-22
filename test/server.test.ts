@@ -1195,6 +1195,9 @@ test("a stale reply carries the reconnect hint; runs_list says why it is empty w
   const stale = { state: "failed", reason: "x", stale_server: true };
   assert.match(fallbackText("run_start", stale), /reconnect this client to use it \(Claude Code: \/mcp → agent-mcp → Reconnect\)/);
   assert.doesNotMatch(fallbackText("run_start", { state: "failed", reason: "x" }), /hint/);
+  // The changed file count passes the strict output schema and shows in the text (#206).
+  const live = outputSchemas.run_status.parse({ run_id: "i1", state: "running", after_event: 0, events: [], elapsed_s: 1, progress: { tool_calls: 2, files_changed: 3 } });
+  assert.match(fallbackText("run_status", live), /2 tool calls, files changed: 3/);
   assert.equal(fallbackText("runs_list", { runs: [], reason: "server_exiting" }), "0 runs, server_exiting");
   outputSchemas.runs_list.parse({ runs: [], reason: "server_exiting" });
 });

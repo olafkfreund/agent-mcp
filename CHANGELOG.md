@@ -4,6 +4,9 @@
 
 - Added: `roles.<role>.claude.web` and `roles.<role>.codex.web` turn the provider's own web tools on or off. Left out,
   your existing tool and permission settings still decide (#204).
+- Added: `run_status` shows the current Codex app-server turn's changed-file count (#206).
+- Added: `run_send` with `how: "steer"` works on Claude. The steer is taken at the turn's next tool result; one that
+  arrives later runs as the next turn, before queued follow-ups. `agents_list` reports `steer: true` for Claude (#205).
 - Added: `fork: true` with `resume_session` (CLI `--fork`) starts a run from a copy of an earlier session, also in another
   worktree. `agents_list` shows `fork` per backend (#202).
 - Added: `agents_list` shows each Codex and agy quota window, and a run whose quota is used up is refused with
