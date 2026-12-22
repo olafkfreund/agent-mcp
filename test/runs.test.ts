@@ -2154,6 +2154,29 @@ async function chained(t: TestContext, options: { reviewer?: string[]; policy?: 
   return { ...context, linked, lock, reviewer, specs, input, policy };
 }
 
+test("web access follows the role, also into a chained review, and agy's block refuses it (#204)", { skip: !linux }, async (t) => {
+  const { manager, adapters, input, specs, policy } = await chained(t);
+  const own: Spec[] = [];
+  const codex = adapters.get("codex")!;
+  adapters.set("claude", answering(fakeAdapter({ args: ["--replay", replay] }), "DONE", async (spec) => {
+    own.push(spec);
+    if (spec.kind === "implement") await writeFile(join(spec.cwd, "more.txt"), "x");
+  }));
+  const parse = (roles: Record<string, unknown>) => configSchema.safeParse({
+    ...config, backends: { claude: { enabled: true }, codex: { enabled: true } }, policy, roles,
+  });
+  manager.useConfig(parse({
+    worker: { claude: { model: "m", web: true } }, explorer: { claude: { model: "m" } },
+    reviewer: { codex: { model: "m", web: false } },
+  }).data!, new Map([["claude", adapters.get("claude")!], ["codex", codex]]));
+  await statusIs(manager, idOf(await manager.start({ ...input, backend: "claude", role: "worker" }, deadline())), "succeeded");
+  await statusIs(manager, idOf(await manager.start({ ...input, backend: "claude", role: "explorer", kind: "ask", review_by: undefined }, deadline())), "succeeded");
+  assert.deepEqual(own.map((spec) => spec.web), [true, undefined]);
+  assert.ok(!Object.hasOwn(own[1], "web"));
+  assert.deepEqual(specs.map((spec) => spec.web), [false]);
+  assert.equal(parse({ worker: { agy: { model: "m", web: true } } }).success, false);
+});
+
 test("a chained review runs on the diff while the implement run is reviewing, then both are reported", { skip: !linux }, async (t) => {
   const { manager, input, specs, lock, linked } = await chained(t, { reviewer: ["--sleep", "600"] });
   const id = idOf(await manager.start(input, deadline()));

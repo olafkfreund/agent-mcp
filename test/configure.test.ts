@@ -71,6 +71,8 @@ test("the loosening table covers every config schema path", () => {
     add(`${lean}.tools`, ["Read"], ["Read", "Edit"]);
     add(`${lean}.slash_commands`, false, true);
     add(`${prefix}.claude.fallback_models`, ["a", "b"], ["a"]);
+    add(`${prefix}.claude.web`, false, true);
+    add(`${prefix}.codex.web`, false, true);
   }
   add("skills", { folders: ["/a"] }, undefined);
   add("skills.folders", ["/a", "/b", "/c"], ["/a", "/b"], true);

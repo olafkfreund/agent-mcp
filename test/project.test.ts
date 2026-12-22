@@ -123,6 +123,11 @@ test("structural and backend membership errors have fixed diagnostic lines", asy
     "/" + key.slice(0, 64) + ": unknown key", "/a\\nb: unknown key",
     "/max_timeout_s: must be a positive integer", "/backends/agy/enabled: must be false",
   ].sort());
+  // Only the owner's config grants web access (#204).
+  await writeFile(file, JSON.stringify({ roles: { explorer: { codex: { model: "m", web: true } } } }));
+  const roles = await inspectProject(top, owner);
+  assert.ok(roles?.state === "invalid");
+  assert.deepEqual(roles.problems, ["/roles: unknown key"]);
   await writeFile(file, JSON.stringify({ backends: { agy: { enable: false } } }));
   const misspelt = await inspectProject(top, owner);
   assert.ok(misspelt?.state === "invalid");

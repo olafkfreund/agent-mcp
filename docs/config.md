@@ -229,10 +229,25 @@ unless the role sets `allow_delegate: true`, and always on `review` and
 gets every tool, and `review` and `ask` runs get the read-only list.
 Delegation goes through agent-mcp runs.
 
-`WebSearch` is in no default list. To give an ask role web research, list
-it, for example `"tools": ["Bash", "Read", "Glob", "Grep", "ToolSearch",
-"WebSearch"]`. `Skill` is in no default list either: assign skills with the run's
+`WebSearch` is in no default list: use `web` below for web research. `Skill` is in no default list either: assign skills with the run's
 `skills` field, allowed by the role's `skills` list.
+
+#### `web`
+
+`roles.<role>.claude.web` and `roles.<role>.codex.web` (#204) turn the
+provider's own web tools on (`true`) or off (`false`). Left out, nothing
+changes: Codex searches the web by default, Claude does not.
+
+- Claude: `true` adds `WebSearch` and `WebFetch` and allows them; `false`
+  removes and denies them, even when `lean.tools` lists them.
+- Codex: `true` sets `web_search` to `live`, `false` to `disabled`.
+- agy has no such switch, so its block refuses the key.
+
+It does not cover connectors, child MCP servers or a shell with network
+access. Config only: neither a run request nor a project file can set it, but
+a caller picks the role. A chained review uses the `reviewer` role's setting.
+Any change is **loosening**. See
+[security.md](security.md) before turning it on.
 
 #### `fallback_models`
 
