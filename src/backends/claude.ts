@@ -15,6 +15,10 @@ import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, ty
 
 export const claudeTestedVersion = "2.1.332";
 
+// In plan mode Claude Code answers the alias `haiku` with Sonnet, but keeps the full name (#210).
+// shortcut: pinned to one version, raise it when the alias moves to a newer Haiku.
+const PLAN_HAIKU = "claude-haiku-5-5";
+
 export const WRITE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
 export const READ_TOOLS = "Bash,Read,Glob,Grep,ToolSearch";
 
@@ -202,7 +206,8 @@ export function claudeAdapter(config: Config): Adapter {
     };
     const settingsArg = nonce ? JSON.stringify(runSettings) : await writeJson(join(spec.runDir, "settings.json"), runSettings);
     const argv = [
-      "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", spec.model,
+      "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+      "--model", mode === "plan" && spec.model === "haiku" ? PLAN_HAIKU : spec.model,
       // The echo of a message tells when a steer was taken (#205).
       "--permission-mode", mode, "--settings", settingsArg, "--replay-user-messages",
     ];

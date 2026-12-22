@@ -266,6 +266,10 @@ own Claude settings, so floors and the routing history
 stay true to the model that ran. The result's `model_used` names the model
 that answered.
 
+Claude Code answers the alias `haiku` with Sonnet in plan mode, which every
+read-only run uses. agent-mcp passes `claude-haiku-5-5` there instead; the run
+still records `haiku` (#210).
+
 ## `backends`
 
 Settings for `claude`, `codex`, `agy` and any other backend name the

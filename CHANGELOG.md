@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
+  mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session
   before the prompt runs. On long sessions with much tool output it cut the input tokens of a follow-up by a third to a half (#209).
 - Added: `images` (CLI `--image`) shows PNG, JPEG, GIF or WebP files to Codex (app server) and agy (ACP) with the prompt.
