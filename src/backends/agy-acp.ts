@@ -467,7 +467,10 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let next = 1;
   let cancelled = false;
   let closing = false;
+  let compacting = false;
   let answered = false;
+  const commandsBySession = new Map<string, Set<string>>();
+  const commandWaiters = new Map<string, () => void>();
   let prompting = false;
   let policyStopped = false;
   let servers: string[] = [];
@@ -519,7 +522,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
 
   function receive(message: Message) {
     const t = Date.now();
-    const live = prompting && !closing && !cancelled && !policyStopped && message.params?.sessionId === sessionId;
+    const live = prompting && !compacting && !closing && !cancelled && !policyStopped && message.params?.sessionId === sessionId;
     if (message.id !== undefined && typeof message.method === "string") {
       // A request from agy. Its text never reaches events: only the decision and the tool name.
       if (message.method === "session/request_permission") {
@@ -558,7 +561,21 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       else waiter.resolve(message.result);
       return;
     }
-    if (message.method !== "session/update" || !prompting || cancelled || message.params?.sessionId !== sessionId) return;
+    if (message.method === "session/update") {
+      const sid = message.params?.sessionId;
+      const update = message.params?.update;
+      if (typeof sid === "string" && update && typeof update === "object" && update.sessionUpdate === "available_commands_update") {
+        const list = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+        const names = new Set<string>();
+        for (const entry of list) {
+          if (typeof entry?.name === "string") names.add(entry.name.replace(/^\//, ""));
+        }
+        commandsBySession.set(sid, names);
+        commandWaiters.get(sid)?.();
+        commandWaiters.delete(sid);
+      }
+    }
+    if (message.method !== "session/update" || !prompting || compacting || cancelled || message.params?.sessionId !== sessionId) return;
     const update = message.params?.update;
     if (!update || typeof update !== "object") return;
     if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
@@ -624,6 +641,44 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     }
     finalText = turnText;
     return ACP_STOP_REASONS.find((reason) => reason === result?.stopReason) ?? "other";
+  }
+
+  async function compactSession(session: string) {
+    if (!commandsBySession.has(session) && !cancelled) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          commandWaiters.delete(session);
+          resolve();
+        }, 5_000);
+        commandWaiters.set(session, () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    if (cancelled) return;
+    if (!commandsBySession.get(session)?.has("compact")) {
+      throw new Error("unsupported: agy acp cannot compact");
+    }
+    compacting = true;
+    prompting = true;
+    try {
+      const result = await request<{ stopReason?: unknown }>("session/prompt", {
+        sessionId: session,
+        prompt: [{ type: "text", text: "/compact" }],
+      }).catch(() => {
+        if (cancelled) return undefined;
+        throw new Error("session compaction failed");
+      });
+      if (cancelled) return;
+      if (result?.stopReason !== "end_turn") {
+        throw new Error("session compaction failed");
+      }
+      sink({ t: Date.now(), type: "status", status: "compacted" });
+    } finally {
+      compacting = false;
+      prompting = false;
+    }
   }
 
   async function runTurn(text: string, session: string) {
@@ -715,6 +770,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     await request("session/set_model", { sessionId, modelId: spec.model });
     if (spec.effort) await request("session/set_config_option", { sessionId, configId: "thought_level", value: spec.effort });
     // A cancel during startup sends no prompt.
+    if (cancelled) return;
+    if (spec.compact) await compactSession(sessionId!);
     if (cancelled) return;
     queued.unshift(firstPrompt(spec, diff));
     while (!cancelled && !policyStopped && queued.length) await runTurn(queued.shift()!, sessionId!);

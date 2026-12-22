@@ -235,6 +235,21 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (method === "session/load" && scenario.replayOnLoad) sendActivity(params.sessionId, "replay");
     const forkedId = scenario.forkSessionId ?? "forked-session";
     if (method === "session/fork" && scenario.replayOnFork) sendActivity(forkedId, "replay");
+    const targetId = method === "session/fork" ? forkedId : params?.sessionId ?? (scenario.uuidSession ? randomUUID() : "s-acp");
+    const sendCommands = (sid) => {
+      if (!scenario.availableCommands) return;
+      send({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: scenario.availableCommands.map((name) => ({ name, description: `${name} cmd` })),
+          },
+        },
+      });
+    };
+    if (scenario.availableCommandsBeforeReply) sendCommands(targetId);
     if (scenario.rpcErrorOn === method) send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
     else {
       const result = {
@@ -252,6 +267,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         modes: result.modes?.availableModes.map(mode => mode.id), thoughtLevels: result.configOptions?.[0].options,
       } });
       send({ id, result });
+      if (scenario.availableCommands && !scenario.availableCommandsBeforeReply) {
+        if (scenario.availableCommandsDelayMs) {
+          setTimeout(() => sendCommands(targetId), scenario.availableCommandsDelayMs);
+        } else {
+          sendCommands(targetId);
+        }
+      }
     }
   } else if (method === "session/set_mode") {
     if (scenario.failSetMode) send({ id, error: { code: -32602, message: "bad mode" } });
