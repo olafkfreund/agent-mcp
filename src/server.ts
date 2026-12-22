@@ -878,7 +878,8 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const waiting = ["global", "backend", "role", "project"].includes(output.waiting_on) && `waiting on ${output.waiting_on}`;
   const { progress } = output;
   const doing = Number.isInteger(progress?.tool_calls) && `${progress.tool_calls} tool calls`
-    + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "");
+    + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "")
+    + (Number.isInteger(progress.files_changed) ? `, files changed: ${progress.files_changed}` : "");
   const head = [state, waiting, doing, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   // A classified failure's hint is fixed text from failureHint (#89).

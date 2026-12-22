@@ -1631,7 +1631,7 @@ export class RunManager {
     const activity = progress();
     for (const line of await this.log(id)) activity.add(line);
     const { tool_calls, last_tool, files_changed } = activity.value();
-    const files = files_changed === undefined ? "" : `, ${files_changed} files changed`;
+    const files = files_changed === undefined ? "" : `, ${files_changed} file${files_changed === 1 ? "" : "s"} changed`;
     return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}${files}`;
   }
 

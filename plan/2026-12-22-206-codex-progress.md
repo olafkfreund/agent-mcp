@@ -88,9 +88,19 @@ Revert the commit.
 
 ## Evidence
 
+- 1: 3550f66
+- O1: not applicable, dropped (see Deviations)
+- O2: `agent-mcp run --backend codex --kind implement` with three `apply_patch` edits → count 1 at 3.3 s, 3 at 8.3 s
+- O3: `node --test "test/**/*.test.ts"` in six shards → 1018 tests, 1017 pass, 0 fail, 1 skipped
+
 ## Review triage
 
 - codex-plan r1: 3 findings
 - codex-plan r1 F1 [blocker] alternating plans still flood the log => fixed (plan/2026-12-22-206-codex-progress.md)
 - codex-plan r1 F2 [blocker] cutting before masking can keep part of a credential => fixed (plan/2026-12-22-206-codex-progress.md)
 - codex-plan r1 F3 status can show the last turn's values => fixed (plan/2026-12-22-206-codex-progress.md)
+- claude-diff r1: 4 findings, verdict READY
+- claude-diff r1 F1 the text reply of run_status leaves the count out => fixed (src/server.ts)
+- claude-diff r1 F2 no test puts the count through the output schema => fixed (test/server.test.ts)
+- claude-diff r1 F3 the count of a failed attempt stays until the retry's first diff => rejected: rare, and those edits may still be on disk
+- claude-diff r1 F4 "1 files changed" => fixed (src/runs.ts)
