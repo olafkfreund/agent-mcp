@@ -49,6 +49,7 @@ export const runRequestSchema = z.strictObject({
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
   // Start from a copy of resume_session, which it needs (#202): checked in start, so .pick() keeps working.
   fork: z.boolean().optional(),
+  images: z.array(z.string().min(1)).min(1).max(8).optional(),
   read_dirs: z.array(z.string().min(1)).min(1).max(8).optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
     typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
@@ -209,6 +210,8 @@ export type Meta = RunLabels & Refusal & {
   effort?: string;
   /** The session this run copied (#202). */
   forked_from?: string;
+  /** How many images went with the prompt (#207). */
+  images?: number;
   service_tier?: ServiceTier;
   caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
   state: RunState;

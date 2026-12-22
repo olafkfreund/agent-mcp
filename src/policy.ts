@@ -3,12 +3,14 @@ import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import type { BackendOutcome, Capabilities, RunKind, RunSpec } from "./backends/types.ts";
+import type { BackendOutcome, Capabilities, RunImage, RunKind, RunSpec } from "./backends/types.ts";
 import type { Config } from "./config.ts";
 import { gitEnv } from "./git-env.ts";
 
@@ -209,6 +211,85 @@ async function credentialLocation(path: string): Promise<string> {
   }
 }
 
+async function credentialLocations(config: Config): Promise<string[]> {
+  // config.ts loads run-schemas.ts, which imports this module.
+  const { credentialPath } = await import("./config.ts");
+  const locations: string[] = [];
+  for (const entry of [...config.policy.credential_paths, ...config.policy.extra_credential_paths]) {
+    const path = credentialPath(entry);
+    locations.push(path, await credentialLocation(path));
+  }
+  return locations;
+}
+
+/** The file opened must still be the one checked: Linux names it in /proc, elsewhere its identity must match. */
+async function openedIs(handle: FileHandle, opened: Stats, real: string): Promise<boolean> {
+  const fdPath = await readlink(`/proc/self/fd/${handle.fd}`).catch(() => undefined);
+  return fdPath === undefined
+    ? stat(real).then((now) => now.dev === opened.dev && now.ino === opened.ino, () => false)
+    : fdPath === real;
+}
+
+/** Reads up to `limit` bytes; a full result means the file may hold more. */
+async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(limit);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset);
+    if (!bytesRead) break;
+    offset += bytesRead;
+  }
+  return buffer.subarray(0, offset);
+}
+
+const IMAGE_LIMIT = 5 * 1024 * 1024;
+const IMAGES_LIMIT = 10 * 1024 * 1024;
+
+function imageMime(data: Buffer): RunImage["mime"] | undefined {
+  const head = data.toString("latin1", 0, 12);
+  if (head.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
+  if (head.startsWith("\xff\xd8\xff")) return "image/jpeg";
+  if (/^GIF8[79]a/.test(head)) return "image/gif";
+  if (/^RIFF[^]{4}WEBP/.test(head)) return "image/webp";
+}
+
+/**
+ * Reads the image files a caller named (#207). The bytes returned are the ones checked, so nothing can be swapped before
+ * the run sends them. The signature stops a mistake, not a crafted file.
+ */
+export async function resolveImages(paths: string[], config: Config): Promise<RunImage[]> {
+  const bad = (text: string) => new PolicyError("invalid_request", `images entries must ${text}`);
+  const locations = await credentialLocations(config);
+  const images: RunImage[] = [];
+  let total = 0;
+  for (const path of paths) {
+    if (!isAbsolute(path)) throw bad("be absolute");
+    const real = await realpath(path).catch(() => { throw bad("resolve"); });
+    await checkProtected(real, config);
+    if (locations.some((location) => [path, real].some((file) => atOrUnder(location, file)))) {
+      throw bad("not be in a credential location");
+    }
+    const handle = await open(real, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
+      .catch(() => { throw bad("be readable"); });
+    try {
+      const opened = await handle.stat();
+      // A second hard link could be a protected file under another name.
+      if (!opened.isFile() || opened.nlink !== 1) throw bad("be regular files with one hard link");
+      if (!await openedIs(handle, opened, real)) throw bad("not change while they are read");
+      if (opened.size > IMAGE_LIMIT) throw bad("be at most 5 MB");
+      const data = await readUpTo(handle, IMAGE_LIMIT + 1);
+      total += data.length;
+      if (data.length > IMAGE_LIMIT || total > IMAGES_LIMIT) throw bad("be at most 5 MB, and 10 MB together");
+      const mime = imageMime(data);
+      if (!mime) throw bad("be PNG, JPEG, GIF or WebP");
+      images.push({ mime, data: data.toString("base64") });
+    } finally {
+      await handle.close();
+    }
+  }
+  return images;
+}
+
 export async function resolveReadDirs(dirs: string[], cwd: string, config: Config): Promise<string[]> {
   const folders = new Set<string>();
   let locations: string[] | undefined;
@@ -222,15 +303,7 @@ export async function resolveReadDirs(dirs: string[], cwd: string, config: Confi
       throw new PolicyError("invalid_request", "read_dirs entries must be directories");
     }
     await checkProtected(resolved, config);
-    if (!locations) {
-      // config.ts loads run-schemas.ts, which imports this module.
-      const { credentialPath } = await import("./config.ts");
-      locations = [];
-      for (const entry of [...config.policy.credential_paths, ...config.policy.extra_credential_paths]) {
-        const path = credentialPath(entry);
-        locations.push(path, await credentialLocation(path));
-      }
-    }
+    locations ??= await credentialLocations(config);
     if (locations.some(path => [dir, resolved].some(folder => atOrUnder(folder, path) || atOrUnder(path, folder)))) {
       throw new PolicyError("invalid_request", "read_dirs must not overlap credential paths");
     }
@@ -521,21 +594,10 @@ export async function resolveSkills(config: Config, role: keyof Config["roles"],
     try {
       const opened = await handle.stat();
       if (!opened.isFile()) throw untrusted("a requested skill's SKILL.md is not a regular file");
-      // The file opened must still be the one checked: Linux names it in /proc, elsewhere its identity must match.
-      const fdPath = await readlink(`/proc/self/fd/${handle.fd}`).catch(() => undefined);
-      const same = fdPath === undefined
-        ? await stat(real).then((now) => now.dev === opened.dev && now.ino === opened.ino, () => false)
-        : fdPath === real;
-      if (!same) throw untrusted("a requested skill changed while it was read");
-      const buffer = Buffer.alloc(SKILL_TEXT_LIMIT - total + 1);
-      let offset = 0;
-      while (offset < buffer.length) {
-        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset);
-        if (!bytesRead) break;
-        offset += bytesRead;
-      }
-      if (offset === buffer.length) throw new PolicyError("skills_too_large", "the requested skills exceed 65536 bytes");
-      bytes = buffer.subarray(0, offset);
+      if (!await openedIs(handle, opened, real)) throw untrusted("a requested skill changed while it was read");
+      const room = SKILL_TEXT_LIMIT - total + 1;
+      bytes = await readUpTo(handle, room);
+      if (bytes.length === room) throw new PolicyError("skills_too_large", "the requested skills exceed 65536 bytes");
       // Malformed bytes would be replaced on decoding, so the text delivered would not be the bytes hashed and counted.
       try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
       catch { throw unknown("a requested skill's SKILL.md is not valid UTF-8"); }

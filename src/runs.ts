@@ -13,7 +13,7 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, ownerGone, PolicyError, versionAtLeast,
-  processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
+  processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
   type ProcessOwner, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -157,6 +157,12 @@ async function settleAll(tasks: Promise<unknown>[]): Promise<void> {
   const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
   if (failed) throw failed.reason;
 }
+
+/** Image file bytes all unfinished runs may hold together (#207). */
+const IMAGES_HELD = 40 * 1024 * 1024;
+const imageBytes = (spec: RunSpec) => (spec.images ?? []).reduce((sum, image) => sum + Buffer.byteLength(image.data, "base64"), 0);
+const IMAGE_ECHO = "backend message withheld: it repeats image data";
+const echoesImage = (spec: RunSpec, text: string) => spec.images?.some((image) => text.includes(image.data.slice(0, 40))) ?? false;
 
 async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R | undefined>): Promise<R[]> {
   const results = Array.from<R | undefined>({ length: items.length });
@@ -659,6 +665,7 @@ export class RunManager {
       const unresolved = config;
       config = await withCodexLogins(unresolved, resolved);
       const readDirs = request.read_dirs && await resolveReadDirs(request.read_dirs, resolved, config);
+      const images = request.images && await resolveImages(request.images, config);
       timeout_s = request.timeout_s ?? config.policy.default_timeout_s;
       backend = request.backend ?? config.defaults.roles[role] ?? config.defaults.kinds[kind] ?? "";
       if (!backend) throw new PolicyError("backend_required", "no backend given and no default configured");
@@ -802,6 +809,7 @@ export class RunManager {
         instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...service, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
         ...(request.fork && { fork: true as const }),
+        ...(images && { images }),
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         ...(this.acpProbe && { acp_probe: true as const }),
         ...(rules && { child_mcp_tools: rules }),
@@ -817,6 +825,7 @@ export class RunManager {
         allow_delegate: roleSettings.allow_delegate,
       };
       const able = adapter.capabilities(spec);
+      if (images && !able.images) throw new PolicyError("images_unsupported", "this backend, mode or kind takes no images");
       if (spec.fork && !able.fork) throw new PolicyError("fork_unsupported", "this backend or mode cannot fork a session");
       spec.child_mcp = childMcp(roleSettings, kind, able.mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
@@ -847,6 +856,7 @@ export class RunManager {
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model, ...service,
         ...(request.fork && { forked_from: request.resume_session }),
+        ...(images && { images: images.length }),
         tier: request.tier, escalated_from: request.escalated_from, ...(labels), ...(routed.root && { root: routed.root }),
         ...(routed.rung && { rung: routed.rung }), ...(routed.picked && { picked: routed.picked }),
         ...(skills && { skills: skills.record }),
@@ -870,6 +880,10 @@ export class RunManager {
       let resolveStopStarted!: () => void;
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
+      // Queued runs keep their images in memory, so together they are bounded (#207).
+      if (images && [...this.active.values()].reduce((sum, run) => sum + imageBytes(run.spec), imageBytes(spec)) > IMAGES_HELD) {
+        throw new PolicyError("images_busy", "other runs hold too many images; try again when one ends");
+      }
       const run: Run = {
         meta, adapter, spec, originalPrompt, before, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, denials: [], policy, project,
         writes: Promise.resolve(), pending: [], pendingDenials: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
@@ -1073,6 +1087,7 @@ export class RunManager {
           event = { ...event, name: safeToolName(event.name) };
         }
         event = maskEvent(event);
+        if ((event.type === "error" || event.type === "warning") && echoesImage(run.spec, event.text)) event = { ...event, text: IMAGE_ECHO };
         if (event.type === "tool_call") run.toolCalls++;
         run.pending.push(JSON.stringify(event) + "\n");
         if (event.type === "permission_denied") {
@@ -1132,7 +1147,8 @@ export class RunManager {
           ]));
         } catch (error) {
           // Chained into the run's writes, which finish awaits: a slow log must not run into the run's timeout.
-          run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", error, run.meta.run_id, run.originalPrompt));
+          const logged = echoesImage(run.spec, String(error)) ? new Error(IMAGE_ECHO) : error;
+          run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", logged, run.meta.run_id, run.originalPrompt));
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
             ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
@@ -1244,7 +1260,7 @@ export class RunManager {
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.originalPrompt;
     if (outcome.diagnostic) {
-      const diagnostic = outcome.diagnostic;
+      const diagnostic = echoesImage(run.spec, outcome.diagnostic) ? IMAGE_ECHO : outcome.diagnostic;
       run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter_diagnostic", new Error(diagnostic), run.meta.run_id, prompt));
     }
     await run.writes;

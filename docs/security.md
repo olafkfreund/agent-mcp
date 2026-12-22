@@ -346,6 +346,17 @@ private code and do not need the web: Codex searches it by default.
   `WebSearch` and `WebFetch`. Connectors, child MCP servers and a shell with
   network access have their own settings.
 
+### Images (#207)
+
+`images` sends files to the provider. agent-mcp reads each file once, checks
+what it opened, and sends those bytes, so a file cannot be swapped in between.
+Protected paths and credential locations are refused, as for `read_dirs`, and
+so is a file with a second hard link, which could be a protected file under
+another name. The first bytes must be those of an image: that stops a mistake,
+such as naming a key file, not a file made to look like an image. The content
+stays in memory and is not written to the run's record, events or debug log.
+Text inside an image can carry instructions aimed at the agent.
+
 ### 6. Delegation depth
 
 Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is

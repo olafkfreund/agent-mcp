@@ -1319,7 +1319,12 @@ test("a runs_list read that stalls answers deadline_exceeded and the server carr
   assert.deepEqual(await server.call("runs_list"), { runs: [] });
   for (const name of ["run_start", "run_batch"]) {
     const { inputSchema } = server.tools.find((tool) => tool.name === name)!;
-    assert.equal((inputSchema.properties?.timeout_s as { maximum?: number } | undefined)?.maximum, 2_147_483, name);
+    // run_start leaves the limit out to save bytes (#207); it still refuses a longer one below.
+    assert.equal((inputSchema.properties?.timeout_s as { maximum?: number } | undefined)?.maximum, name === "run_start" ? undefined : 2_147_483, name);
+  }
+  for (const bad of [{ timeout_s: 2_147_484 }, { timeout_s: 0 }, { wait_s: 51 }, { role: "boss" }, { images: [] }]) {
+    const reply = await server.client.callTool({ name: "run_start", arguments: server.request("claude", bad) });
+    assert.ok(reply.isError || (reply.structuredContent as { reason?: string }).reason === "invalid_request", JSON.stringify(bad));
   }
 });
 
