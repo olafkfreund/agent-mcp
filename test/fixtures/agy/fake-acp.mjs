@@ -230,12 +230,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ id, result: { protocolVersion: scenario.protocolVersion ?? 1,
       agentInfo: { name: scenario.agentName ?? "Antigravity ACP Server", version: "1.5.26" },
       ...(!scenario.omitCapabilities && { agentCapabilities: scenario.capabilities ?? { loadSession: true } }) } });
-  } else if (method === "session/new" || method === "session/load") {
+  } else if (method === "session/new" || method === "session/load" || method === "session/fork") {
     if (method === "session/load" && scenario.loadResource) sendResource(scenario.loadResource, params.sessionId);
     if (method === "session/load" && scenario.replayOnLoad) sendActivity(params.sessionId, "replay");
+    const forkedId = scenario.forkSessionId ?? "forked-session";
+    if (method === "session/fork" && scenario.replayOnFork) sendActivity(forkedId, "replay");
     if (scenario.rpcErrorOn === method) send({ id, error: { code: -32603, message: `${SENTINEL} in an RPC error` } });
     else {
-      const result = { sessionId: params?.sessionId ?? (scenario.uuidSession ? randomUUID() : "s-acp") };
+      const result = {
+        sessionId: method === "session/fork" ? forkedId
+          : params?.sessionId ?? (scenario.uuidSession ? randomUUID() : "s-acp"),
+      };
       const { sessionModes, thoughtLevels } = scenario;
       if (sessionModes) result.modes = { currentModeId: sessionModes[0], availableModes: sessionModes.map(id => ({ id, name: id })) };
       if (thoughtLevels) {

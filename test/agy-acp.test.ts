@@ -1577,3 +1577,65 @@ for (const [code, status] of [[143, "succeeded"], [1, "failed"]] as const) {
     assert.equal(result.exit_code, code === 143 ? 0 : 1);
   });
 }
+
+test("agy acp forks a session, sets mode on the new id, and ignores replayed history (#202)", async (t) => {
+  const fake = await harness(t, {
+    capabilities: { loadSession: true, sessionCapabilities: { fork: {} } },
+    forkSessionId: "new-session",
+    replayOnFork: true,
+    turns: [{ chunks: ["fresh"] }],
+  });
+  const out = await (await fake.start({ resume_session: "old-session", fork: true })).done;
+  assert.equal(out.status, "succeeded");
+  assert.equal(out.session_id, "new-session");
+  assert.equal(out.final_text, "fresh");
+  const transcript = await fake.transcript();
+  const forkReq = transcript.find(line => line.method === "session/fork");
+  assert.deepEqual(forkReq?.params, { sessionId: "old-session", cwd: fake.cwd, mcpServers: [] });
+  const setMode = transcript.find(line => line.method === "session/set_mode");
+  assert.equal(setMode?.params?.sessionId, "new-session");
+});
+
+test("agy acp refuses to fork without sessionCapabilities.fork (#202)", async (t) => {
+  const fake = await harness(t, { capabilities: { loadSession: true } });
+  const out = await (await fake.start({ resume_session: "old-session", fork: true })).done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "unsupported: agy acp cannot fork");
+  assert.equal(out.session_id, undefined);
+});
+
+test("agy acp fails when session/fork returns the source session id (#202)", async (t) => {
+  const fake = await harness(t, {
+    capabilities: { sessionCapabilities: { fork: {} } },
+    forkSessionId: "old-session",
+  });
+  const out = await (await fake.start({ resume_session: "old-session", fork: true })).done;
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "agy acp request failed: session/fork");
+  assert.equal(out.session_id, undefined);
+});
+
+test("agy acp cancel before session/fork reply sends no session/cancel for source and does not report it (#202)", { timeout: 10_000 }, async (t) => {
+  const fake = await harness(t, {
+    capabilities: { sessionCapabilities: { fork: {} } },
+    delayOn: "session/fork",
+    delayMs: 10_000,
+  });
+  const handle = await fake.start({ resume_session: "old-session", fork: true });
+  while (!(await fake.transcript()).some(line => line.method === "session/fork")) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  await handle.cancel();
+  const out = await handle.done;
+  assert.equal(out.status, "cancelled");
+  assert.equal(out.session_id, undefined);
+  assert.equal(handle.sessionId(), undefined);
+  assert.ok(!(await fake.transcript()).some(line => line.method === "session/cancel"));
+});
+
+test("agy capabilities report fork true for acp and false for print (#202)", () => {
+  const acp = agyAdapter(configSchema.parse({ backends: { agy: { transport: "acp" } } }));
+  const print = agyAdapter(configSchema.parse({ backends: { agy: { transport: "print" } } }));
+  assert.equal(acp.capabilities().fork, true);
+  assert.equal(print.capabilities().fork, false);
+});
