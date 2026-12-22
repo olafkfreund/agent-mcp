@@ -97,9 +97,12 @@ None yet.
 - 1 red: `node --test test/claude.test.ts` → 38 pass, 2 fail (the two tests that expect the full name)
 - 1: `node --test test/claude.test.ts` → 40 pass, 0 fail
 - 2: `npm run lint`, `tsc --noEmit` and `tsc --noEmit -p tsconfig.test.json` → exit 0
-- O1: `cli.ts run --backend claude --kind ask --model haiku` from this branch → model_used claude-haiku-5-5, recorded model haiku
+- O1: `cli.ts run --backend claude --kind ask --model haiku` from this branch → model_used claude-haiku-5-5, recorded model haiku (run dd7c27bc-73d6-4cbe-9f84-61b5ae4f4811 on p620)
 - O2: `node --test test/claude.test.ts` → sonnet in plan mode and haiku in acceptEdits reach the command unchanged
 - Full suite: no test failed; `test/runs.test.ts` (282 pass) and `test/agy-acp.test.ts` (146 pass) were run on their own
   after a 110 s limit of the manager's cut them off.
 
 ## Review triage
+
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 the live run's evidence names no run id => fixed (run id added to O1)
