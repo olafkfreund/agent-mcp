@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { skillName, waitSeconds } from "./run-schemas.ts";
+import { serviceTier, skillName, waitSeconds } from "./run-schemas.ts";
 
 const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
@@ -63,7 +63,7 @@ const role = z
     skills: z.union([z.tuple([z.literal("*")]), z.array(skillName)]).optional(),
     claude: roleBackend.extend({ sandbox: z.never().optional(), lean: claudeLean.optional() }).optional(),
     codex: roleBackend
-      .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional() })
+      .extend({ sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(), service_tier: serviceTier.optional() })
       .optional(),
     agy: roleBackend.extend({ sandbox: z.boolean().optional() }).optional(),
   })

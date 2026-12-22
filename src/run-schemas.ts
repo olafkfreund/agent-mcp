@@ -9,6 +9,9 @@ import { FINAL_STATES, validId, type WaitingOn } from "./states.ts";
 
 export type { WaitingOn } from "./states.ts";
 
+export const serviceTier = z.enum(["default", "priority"]);
+export type ServiceTier = z.infer<typeof serviceTier>;
+
 export const waitSeconds = z.number().min(0).max(50);
 
 // Enforce nonempty names without repeating minLength in agy's size-limited tool declaration.
@@ -35,6 +38,7 @@ export const runRequestSchema = z.strictObject({
   role: z.enum(["manager", "reviewer", "worker", "explorer"]).optional(),
   model: name.optional(),
   effort: name.optional(),
+  service_tier: serviceTier.optional(),
   tier: z.string().refine((value) => validTier.test(value)).optional(),
   // Without model and effort it asks for the automatic pick (#118). Refined on the field so .pick() keeps working.
   route: z.string().refine(validRoute).optional(),
@@ -143,6 +147,7 @@ type CreatedWorktree = { path: string; branch: string };
  */
 export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refusal["project_policy"] } & ({
   admitted: true; reason?: undefined; backend: string; kind: RunSpec["kind"]; role: string; model: string; effort?: string;
+  service_tier?: ServiceTier;
   timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
   child_mcp: RunSpec["child_mcp"]; child_mcp_tools?: RunSpec["child_mcp_tools"];
   rung?: string; floor?: RouteLabels["floor"]; reasons?: string[];
@@ -169,6 +174,7 @@ export type RunResult = ResultFields & RunLabels & Refusal & {
   final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
 };
 export type Status = {
+  service_tier?: ServiceTier;
   run_id: string;
   state: RunState;
   reason?: string;
@@ -197,6 +203,7 @@ export type Meta = RunLabels & Refusal & {
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
   model: string;
   effort?: string;
+  service_tier?: ServiceTier;
   caps?: ReturnType<typeof capFor>; // Refused runs have no capability grant.
   state: RunState;
   reason?: string;
