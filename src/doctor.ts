@@ -449,7 +449,8 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
   }
   if (chosen.some(([id]) => id === "claude")) {
     for (const role of leanRoles) {
-      const parts = leanParts(leanKind[role], config.roles[role]?.claude?.lean, config.roles[role]?.allow_delegate);
+      const claude = config.roles[role]?.claude;
+      const parts = leanParts(leanKind[role], claude?.lean, config.roles[role]?.allow_delegate, claude?.web);
       const flags = parts.flags.map((flag) => (flag === "" ? '""' : flag)).join(" ");
       const entries = Object.entries(parts.env).sort(([a], [b]) => a.localeCompare(b));
       const set = entries.flatMap(([key, value]) => value === undefined ? [] : [`${key}=${value}`]).join(" ");

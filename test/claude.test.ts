@@ -648,3 +648,41 @@ test("Claude reports the model of the turn's last main-thread assistant message 
   assert.equal(await used([{ note: { send: 1 } }, init(), assistant("claude-opus-4-5"), answer("one"),
     { note: { send: 2 } }, init(), assistant("claude-sonnet-4-5"), answer("two")], true), "claude-sonnet-4-5");
 });
+
+test("Claude web tools follow the role's setting: allowed, denied by name, or untouched (#204)", async (t) => {
+  const web = "WebSearch,WebFetch";
+  const named = ["Read", "WebSearch"];
+  // [kind, lean.tools, delegate, then for web true / false / unset: --tools, --disallowedTools]
+  const cases: [("implement" | "ask"), string[] | false | undefined, boolean, (string | undefined)[][]][] = [
+    ["ask", undefined, false, [[`${readTools},${web}`, undefined], [readTools, web], [readTools, undefined]]],
+    ["implement", undefined, false, [[`${writeTools},${web}`, undefined], [writeTools, web], [writeTools, undefined]]],
+    ["implement", named, false, [[`Read,${web}`, undefined], ["Read", web], ["Read,WebSearch", undefined]]],
+    ["implement", false, false, [[undefined, "Task,Agent"], [undefined, `Task,Agent,${web}`], [undefined, "Task,Agent"]]],
+    ["implement", false, true, [[undefined, undefined], [undefined, web], [undefined, undefined]]],
+  ];
+  const flag = (flags: string[], name: string) => {
+    assert.ok(flags.filter((value) => value === name).length <= 1, `one ${name}`);
+    return flags.includes(name) ? valueOf(flags, name) : undefined;
+  };
+  for (const [kind, tools, delegate, expected] of cases) {
+    const lean = tools === undefined ? {} : { tools };
+    for (const [i, setting] of [true, false, undefined].entries()) {
+      const flags = leanParts(kind, lean, delegate, setting).flags;
+      const label = JSON.stringify([kind, tools, delegate, setting]);
+      assert.deepEqual([flag(flags, "--tools"), flag(flags, "--disallowedTools")], expected[i], label);
+      assert.equal(flag(flags, "--allowedTools"), setting ? web : undefined, label);
+      if (setting === undefined) assert.deepEqual(flags, leanParts(kind, lean, delegate).flags, label);
+    }
+  }
+
+  // A run sends the flags of its spec.
+  for (const setting of [true, false, undefined]) {
+    const fake = await harness(t);
+    await (await fake.start({ web: setting })).done;
+    const [argv] = await fake.runs();
+    const flags = leanParts("ask", {}, false, setting).flags;
+    assert.deepEqual(argv!.slice(argv!.indexOf(flags[0]!), argv!.indexOf(flags[0]!) + flags.length), flags);
+    assert.equal(argv!.includes("--allowedTools"), setting === true);
+    assert.equal(argv!.includes("--disallowedTools"), setting === false);
+  }
+});
