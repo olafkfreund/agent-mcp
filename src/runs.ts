@@ -228,10 +228,10 @@ type Run = {
   done: Promise<void>;
   resolveDone: () => void;
 };
-const STATES = new Set<unknown>(RUN_STATES);
-const VERSION_TTL_MS = 30_000;
 const QUOTA_TTL_MS = 60_000;
 const QUOTA_READ_MS = 5_000;
+const STATES = new Set<unknown>(RUN_STATES);
+const VERSION_TTL_MS = 30_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
 const BATCH_GRACE_MS = 5_000;
 
