@@ -140,6 +140,7 @@ test("Codex ask negotiates schema output, logs noise and shuts down on EOF", { t
   assert.equal(thread?.model, "gpt-6-luna");
   assert.deepEqual(thread?.config, {});
   const turn = messages.find(({ method }) => method === "turn/start")?.params;
+  assert.deepEqual(turn?.input, [{ type: "text", text: fake.spec.prompt, text_elements: [] }]);
   assert.deepEqual(turn?.outputSchema, schema);
   assert.equal(turn?.effort, "low");
 
@@ -243,7 +244,7 @@ test("Codex steers the active turn and interrupts it", { timeout: 20_000 }, asyn
   assert.deepEqual(steer.params?.input, [{ type: "text", text: "stop at five", text_elements: [] }]);
 });
 
-test("Codex queues a follow-up during a turn and keeps the last final answer", { timeout: 20_000 }, async (t) => {
+test("Codex sends images on the initial turn, queues a follow-up, and keeps the last answer", { timeout: 20_000 }, async (t) => {
   const turn = [...first];
   const delta = turn.findIndex(({ msg }) => typeof msg === "object" && msg.method === "item/agentMessage/delta");
   turn.splice(delta + 1, 0,
@@ -252,7 +253,8 @@ test("Codex queues a follow-up during a turn and keeps the last final answer", {
   );
   const fake = await harness(t, [...setup, ...turn, ...second]);
   let followUp: Promise<void> | undefined;
-  const handle = await fake.start({}, (event) => {
+  const images = [{ mime: "image/png", data: "iVBORw0KGgo=" }, { mime: "image/jpeg", data: "/9j/" }] satisfies RunSpec["images"];
+  const handle = await fake.start({ images }, (event) => {
     if (event.type === "message_delta" && !followUp) {
       followUp = handle.send("Follow-up", "follow_up").then(() => handle.send("Continue", "steer"));
     }
@@ -261,9 +263,27 @@ test("Codex queues a follow-up during a turn and keeps the last final answer", {
   await followUp;
   assert.equal(result.status, "succeeded");
   assert.match(result.final_text, /read-only/);
-  const turns = (await fake.messages()).filter(({ method }) => method === "turn/start");
+  const messages = await fake.messages();
+  const turns = messages.filter(({ method }) => method === "turn/start");
   assert.equal(turns.length, 2);
+  assert.deepEqual(turns[0].params?.input, [
+    { type: "text", text: fake.spec.prompt, text_elements: [] },
+    { type: "image", url: "data:image/png;base64,iVBORw0KGgo=" },
+    { type: "image", url: "data:image/jpeg;base64,/9j/" },
+  ]);
   assert.deepEqual(turns[1].params?.input, [{ type: "text", text: "Follow-up", text_elements: [] }]);
+  assert.deepEqual(messages.find(({ method }) => method === "turn/steer")?.params?.input,
+    [{ type: "text", text: "Continue", text_elements: [] }]);
+});
+
+test("Codex advertises images for app-server turns that accept them", async (t) => {
+  const { adapter, spec } = await harness(t);
+  assert.equal(adapter.capabilities(spec).images, true);
+  assert.equal(adapter.capabilities({ ...spec, kind: "implement" }).images, true);
+  assert.equal(adapter.capabilities({ ...spec, kind: "review" }).images, false);
+  assert.equal(adapter.capabilities({ ...spec, kind: "review", output_schema: schema }).images, true);
+  const exec = await harness(t, [], { mode: "exec" });
+  assert.equal(exec.adapter.capabilities(exec.spec).images, false);
 });
 
 test("Codex requests a service tier and warns once if the thread uses another tier", { timeout: 20_000 }, async (t) => {

@@ -51,7 +51,10 @@ const multiAgentFeatures = ["multi_agent", "multi_agent_v2"] as const;
 
 const exec = promisify(execFile);
 const login = ["-c", "forced_login_method=chatgpt"];
-const input = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
+const input = (text: string, images: RunSpec["images"] = []): TurnStartParams["input"] => [
+  { type: "text", text, text_elements: [] },
+  ...images.map(({ mime, data }) => ({ type: "image" as const, url: `data:${mime};base64,${data}` })),
+];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** Every row of mcpServerStatus/list, following nextCursor (#114). */
@@ -538,7 +541,7 @@ async function startAppServer(
     if (turn.error) finish(cancelled ? "cancelled" : "failed", turn.error.message, failureOf(turn.error.codexErrorInfo));
     else if (cancelled || turn.status === "interrupted") finish("cancelled");
     else if (turn.status !== "completed") finish("failed", `Codex turn status: ${turn.status}`);
-    else if (queued.length) startTurn(queued.shift()!);
+    else if (queued.length) startTurn(input(queued.shift()!));
     else {
       outcome.structured_output = parseStructured(outcome.final_text, spec.output_schema, sink);
       finish("succeeded");
@@ -653,14 +656,14 @@ async function startAppServer(
     sink({ t: Date.now(), type: "usage", usage: outcome.usage });
   }
 
-  function startTurn(prompt: string, review = false) {
+  function startTurn(turnInput: TurnStartParams["input"], review = false) {
     if (terminal || cancelled || !sessionId) return;
     const turn: ActiveTurn = { review };
     active = turn;
     reviewDone = false;
     outcome.final_text = "";
     const params: TurnStartParams = {
-      threadId: sessionId, input: input(prompt), effort: spec.effort as TurnStartParams["effort"],
+      threadId: sessionId, input: turnInput, effort: spec.effort as TurnStartParams["effort"],
       outputSchema: spec.output_schema as TurnStartParams["outputSchema"],
     };
     const reviewParams: ReviewStartParams = { threadId: sessionId, target: reviewTarget(spec) };
@@ -730,7 +733,7 @@ async function startAppServer(
     }
     if (terminal) return;
     // A review with a schema runs as an ordinary read-only turn: review/start takes no output schema.
-    startTurn(spec.prompt, native);
+    startTurn(input(spec.prompt, spec.images), native);
   })().catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
 
   const done = rpc.closed.then((exit): BackendOutcome => {
@@ -980,7 +983,8 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     capabilities(spec) {
       const app = !useExec(spec);
       return {
-        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, images: false, native_review: true, output_schema: true,
+        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, native_review: true, output_schema: true,
+        images: app && !(spec?.kind === "review" && !spec.output_schema),
         // Exec mode has no thread to check, so it cannot enforce tool rules (#114).
         mcp_allowlist: !app && Object.keys(spec?.child_mcp_tools ?? {}).length ? "unenforced" : "enforced",
         // Full access can't carry the deny profile; every other run is blocked but unsignalled.
