@@ -388,7 +388,9 @@ turn at once. Claude takes it at the turn's next tool result; a steer that
 arrives after the last tool call runs as a turn of its own, before any queued
 `follow_up`, and the run waits for it. If Claude Code does not confirm the steer
 within 30 s of the turn's result, the run ends with that result and a
-`warning` event. A steer is `unsupported` when no turn is active, or when the
+`warning` event; a `follow_up` still queued then does not run, and the run is
+`failed`. A run that ends for any other reason except a cancel, with a steer
+unconfirmed, gets the same warning. A steer is `unsupported` when no turn is active, or when the
 installed Claude Code does not echo input messages. agy and Claude queue a
 `follow_up` as the next turn. Codex in exec mode supports neither.
 

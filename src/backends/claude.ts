@@ -280,6 +280,12 @@ export function claudeAdapter(config: Config): Adapter {
       child!.shutdown();
     }
 
+    /** Accepted steers that will not run are said once; a cancel drops them silently. */
+    function dropSteers() {
+      if (steers.size && !cancelled) sink({ t: Date.now(), type: "warning", text: "Claude did not take a steer" });
+      steers.clear();
+    }
+
     function abort(reason: string) {
       fatal = reason;
       closing = true;
@@ -346,6 +352,8 @@ export function claudeAdapter(config: Config): Adapter {
           }
         }
       } else if (event.type === "result") {
+        // After the run's last result, another one (an untaken steer the CLI ran anyway) is not its answer.
+        if (closing && !pending) return;
         result = event as Result;
         pending = false;
         sessionId = event.session_id ?? sessionId;
@@ -370,14 +378,15 @@ export function claudeAdapter(config: Config): Adapter {
         const ok = !cancelled && result.subtype === "success" && !result.is_error;
         if (ok && steers.size) {
           // An untaken steer runs before the queue, as the CLI's next turn; stdin stays open until its echo.
+          clearTimeout(echoTimer);
           echoTimer = setTimeout(() => {
             if (closing) return;
-            steers.clear();
-            sink({ t: Date.now(), type: "warning", text: "Claude did not take a steer" });
-            next(true);
+            dropSteers();
+            // The run ends here: a follow-up written now could get the late steer's result as its own.
+            next(false);
           }, 30_000).unref();
         } else {
-          steers.clear();
+          dropSteers();
           next(ok);
         }
       }
@@ -390,6 +399,7 @@ export function claudeAdapter(config: Config): Adapter {
     const done = running.closed.then(async (exit): Promise<BackendOutcome> => {
       clearTimeout(interruptTimer);
       clearTimeout(echoTimer);
+      dropSteers();
       const removed = await removeMcp().then(() => true, () => false);
       const answered = !fatal && !pending && !queued.length && result?.subtype === "success" && !result.is_error;
       // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
@@ -409,7 +419,9 @@ export function claudeAdapter(config: Config): Adapter {
       // Credentials left on disk outrank every other failure, and are never retried.
       const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? transient
         ?? (answered ? "claude exited with an error"
-          : result ? `claude result: ${result.subtype}` : "claude exited before the turn completed");
+          : !result ? "claude exited before the turn completed"
+          : queued.length && result.subtype === "success" && !result.is_error ? "claude ended before a queued follow-up ran"
+          : `claude result: ${result.subtype}`);
       if (error) sink({ t: Date.now(), type: "error", text: error });
       // cleanup_failed and our own aborts outrank the backend's class.
       const failure = status === "failed" && removed && !fatal ? apiError : undefined;
