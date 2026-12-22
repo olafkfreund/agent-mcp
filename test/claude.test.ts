@@ -161,6 +161,10 @@ test("Claude forks a session and reports only the new id", { timeout: 20_000 }, 
     assert.ok(!same.events.some((event) => event.type === "status"));
   }
 
+  const nameless = await harness(t, [init({ session_id: undefined }), answer("ok", { session_id: undefined })]);
+  const unnamed = await (await nameless.start({ resume_session: "source", fork: true })).done;
+  assert.deepEqual([unnamed.status, unnamed.error], ["failed", "claude did not fork the session"]);
+
   const dead = await harness(t, [{ note: { exit: 1, now: true } }]);
   const run = await dead.start({ resume_session: "source", fork: true });
   const died = await run.done;

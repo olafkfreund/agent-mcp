@@ -358,6 +358,8 @@ export function claudeAdapter(config: Config): Adapter {
     const done = running.closed.then(async (exit): Promise<BackendOutcome> => {
       clearTimeout(interruptTimer);
       const removed = await removeMcp().then(() => true, () => false);
+      // A fork nobody can name cannot be resumed (#202).
+      if (spec.fork && !sessionId && result?.subtype === "success") fatal ??= "claude did not fork the session";
       const answered = !fatal && !pending && !queued.length && result?.subtype === "success" && !result.is_error;
       // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
       const exit_code = answered && running.stoppedByUs(exit) ? 0 : exit.exit_code;

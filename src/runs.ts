@@ -1140,6 +1140,8 @@ export class RunManager {
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
         if (run.stop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
           error === "mcp_inventory_unexpected" ||
+          // The copy exists and may have worked already: a retry would fork the source a second time (#202).
+          (run.spec.fork && (outcome.session_id ?? run.handle?.sessionId())) ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         const stopped = run.handle;
         if (stopped?.afterStop) {

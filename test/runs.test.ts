@@ -1281,6 +1281,26 @@ test("only transient failures retry, at most once", async (t) => {
   }
 });
 
+test("a fork that got its session is not retried, one that never did is (#202)", async (t) => {
+  for (const [session, expected] of [["copy", 1], [undefined, 2]] as const) {
+    const adapter = fakeAdapter();
+    let starts = 0;
+    adapter.start = async () => {
+      starts++;
+      return {
+        pid: undefined,
+        done: Promise.resolve({ status: "failed" as const, final_text: "", exit_code: null, signal: null, denied_actions: [], error: "old pattern", session_id: session }),
+        sessionId: () => session, send: async () => {}, cancel: async () => {},
+      };
+    };
+    const { manager, adapters, request } = await setup(t, adapter);
+    manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["old pattern"] } }, adapters);
+    const id = idOf(await manager.start({ ...request, resume_session: "source", fork: true }, deadline()));
+    await statusIs(manager, id, "failed");
+    assert.equal(starts, expected);
+  }
+});
+
 test("known adapter errors keep their code and everything else becomes backend_error", async (t) => {
   const args: string[] = [];
   const { root, manager, request } = await setup(t, fakeAdapter({ args }));
