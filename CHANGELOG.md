@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added: `roles.<role>.claude.fallback_models` lists up to 3 models Claude Code tries when the role's model is
+  overloaded. Only unrouted runs pass them: a run with a `route`, a `tier`, a routing floor or a chained review's
+  labels never does. A Claude run's result now has `model_used`, the model that answered (#208).
 - Added: `worktree clean --include-dirty` previews dirty agent worktrees and, on `--confirm`, saves their staged, unstaged and untracked work as patches before removing them; after an interrupted confirm, the next preview offers only its recovery, which `--confirm` then runs (#182). Ignored-only trees are unchanged ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)).
 
 - Added: an offline CI job runs the pinned Codex CLI against a fake local provider with no network (#177).

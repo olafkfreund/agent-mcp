@@ -9,6 +9,7 @@ import { pinnedBinary } from "../binary.ts";
 import type { ClaudeLean, Config } from "../config.ts";
 import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
 import { childEnv, toolAllowed } from "../policy.ts";
+import { toolName } from "../states.ts";
 import { launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
 
@@ -89,7 +90,9 @@ type ClaudeEvent = Partial<Result> & {
   agents?: string[];
   /** On an assistant message: the CLI's API error class (`api_error:<value>` in the CLI, #89). */
   error?: unknown;
-  message?: { content?: Block[] | string };
+  message?: { content?: Block[] | string; model?: unknown };
+  /** Set on a subagent's messages. */
+  parent_tool_use_id?: unknown;
 };
 
 /** Sign-in and quota failures, from the assistant message's structured `error` only (#89). */
@@ -187,6 +190,7 @@ export function claudeAdapter(config: Config): Adapter {
     ];
     if (servers) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
     if (spec.effort) argv.push("--effort", spec.effort);
+    if (spec.fallback_models?.length) argv.push("--fallback-model", spec.fallback_models.join(","));
     // The snapshot is off so a resumed session gets the current contract, not its first one.
     if (spec.instructions) argv.push("--append-system-prompt", spec.instructions, "--system-prompt-snapshot", "off");
     if (spec.agent) argv.push("--agent", spec.agent);
@@ -196,6 +200,7 @@ export function claudeAdapter(config: Config): Adapter {
 
     let sessionId = spec.resume_session;
     let result: Result | undefined;
+    let modelUsed: string | undefined;
     let pending = false;
     let closing = false;
     let cancelled = false;
@@ -246,6 +251,7 @@ export function claudeAdapter(config: Config): Adapter {
       pending = true;
       // A turn that never answers must not report the previous turn's answer.
       result = undefined;
+      modelUsed = undefined;
       apiError = undefined;
       send({ type: "user", message: { role: "user", content } });
     }
@@ -270,6 +276,9 @@ export function claudeAdapter(config: Config): Adapter {
       } else if (event.type === "assistant") {
         // The last assistant message decides: a later one without a recognised class clears it (#89).
         apiError = claudeFailure(event.error);
+        // The main thread's last named model answered; a subagent's or a synthetic one is not it (#208).
+        const named = event.message?.model;
+        if (!event.parent_tool_use_id && typeof named === "string" && toolName.test(named)) modelUsed = named;
         for (const block of content) {
           if (block.type === "text" && block.text) sink({ t, type: "message_delta", text: block.text });
           if (block.type === "tool_use" && block.id && block.name) {
@@ -364,7 +373,7 @@ export function claudeAdapter(config: Config): Adapter {
       const failure = status === "failed" && removed && !fatal ? apiError : undefined;
       return {
         ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied, usage, session_id: sessionId,
-        ...(failure && { failure }),
+        ...(failure && { failure }), ...(modelUsed && { model_used: modelUsed }),
       };
     });
 

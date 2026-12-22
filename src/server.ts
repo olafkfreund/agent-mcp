@@ -63,6 +63,7 @@ const runResult = {
   hint: maybe,
   usage: z.strictObject({ input_tokens: count, output_tokens: count, total_tokens: count }).optional(),
   session_id: maybe,
+  model_used: maybe,
   tier: maybe,
   escalated_from: maybe,
   ...routeLabels,

@@ -69,6 +69,7 @@ test("the loosening table covers every config schema path", () => {
     add(`${lean}.skill_budget`, 1500, 0);
     add(`${lean}.tools`, ["Read"], ["Read", "Edit"]);
     add(`${lean}.slash_commands`, false, true);
+    add(`${prefix}.claude.fallback_models`, ["a", "b"], ["a"]);
   }
   add("skills", { folders: ["/a"] }, undefined);
   add("skills.folders", ["/a", "/b", "/c"], ["/a", "/b"], true);

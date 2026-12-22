@@ -577,3 +577,33 @@ for (const [code, status] of [[143, "succeeded"], [1, "failed"]] as const) {
     assert.equal(result.exit_code, code === 143 ? 0 : 1);
   });
 }
+
+test("Claude passes the fallback models as one comma-joined flag, and none without a list (#208)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  await (await fake.start({ fallback_models: ["sonnet", "haiku"] })).done;
+  await (await fake.start()).done;
+  const [withList, without] = await fake.runs();
+  assert.equal(valueOf(withList, "--fallback-model"), "sonnet,haiku");
+  assert.ok(!without.includes("--fallback-model"));
+});
+
+test("Claude reports the model of the turn's last main-thread assistant message (#208)", { timeout: 30_000 }, async (t) => {
+  const assistant = (model?: unknown, extra: object = {}) =>
+    ({ type: "assistant", message: { ...(model !== undefined && { model }), content: [{ type: "text", text: "x" }] }, ...extra });
+  const used = async (records: object[], followUp = false) => {
+    const handle = await (await harness(t, records)).start();
+    if (followUp) await handle.send("again", "follow_up");
+    return (await handle.done).model_used;
+  };
+  // A switch mid-run: the last one answered.
+  assert.equal(await used([init(), assistant("claude-opus-4-5"), assistant("claude-sonnet-4-5"), answer("x")]), "claude-sonnet-4-5");
+  // A subagent's message, a synthetic model and an unsafe name are not the answer's model.
+  assert.equal(await used([init(), assistant("claude-opus-4-5"), assistant("claude-haiku-4-5", { parent_tool_use_id: "toolu_1" }),
+    assistant("<synthetic>"), assistant("bad name\n"), assistant(7), answer("x")]), "claude-opus-4-5");
+  assert.equal(await used([init(), assistant("<synthetic>"), answer("x")]), undefined);
+  // A follow-up that names no model does not inherit the first turn's.
+  assert.equal(await used([{ note: { send: 1 } }, init(), assistant("claude-opus-4-5"), answer("one"),
+    { note: { send: 2 } }, init(), assistant(), answer("two")], true), undefined);
+  assert.equal(await used([{ note: { send: 1 } }, init(), assistant("claude-opus-4-5"), answer("one"),
+    { note: { send: 2 } }, init(), assistant("claude-sonnet-4-5"), answer("two")], true), "claude-sonnet-4-5");
+});

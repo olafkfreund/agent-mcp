@@ -86,6 +86,8 @@ export interface RunSpec {
   skill_dirs?: string[];
   /** Claude only: the role's lean start settings (#106), from config, never from the request. */
   lean?: ClaudeLean;
+  /** Claude only: the role's fallback models, from config only and never on a routed run (#208). */
+  fallback_models?: string[];
   /** The role's allow_delegate, from config only. Every backend reads it: Claude keeps its subagent tool out (#106),
    * Codex disables its multi-agent features and agy ACP stops on its delegation tools (#145). */
   allow_delegate?: boolean;
@@ -156,6 +158,8 @@ export interface BackendOutcome {
   denied_actions: string[];
   usage?: Usage;
   session_id?: string;
+  /** The model that answered the last turn, when the backend names it (#208). */
+  model_used?: string;
   /** Matched against `transient_errors` for the one retry. */
   error?: string;
   /** Private detail written to debug.log by the manager; never part of a result or event (#146). */

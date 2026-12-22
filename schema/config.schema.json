@@ -172,6 +172,15 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "fallback_models": {
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^\\w[\\w.:@/-]{0,63}$"
+                  }
                 }
               },
               "required": [
@@ -465,6 +474,15 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "fallback_models": {
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^\\w[\\w.:@/-]{0,63}$"
+                  }
                 }
               },
               "required": [
@@ -758,6 +776,15 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "fallback_models": {
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^\\w[\\w.:@/-]{0,63}$"
+                  }
                 }
               },
               "required": [
@@ -1051,6 +1078,15 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "fallback_models": {
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^\\w[\\w.:@/-]{0,63}$"
+                  }
                 }
               },
               "required": [
