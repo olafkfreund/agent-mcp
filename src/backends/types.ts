@@ -67,6 +67,8 @@ export interface RunSpec {
   profile?: string;
   output_schema?: Record<string, unknown>;
   resume_session?: string;
+  /** Work in a copy of `resume_session`, which stays as it was; `sessionId()` then names only the new one (#202). */
+  fork?: true;
   read_dirs?: string[];
   review_target?: ReviewTarget;
   /** Set only for doctor's ACP probe run (#136). */
@@ -102,6 +104,8 @@ export interface Capabilities {
   steer: boolean;
   follow_up: boolean;
   resume: boolean;
+  /** Can start a run from a copy of an earlier session (#202). */
+  fork: boolean;
   native_review: boolean;
   output_schema: boolean;
   /** Can stop a turn through the protocol rather than only by signal. */

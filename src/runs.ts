@@ -631,6 +631,7 @@ export class RunManager {
     let accepted = false;
     try {
       if (this.closed) return { reason: "server_exiting" };
+      if (request.fork && request.resume_session === undefined) throw new PolicyError("invalid_request", "fork needs resume_session");
       if (kind === "implement" && request.read_dirs) {
         throw new PolicyError("invalid_request", "implement runs cannot grant read_dirs");
       }
@@ -799,6 +800,7 @@ export class RunManager {
         kind, prompt: note ? `${note}\n\n${originalPrompt}` : originalPrompt, cwd, role,
         instructions: [roleContract(role, kind, request.output_schema !== undefined), skills?.text].filter(Boolean).join("\n\n"), ...model, ...service, ...caps, agent: request.agent ?? settings.agent,
         profile: settings.profile, output_schema: request.output_schema, resume_session: request.resume_session,
+        ...(request.fork && { fork: true as const }),
         review_target: request.review_target, timeout_s, env: {}, child_mcp: roleSettings.child_mcp,
         ...(this.acpProbe && { acp_probe: true as const }),
         ...(rules && { child_mcp_tools: rules }),
@@ -812,7 +814,9 @@ export class RunManager {
           : roleSettings.claude?.fallback_models && { fallback_models: roleSettings.claude.fallback_models })),
         allow_delegate: roleSettings.allow_delegate,
       };
-      spec.child_mcp = childMcp(roleSettings, kind, adapter.capabilities(spec).mcp_allowlist, rules);
+      const able = adapter.capabilities(spec);
+      if (spec.fork && !able.fork) throw new PolicyError("fork_unsupported", "this backend or mode cannot fork a session");
+      spec.child_mcp = childMcp(roleSettings, kind, able.mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
       if (config.policy.quota_check) {
@@ -840,6 +844,7 @@ export class RunManager {
       if (expired()) return;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model, ...service,
+        ...(request.fork && { forked_from: request.resume_session }),
         tier: request.tier, escalated_from: request.escalated_from, ...(labels), ...(routed.root && { root: routed.root }),
         ...(routed.rung && { rung: routed.rung }), ...(routed.picked && { picked: routed.picked }),
         ...(skills && { skills: skills.record }),
@@ -1135,6 +1140,8 @@ export class RunManager {
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
         if (run.stop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
           error === "mcp_inventory_unexpected" ||
+          // The copy exists and may have worked already: a retry would fork the source a second time (#202).
+          (run.spec.fork && (outcome.session_id ?? run.handle?.sessionId())) ||
           !run.transientErrors.some((pattern) => error.includes(pattern))) break;
         const stopped = run.handle;
         if (stopped?.afterStop) {

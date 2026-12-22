@@ -1281,6 +1281,26 @@ test("only transient failures retry, at most once", async (t) => {
   }
 });
 
+test("a fork that got its session is not retried, one that never did is (#202)", async (t) => {
+  for (const [session, expected] of [["copy", 1], [undefined, 2]] as const) {
+    const adapter = fakeAdapter();
+    let starts = 0;
+    adapter.start = async () => {
+      starts++;
+      return {
+        pid: undefined,
+        done: Promise.resolve({ status: "failed" as const, final_text: "", exit_code: null, signal: null, denied_actions: [], error: "old pattern", session_id: session }),
+        sessionId: () => session, send: async () => {}, cancel: async () => {},
+      };
+    };
+    const { manager, adapters, request } = await setup(t, adapter);
+    manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["old pattern"] } }, adapters);
+    const id = idOf(await manager.start({ ...request, resume_session: "source", fork: true }, deadline()));
+    await statusIs(manager, id, "failed");
+    assert.equal(starts, expected);
+  }
+});
+
 test("known adapter errors keep their code and everything else becomes backend_error", async (t) => {
   const args: string[] = [];
   const { root, manager, request } = await setup(t, fakeAdapter({ args }));
@@ -5431,4 +5451,28 @@ test("a chained Claude review gets no fallback models; a direct review of that r
   const direct = idOf(await manager.start({ ...input, backend: "claude", kind: "review", review_by: undefined }, deadline()));
   await statusIs(manager, direct, "succeeded");
   assert.deepEqual(specs[1]!.fallback_models, ["mid"]);
+});
+
+test("fork needs a session and a backend that can, and reaches the adapter and the record (#202)", async (t) => {
+  const specs: RunSpec[] = [];
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start.bind(adapter);
+  adapter.start = (spec, sink) => { specs.push(spec); return start(spec, sink); };
+  const { manager, adapters, stateDir, request } = await setup(t, adapter);
+  const fork = { ...request, resume_session: "source-1", fork: true };
+  assert.equal((wire(await manager.start({ ...request, fork: true }, deadline()))).reason, "invalid_request");
+
+  const id = idOf(await manager.start(fork, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual([specs[0].resume_session, specs[0].fork], ["source-1", true]);
+  assert.equal(JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")).forked_from, "source-1");
+  const resumed = idOf(await manager.start({ ...fork, fork: false }, deadline()));
+  await statusIs(manager, resumed, "succeeded");
+  assert.ok(!("fork" in specs[1]));
+
+  adapters.set("agy", fakeAdapter({ capabilities: { fork: false } }));
+  const dry = await manager.start({ ...fork, dry_run: true }, deadline());
+  assert.ok("admitted" in dry);
+  assert.deepEqual([dry.admitted, dry.reason], [false, "fork_unsupported"]);
+  assert.equal((wire(await manager.start(fork, deadline()))).reason, "fork_unsupported");
 });

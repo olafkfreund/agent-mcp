@@ -510,6 +510,9 @@ and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugin
   `thread/start` and `thread/resume` is checked before the first turn (cwd,
   approval policy, sandbox type, network, writable roots); a mismatch fails
   the run with `effective_settings_mismatch` (#147).
+  A resumed or forked session still holds everything the earlier session read,
+  also in a narrower role or another worktree: resume or fork only a session
+  whose content the new run may see (#202).
 - **A6.** Runs belong to the server that started them. Only runs whose owner
   process is gone are reaped.
 

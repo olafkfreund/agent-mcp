@@ -303,6 +303,71 @@ test("Codex resumes with the current sandbox and warns about malformed structure
   assert.equal(messages.find(({ method }) => method === "turn/start")?.params?.effort, "low");
 });
 
+test("Codex forks into the current worktree and reports only the new thread", { timeout: 20_000 }, async (t) => {
+  const source = "01a22c96-0000-7000-8000-000000000000";
+  const forkId = "01a22c96-5d43-7732-b8f8-e96864819707";
+  const forkSetup = setup.map((record) => record.dir === "out" && typeof record.msg === "object"
+    && record.msg.method === "thread/start" ? { ...record, msg: { ...record.msg, method: "thread/fork" } } : record);
+  const spec = { resume_session: source, fork: true } as const;
+
+  await t.test("uses the new settings and counts usage from the fork", async (st) => {
+    const priorUsage = (threadId: string, inputTokens: number): RecordLine => ({
+      t: 0, dir: "in", msg: { method: "thread/tokenUsage/updated", params: {
+        threadId, turnId: "previous", tokenUsage: { total: { inputTokens, outputTokens: 5, totalTokens: inputTokens + 5 } },
+      } },
+    });
+    const fake = await harness(st, [
+      ...forkSetup.slice(0, -1),
+      priorUsage(source, 1_000), priorUsage(forkId, 100), forkSetup.at(-1)!,
+      first[0], priorUsage(source, 2_000), priorUsage(forkId, 50), ...first.slice(1),
+    ], { reply: async (cwd) => ({ sandbox: { type: "workspaceWrite", networkAccess: false, writableRoots: [cwd] } }) });
+    assert.equal(fake.adapter.capabilities().fork, true);
+    assert.equal(fake.adapter.capabilities({ ...fake.spec, profile: "test" }).fork, false);
+    const handle = await fake.start({
+      ...spec, kind: "implement", sandbox: "workspace-write", instructions: "Fork role.", service_tier: "default",
+    });
+    const result = await handle.done;
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.session_id, forkId);
+    assert.equal(handle.sessionId(), forkId);
+    const messages = await fake.messages();
+    assert.deepEqual(messages.find(({ method }) => method === "thread/fork")?.params, {
+      threadId: source, cwd: fake.cwd, sandbox: "workspace-write", approvalPolicy: "never", model: "gpt-6-luna",
+      serviceTier: "default", developerInstructions: "Fork role.", config: {}, excludeTurns: true, ephemeral: false,
+    });
+    for (const method of ["mcpServerStatus/list", "turn/start"]) {
+      assert.equal(messages.find((msg) => msg.method === method)?.params?.threadId, forkId);
+    }
+    assert.deepEqual(result.usage, { input_tokens: 26_988, output_tokens: 10, total_tokens: 26_998 });
+    assert.deepEqual(fake.events.flatMap((event) => event.type === "usage" ? [event.usage] : []), [result.usage]);
+  });
+
+  await t.test("rejects the source id in the reply", async (st) => {
+    const fake = await harness(st, [...forkSetup, ...first], { reply: async () => ({ thread: { id: source } }) });
+    const handle = await fake.start(spec);
+    const result = await handle.done;
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, "effective_settings_mismatch: thread");
+    assert.equal(result.session_id, undefined);
+    assert.equal(handle.sessionId(), undefined);
+    assert.ok(!(await fake.messages()).some(({ method }) => method === "turn/start"));
+  });
+
+  await t.test("cancels while the fork reply is pending", async (st) => {
+    const fake = await harness(st, [...forkSetup.slice(0, -1), first[0]]);
+    const handle = await fake.start(spec);
+    while (!(fake.exists("stdin.ndjson") && (await fake.messages()).some(({ method }) => method === "thread/fork"))) {
+      await sleep(10, undefined, { signal: st.signal });
+    }
+    assert.equal(handle.sessionId(), undefined);
+    await handle.cancel();
+    const result = await handle.done;
+    assert.equal(result.status, "cancelled");
+    assert.equal(result.session_id, undefined);
+    assert.ok(!(await fake.messages()).some(({ method }) => method === "turn/interrupt" || method === "turn/start"));
+  });
+});
+
 test("Codex resumes a native review with the current model and effort", { timeout: 20_000 }, async (t) => {
   const lines = [...setup, ...recorded.slice(review)].map((record) => {
     if (record.dir === "out" && typeof record.msg === "object" && record.msg.method === "thread/start") {
@@ -440,6 +505,8 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   const fake = await harness(t, [], { mode: "exec", execEvents });
   assert.equal(fake.adapter.capabilities().steer, false);
   assert.equal(fake.adapter.capabilities().interrupt, false);
+  assert.equal(fake.adapter.capabilities().fork, false);
+  await assert.rejects(fake.start({ resume_session: "source", fork: true }), UnsupportedError);
   const handle = await fake.start({ profile: "test" });
   await assert.rejects(handle.send("steer", "steer"), UnsupportedError);
   const ask = await handle.done;

@@ -33,6 +33,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     steer: true,
     follow_up: true,
     resume: true,
+    fork: true,
     native_review: false,
     output_schema: true,
     interrupt: false,
