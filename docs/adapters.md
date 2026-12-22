@@ -42,7 +42,7 @@ export interface RunHandle {
 
 ## Capabilities
 
-`steer`, `follow_up`, `resume`, `fork`, `images`, `native_review`, `output_schema`, `interrupt`
+`steer`, `follow_up`, `resume`, `fork`, `images`, `compact`, `native_review`, `output_schema`, `interrupt`
 and `mcp_allowlist`. Report `mcp_allowlist: "enforced"` only if you can prove
 that a server left off the list is unreachable. Otherwise report
 `"unenforced"`: the run manager then runs only roles with

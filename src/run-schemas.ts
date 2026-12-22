@@ -49,6 +49,8 @@ export const runRequestSchema = z.strictObject({
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
   // Start from a copy of resume_session, which it needs (#202): checked in start, so .pick() keeps working.
   fork: z.boolean().optional(),
+  // Compact the session first (#209); it needs resume_session too.
+  compact: z.boolean().optional(),
   images: z.array(z.string().min(1)).min(1).max(8).optional(),
   read_dirs: z.array(z.string().min(1)).min(1).max(8).optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
@@ -210,6 +212,8 @@ export type Meta = RunLabels & Refusal & {
   effort?: string;
   /** The session this run copied (#202). */
   forked_from?: string;
+  /** Compaction was asked for (#209); a `compacted` status event says it worked. */
+  compact?: true;
   /** How many images went with the prompt (#207). */
   images?: number;
   service_tier?: ServiceTier;

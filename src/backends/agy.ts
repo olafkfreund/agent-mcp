@@ -315,7 +315,7 @@ export function agyAdapter(config: Config): Adapter {
       },
     }),
     capabilities: (spec?: RunSpec) => ({
-      steer: false, follow_up: true, resume: true, fork: config.backends.agy.transport === "acp", images: false, native_review: false, output_schema: true, interrupt: true,
+      steer: false, follow_up: true, resume: true, fork: config.backends.agy.transport === "acp", images: false, compact: false, native_review: false, output_schema: true, interrupt: true,
       // Print-mode deny rules cannot express an allow list, so tool rules are only enforced over ACP (#114).
       mcp_allowlist: config.backends.agy.transport === "print" && Object.keys(spec?.child_mcp_tools ?? {}).length
         ? "unenforced" : "enforced",

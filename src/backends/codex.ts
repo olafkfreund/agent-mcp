@@ -980,7 +980,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     capabilities(spec) {
       const app = !useExec(spec);
       return {
-        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, images: false, native_review: true, output_schema: true,
+        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, images: false, compact: false, native_review: true, output_schema: true,
         // Exec mode has no thread to check, so it cannot enforce tool rules (#114).
         mcp_allowlist: !app && Object.keys(spec?.child_mcp_tools ?? {}).length ? "unenforced" : "enforced",
         // Full access can't carry the deny profile; every other run is blocked but unsignalled.

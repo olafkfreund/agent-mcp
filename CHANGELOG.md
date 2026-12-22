@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session
+  before the prompt runs. On long sessions with much tool output it halved the tokens of a follow-up (#209).
 - Added: `images` (CLI `--image`) shows PNG, JPEG, GIF or WebP files to Codex (app server) and agy (ACP) with the prompt.
   `run_start` no longer publishes the role names or the limits of `timeout_s` and `wait_s`; they still hold (#207).
 - Added: `roles.<role>.claude.web` and `roles.<role>.codex.web` turn the provider's own web tools on or off. Left out,

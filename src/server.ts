@@ -139,7 +139,7 @@ export const outputSchemas = {
       doctor: z.enum(["verified", "unverified", "failed"]),
       probes: z.strictObject({ model: probeStatus, guard: probeStatus, acp: probeStatus.optional() }),
       capabilities: z.strictObject({
-        steer: capability, follow_up: capability, resume: capability, fork: capability, images: capability, native_review: capability,
+        steer: capability, follow_up: capability, resume: capability, fork: capability, images: capability, compact: capability, native_review: capability,
         output_schema: capability, interrupt: capability, mcp_allowlist: z.enum(["enforced", "unenforced"]),
         credential_paths: z.enum(["enforced", "partial", "unenforced"]),
       }),
@@ -225,6 +225,7 @@ const startInput = z.object({
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
   resume_session: z.string().refine((v) => validSessionId.test(v)).optional(),
   fork: z.boolean().optional(),
+  compact: z.boolean().optional(),
   images: z.array(z.string()).optional(),
   read_dirs: z.array(z.string()).optional(),
   review_by: z.string().optional(),

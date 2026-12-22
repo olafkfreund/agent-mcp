@@ -426,7 +426,7 @@ export function claudeAdapter(config: Config): Adapter {
     binary,
     version,
     capabilities: () => ({
-      steer: false, follow_up: true, resume: true, fork: true, images: false, native_review: false, output_schema: true, interrupt: true,
+      steer: false, follow_up: true, resume: true, fork: true, images: false, compact: false, native_review: false, output_schema: true, interrupt: true,
       mcp_allowlist: "enforced", credential_paths: "partial",
     }),
     async probe() {
