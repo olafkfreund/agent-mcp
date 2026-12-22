@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added: `agents_list` shows each Codex and agy quota window, and a run whose quota is used up is refused with
+  `quota_exhausted` before it starts. `policy.quota_check: false` turns the refusal off (#201).
 - Added: `roles.<role>.claude.fallback_models` lists up to 3 models Claude Code tries when the role's model is
   overloaded. Only unrouted runs pass them: a run with a `route`, a `tier`, a routing floor or a chained review's
   labels never does. A Claude run's result now has `model_used`, the model that answered (#208).

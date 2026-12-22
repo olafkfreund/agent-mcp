@@ -111,7 +111,8 @@ async function modelProbe(
     ...config,
     backends: { ...config.backends, [backend]: { ...config.backends[backend]!, allow_unverified: true } },
     // The whole reply, so the nonce is never cut off by max_result_chars.
-    policy: { ...config.policy, transient_errors: [], max_result_chars: Number.MAX_SAFE_INTEGER },
+    // The probe asks the model itself, so a quota read adds nothing.
+    policy: { ...config.policy, transient_errors: [], max_result_chars: Number.MAX_SAFE_INTEGER, quota_check: false },
   };
   // acpProbe: a new probe may replace a failed ACP result, which ordinary admission refuses (#126).
   const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir, acpProbe: true });

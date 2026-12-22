@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { UnsupportedError, type Adapter, type Capabilities } from "../src/backends/types.ts";
+import { UnsupportedError, type Adapter, type Capabilities, type QuotaWindow } from "../src/backends/types.ts";
 
 export const fakeBackend = fileURLToPath(new URL("fake-backend.ts", import.meta.url));
 
@@ -22,6 +22,8 @@ export interface FakeOptions {
   modelTiers?: Record<string, string[]>;
   modelEfforts?: Record<string, { supported: string[]; default?: string }>;
   killAfterMs?: number;
+  /** Windows as data, or a function where the test shares the process. */
+  quota?: QuotaWindow[] | Adapter["quota"];
   /** A tool_call event with this name, sent when the run starts (#66). */
   toolCall?: string;
 }
@@ -58,6 +60,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
         ...(options.modelEfforts !== undefined && { model_efforts: options.modelEfforts }),
       };
     },
+    ...(options.quota && { quota: typeof options.quota === "function" ? options.quota : async () => options.quota as QuotaWindow[] }),
     capabilities: () => capabilities,
     async start(spec, sink) {
       if (options.startDelayMs) await sleep(options.startDelayMs, undefined, { ref: false });

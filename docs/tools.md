@@ -68,7 +68,9 @@ Input: `backend` (optional).
 
 Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `version?`, `problems`, `models`, `efforts`, `model_efforts` (each model's
-`supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `modes`, `agents`,
+`supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `quota?` (one entry per quota window: `name`,
+`used_percent`, `resets_at?` in Unix milliseconds, and `models?`, the model name
+prefixes it covers; absent when the backend cannot tell) (#201), `modes`, `agents`,
 `capabilities` (`steer`, `follow_up`, `resume`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and
@@ -445,7 +447,8 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
 `review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`,
 `project_policy_invalid`,
-`role_backend_missing`, `model_not_allowed`, `delegation_unenforced`,
+`role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
+[`quota_check`](config.md#quota_check)), `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,

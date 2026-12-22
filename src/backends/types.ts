@@ -25,6 +25,8 @@ export interface Adapter {
   probe(): Promise<ProbeResult>;
   /** What a caller may ask for. */
   describe(): Promise<BackendInfo>;
+  /** Quota windows, read without a model turn (#201); a launch reads the account that run would use. May reject. */
+  quota?(launch?: QuotaLaunch): Promise<QuotaWindow[]>;
   /** Without a spec: the configured defaults. With one: what that run would get (e.g. exec mode). */
   capabilities(spec?: RunSpec): Capabilities;
   /** Spawns the backend; rejects if it cannot be started. */
@@ -124,6 +126,23 @@ export interface BackendInfo {
   agents: string[];
   model_tiers?: Record<string, string[]>;
   model_efforts?: Record<string, { supported: string[]; default?: string }>;
+}
+
+export interface QuotaLaunch {
+  binary: string;
+  env: Record<string, string>;
+  cwd: string;
+}
+
+export interface QuotaWindow {
+  /** From a fixed set in the adapter, never text from the reply. */
+  name: string;
+  /** 100 only when the backend would refuse a run. */
+  used_percent: number;
+  /** Unix time in milliseconds. */
+  resets_at?: number;
+  /** Prefixes of the model names it covers; absent for every model. */
+  models?: string[];
 }
 
 export interface Usage {

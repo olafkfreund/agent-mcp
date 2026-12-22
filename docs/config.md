@@ -388,6 +388,15 @@ The longest `final_text` a tool reply carries. A longer answer is cut, and
 the result says `truncated: true` and links the full text as `final`.
 Defaults to `20000`. Changes are **loosening**.
 
+### `quota_check`
+
+Whether a run is refused with `quota_exhausted` when its backend reports that
+the quota for its model is used up (#201). Codex and agy report it without a
+model turn; Claude does not, so its runs are never refused here. The answer is
+reused for 60 seconds, and a quota that cannot be read within 5 seconds lets
+the run through. A run already in the queue is not checked again.
+Defaults to `true`. Changes are **loosening**.
+
 ### `required_guards`
 
 Per-backend lists of guards checked before `implement`. Defaults to

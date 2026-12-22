@@ -1438,6 +1438,7 @@ test("Ctrl-C cancels the run", { timeout: 30_000 }, async (t) => {
   const capture = join(root, "capture");
   await mkdir(capture);
   const binary = await script("agy", `[ "$1" = --version ] && { echo 1.5.18; exit 0; }
+[ "$1" = usage ] && exit 1
 export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--capture", capture, "--sleep", "60000"]))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });

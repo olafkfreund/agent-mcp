@@ -6,7 +6,7 @@ import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
 import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, parseServers, settingsChanges, settingsFingerprint, startAcp, workspaceServers } from "./agy-acp.ts";
 import { launch, type Launch } from "./codex.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunSpec, type Usage } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type QuotaLaunch, type QuotaWindow, type RunSpec, type Usage } from "./types.ts";
 
 export const agyTestedVersion = "1.5.18";
 
@@ -34,12 +34,49 @@ type AgyEvent = {
   };
 };
 
-async function run(binary: () => string, argv: string[], options: Launch): Promise<string> {
-  const { stdout } = await exec(binary(), argv, { ...options, timeout: 30_000 });
+async function run(binary: () => string, argv: string[], options: Launch, timeout = 30_000): Promise<string> {
+  const { stdout } = await exec(binary(), argv, { ...options, timeout });
   return stdout;
 }
 
 const lines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+
+const QUOTA_MODELS = new Map<string, string[]>([
+  ["gemini-weekly", ["gemini-"]],
+  ["gemini-5h", ["gemini-"]],
+  ["3p-weekly", ["claude-", "gpt-"]],
+  ["3p-5h", ["claude-", "gpt-"]],
+]);
+
+function parseQuota(raw: string): QuotaWindow[] {
+  const parsed = JSON.parse(raw) as {
+    command?: { data?: { groups?: Array<{ buckets?: Array<Record<string, unknown>> }> } };
+  };
+  const groups = parsed?.command?.data?.groups;
+  if (!Array.isArray(groups)) return [];
+  const windows: QuotaWindow[] = [];
+  for (const group of groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      if (!bucket || typeof bucket !== "object") continue;
+      const id = bucket.id;
+      if (typeof id !== "string") continue;
+      const models = QUOTA_MODELS.get(id);
+      if (!models) continue;
+      const frac = bucket.remaining_fraction;
+      if (typeof frac !== "number" || !Number.isFinite(frac) || frac < 0 || frac > 1) continue;
+      const resetsAt = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+      windows.push({
+        name: id,
+        // Rounding must not turn a small rest into 100, which refuses runs.
+        used_percent: frac === 0 ? 100 : Math.min(99.99, (1 - frac) * 100),
+        ...(Number.isFinite(resetsAt) && { resets_at: resetsAt }),
+        models,
+      });
+    }
+  }
+  return windows;
+}
 
 export function agyAdapter(config: Config): Adapter {
   const binary = pinnedBinary(config.backends.agy.binary ?? "agy");
@@ -305,6 +342,20 @@ export function agyAdapter(config: Config): Adapter {
           : { efforts: ["low", "medium", "high", "xhigh", "max"], modes: ["accept-edits", "auto", "plan"] }),
         agents: lines(agents),
       };
+    },
+    async quota(launch?: QuotaLaunch) {
+      // execFile errors carry the child's stderr, which may name accounts or paths.
+      try {
+        const raw = await run(
+          () => launch?.binary ?? binary(),
+          ["usage", "--json"],
+          launch ? { cwd: launch.cwd, env: launch.env } : probeOptions(),
+          5_000,
+        );
+        return parseQuota(raw);
+      } catch {
+        throw new Error("agy quota check failed");
+      }
     },
     start,
   };

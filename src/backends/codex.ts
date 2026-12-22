@@ -11,7 +11,7 @@ import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
 import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunHandle, type RunSpec } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
 import { toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
@@ -21,6 +21,7 @@ import type { AgentMessageDeltaNotification } from "./codex-protocol/0.178/v2/Ag
 import type { CommandExecutionRequestApprovalResponse } from "./codex-protocol/0.178/v2/CommandExecutionRequestApprovalResponse.ts";
 import type { ErrorNotification } from "./codex-protocol/0.178/v2/ErrorNotification.ts";
 import type { FileChangeRequestApprovalResponse } from "./codex-protocol/0.178/v2/FileChangeRequestApprovalResponse.ts";
+import type { GetAccountRateLimitsResponse } from "./codex-protocol/0.178/v2/GetAccountRateLimitsResponse.ts";
 import type { ItemCompletedNotification } from "./codex-protocol/0.178/v2/ItemCompletedNotification.ts";
 import type { ItemStartedNotification } from "./codex-protocol/0.178/v2/ItemStartedNotification.ts";
 import type { McpServerElicitationRequestResponse } from "./codex-protocol/0.178/v2/McpServerElicitationRequestResponse.ts";
@@ -1003,6 +1004,29 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
         } while (cursor);
         return { models: [...models], efforts: [...efforts], modes: [], agents: [], model_efforts, model_tiers };
       });
+    },
+    async quota(launch) {
+      try {
+        const reply = await inspect(launch?.env ?? probeEnv(),
+          (rpc) => rpc.request<GetAccountRateLimitsResponse>("account/rateLimits/read", {}), launch);
+        const windows: QuotaWindow[] = [];
+        for (const window of [reply?.rateLimits?.primary, reply?.rateLimits?.secondary]) {
+          if (!window) continue;
+          const { usedPercent, windowDurationMins, resetsAt } = window;
+          if (!Number.isFinite(usedPercent) || usedPercent < 0
+            || typeof windowDurationMins !== "number" || !Number.isSafeInteger(windowDurationMins) || windowDurationMins <= 0
+            || typeof resetsAt !== "number" || resetsAt < 0 || !Number.isSafeInteger(resetsAt * 1_000)
+            || !Number.isInteger(resetsAt)) continue;
+          windows.push({
+            name: windowDurationMins === 10_080 ? "weekly" : windowDurationMins === 300 ? "5h" : `${windowDurationMins}m`,
+            used_percent: usedPercent >= 100 && reply.ordinaryUsageAllowed !== true ? 100 : Math.min(99, usedPercent),
+            resets_at: resetsAt * 1_000,
+          });
+        }
+        return windows;
+      } catch {
+        throw new Error("Codex quota read failed");
+      }
     },
     async start(spec, sink) {
       if (spec.review_target && spec.output_schema) throw new UnsupportedError("Codex review does not support an output schema with a review target");

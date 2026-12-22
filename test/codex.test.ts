@@ -554,6 +554,42 @@ test("Codex probe initializes and describe reads the model catalog without start
   assert.deepEqual((await fake.messages()).map(({ method }) => method), ["initialize", "initialized", "initialize", "initialized", "model/list"]);
 });
 
+test("Codex quota reads ordinary windows in the probe and launch contexts without exposing account data", async (t) => {
+  const read: RecordLine = { t: 0, dir: "out", msg: { id: 2, method: "account/rateLimits/read" } };
+  const primary = { usedPercent: 100, windowDurationMins: 10_080, resetsAt: 1798388598 };
+  const secondary = { usedPercent: 12, windowDurationMins: 300, resetsAt: 1798388600 };
+  const rateLimits = { primary, secondary, planType: "private-plan", credits: { balance: "private-balance" } };
+  const result = { accountId: "private-account", rateLimits, rateLimitsByLimitId: { other: rateLimits } };
+  const withReply = (reply: object) => harness(t, [...initialize, read, { t: 0, dir: "in", msg: { id: 2, ...reply } }]);
+  const probe = await withReply({ result: { ...result, ordinaryUsageAllowed: true } });
+  const weekly = { name: "weekly", used_percent: 99, resets_at: 1798388598000 };
+  const fiveHours = { name: "5h", used_percent: 12, resets_at: 1798388600000 };
+  assert.deepEqual(await probe.adapter.quota!(), [weekly, fiveHours]);
+  assert.deepEqual((await probe.messages()).map(({ method }) => method), ["initialize", "initialized", "account/rateLimits/read"]);
+
+  const fake = await withReply({ result: { ...result, ordinaryUsageAllowed: false } });
+  const cwd = join(fake.cwd, "launch");
+  const binary = join(fake.cwd, "launch-codex");
+  const env = { ...fake.spec.env, CODEX_HOME: join(fake.cwd, "launch-home") };
+  await mkdir(cwd);
+  await writeFile(binary, `#!/bin/sh\nprintf '%s\\n' "$CODEX_HOME" > observed-home\nexec ${quote(fake.adapter.binary())} "$@"\n`,
+    { mode: 0o700 });
+  assert.deepEqual(await fake.adapter.quota!({ binary, cwd, env }), [{ ...weekly, used_percent: 100 }, fiveHours]);
+  assert.equal(await readFile(join(cwd, "observed-home"), "utf8"), env.CODEX_HOME + "\n");
+
+  for (const primary of [
+    { windowDurationMins: 300, resetsAt: 1798388598 },
+    { ...secondary, windowDurationMins: "300" },
+    { ...secondary, resetsAt: null },
+  ]) {
+    const invalid = await withReply({ result: { rateLimits: { primary, secondary: { ...secondary, windowDurationMins: 42 } } } });
+    assert.deepEqual(await invalid.adapter.quota!(), [{ ...fiveHours, name: "42m" }]);
+  }
+
+  const failed = await withReply({ error: { code: -32603, message: "private-account private-plan private-balance" } });
+  await assert.rejects(failed.adapter.quota!(), { message: "Codex quota read failed" });
+});
+
 test("Codex discovery and launch never pass a trust override, in either mode (#62)", { timeout: 20_000 }, async (t) => {
   for (const mode of ["app-server", "exec"] as const) {
     const fake = await harness(t, mode === "exec" ? undefined : [...setup, ...first],

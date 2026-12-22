@@ -1476,6 +1476,10 @@
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
         },
+        "quota_check": {
+          "default": true,
+          "type": "boolean"
+        },
         "required_guards": {
           "default": {},
           "type": "object",
