@@ -563,7 +563,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         const quota = windows?.filter((window) => safeName.test(window.name) && Number.isFinite(window.used_percent));
         const installed = described.version;
         const record = records[id] as BackendProbe | undefined;
-        const guard = guardFor(record, installed);
+        const guard = guardFor(record, installed, config.policy.guard_probe[id]);
         return {
           ...described,
           ...(quota && { quota }),
@@ -718,6 +718,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         return inputRequired({ requestState, inputRequests: { confirm: inputRequired.elicit({
           message: [
             ...looseningLines(loosening),
+            ...prepared.confirmationLines,
             printable(change.diff || "No visible changes in the redacted diff."),
             `Apply preview ${preview_id}?`,
             `To confirm in your terminal, run ${command}`,

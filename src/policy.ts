@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { BackendOutcome, Capabilities, RunImage, RunKind, RunSpec } from "./backends/types.ts";
 import type { Config } from "./config.ts";
+import { guardHash, type BackendProbe } from "./probes.ts";
 import { gitEnv } from "./git-env.ts";
 
 type Role = NonNullable<Config["roles"][keyof Config["roles"]]>;
@@ -739,7 +740,7 @@ export function checkDepth(env: Env, config: Config): number {
 
 export interface GuardProbes {
   version?: string;
-  guard?: { version: string; passed: boolean };
+  guard?: BackendProbe["guard"];
 }
 
 export async function checkGuards(backend: string, kind: RunKind, config: Config, probes: GuardProbes): Promise<void> {
@@ -752,8 +753,9 @@ export async function checkGuards(backend: string, kind: RunKind, config: Config
       throw new PolicyError("guard_missing", "a required guard is missing or unusable");
     }
   }
-  if (config.policy.guard_probe[backend]
-    && (!probes.version || probes.guard?.passed !== true || probes.guard.version !== probes.version)) {
+  const command = config.policy.guard_probe[backend];
+  if (command
+    && (!probes.version || probes.guard?.passed !== true || probes.guard.version !== probes.version || probes.guard.command_hash !== guardHash(command))) {
     throw new PolicyError("guard_unprobed", "the guard probe has not passed for the current backend version");
   }
 }

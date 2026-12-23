@@ -17,7 +17,7 @@ import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
 import { childEnv, PolicyError } from "../src/policy.ts";
 import { createWorktree } from "../src/worktrees.ts";
-import { ACP_PROBE_KEY, guardFor, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
+import { ACP_PROBE_KEY, guardFor, guardHash, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -199,9 +199,10 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   assert.deepEqual([(await guardCheck()).status, (await guardCheck()).message], ["ok", "present: passed (recorded)"]);
   assert.equal(await readFile(marker, "utf8"), "ran\n");
   assert.match((await guardCheck(newer)).message, /^stale/);
+  assert.match((await run({ policy: { guard_probe: { codex: [probing, "different"] } } }))["guard-probe"].message, /^missing/);
 
   const record = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).codex;
-  assert.deepEqual([record.version, record.guard, "ok" in record], ["0.178.0", { version: "0.178.0", passed: true }, false]);
+  assert.deepEqual([record.version, record.guard, "ok" in record], ["0.178.0", { version: "0.178.0", passed: true, command_hash: guardHash([probing]) }, false]);
   assert.equal((await stat(join(stateDir, "probes.json"))).mode & 0o777, 0o600);
   assert.ok(!JSON.stringify([passing, keyed, keyLogin, missing]).includes("SENTINEL"));
 });
@@ -577,12 +578,16 @@ esac`);
     ["ok", "headless use as a subagent is permitted by Google's terms; see README#vendor-terms"]);
 });
 
-function exec(args: string[], env: Record<string, string>, cwd: string, input?: string, binary = process.execPath) {
+function exec(args: string[], env: Record<string, string>, cwd: string, input?: string | ((prompt: string) => string | undefined), binary = process.execPath) {
   return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
     const child = execFile(binary, args, { env, cwd }, (error, stdout, stderr) => {
       resolve({ code: error ? Number(error.code) : 0, stdout, stderr });
     });
-    if (input !== undefined) child.stdin?.end(input);
+    if (typeof input === "function") child.stdout?.on("data", (text: string) => {
+      const reply = input(text);
+      if (reply) child.stdin?.end(reply);
+    });
+    else if (input !== undefined) child.stdin?.end(input);
   });
 }
 
@@ -691,8 +696,13 @@ test("config apply --yes writes a safe preview, creates a backup and preserves t
 });
 
 test("config apply refuses --yes on a loosening preview, missing TTYs, delegation and a wrong code", async (t) => {
-  const { root, env, directory, target, original, run, preview } = await configHome(t);
-  const result = await preview(2);
+  const { root, env, directory, target, original, run } = await configHome(t);
+  const patch = join(root, "patch.json");
+  await writeFile(patch, JSON.stringify({ policy: { guard_probe: { codex: ["new-command"] }, coder_markers: { codex: { SAMPLE: "new-marker" } } } }));
+  const printed = await run("preview", patch);
+  assert.doesNotMatch(printed.stdout + printed.stderr, /new-command|new-marker|SECRET-SENTINEL/);
+  const result = JSON.parse(printed.stdout);
+  assert.equal((await stat(join(env.XDG_STATE_HOME, "agent-mcp", "config-previews", result.preview_id + ".json"))).mode & 0o777, 0o600);
   const args = ["apply", result.preview_id];
   const tty = `
     process.stdin.isTTY = process.stdout.isTTY = true;
@@ -710,10 +720,22 @@ test("config apply refuses --yes on a loosening preview, missing TTYs, delegatio
     assert.equal(denied.code, 1, denied.stderr);
     assert.match(denied.stderr, refusal);
     if (prompt) assert.match(denied.stdout, prompt);
+    if (prompt) {
+      assert.match(denied.stdout, /new-command/);
+      assert.match(denied.stdout, /new-marker/);
+    } else assert.doesNotMatch(denied.stdout + denied.stderr, /new-command|new-marker/);
     assert.doesNotMatch(denied.stdout + denied.stderr, /SECRET-SENTINEL/);
     assert.equal(await readFile(target, "utf8"), original);
     assert.deepEqual(await readdir(directory), ["config.json"]);
   }
+  const applied = await exec(["--input-type=module", "--eval", tty], env, root, (prompt) => {
+    const code = /Type ([0-9a-f]{6}) to apply this preview/.exec(prompt)?.[1];
+    return code && code + "\n";
+  });
+  assert.equal(applied.code, 0, applied.stderr);
+  const policy = JSON.parse(await readFile(target, "utf8")).policy;
+  assert.deepEqual(policy.guard_probe.codex, ["new-command"]);
+  assert.equal(policy.coder_markers.codex.SAMPLE, "new-marker");
 });
 
 test("config show prints the effective config and config commands redact secret values", async (t) => {
@@ -732,7 +754,7 @@ test("config show prints the effective config and config commands redact secret 
   await writeFile(overlay, "{SECRET-SENTINEL");
   const failed = await exec([cli, "config", "preview", join(root, "patch.json")], { ...env, AGENT_MCP_CONFIG: overlay }, root);
   assert.equal(failed.code, 1);
-  assert.deepEqual(JSON.parse(failed.stdout), { reason: "internal_error" });
+  assert.deepEqual(JSON.parse(failed.stdout), { reason: "invalid_patch" });
   assert.doesNotMatch(failed.stdout + failed.stderr, /SECRET-SENTINEL/);
 });
 
@@ -1989,11 +2011,13 @@ test("doctor --probe-if-changed skips a disabled backend and fails without recor
   const missing = await guarded.run("0.0.1", { guard: [join(guarded.stateDir, "no-such-guard")] });
   assert.equal(missing.checks.find(({ check }) => check === "guard-probe")?.message, "not probed: the guard command could not run");
   assert.equal(missing.failed, true);
-  assert.equal(guardFor(guarded.probes(), "0.0.1"), undefined);
+  assert.equal(guardFor(guarded.probes(), "0.0.1", [process.execPath, "-e", "0"]), undefined);
   const present = await guarded.run("0.0.1", { guard: [process.execPath, "-e", "0"] });
   assert.equal(present.failed, false, JSON.stringify(present.checks));
-  assert.deepEqual(guardFor(guarded.probes(), "0.0.1"), { version: "0.0.1", passed: true });
+  assert.deepEqual(guardFor(guarded.probes(), "0.0.1", [process.execPath, "-e", "0"]), { version: "0.0.1", passed: true, command_hash: guardHash([process.execPath, "-e", "0"]) });
   assert.equal(guarded.turns.n, 0);
+  const changed = await guarded.run("0.0.1", { guard: [process.execPath, "-e", "1"] });
+  assert.equal(changed.probed[0]!.probes[0]!.result, "ok");
 
   // (f) no readable version: not_run and a failure.
   const unknown = await (await changing(t)).run(undefined);
@@ -2010,7 +2034,7 @@ test("doctor --probe-if-changed probes only a legacy record's stale guard, and o
   const repaired = await legacy.run("0.0.1");
   assert.equal(legacy.turns.n, 0);
   assert.deepEqual(repaired.probed[0]!.probes, [{ kind: "guard", result: "ok" }, { kind: "model", result: "recorded" }]);
-  assert.deepEqual(guardFor(legacy.probes(), "0.0.1"), { version: "0.0.1", passed: true });
+  assert.deepEqual(guardFor(legacy.probes(), "0.0.1", [process.execPath, "-e", "0"]), { version: "0.0.1", passed: true, command_hash: guardHash([process.execPath, "-e", "0"]) });
 
   // (h) two overlapping calls on one missing result spend one turn.
   const racing = await changing(t, { startDelayMs: 500 });

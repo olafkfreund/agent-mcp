@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
 import { herdrWrap } from "../src/herdr.ts";
 import { checkGuards } from "../src/policy.ts";
-import { gateState, guardFor, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
+import { gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 
 async function stateDir(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "agent-mcp-probes-"));
@@ -23,16 +23,17 @@ test("probes are kept per version, and the top level stays for older readers (#5
   assert.equal(gateState("1.0.0", "0.0.0", read(dir)), "verified");
   assert.equal(gateState("1.1.0", "0.0.0", read(dir)), "failed");
 
-  await recordProbe(dir, "agy", "1.0.0", { guard: { version: "1.0.0", passed: true } });
+  const guard = { version: "1.0.0", passed: true, command_hash: guardHash(["/bin/true"]) };
+  await recordProbe(dir, "agy", "1.0.0", { guard });
   const record = read(dir);
   assert.equal(gateState("1.0.0", "0.0.0", record), "verified", "a guard-only update keeps ok");
-  assert.deepEqual(probeFor(record, "1.0.0")?.guard, { version: "1.0.0", passed: true });
+  assert.deepEqual(probeFor(record, "1.0.0")?.guard, guard);
   assert.equal(probeFor(record, "1.1.0")?.guard, undefined);
   // Older readers see the newest version.
   assert.deepEqual([record.version, record.ok, record.guard], ["1.1.0", false, undefined]);
 
   await recordProbe(dir, "agy", "1.0.0", { ok: true });
-  assert.deepEqual(probeFor(read(dir), "1.0.0")?.guard, { version: "1.0.0", passed: true }, "an ok update keeps the guard");
+  assert.deepEqual(probeFor(read(dir), "1.0.0")?.guard, guard, "an ok update keeps the guard");
 
   const config = configSchema.parse({ policy: { guard_probe: { agy: ["/bin/true"] } } });
   await checkGuards("agy", "implement", config, { version: "1.0.0", guard: probeFor(read(dir), "1.0.0")?.guard });
@@ -144,10 +145,13 @@ test("tryProbeLock admits one holder at a time and takes over a stale lock (#124
 
 test("guardFor returns a guard result only when it names this version (#124)", () => {
   const legacy: BackendProbe = { version: "1.0.0", ok: true, at: 1, guard: { version: "0.9.0", passed: true } };
-  assert.equal(guardFor(legacy, "1.0.0"), undefined);
-  assert.deepEqual(guardFor({ ...legacy, guard: { version: "1.0.0", passed: false } }, "1.0.0"), { version: "1.0.0", passed: false });
-  const current: BackendProbe = { version: "1.0.0", at: 1, versions: { "1.0.0": { at: 1, guard: { passed: true } }, "0.9.0": { at: 1 } } };
-  assert.deepEqual(guardFor(current, "1.0.0"), { version: "1.0.0", passed: true });
-  assert.equal(guardFor(current, "0.9.0"), undefined);
-  assert.equal(guardFor(current, undefined), undefined);
+  const command = ["guard"];
+  const command_hash = guardHash(command);
+  assert.equal(guardFor(legacy, "1.0.0", command), undefined);
+  const guard = { version: "1.0.0", passed: false, command_hash };
+  assert.deepEqual(guardFor({ ...legacy, guard }, "1.0.0", command), guard);
+  const current: BackendProbe = { version: "1.0.0", at: 1, versions: { "1.0.0": { at: 1, guard: { passed: true, command_hash } }, "0.9.0": { at: 1 } } };
+  assert.deepEqual(guardFor(current, "1.0.0", command), { version: "1.0.0", passed: true, command_hash });
+  assert.equal(guardFor(current, "0.9.0", command), undefined);
+  assert.equal(guardFor(current, undefined, command), undefined);
 });

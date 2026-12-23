@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { guardHash } from "../src/probes.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
@@ -113,7 +114,11 @@ test("preflight refuses unsafe workspaces and recursion before starting a backen
   await assert.rejects(checkGuards("codex", "implement", config, {
     version: "2", guard: { version: "1", passed: true },
   }), { reason: "guard_unprobed" });
-  await checkGuards("codex", "implement", config, { version: "1", guard: { version: "1", passed: true } });
+  for (const command_hash of [undefined, guardHash([guard, "other"])]) {
+    await assert.rejects(checkGuards("codex", "implement", config, { version: "1", guard: { version: "1", passed: true, command_hash } }),
+      { reason: "guard_unprobed" });
+  }
+  await checkGuards("codex", "implement", config, { version: "1", guard: { version: "1", passed: true, command_hash: guardHash([guard]) } });
   const noProbe = configSchema.parse({ policy: { required_guards: config.policy.required_guards } });
   await checkGuards("codex", "implement", noProbe, {});
   await checkGuards("codex", "review", config, {});

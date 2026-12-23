@@ -9,10 +9,10 @@ import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
 import { leanParts } from "./backends/claude.ts";
 import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
-import { type Config, skillDirectory } from "./config.ts";
+import { type Config, expandHome, skillDirectory } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv, effectiveRules } from "./policy.ts";
-import { ACP_PROBE_KEY, gateState, guardFor, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, tryProbeLock, type BackendProbe } from "./probes.ts";
+import { ACP_PROBE_KEY, gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, tryProbeLock, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
 import { inspectProject } from "./project.ts";
 
@@ -303,7 +303,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (auto) {
       // Read again under the lock: another caller may have recorded the result meanwhile.
       const needs = () => ({
-        guard: !!command && !!version && !guardFor(record(backend), version),
+        guard: !!command && !!version && !guardFor(record(backend), version, command),
         acp: !!adapter.handshake && !!version && probeFor(record(ACP_PROBE_KEY(backend)), version)?.ok === undefined,
         model: !adapter.handshake && !!version && gateState(version, adapter.testedVersion, record(backend)) === "unverified",
       });
@@ -328,19 +328,21 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     }
     if (command && version && probeGuard) {
       // A guard command that cannot start says nothing about the version: under --probe-if-changed nothing is recorded.
-      const passed = await exec(command[0]!, command.slice(1), { env: childVars, cwd: tmpdir(), timeout: 600_000 })
+      const argv = command.map((arg) => expandHome(arg, env));
+      const passed = await exec(argv[0]!, argv.slice(1), { env: childVars, cwd: tmpdir(), timeout: 600_000 })
         .then(() => true, (error: { code?: unknown }) => auto && typeof error.code !== "number" ? undefined : false);
       if (passed === undefined) {
         add("guard-probe", "fail", "not probed: the guard command could not run");
       } else {
-        await recordProbe(stateDir, backend, version, { guard: { version, passed } });
+        await recordProbe(stateDir, backend, version, { guard: { version, passed, command_hash: guardHash(command) } });
         add("guard-probe", passed ? "ok" : "fail", passed ? "passed" : "failed");
         mark("guard", passed ? "ok" : "failed");
       }
     } else if (command && version) {
       const found = record(backend);
       // This version's guard result, else the newest one recorded, which is then reported as stale.
-      const cached = guardFor(found, version) ?? found?.guard;
+      const cached = guardFor(found, version, command)
+        ?? (found?.guard?.version !== version && found?.guard?.command_hash === guardHash(command) ? found.guard : undefined);
       if (!cached) add("guard-probe", "warn", "missing: run doctor --probe");
       else if (cached.version !== version) add("guard-probe", "warn", "stale: recorded for another version; run doctor --probe");
       else add("guard-probe", cached.passed ? "ok" : "fail", `present: ${cached.passed ? "passed" : "failed"} (recorded)`);

@@ -551,6 +551,7 @@ async function configCommand([action, ...args]: string[]): Promise<number> {
   if (values.yes && loosening.length) throw new Error("--yes cannot confirm loosening changes");
   if (!values.yes) {
     if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("confirmation requires a TTY on stdin and stdout");
+    for (const line of prepared.confirmationLines) process.stdout.write(line + "\n");
     const code = loosening.length ? randomBytes(3).toString("hex") : undefined;
     const lines = createInterface({ input: process.stdin });
     try {

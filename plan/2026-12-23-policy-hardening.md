@@ -126,6 +126,10 @@ None yet.
 
 ## Evidence
 
+- 1: `node agyshell.ts builtin (a scratch copy of scripts/agy-acp-probe.ts with a pwd prompt)` → agy 1.6.2 sends `CommandLine`, `WaitMsBeforeAsync` and `toolSummary`, and no working directory, also when asked to use another one: the run's `cwd` is used
+- 2: `node --test test/configure.test.ts test/server.test.ts test/cli.test.ts test/doctor.test.ts test/probes.test.ts test/policy.test.ts` → 182 passed, 0 failed (Codex's run)
+- 2 red: `node --test --test-name-pattern='serialized base|configuration forms|missing TTYs|doctor passes a tested|doctor --probe-if-changed' test/configure.test.ts test/server.test.ts test/cli.test.ts` → 6 failures on the old code (Codex's run)
+
 ## Review triage
 
 - codex-plan r1: 9 findings

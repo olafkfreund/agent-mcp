@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
+import { ACP_PROBE_KEY, guardHash, recordProbe } from "../src/probes.ts";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -266,7 +266,8 @@ for (const mode of ["legacy", "auto"] as const) {
     const sentinel = "GUARD-ARG-SENTINEL";
     const server = await setup(t, {
       mode, elicit: () => answer,
-      config: { policy: { guard_probe: { codex: ["probe", sentinel] } } },
+      config: { policy: { guard_probe: { codex: ["probe", sentinel], agy: ["drop-guard"] },
+        coder_markers: { codex: { KEEP: "unchanged-marker", DROP: "old-marker" } } } },
     });
     assert.match(server.client.getNegotiatedProtocolVersion() ?? "", mode === "auto" ? /^2026-07-28$/ : /^2025-/);
     assert.equal((await server.call("config_preview")).reason, "declined");
@@ -310,6 +311,21 @@ for (const mode of ["legacy", "auto"] as const) {
     assert.equal((await server.call("config_preview", { patch: JSON.stringify({ policy: { guard_probe: { codex: [false, sentinel] } } }) })).reason,
       "invalid_patch");
     assert.ok(![...server.seen, ...server.forms].join().includes(sentinel));
+    const changed = await server.call("config_preview", { patch: JSON.stringify({ policy: {
+      guard_probe: { codex: ["new-guard", "new-arg"], agy: null }, coder_markers: { codex: { SAMPLE: "new-marker\nfake-line\u009b", DROP: null } },
+    } }) });
+    answer = { action: "decline" };
+    await server.call("config_apply", { preview_id: changed.preview_id });
+    const form = server.forms.at(-1)!;
+    assert.ok(form.includes('["new-guard","new-arg"]'));
+    assert.ok(form.includes('new-marker\\nfake-line\\u009b'));
+    assert.match(form, /Removed: [^\n]*guard_probe[^\n]*agy/);
+    assert.match(form, /Removed: [^\n]*coder_markers[^\n]*DROP/);
+    assert.doesNotMatch(form, /unchanged-marker|old-marker|drop-guard/);
+    assert.ok(!form.includes(sentinel));
+    const log = join(server.root, "state", "agent-mcp", "debug.log");
+    assert.doesNotMatch(server.seen.join() + server.stderr() + (existsSync(log) ? await readFile(log, "utf8") : ""),
+      /new-arg|new-marker|unchanged-marker|old-marker|drop-guard/);
   });
 
   test(`configuration without an elicitation handler with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
@@ -953,7 +969,11 @@ test("agents_list reports a missing guard until it has a result for this version
   assert.match(missing.server.notice, /claude 0\.0\.0 .*agent-mcp doctor --probe-if-changed/);
   assert.equal(server.text().split("\n")[1], missing.server.notice);
 
-  await recordProbe(dir, "claude", "0.0.0", { guard: { version: "0.0.0", passed: true } });
+  for (const command_hash of [undefined, guardHash(["other"])]) {
+    await recordProbe(dir, "claude", "0.0.0", { guard: { version: "0.0.0", passed: true, command_hash } });
+    assert.equal((await server.call("agents_list")).backends[0].probes.guard, "missing");
+  }
+  await recordProbe(dir, "claude", "0.0.0", { guard: { version: "0.0.0", passed: true, command_hash: guardHash(["unused"]) } });
   await recordProbe(dir, "claude", "9.9.9", { guard: { version: "9.9.9", passed: false } });
   const recorded = await server.call("agents_list");
   assert.deepEqual(recorded.backends[0].probes, { model: "not_needed", guard: "ok" });

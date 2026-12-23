@@ -326,6 +326,14 @@ export class ConfigError extends Error {
   }
 }
 
+export function parseConfigJson(text: string): unknown {
+  // zod skips a __proto__ key without validating it, so a rule keyed by it would vanish (#114 review).
+  return JSON.parse(text, (key, item) => {
+    if (key === "__proto__") throw new Error("__proto__ is not allowed as a key");
+    return item;
+  });
+}
+
 function readJsonBytes(file: string, kind: "config" | "overlay") {
   let bytes: Buffer;
   try {
@@ -336,11 +344,7 @@ function readJsonBytes(file: string, kind: "config" | "overlay") {
   }
   let value: unknown;
   try {
-    // zod skips a __proto__ key without validating it, so a rule keyed by it would vanish (#114 review).
-    value = JSON.parse(bytes.toString("utf8"), (key, item) => {
-      if (key === "__proto__") throw new Error("__proto__ is not allowed as a key");
-      return item;
-    });
+    value = parseConfigJson(bytes.toString("utf8"));
   } catch (error) {
     throw new ConfigError(kind, `${file}: invalid JSON: ${(error as Error).message}`);
   }
@@ -397,7 +401,6 @@ export function loadConfig(env: Env = process.env): Config {
     }
   }
   for (const guard of Object.values(policy.required_guards).flat()) guard.path = expand(guard.path);
-  for (const [id, command] of Object.entries(policy.guard_probe)) policy.guard_probe[id] = command.map(expand);
   for (const entry of Object.values(config.backends) as Config["backends"]["claude"][]) {
     if (entry.binary) entry.binary = expand(entry.binary);
   }

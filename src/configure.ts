@@ -4,7 +4,7 @@ import { access, chmod, lstat, mkdir, readFile, stat, unlink, writeFile } from "
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { codexHomes, ConfigError, configDir, configSchema, expandHome, loadRawBase, stateDir, type Config } from "./config.ts";
+import { codexHomes, configDir, configSchema, expandHome, loadRawBase, parseConfigJson, stateDir, type Config } from "./config.ts";
 import { apply, unifiedDiff, writable } from "./install.ts";
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -215,11 +215,11 @@ export async function loadPreview(id: string, now = new Date(), env = process.en
 /** Text a config value controls, made safe for a form or terminal: no control characters (C0, DEL, C1). */
 export function printable(text: string): string {
   // oxlint-disable-next-line no-control-regex -- this regex matches control characters so they can be escaped
-  return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 /** One line per loosening key; JSON quoting keeps a key with newlines on its own line. */
-export const looseningLines = (keys: string[]) => keys.map((key) => `Loosening: ${JSON.stringify(key)}`);
+export const looseningLines = (keys: string[]) => keys.map((key) => printable(`Loosening: ${JSON.stringify(key)}`));
 
 export function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -242,27 +242,32 @@ function mergeOverlay(base: unknown, overlay: unknown, overrides?: string[], pat
   };
 }
 
-function readOverlay(): Record<string, unknown> {
+function readOverlay(): Record<string, unknown> | undefined {
   const path = process.env.AGENT_MCP_CONFIG;
   if (!path) return {};
   try {
-    const overlay: unknown = JSON.parse(readFileSync(expandHome(path), "utf8"));
-    if (!isObject(overlay)) throw new Error("expected a JSON object");
-    return overlay;
-  } catch (error) {
-    throw new ConfigError("overlay", (error as Error).message);
+    const overlay = parseConfigJson(readFileSync(expandHome(path), "utf8"));
+    if (isObject(overlay)) return overlay;
+  } catch {
+    return undefined;
   }
 }
 
 function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, overlay: Record<string, unknown>, target: string) {
-  const raw = mergePatch(base.raw, patch);
+  const text = settingsJson(mergePatch(base.raw, patch));
+  let raw: unknown;
+  try {
+    raw = parseConfigJson(text);
+  } catch {
+    return undefined;
+  }
   const before = configSchema.safeParse(mergeOverlay(base.raw, overlay));
   const overlay_overrides: string[] = [];
   const after = configSchema.safeParse(mergeOverlay(raw, overlay, overlay_overrides));
   // loadConfig validates the base on its own before loading an overlay.
   if (!configSchema.safeParse(raw).success || !before.success || !after.success) return undefined;
   return {
-    raw, before: before.data, after: after.data, overlay_overrides,
+    raw, text, before: before.data, after: after.data, overlay_overrides,
     diff: unifiedDiff(target, settingsJson(redact(base.raw)), settingsJson(redact(raw))),
     loosening: [...new Set([...loosening(base.raw, raw, after.data), ...loosening(before.data, after.data)])],
   };
@@ -271,7 +276,8 @@ function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, over
 export async function previewConfig(patch: unknown) {
   const target = join(configDir(), "config.json");
   const base = loadRawBase();
-  const change = configChange(base, patch, readOverlay(), target);
+  const overlay = readOverlay();
+  const change = overlay && configChange(base, patch, overlay, target);
   if (!change) return { reason: "invalid_patch" };
   const { before, after, diff, loosening, overlay_overrides } = change;
   const managed = await isManaged(target, before);
@@ -284,6 +290,29 @@ export async function previewConfig(patch: unknown) {
   };
 }
 
+function confirmationLines(previous: unknown, next: unknown): string[] {
+  function section(value: unknown, key: string) {
+    const entry = isObject(value) ? own(value, key) : undefined;
+    return isObject(entry) ? entry : {};
+  }
+  const lines: string[] = [];
+  function compare(path: string[], before: Record<string, unknown>, after: Record<string, unknown>) {
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      const value = own(after, key);
+      if (isDeepStrictEqual(own(before, key), value)) continue;
+      const entry = [...path, key].map((part) => JSON.stringify(part)).join(".");
+      lines.push(printable(value === undefined ? `Removed: ${entry}` : `Set: ${entry} = ${JSON.stringify(value)}`));
+    }
+  }
+  const before = section(previous, "policy"), after = section(next, "policy");
+  compare(["policy", "guard_probe"], section(before, "guard_probe"), section(after, "guard_probe"));
+  const oldMarkers = section(before, "coder_markers"), markers = section(after, "coder_markers");
+  for (const id of new Set([...Object.keys(oldMarkers), ...Object.keys(markers)])) {
+    compare(["policy", "coder_markers", id], section(oldMarkers, id), section(markers, id));
+  }
+  return lines;
+}
+
 export async function prepareConfigApply(id: string) {
   // Fail closed: any depth other than unset, empty or 0, malformed values included, is a delegated run.
   if (!["", "0"].includes(process.env.AGENT_MCP_DEPTH ?? "")) return { reason: "delegated" } as const;
@@ -293,11 +322,13 @@ export async function prepareConfigApply(id: string) {
   const base = loadRawBase();
   if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" } as const;
   const overlay = readOverlay();
+  if (!overlay) return { reason: "invalid_patch" } as const;
   const change = configChange(base, preview.patch, overlay, target);
   if (!change) return { reason: "invalid_patch" } as const;
   const managed = { reason: "managed", config: settingsJson(redact(change.raw)) } as const;
   return {
     id, target, base, preview, overlay, change, managed,
+    confirmationLines: confirmationLines(base.raw, change.raw),
     loosening: [...new Set([...preview.loosening, ...change.loosening])],
     digest: sha256(Buffer.from(JSON.stringify([preview, overlay]))),
   };
@@ -322,7 +353,7 @@ export async function writeConfigPreview(
     return { reason: "target_changed" };
   }
   const backup = await apply({
-    path: target, before: base.bytes.toString("utf8"), after: settingsJson(change.raw), snippet: "",
+    path: target, before: base.bytes.toString("utf8"), after: change.text, snippet: "",
   }, destination, new Date());
   // shortcut: another process can write between the hash check above and the rename; its write survives in the .bak.
   await unlink(join(stateDir(), "config-previews", `${id}.json`)).catch(() => {});
