@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: backend output holding U+2028 or U+2029 is read whole. Such a message was dropped, so a run could end `succeeded`
+  with an older answer, or wait for its timeout (#221).
+- Fixed: a Codex exec run that reconnects and then succeeds no longer reports `error`, and Codex's four spend-limit errors
+  end a run as `quota_exhausted` (#221).
 - Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
   mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session

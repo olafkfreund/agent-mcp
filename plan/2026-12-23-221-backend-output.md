@@ -97,6 +97,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `node --test --test-name-pattern='#221' test/codex.test.ts` → 2 failed: the line came back in three pieces, and no record was received
+- 1: `node --test --test-name-pattern='#221|#63' test/codex.test.ts` → 4 passed, the held-open test included
+- 2 red: `node --test --test-name-pattern='#89' test/codex.test.ts` → 2 failed: no failure class, and the reconnect notice as `error`
+- 2: `node --test --test-name-pattern='#89' test/codex.test.ts` → 2 passed
+- 3: CHANGELOG.md
+- O1: `node --test --test-name-pattern='#221' test/codex.test.ts` → 2 passed
+- O2: `node --test --test-name-pattern='#89' test/codex.test.ts` → 2 passed, `error` undefined after a recovery
+- O3: `node --test --test-name-pattern='#89' test/codex.test.ts` → 2 passed, all four names in both handlers
+- 1: `lint, both type checks and all tests, in parallel parts` → 1079 passed, 0 failed, 1 skipped
+
 ## Review triage
 
 - codex-plan r1: 4 findings

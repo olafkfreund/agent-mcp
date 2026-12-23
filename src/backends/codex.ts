@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Config } from "../config.ts";
@@ -140,7 +140,9 @@ export function failureOf(info: CodexErrorInfo | null | undefined): Failure | un
     && Object.values(info).some((value) => (value as { httpStatusCode?: unknown } | null)?.httpStatusCode === 401)) {
     return "auth_required";
   }
-  if (info === "usageLimitExceeded" || info === "sessionBudgetExceeded" || info === "rateLimitExceeded") return "quota_exhausted";
+  if (info === "usageLimitExceeded" || info === "sessionBudgetExceeded" || info === "rateLimitExceeded"
+    || info === "apiKeySpendLimitExceeded" || info === "projectSpendLimitExceeded"
+    || info === "organizationSpendLimitExceeded" || info === "gatewaySpendLimitExceeded") return "quota_exhausted";
   return undefined;
 }
 
@@ -313,6 +315,24 @@ function parseStructured(text: string, schema: RunSpec["output_schema"], sink: E
 /** How long after a backend exits its output may stay open before launch stops reading it (#63). */
 const CLOSE_GRACE_MS = 2_000;
 
+/** Lines end at \n only: readline also ends them at U+2028 and U+2029, which JSON allows inside a string (#221). */
+export function readLines(input: Readable, onLine: (line: string) => void): void {
+  // Parts of the open line, joined once: searching one growing string again would be quadratic on a long line.
+  let parts: string[] = [];
+  const emit = () => {
+    const line = parts.join("");
+    parts = [];
+    onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
+  };
+  input.setEncoding("utf8").on("data", (chunk: string) => {
+    const pieces = chunk.split("\n");
+    for (const [index, piece] of pieces.entries()) {
+      if (piece) parts.push(piece);
+      if (index < pieces.length - 1) emit();
+    }
+  }).once("end", () => { if (parts.length) emit(); });
+}
+
 /** A backend child in its own process group, speaking NDJSON on stdout. The agy adapter uses it too. */
 export async function launch<T>(
   binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void,
@@ -363,7 +383,7 @@ export async function launch<T>(
       resolve({ exit_code, signal });
     });
   });
-  createInterface({ input: child.stdout! }).on("line", (line) => {
+  readLines(child.stdout!, (line) => {
     let message: T;
     try {
       message = JSON.parse(line);
@@ -950,7 +970,7 @@ async function startExec(
     const failure = status === "failed" && typeof turnFailed === "string" && execUnauthorized.test(turnFailed)
       ? "auth_required" as const : undefined;
     return {
-      ...exit, status, error, usage, final_text: finalText, session_id: sessionId, denied_actions: [],
+      ...exit, status, error: status === "failed" ? error : undefined, usage, final_text: finalText, session_id: sessionId, denied_actions: [],
       ...(failure && { failure }),
       structured_output: status === "succeeded" ? parseStructured(finalText, spec.output_schema, sink) : undefined,
     };
