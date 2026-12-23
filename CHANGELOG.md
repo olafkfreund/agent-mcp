@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-23
+
 - Fixed: backend output holding U+2028 or U+2029 is read whole. Such a message was dropped, so a run could end `succeeded`
   with an older answer, or wait for its timeout (#221).
 - Fixed: a Codex exec run that reconnects and then succeeds no longer reports `error`, and Codex's four spend-limit errors
