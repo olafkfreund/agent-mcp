@@ -786,6 +786,159 @@ test("confirm refuses worktree made dirty after check and keeps the file", { ski
   assert.ok(!existsSync(lock), "lock must be released");
 });
 
+for (const flag of ["assume-unchanged", "skip-worktree"]) {
+  test(`#225 O3: preview and confirmation keep an edit hidden by ${flag}`, { skip: !linux }, async (t) => {
+    const { stateDir, config, create, records } = await cleaning(t);
+    const wt = await create("HEAD", "hidden-edit");
+    const args = { stateDir, config, now: Date.now() + 30 * DAY };
+    const { items } = await cleanWorktrees(args);
+    assert.equal(items.length, 1);
+    const lock = await lockPathOf(wt.path);
+    const file = join(wt.path, "tracked.txt");
+    const result = await cleanConfirmed({ ...args, token: items, hooks: {
+      afterCheck: async () => {
+        await git(wt.path, "update-index", `--${flag}`, "tracked.txt");
+        await writeFile(file, "hidden edit\n");
+      },
+    } });
+    assert.equal(await readFile(file, "utf8"), "hidden edit\n");
+    assert.deepEqual(result.removed, []);
+    assert.deepEqual(result.failures, [{ path: wt.path, reason: "index flags" }]);
+    assert.deepEqual(await records(), ["hidden-edit.json"]);
+    assert.ok(!existsSync(lock));
+    const previews = await Promise.all([cleanWorktrees(args), cleanWorktrees({ ...args, includeDirty: true })]);
+    for (const preview of previews) {
+      assert.deepEqual(preview.entries, [{ path: wt.path, outcome: "kept", why: "index flags" }]);
+      assert.deepEqual(preview.items, []);
+    }
+  });
+}
+
+test("#225 O3: a sparse checkout is removable once the skip-worktree path is absent", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create } = await cleaning(t);
+  await mkdir(join(source, "excluded"));
+  await writeFile(join(source, "excluded", "file"), "committed\n");
+  await git(source, "add", "excluded");
+  await git(source, "commit", "-m", "add excluded file");
+  const wt = await create();
+  await git(wt.path, "sparse-checkout", "set", "--no-cone", "/tracked.txt");
+  assert.match(await git(wt.path, "ls-files", "-v"), /^S excluded\/file$/m);
+  assert.ok(!existsSync(join(wt.path, "excluded", "file")));
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  await mkdir(join(wt.path, "excluded"));
+  const present = join(wt.path, "excluded", "file");
+  await writeFile(present, "committed\n");
+  assert.deepEqual((await cleanWorktrees(args)).entries, [{ path: wt.path, outcome: "kept", why: "index flags" }]);
+  assert.equal(await readFile(present, "utf8"), "committed\n");
+  await rm(present);
+  const { items } = await cleanWorktrees(args);
+  assert.equal(items.length, 1);
+  const result = await cleanConfirmed({ ...args, token: items });
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(result.removed.map(({ path }) => path), [wt.path]);
+  assert.ok(!existsSync(wt.path));
+  assert.equal(await readFile(join(source, "excluded", "file"), "utf8"), "committed\n");
+});
+
+test("#225 O4: late untracked work survives status.showUntrackedFiles=no", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create } = await cleaning(t);
+  await git(source, "config", "status.showUntrackedFiles", "no");
+  const wt = await create();
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const { items } = await cleanWorktrees(args);
+  assert.equal(items.length, 1);
+  const lock = await lockPathOf(wt.path);
+  const file = join(wt.path, "late.txt");
+  const result = await cleanConfirmed({ ...args, token: items, hooks: {
+    afterCheck: () => writeFile(file, "keep me"),
+  } });
+  assert.equal(await readFile(file, "utf8"), "keep me");
+  assert.deepEqual(result.removed, []);
+  assert.deepEqual(result.failures, [{ path: wt.path, reason: "uncommitted changes" }]);
+  assert.ok(!existsSync(lock));
+});
+
+test("#225 O4: a process entering a clean worktree after the first check keeps it", { skip: !linux }, async (t) => {
+  const { stateDir, config, create } = await cleaning(t);
+  const wt = await create();
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const { items } = await cleanWorktrees(args);
+  assert.equal(items.length, 1);
+  const lock = await lockPathOf(wt.path);
+  const result = await cleanConfirmed({ ...args, token: items, hooks: {
+    afterCheck: async () => {
+      const child = spawn(process.execPath, ["-e", 'process.send("ready"); setInterval(() => {}, 60000)'], {
+        cwd: wt.path, stdio: ["ignore", "ignore", "ignore", "ipc"],
+      });
+      t.after(() => { child.kill(); });
+      await once(child, "message");
+    },
+  } });
+  assert.equal(await readFile(join(wt.path, "tracked.txt"), "utf8"), "tracked\n");
+  assert.deepEqual(result.removed, []);
+  assert.deepEqual(result.failures, [{ path: wt.path, reason: "in use by a process" }]);
+  assert.ok(!existsSync(lock));
+});
+
+test("#225 O4: confirmation can run from inside the clean worktree", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create } = await cleaning(t);
+  const wt = await create();
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const { items } = await cleanWorktrees(args);
+  assert.equal(items.length, 1);
+  const script = `import { cleanConfirmed } from ${JSON.stringify(new URL("../src/worktrees.ts", import.meta.url).href)};
+    console.log(JSON.stringify(await cleanConfirmed(JSON.parse(process.argv[1]))));`;
+  const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", script,
+    JSON.stringify({ ...args, token: items })], { cwd: wt.path });
+  assert.deepEqual(JSON.parse(stdout).removed.map(({ path }: { path: string }) => path), [wt.path]);
+  assert.ok(!existsSync(wt.path));
+  assert.equal(await readFile(join(source, "tracked.txt"), "utf8"), "tracked\n");
+});
+
+for (const changed of ["first", "second"] as const) {
+  test(`#225 O4: a late edit in the ${changed} dirty worktree survives and cleanup continues`, { skip: !linux }, async (t) => {
+    const { source, stateDir, config, create, records } = await cleaning(t);
+    const first = await create("HEAD", "dirty-01");
+    const second = await create("HEAD", "dirty-02");
+    const clean = await create("HEAD", "clean-01");
+    for (const wt of [first, second]) await writeFile(join(wt.path, "work"), "saved in patch");
+    const args = { stateDir, config, now: Date.now() + 30 * DAY };
+    const { items } = await cleanWorktrees({ ...args, includeDirty: true });
+    assert.deepEqual(items.map(({ kind }) => kind), ["remove-dirty", "remove-dirty", "remove"]);
+    const locks = await Promise.all([first, second, clean].map(wt => lockPathOf(wt.path)));
+    const kept = changed === "first" ? first : second;
+    const keptId = changed === "first" ? "dirty-01" : "dirty-02";
+    const other = changed === "first" ? second : first;
+    const edit = async (runId: string) => {
+      const parent = dirname(kept.path);
+      const name = (await readdir(parent)).find(n => n.startsWith(`.agent-mcp-removing-${runId}-`));
+      assert.ok(name);
+      await writeFile(join(parent, name, "work"), "late edit");
+    };
+    const result = await cleanConfirmed({ ...args, token: items, hooks: {
+      afterMove: id => { if (changed === "first" && id === "dirty-02") return edit("dirty-01"); },
+      afterRemove: id => { if (changed === "second" && id === "dirty-01") return edit("dirty-02"); },
+    } });
+    assert.equal(await readFile(join(kept.path, "work"), "utf8"), "late edit");
+    assert.equal(result.refused, undefined);
+    assert.deepEqual(result.removed.map(({ path }) => path), [other.path, clean.path]);
+    assert.equal(result.failures[0]?.path, kept.path);
+    assert.match(result.failures[0]?.reason ?? "", /changed during cleanup.*work can't be saved exactly/);
+    assert.equal(result.failures.length, 1);
+    assert.deepEqual(result.leftClaims, []);
+    assert.deepEqual(result.leftLocks, []);
+    assert.deepEqual(await records(), [`${keptId}.json`]);
+    assert.ok(!existsSync(other.path) && !existsSync(clean.path));
+    assert.ok(locks.every(lock => !existsSync(lock)));
+    const base = join(stateDir, "worktree-patches");
+    const [journal] = await readdir(base);
+    assert.ok(existsSync(join(base, journal, "done")));
+    assert.ok(!existsSync(join(base, journal, `removing-${keptId}`)));
+    assert.match(await readFile(join(base, journal, keptId, "worktree.patch"), "utf8"), /saved in patch/);
+    assert.equal(await readFile(join(source, "tracked.txt"), "utf8"), "tracked\n");
+  });
+}
+
 /** A fixed set of trees in every state the default preview reports, for comparing outputs across versions (#182 O1). */
 async function o1Fixture(t: TestContext) {
   const context = await cleaning(t);

@@ -61,10 +61,23 @@ async function* walk(root: Buffer, prefix = Buffer.alloc(0) as Buffer): AsyncGen
   }
 }
 
+export function hiddenIndexEdits(tree: string, gitDir: string, commonDir: string): boolean {
+  const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
+  // Git clears visible skip-worktree flags in memory when sparse checkout is enabled.
+  const entries = run(tree, env, ["-c", "core.sparseCheckout=false", "ls-files", "-v", "-z"]).toString("latin1").split("\0");
+  return entries.some(entry => {
+    if (/^[Ss] /.test(entry)) {
+      const path = Buffer.concat([Buffer.from(tree + sep), Buffer.from(entry.slice(2), "latin1")]);
+      return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+    }
+    return /^[a-z] /.test(entry);
+  });
+}
+
 export async function refusals(tree: string, gitDir: string, commonDir: string) {
   const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
   if (run(tree, env, ["ls-files", "-u", "-z"]).length) return "unmerged entries";
-  if (/(?:^|\0)[a-zS] /.test(run(tree, env, ["ls-files", "-v", "-z"]).toString("latin1"))) return "index flags";
+  if (hiddenIndexEdits(tree, gitDir, commonDir)) return "index flags";
   if (/(?:^|\0)160000 /.test(run(tree, env, ["ls-files", "-s", "-z"]).toString("latin1")) ||
       lstatSync(join(tree, ".gitmodules"), { throwIfNoEntry: false })) return "submodules";
   let special = false;

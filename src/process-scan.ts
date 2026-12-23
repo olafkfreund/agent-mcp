@@ -62,7 +62,7 @@ function checkMountinfo(content: string, procRoot: string): boolean {
 }
 
 /**
- * Scan the same-uid processes we may inspect in procfs for any holder of `path`
+ * Scan the other same-uid processes we may inspect in procfs for any holder of `path`
  * (cwd, root, open fd, or writable memory mapping).
  */
 export async function scanTree(
@@ -99,7 +99,7 @@ export async function scanTree(
   }
 
   pids: for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
+    if (!/^\d+$/.test(entry) || entry === String(process.pid)) continue;
     const pidDir = join(procRoot, entry);
 
     let st;

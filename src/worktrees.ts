@@ -8,7 +8,7 @@ import { putBackFile } from "./cleanup.ts";
 import { worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
 import { scanTree } from "./process-scan.ts";
-import { capture, compare, fsyncDir, fsyncPublish, refusals, resolvedParent, writeRestoreMd } from "./worktree-patches.ts";
+import { capture, compare, fsyncDir, fsyncPublish, hiddenIndexEdits, refusals, resolvedParent, writeRestoreMd } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
@@ -398,8 +398,35 @@ async function checkWorktreeIdentity(
   }
 }
 
+const showUntracked = ["-c", "status.showUntrackedFiles=normal"];
+
 async function isWorktreeClean(path: string): Promise<boolean> {
-  return (await probe(path, ["status", "--porcelain", "--untracked-files=all"])) === "";
+  return (await probe(path, [...showUntracked, "status", "--porcelain"])) === "";
+}
+
+async function recheck(
+  record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker">,
+  expected: { gitDir: string; head: string },
+  compareContent?: (gitDir: string) => ReturnType<typeof compare>,
+): Promise<string | undefined> {
+  const { path, common_dir } = record;
+  try {
+    const identity = await checkWorktreeIdentity(record, expected);
+    if (!identity.ok) return identity.reason;
+    const scan = await scanTree(path);
+    if ("refuse" in scan) return scan.refuse;
+    if (compareContent) {
+      const reason = await refusals(path, identity.gitDir, common_dir);
+      if (reason) return reason;
+      const compared = await compareContent(identity.gitDir);
+      if (!compared.ok) return compared.reason;
+    } else {
+      if (hiddenIndexEdits(path, identity.gitDir, common_dir)) return "index flags";
+      if (!await isWorktreeClean(path)) return "uncommitted changes";
+    }
+  } catch {
+    return "could not recheck worktree";
+  }
 }
 
 async function removalReason(
@@ -579,6 +606,7 @@ async function previewOne(
   try {
     const idCheck = await checkWorktreeIdentity(record, { gitDir });
     if (!idCheck.ok) return kept(idCheck.reason);
+    if (hiddenIndexEdits(path, gitDir, common_dir)) return kept("index flags");
     if (!(await isWorktreeClean(path))) {
       // The default path never captures (#182 O1).
       if (dirtyStateDir === undefined) return kept("uncommitted changes");
@@ -826,6 +854,11 @@ export async function cleanConfirmed(
     heldLocks.clear();
   };
 
+  const restoreClaim = async ({ claimPath, recordPath }: { claimPath: string; recordPath: string }) => {
+    const put = await putBackFile(claimPath, recordPath);
+    if ("left" in put) leftClaims.push(put.left);
+  };
+
   const rollbackClaims = async (stranded = new Set<string>()) => {
     for (const claim of claims) {
       // A tree that didn't move back keeps its claim, so the open journal still owns it (#182 diff review).
@@ -833,8 +866,7 @@ export async function cleanConfirmed(
         leftClaims.push(claim.claimPath);
         continue;
       }
-      const put = await putBackFile(claim.claimPath, claim.recordPath);
-      if ("left" in put) leftClaims.push(put.left);
+      await restoreClaim(claim);
     }
   };
 
@@ -953,11 +985,11 @@ export async function cleanConfirmed(
         gitDir: gitDirByRunId.get(item.run_id),
       });
       await hooks?.afterClaim?.(item.run_id);
-      const recheck = await readRecordFile(claimPath, item.run_id);
-      if (!recheck || recheck.sha256 !== item.sha256) {
+      const claimed = await readRecordFile(claimPath, item.run_id);
+      if (!claimed || claimed.sha256 !== item.sha256) {
         return await refuse(`${item.path}: record changed`);
       }
-      if (item.kind === "drop" && !(await dropEligible(item.path, recheck.record.common_dir))) {
+      if (item.kind === "drop" && !(await dropEligible(item.path, claimed.record.common_dir))) {
         return await refuse(`${item.path}: no longer eligible to drop`);
       }
     }
@@ -966,35 +998,41 @@ export async function cleanConfirmed(
 
     phaseOne = false;
     const moved: typeof dirty = [];
+    const recheckMoved = (item: typeof dirty[number]) => {
+      const record = recordsByRunId.get(item.run_id)!;
+      const { to, patches } = paths(item);
+      return recheck({ ...record, path: to }, { gitDir: gitDirByRunId.get(item.run_id)!, head: item.head },
+        gitDir => compare(to, gitDir, record.common_dir, patches));
+    };
+    const moveBack = async (item: typeof dirty[number]) => {
+      const { to } = paths(item);
+      const record = recordsByRunId.get(item.run_id)!;
+      // A HEAD change is a reason to roll back, never a reason to leave the tree at `to`.
+      const expected = { gitDir: gitDirByRunId.get(item.run_id)! };
+      if (await exists(item.path)) throw new Error(`original path taken; worktree kept at ${to}`);
+      const check = await checkWorktreeIdentity({ ...record, path: to }, expected);
+      if (!check.ok) throw new Error(check.reason);
+      await git(record.common_dir, ["worktree", "move", "--", to, item.path]);
+      const back = await checkWorktreeIdentity(record, expected);
+      if (!back.ok) throw new Error(back.reason);
+    };
     try {
       for (const item of dirty) {
         const record = recordsByRunId.get(item.run_id)!;
-        const gitDir = gitDirByRunId.get(item.run_id)!;
-        const { to, patches } = paths(item);
+        const { to } = paths(item);
         if (await exists(to)) throw new Error(`destination exists: ${to}`);
         await git(record.common_dir, ["worktree", "move", "--", item.path, to]);
         moved.push(item);
         await hooks?.afterMove?.(item.run_id);
-        const checked = await checkWorktreeIdentity({ ...record, path: to }, { gitDir, head: item.head });
-        if (!checked.ok) throw new Error(checked.reason);
-        await checkDirty(to, gitDir, record.common_dir);
-        const compared = await compare(to, gitDir, record.common_dir, patches);
-        if (!compared.ok) throw new Error(compared.reason);
+        const reason = await recheckMoved(item);
+        if (reason) throw new Error(reason);
       }
     } catch (error) {
       const stranded = new Set<string>();
       for (const item of moved.reverse()) {
         const { to } = paths(item);
-        const record = recordsByRunId.get(item.run_id)!;
-        // gitDir only: a HEAD change is a reason to roll back, never a reason to leave the tree at `to`.
-        const expected = { gitDir: gitDirByRunId.get(item.run_id)! };
         try {
-          if (await exists(item.path)) throw new Error(`original path taken; worktree kept at ${to}`);
-          const check = await checkWorktreeIdentity({ ...record, path: to }, expected);
-          if (!check.ok) throw new Error(check.reason);
-          await git(record.common_dir, ["worktree", "move", "--", to, item.path]);
-          const back = await checkWorktreeIdentity(record, expected);
-          if (!back.ok) throw new Error(back.reason);
+          await moveBack(item);
           if (item === moved[0]) await hooks?.duringMoveBack?.(item.run_id);
         } catch (failure) {
           failures.push({ path: to, reason: message(failure) });
@@ -1011,6 +1049,21 @@ export async function cleanConfirmed(
     for (const item of dirty) {
       const { to, patches } = paths(item);
       const record = recordsByRunId.get(item.run_id)!;
+      const claim = claimPaths(item.run_id);
+      const reason = await recheckMoved(item);
+      if (reason) {
+        const changed = `changed during cleanup: ${reason}`;
+        try {
+          await moveBack(item);
+          await hooks?.duringMoveBack?.(item.run_id);
+          await restoreClaim(claim);
+          failures.push({ path: item.path, reason: changed });
+        } catch (error) {
+          leftClaims.push(claim.claimPath);
+          failures.push({ path: to, reason: `${changed}; could not restore worktree at ${item.path}: ${message(error)}` });
+        }
+        continue;
+      }
       try {
         await fsyncPublish(join(journal, `removing-${item.run_id}`), "");
         await hooks?.afterRemoving?.(item.run_id);
@@ -1019,30 +1072,26 @@ export async function cleanConfirmed(
         await hooks?.afterRemove?.(item.run_id);
         const branchGone = await succeeds(record.common_dir, ["branch", "-d", "--", record.branch]);
         removed.push({ path: item.path, branchKept: !branchGone, patches });
-        await unlink(claimPaths(item.run_id).claimPath);
+        await unlink(claim.claimPath);
       } catch (error) {
         failures.push({ path: to, reason: message(error) });
-        leftClaims.push(...claims.filter(c => existsSync(c.claimPath)).map(c => c.claimPath));
-        return { failures, leftClaims, leftLocks, removed, dropped };
+        leftClaims.push(claim.claimPath);
       }
     }
-    // Phase 2: remove each worktree, re-verifying identity right before removal.
     for (const claim of claims) {
       if (claim.item.kind !== "remove") continue;
       const record = claim.record!;
-      const idCheck = await checkWorktreeIdentity(record, { gitDir: claim.gitDir, head: claim.item.head });
-      if (!idCheck.ok) {
-        const put = await putBackFile(claim.claimPath, claim.recordPath);
-        if ("left" in put) leftClaims.push(put.left);
-        failures.push({ path: claim.item.path, reason: idCheck.reason });
+      const reason = await recheck(record, { gitDir: claim.gitDir!, head: claim.item.head });
+      if (reason) {
+        await restoreClaim(claim);
+        failures.push({ path: claim.item.path, reason });
         continue;
       }
       try {
         // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
-        await git(record.common_dir, ["worktree", "remove", "--", claim.item.path]);
+        await git(record.common_dir, [...showUntracked, "worktree", "remove", "--", claim.item.path]);
       } catch {
-        const put = await putBackFile(claim.claimPath, claim.recordPath);
-        if ("left" in put) leftClaims.push(put.left);
+        await restoreClaim(claim);
         failures.push({ path: claim.item.path, reason: "git worktree remove failed" });
         continue;
       }
