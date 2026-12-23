@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: `worktree clean` could delete work it had not checked. It now checks each worktree again right before removing it,
+  also for edits hidden by index flags and for processes using it. Recovering an interrupted `--include-dirty` cleanup puts a
+  changed worktree back instead of deleting it, says what it will do, and no longer blocks other worktrees (#225).
 - Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
   mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session
