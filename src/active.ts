@@ -1,9 +1,11 @@
 // `agent-mcp runs --active [--short]` (#37): the active runs from the index, for a status line.
 // Lightweight imports only: no config, no zod, no reconcile, no writes.
-import { readFile, readdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs } from "node:util";
 import { readNewLines } from "./run-store.ts";
 import { ownerGone, type ProcessOwner } from "./policy.ts";
 import {
@@ -206,5 +208,96 @@ export async function followCommand(args: string[], {
     return signal.aborted ? 0 : fail(1);
   } finally {
     process.off("SIGINT", interrupt);
+  }
+}
+
+/** A store file's text, or undefined when it is gone, a link or no regular file. */
+async function storeFile(path: string): Promise<string | undefined> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "ELOOP") throw error;
+  });
+  if (!file) return;
+  try {
+    return (await file.stat()).isFile() ? await file.readFile("utf8") : undefined;
+  } finally {
+    await file.close();
+  }
+}
+
+/** A JSON object, or an empty one for damaged text. As `parsed` in report.ts, which loads zod. */
+function fields(text = ""): { [key: string]: unknown } {
+  try {
+    return Object(JSON.parse(text));
+  } catch {
+    return {};
+  }
+}
+
+// The roles run_start takes; src/run-schemas.ts has the same list, but loads zod.
+const ROLES = ["manager", "reviewer", "worker", "explorer"];
+const known = (values: readonly string[], value: unknown) => typeof value === "string" && values.includes(value);
+const time = (value: unknown): value is number => Number.isFinite(value);
+
+/**
+ * Every run, or one with a page of its events, as checked values only: a record that fails a check is passed over (#234).
+ * A request refused before a backend was picked is stored with an empty name.
+ */
+async function observe(stateDir: string, id: string | undefined, after: number) {
+  const runs = join(stateDir, "runs");
+  const folders = await readdir(runs, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return [];
+  });
+  const rows = [];
+  for (const folder of folders) {
+    const run_id = folder.name;
+    if (!folder.isDirectory() || !validId.test(run_id) || (id !== undefined && id !== run_id)) continue;
+    const meta = fields(await storeFile(join(runs, run_id, "meta.json")));
+    const { backend, kind, role } = Object(meta.request);
+    if (meta.run_id !== run_id || !known(RUN_STATES, meta.state) || !time(meta.created_at)
+      || !(meta.finished_at === undefined || time(meta.finished_at)) || !known([...BACKENDS, ""], backend) || !known(KINDS, kind)
+      || !(role === undefined || known(ROLES, role))) continue;
+    const row = {
+      run_id, backend, kind, role, state: meta.state, created_at: meta.created_at,
+      elapsed_s: ((meta.finished_at ?? Date.now()) - meta.created_at) / 1000,
+    };
+    if (id === undefined) {
+      rows.push(row);
+      continue;
+    }
+    // The text after the last newline is still being written.
+    const page = (await storeFile(join(runs, run_id, "events.ndjson")) ?? "").split("\n").slice(0, -1).slice(after, after + 100);
+    const events = page.flatMap((line) => {
+      const { t, type } = fields(line);
+      return time(t) ? [{ t, type: typeof type === "string" && eventType.test(type) ? type : "?" }] : [];
+    });
+    rows.push({ ...row, events, after_event: after + page.length }); // Damaged lines count too.
+  }
+  return rows.sort((a, b) => b.created_at - a.created_at);
+}
+
+/** `agent-mcp runs observe [<id> [--after-event N]]`: run and event metadata for a viewer (#234). */
+export async function observeCommand(args: string[]): Promise<number> {
+  const fail = (code: number, text: string) => {
+    process.stderr.write(`agent-mcp runs observe: ${text}\n`);
+    return code;
+  };
+  let id: string | undefined;
+  let after: number;
+  try {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { "after-event": { type: "string" } } });
+    const cursor = values["after-event"];
+    after = Number(cursor ?? 0);
+    [id] = positionals;
+    if (positionals.length > 1 || (id === undefined ? cursor !== undefined : !validId.test(id))
+      || !/^\d+$/.test(cursor ?? "0") || !Number.isSafeInteger(after)) throw new Error("usage");
+  } catch {
+    return fail(2, "usage: runs observe [<id> [--after-event N]]");
+  }
+  try {
+    process.stdout.write(`${JSON.stringify(await observe(activeStateDir(), id, after))}\n`);
+    return 0;
+  } catch {
+    return fail(1, "could not read the run store");
   }
 }

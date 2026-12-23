@@ -261,3 +261,105 @@ test("runs news reports a run that publishes an earlier finish after a scan, onc
   assert.match(await news(), new RegExp(`^- ${slow} `, "m"));
   assert.equal(await news(), "", "not twice");
 });
+
+const lines = (events: unknown[]) => events.map((event) => `${typeof event === "string" ? event : JSON.stringify(event)}\n`).join("");
+const failed = (run: Promise<unknown>) => run.then(() => assert.fail("must fail"), (error: { code: number; stdout: string; stderr: string }) => error);
+
+test("runs observe lists every run and pages through the events of one (#234)", async (t) => {
+  const { stateDir, plant, run } = await store(t);
+  const observe = async (...args: string[]) => JSON.parse((await run(["runs", "observe", ...args])).stdout);
+  await plant("old", { state: "failed", created_at: 1000, finished_at: 3500 }, false);
+  await plant("new", {
+    state: "succeeded", created_at: 5000, finished_at: 6000, request: { backend: "claude", kind: "implement", cwd: "/x", role: "worker", timeout_s: 60 },
+  }, false);
+  await plant("norole", { state: "timed_out", created_at: 2000, finished_at: 2001, request: { backend: "agy", kind: "review", cwd: "/x" } }, false);
+  // Refused before a backend was picked.
+  await plant("refused", { state: "failed", created_at: 500, finished_at: 500, request: { backend: "", kind: "ask", role: "reviewer" } }, false);
+  const old = { run_id: "old", backend: "codex", kind: "ask", role: "explorer", state: "failed", created_at: 1000, elapsed_s: 2.5 };
+  const done = { run_id: "new", backend: "claude", kind: "implement", role: "worker", state: "succeeded", created_at: 5000, elapsed_s: 1 };
+  assert.equal((await run(["runs", "observe"])).stdout, `${JSON.stringify([
+    done, { run_id: "norole", backend: "agy", kind: "review", state: "timed_out", created_at: 2000, elapsed_s: 0.001 }, old,
+    { run_id: "refused", backend: "", kind: "ask", role: "reviewer", state: "failed", created_at: 500, elapsed_s: 0 },
+  ])}\n`);
+  // A page is 100 lines, whether damaged or not. The last line is still being written.
+  const log = join(stateDir, "runs", "old", "events.ndjson");
+  const events = Array.from({ length: 103 }, (_, at) => ({ t: at + 1, type: "message", text: "x" }));
+  await writeFile(log, `${lines([...events.slice(0, 99), "damaged", ...events.slice(100)])}{"t":104,"type":"sta`);
+  const shown = events.map(({ t, type }) => ({ t, type }));
+  assert.equal((await run(["runs", "observe", "old", "--after-event", "0"])).stdout,
+    `${JSON.stringify([{ ...old, events: shown.slice(0, 99), after_event: 100 }])}\n`);
+  assert.deepEqual(await observe("old", "--after-event", "100"), [{ ...old, events: shown.slice(100), after_event: 103 }]);
+  await writeFile(log, 'tus"}\n', { flag: "a" });
+  assert.deepEqual(await observe("old", "--after-event", "103"), [{ ...old, events: [{ t: 104, type: "status" }], after_event: 104 }]);
+  assert.deepEqual(await observe("old", "--after-event", "104"), [{ ...old, events: [], after_event: 104 }]);
+  assert.deepEqual(await observe("new"), [{ ...done, events: [], after_event: 0 }]);
+  assert.deepEqual(await observe("unknown"), []);
+});
+
+test("runs observe reads nothing but valid values and changes nothing (#234)", async (t) => {
+  const { root, stateDir, plant, run } = await store(t);
+  const config = { XDG_CONFIG_HOME: join(root, "config") };
+  await mkdir(join(root, "config", "agent-mcp"), { recursive: true });
+  await writeFile(join(root, "config", "agent-mcp", "config.json"), "{ not json");
+  assert.equal((await run(["runs", "observe"], config)).stdout, "[]\n");
+  assert.equal(existsSync(stateDir), false);
+
+  const secret = "SENTINEL text", good = { state: "succeeded", created_at: 1, finished_at: 2 };
+  const request = { backend: "codex", kind: "ask", role: "worker" };
+  await plant("orphan", {
+    state: "running", created_at: Date.now() - 5000, owner: dead, model: secret, origin: secret, result: { final_text: secret },
+    request: { ...request, cwd: secret, prompt: secret },
+  });
+  const damaged: Record<string, unknown>[] = [
+    { run_id: secret }, { state: secret }, { created_at: secret }, { created_at: null }, { finished_at: secret }, { request: secret }, { request: null },
+    { request: { ...request, backend: secret } }, { request: { ...request, kind: secret } }, { request: { ...request, role: secret } }, { request: { ...request, role: "sentinel" } },
+  ];
+  for (const [at, fields] of damaged.entries()) await plant(`damaged-${at}`, { ...good, ...fields }, false);
+  for (const [id, text] of [["cut", "{"], ["null", "null"]] as const) {
+    await plant(id, good, false);
+    await writeFile(join(stateDir, "runs", id, "meta.json"), text);
+  }
+  await mkdir(join(stateDir, "runs", "empty"));
+  await writeFile(join(stateDir, "runs", "orphan", "events.ndjson"), lines([
+    "null", { type: "message", text: secret }, { t: secret, type: "message" }, { t: 1, type: secret }, { t: 2, type: "brand_new", name: secret }, { t: 3 },
+  ]));
+  // Links out of the store: a run folder, a record and a log.
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "meta.json"), JSON.stringify({ ...good, run_id: "folder", request }));
+  await writeFile(join(outside, "events.ndjson"), lines([{ t: 9, type: "outside" }]));
+  await symlink(outside, join(stateDir, "runs", "folder"));
+  await mkdir(join(stateDir, "runs", "record"));
+  await writeFile(join(outside, "record.json"), JSON.stringify({ ...good, run_id: "record", request }));
+  await symlink(join(outside, "record.json"), join(stateDir, "runs", "record", "meta.json"));
+  await plant("log", { ...good, request }, false);
+  await symlink(join(outside, "events.ndjson"), join(stateDir, "runs", "log", "events.ndjson"));
+
+  const contents = async () => Promise.all((await readdir(root, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name)).sort().map(async (path) => [path, await readFile(path, "utf8"), (await stat(path)).mtimeMs]));
+  const before = await contents();
+  const list = await run(["runs", "observe"], config);
+  const [orphan, log, ...rest] = JSON.parse(list.stdout);
+  assert.deepEqual([orphan.run_id, orphan.state, log.run_id, rest], ["orphan", "running", "log", []]);
+  assert.ok(orphan.elapsed_s >= 5 && orphan.elapsed_s < 300, `${orphan.elapsed_s}`);
+  const one = await run(["runs", "observe", "orphan"], config);
+  const [row] = JSON.parse(one.stdout);
+  assert.deepEqual([row.events, row.after_event], [[{ t: 1, type: "?" }, { t: 2, type: "brand_new" }, { t: 3, type: "?" }], 6]);
+  assert.deepEqual(JSON.parse((await run(["runs", "observe", "log"])).stdout)[0].events, []);
+  for (const id of ["folder", "record", "damaged-0", "cut"]) assert.equal((await run(["runs", "observe", id])).stdout, "[]\n");
+  assert.ok(!`${list.stdout}${list.stderr}${one.stdout}${one.stderr}`.includes("SENTINEL"));
+  assert.deepEqual(await contents(), before);
+});
+
+test("runs observe refuses bad arguments and reports a store it can't read (#234)", async (t) => {
+  const { stateDir, run } = await store(t);
+  for (const args of [["../x"], ["a", "b"], ["--after-event", "1"], ["a", "--after-event", "-1"], ["a", "--after-event", "1.5"],
+    ["a", "--after-event", "9007199254740993"], ["a", "--after-event"], ["a", "--SENTINEL"]]) {
+    const { code, stdout, stderr } = await failed(run(["runs", "observe", ...args]));
+    assert.deepEqual([code, stdout, stderr], [2, "", "agent-mcp runs observe: usage: runs observe [<id> [--after-event N]]\n"], args.join(" "));
+  }
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, "runs"), "");
+  const { code, stdout, stderr } = await failed(run(["runs", "observe"]));
+  assert.deepEqual([code, stdout, stderr], [1, "", "agent-mcp runs observe: could not read the run store\n"]);
+});

@@ -28,6 +28,7 @@ Commands:
   runs    [list [--state S] [--limit N]] | show <id>
   runs    --active [--short] | result <id> | news --project <dir>
   runs    --follow [<id>]
+  runs    observe [<id> [--after-event N]]: run and event metadata as JSON
   runs    report --since <UTC timestamp> [--until <UTC timestamp>] [--by route]
   runs    prune [--dry-run] | prune --confirm <token>: a preview prints a token,
           valid 10 minutes; only --confirm removes what it listed
@@ -72,6 +73,7 @@ export function main(argv: string[]): number | Promise<number> {
       });
     case "runs":
       // Read-only views skip configuration and the run manager.
+      if (argv[1] === "observe") return import("./active.ts").then(({ observeCommand }) => observeCommand(argv.slice(2)));
       if (argv[1] !== "why") {
         if (argv.includes("--follow")) return import("./active.ts").then(({ followCommand }) => followCommand(argv.slice(1)));
         if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));

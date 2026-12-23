@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added: `agent-mcp runs observe [<id> [--after-event N]]` prints all runs, or one run's event times and types in pages, as
+  JSON for a viewer. It reads the store only (#234).
+
 ## 0.2.0 — 2026-12-23
 
 - Fixed: backend output holding U+2028 or U+2029 is read whole. Such a message was dropped, so a run could end `succeeded`
