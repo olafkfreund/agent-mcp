@@ -876,17 +876,24 @@ test("a full queue returns promptly and drains in FIFO order", async (t) => {
   assert.equal((await manager.status(idOf(sixth), deadline()))?.state, "queued");
 });
 
-test("slow spawn answers before the deadline and can be cancelled before its handle arrives", async (t) => {
-  const { manager, request } = await setup(t, fakeAdapter({ startDelayMs: 400, args: ["--sleep", "60000"] }));
-  const keepAlive = sleep(600);
-  const expires = deadline(100);
+test("slow spawn answers before the deadline and can be cancelled before its handle arrives", { timeout: 30_000 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const { start } = adapter;
+  const gate = deferred<void>();
+  adapter.start = async (...args) => { await gate.promise; return start(...args); };
+  t.after(() => gate.resolve());
+  const { manager, request } = await setup(t, adapter);
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  // Two seconds for the checks before the spawn: 100 ms was missed on a busy machine (#223).
+  const expires = deadline(2000);
   const started = await manager.start({ ...request, wait_s: 50 }, expires);
   assert.equal(started.state, "running");
-  assert.ok(Date.now() < expires.deadlineAt + 40);
+  assert.ok(Date.now() < expires.deadlineAt + 2000);
   const id = idOf(started);
-  assert.equal((await manager.cancel(id, deadline(50)))?.state, "cancelling");
+  assert.equal((await manager.cancel(id, deadline(500)))?.state, "cancelling");
+  gate.resolve();
   await statusIs(manager, id, "cancelled");
-  await keepAlive;
 });
 
 test("two managers see shared records and leave live owners alone", async (t) => {

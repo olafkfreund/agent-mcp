@@ -270,9 +270,23 @@ function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, over
 
 export async function previewConfig(patch: unknown) {
   const target = join(configDir(), "config.json");
-  const base = loadRawBase();
-  const change = configChange(base, patch, readOverlay(), target);
-  if (!change) return { reason: "invalid_patch" };
+  let file = target;
+  let change, base;
+  try {
+    base = loadRawBase();
+    // The base on its own first, as loadConfig does: an overlay or the patch could hide its error (#223).
+    if (!configSchema.safeParse(base.raw).success) return { reason: "invalid_config", target };
+    file = process.env.AGENT_MCP_CONFIG || target;
+    const overlay = readOverlay();
+    change = configChange(base, patch, overlay, target);
+    if (!change) {
+      if (!configSchema.safeParse(mergeOverlay(base.raw, overlay)).success) return { reason: "invalid_config", target: file };
+      return { reason: "invalid_patch" };
+    }
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return { reason: "invalid_config", target: file }; // The file only: its contents can hold anything.
+  }
   const { before, after, diff, loosening, overlay_overrides } = change;
   const managed = await isManaged(target, before);
   const preview_id = await savePreview({ patch, sha256_of_base_bytes: sha256(base.bytes), loosening });
