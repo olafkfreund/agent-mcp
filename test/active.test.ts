@@ -312,7 +312,7 @@ test("runs observe reads nothing but valid values and changes nothing (#234)", a
   });
   const damaged: Record<string, unknown>[] = [
     { run_id: secret }, { state: secret }, { created_at: secret }, { created_at: null }, { finished_at: secret }, { request: secret }, { request: null },
-    { request: { ...request, backend: secret } }, { request: { ...request, kind: secret } }, { request: { ...request, role: secret } },
+    { request: { ...request, backend: secret } }, { request: { ...request, kind: secret } }, { request: { ...request, role: secret } }, { request: { ...request, role: "sentinel" } },
   ];
   for (const [at, fields] of damaged.entries()) await plant(`damaged-${at}`, { ...good, ...fields }, false);
   for (const [id, text] of [["cut", "{"], ["null", "null"]] as const) {

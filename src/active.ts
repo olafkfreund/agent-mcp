@@ -233,6 +233,8 @@ function fields(text = ""): { [key: string]: unknown } {
   }
 }
 
+// The roles run_start takes; src/run-schemas.ts has the same list, but loads zod.
+const ROLES = ["manager", "reviewer", "worker", "explorer"];
 const known = (values: readonly string[], value: unknown) => typeof value === "string" && values.includes(value);
 const time = (value: unknown): value is number => Number.isFinite(value);
 
@@ -254,7 +256,7 @@ async function observe(stateDir: string, id: string | undefined, after: number) 
     const { backend, kind, role } = Object(meta.request);
     if (meta.run_id !== run_id || !known(RUN_STATES, meta.state) || !time(meta.created_at)
       || !(meta.finished_at === undefined || time(meta.finished_at)) || !known([...BACKENDS, ""], backend) || !known(KINDS, kind)
-      || !(role === undefined || (typeof role === "string" && eventType.test(role)))) continue;
+      || !(role === undefined || known(ROLES, role))) continue;
     const row = {
       run_id, backend, kind, role, state: meta.state, created_at: meta.created_at,
       elapsed_s: ((meta.finished_at ?? Date.now()) - meta.created_at) / 1000,
