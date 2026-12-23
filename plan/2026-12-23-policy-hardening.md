@@ -144,6 +144,18 @@ Revert the merge. Older versions ignore the added fields of the recorded probe r
 - 4 red: `node --test --test-name-pattern='role model filters|rungOf|herdr probe passes|doctor adds a tools' test/routing.test.ts test/cli.test.ts` → 4 failed on the old code (Codex's run)
 - 5: `node --test test/secrets.test.ts test/runs.test.ts test/codex.test.ts test/agy-acp.test.ts test/agy.test.ts test/follow.test.ts` → 627 passed, 0 failed, rerun by the manager
 - 5 red: `the same command with the tests of 33e672c on the code of 188e26b` → 8 failures (Claude's run)
+- 6: docs/config.md
+- 6: docs/security.md
+- 6: docs/tools.md
+- 6: CHANGELOG.md
+- O2: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
+- O3: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
+- O4: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
+- O5: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
+- O6: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
+- O7: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
+- O8: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
+- O9: `lint, both type checks and all tests` → 1133 passed, 0 failed, 1 skipped; the tests named in Done when are among them
 
 ## Review triage
 

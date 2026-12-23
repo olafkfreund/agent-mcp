@@ -192,6 +192,8 @@ agent-mcp refuses, before any process starts:
 - an entry at, under or containing a protected path (`protected_path`);
 - an entry that is, contains, or lies under a credential path, the filesystem root or the home folder
   (`invalid_request`), after the project policy is applied;
+- `/proc`, `/sys`, anything below them, and a folder on one of those file systems under another path
+  (`invalid_request`): they show the environment of your other processes;
 - `read_dirs` on an `implement` run (`invalid_request`): agy writes to a granted folder without asking.
 
 agy is told which folders it may read. A symlink inside a granted folder that points elsewhere is not checked,
@@ -540,6 +542,8 @@ is the resolved path, or `""` when the request was refused before its
 With a [`routing`](config.md#routing) block (#118), every run's model and effort are checked against a floor:
 the highest of its role's floor, the reviewer floor for `kind: review`, its tier's floor and its domain's floor.
 A pair below it is refused with `below_floor`; a pair not on the ladder, when a floor applies, with `off_ladder`.
+A pair is on the ladder only when its effort matches the rung's exactly, so an effort the rung does not name, or
+none where the rung names one, is `off_ladder` too.
 The refusal carries `floor: { rung, reasons }`, and so does `run_result` for the refused run. A chained review
 keeps its reviewer pair and inherits the parent's `tier` and domain; its refusal is in the parent's `review`
 (`reason` and `run_id`), and `run_result` on that `run_id` gives the floor.
@@ -548,7 +552,8 @@ A `route` without `model` and `effort` picks a rung from route memory: the cheap
 passes and more passes than model failures, one rung lower if that is untested, else the tier's start rung,
 always raised to the floor. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
 the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
-three failures or two model failures. An unlabelled newest attempt is `label_missing`. Without a routing block
+three failures or two model failures. Rungs whose model the role's `allowed_models` leaves out are skipped, and
+`reasons` lists them; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is `label_missing`. Without a routing block
 the pick is `routing_unconfigured`.
 
 Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
