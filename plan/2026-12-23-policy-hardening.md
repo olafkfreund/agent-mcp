@@ -181,3 +181,11 @@ Revert the merge. Older versions ignore the added fields of the recorded probe r
 - agy-diff r1 F3 no tests for the effort cases with a floor => fixed (b91e840)
 - agy-diff r1 F4 a word with very many slashes overflows the stack => fixed (b91e840)
 - agy-diff r1 F5 the doctor's depth message has no test => fixed (b91e840)
+- codex-diff r2: 7 findings
+- codex-diff r2 F1 the changelog promises more than agy's ACP check gives => fixed (5b30a4e)
+- codex-diff r2 F2 the herdr depth check is a recorded probe, not a check per start => fixed (5b30a4e)
+- codex-diff r2 F3 assigned values under 16 characters are not masked => fixed (5b30a4e)
+- codex-diff r2 F4 only the pieces of one message are joined => fixed (5b30a4e)
+- codex-diff r2 F5 the new-version probe does not test the tool rules => fixed (5b30a4e)
+- codex-diff r2 F6 only a dry run lists the skipped rungs => fixed (5b30a4e)
+- codex-diff r2 F7 plain `doctor` is enough for herdr => fixed (5b30a4e)
