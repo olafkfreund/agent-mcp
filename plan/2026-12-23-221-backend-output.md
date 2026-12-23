@@ -114,3 +114,5 @@ None yet.
 - codex-plan r1 F2 [blocker] the containment step is heavy => rejected: the step left this plan for the heavy intent for #224; the tail is read on `end`, before `close`, so step 1 orders nothing new
 - codex-plan r1 F3 the containment test can pass while the bug remains => rejected: the step left this plan; the stronger test is a constraint in the intent for #224
 - codex-plan r1 F4 settlement misstated and chunk test not deterministic => fixed (plan/2026-12-23-221-backend-output.md)
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 [blocker] no single run shows an answer with both separators and no final newline becoming `final_text` => fixed (test/codex.test.ts)

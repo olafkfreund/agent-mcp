@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { Readable } from "node:stream";
@@ -939,6 +939,19 @@ test("an answer with U+2028 and U+2029 in the last, unterminated record is the r
   const outcome = await (await fake.start()).done;
   assert.equal(outcome.status, "succeeded");
   assert.equal(outcome.final_text, text);
+
+  // The answer as the last bytes before the exit, with no newline: read before the run settles.
+  const last = await harness(t, [], { mode: "exec", execEvents: [] });
+  const records = [{ type: "turn.completed", usage: {} }, { type: "item.completed", item: { id: "0", type: "agent_message", text } }];
+  await writeFile(join(last.cwd, "out"), records.map((record) => JSON.stringify(record)).join("\n"));
+  const binary = join(last.cwd, "codex");
+  await rename(binary, `${binary}.fake`);
+  // Only the run itself is replaced; the calls before it still reach the fake.
+  await writeFile(binary, `#!/bin/sh\ncase " $* " in *" exec "*) exec cat ${quote(join(last.cwd, "out"))};; esac\nexec ${quote(`${binary}.fake`)} "$@"\n`,
+    { mode: 0o700 });
+  const ended = await (await last.start()).done;
+  assert.equal(ended.status, "succeeded");
+  assert.equal(ended.final_text, text);
 });
 
 test("Codex classifies sign-in and quota failures from codexErrorInfo, in each handler (#89)", { timeout: 60_000 }, async (t) => {
