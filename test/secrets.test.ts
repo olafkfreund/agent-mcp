@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { maskEvent, maskSecrets } from "../src/secrets.ts";
+import { maskEvent, maskSecrets, StreamMask } from "../src/secrets.ts";
 
 const github = "gh" + "p_" + "a".repeat(36);
 const header = "-----BEGIN " + "RSA PRIVATE KEY-----";
@@ -18,9 +18,20 @@ test("each secret kind masks its value and respects word starts", () => {
     ["assignment", 'CLIENT_SECRET = "', body], ["private_key", "", [header, body, footer].join("\n")],
   ]) {
     assert.deepEqual(maskSecrets(prefix + value), { text: prefix + `[redacted:${kind}]`, kinds: [kind] });
-    assert.deepEqual(maskSecrets("word" + prefix + value), { text: "word" + prefix + value, kinds: [] });
+    // An assignment's name may have up to 64 word characters before its keyword.
+    const word = kind === "assignment" ? "w".repeat(65) : "word";
+    assert.deepEqual(maskSecrets(word + prefix + value), { text: word + prefix + value, kinds: [] });
   }
   for (const text of [github.slice(0, -1), "token = getToken(request)", "sk-" + body.slice(1)]) {
+    assert.deepEqual(maskSecrets(text), { text, kinds: [] });
+  }
+});
+
+test("an assignment is recognised by the end of its name; ordinary text is unchanged", () => {
+  for (const name of ["GITHUB_TOKEN=", '"access_token": "', "dbPassword: ", "my-app-client-secret = ", "w".repeat(64) + "token="]) {
+    assert.deepEqual(maskSecrets(name + body), { text: name + "[redacted:assignment]", kinds: ["assignment"] });
+  }
+  for (const text of ["GITHUB_TOKEN=short", "the page_token: see below", "tokenizer=" + body, "db_password_hint " + body]) {
     assert.deepEqual(maskSecrets(text), { text, kinds: [] });
   }
 });
@@ -56,6 +67,7 @@ test("events preserve keys, type strings, clean event identity, and deep and wid
 for (const [kind, fragment] of [
   ["jwt", segment + "." + segment + ".short "], ["private_key", header + "\n"],
   ["openai", "sk-" + "a".repeat(4096) + " "], ["aws", "AKIA" + "A".repeat(4096) + " "],
+  ["prefixed name", "token".repeat(12) + "-"], ["dashed name", "a-"], ["label", "x_token" + " ".repeat(255)],
 ]) {
   test(`5 MiB of ${kind} hard input masks in under 2000 ms`, () => {
     const size = 5 * 1024 * 1024;
@@ -63,6 +75,98 @@ for (const [kind, fragment] of [
     const start = performance.now();
     maskSecrets(text);
     const elapsed = performance.now() - start;
+    assert.ok(elapsed < 2000, `${elapsed} ms`);
+  });
+}
+
+/** What the log would hold for these pieces, and the most text that was held back at once. */
+function stream(pieces: Iterable<string>) {
+  const masker = new StreamMask();
+  let text = "";
+  let held = 0;
+  for (const piece of pieces) {
+    text += masker.feed(piece);
+    held = Math.max(held, masker.held.length);
+  }
+  return { text: text + masker.flush(), held };
+}
+
+const jwt = [segment, segment, body].join(".");
+const pem = [header, body, body, footer].join("\n");
+/** What the masker keeps back once it holds too much. */
+const TAIL = 16 * 1024 + 128;
+const secrets: [string, string][] = [
+  ["github", github], ["github", "github_" + "pat_" + "x_".repeat(11)], ["anthropic", "sk-" + "ant-" + body],
+  ["openai", "sk-" + "proj-" + body], ["google", "AI" + "za" + "x".repeat(35)], ["aws", "AK" + "IA" + "A".repeat(16)],
+  ["slack", "xo" + "xb-" + body], ["jwt", jwt], ["bearer", "Bearer " + body], ["assignment", "DB_PASSWORD=" + body],
+  ["assignment", '"access_token"\n :\n\n "' + body + '"'], ["assignment+github", "token:\n" + github], ["private_key", pem],
+];
+
+for (const [kind, secret] of secrets) {
+  test(`streamed text with a secret (${kind}, ${secret.length} characters) is masked alike at every split`, () => {
+    // Short text goes out at line breaks, long text without one by its length.
+    for (const [before, after] of [["one\ntwo ", " three\nfour"], ["", ""], ["word", "\n"], ["- ".repeat(9000), "-".repeat(20_000)]]) {
+      const whole = before + secret + after;
+      const expected = maskSecrets(whole).text;
+      if (before !== "word") assert.ok(expected.includes(`[redacted:${kind}]`));
+      for (let at = 0; at <= secret.length; at++) {
+        const cut = before.length + at;
+        assert.equal(stream([whole.slice(0, cut), whole.slice(cut)]).text, expected, `split at ${at}`);
+        // The cut that the length forces falls at every position too.
+        if (after.length === 20_000) assert.equal(stream([whole.slice(0, cut + TAIL), whole.slice(cut + TAIL)]).text, expected, `cut at ${at}`);
+      }
+      if (whole.length < 1000) assert.equal(stream(whole).text, expected, "one character at a time");
+    }
+  });
+}
+
+test("streamed text equals the masked whole for mixed, long and touching secrets", () => {
+  let seed = 1;
+  const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
+  const parts = [...secrets.map(([, secret]) => secret), header, footer, segment + ".", "token", "secret_", "Bearer ", "=", ":", "\n", "\n", " ", "-", ".", "x",
+    "a".repeat(4096), "b".repeat(5000) + "-", " ".repeat(255), "token=" + "a".repeat(4095) + "-", [segment, segment, "c".repeat(4095) + "-"].join("."), "line\n".repeat(900)];
+  for (let round = 0; round < 1500; round++) {
+    const whole = Array.from({ length: 1 + random(30) }, () => parts[random(parts.length)]).join("");
+    const pieces: string[] = [];
+    const most = [8, 300, 20_000][round % 3];
+    for (let at = 0; at < whole.length;) pieces.push(whole.slice(at, at += 1 + random(most)));
+    const { text, held } = stream(pieces);
+    assert.ok(text === maskSecrets(whole).text, `round ${round}: ${JSON.stringify(pieces).slice(0, 2000)}`);
+    assert.ok(held <= 32 * 1024, `round ${round} held ${held}`);
+  }
+});
+
+test("a release splits neither a label from its value nor a marker from what follows it", () => {
+  for (const pieces of [["Bearer " + body, "token:\n" + github, "token:\n" + github], [pem, footer]]) {
+    assert.equal(stream(pieces).text, maskSecrets(pieces.join("")).text);
+  }
+});
+
+test("a line break releases the text before it, but not a label that waits for its value", () => {
+  const masker = new StreamMask();
+  assert.equal(masker.feed("one"), "");
+  assert.equal(masker.feed(" line\ntwo"), "one line\n");
+  assert.equal(masker.feed("\npassword:\n"), "two\n");
+  assert.equal(masker.feed(body + "\n"), "password:\n[redacted:assignment]\n");
+  assert.equal(masker.feed(header + "\n" + body + "\n"), "");
+  assert.equal(masker.feed(footer + "\nend\n"), "[redacted:private_key]\nend\n");
+  assert.equal(masker.held.length, 1);
+  assert.equal(masker.flush(), "");
+});
+
+for (const [name, fragment] of [
+  ["a line without a space", "a"], ["labels", "token="], ["empty lines after a label", "token=\n"], ["short lines in unterminated keys", header + "\nb\nb\nb\n"],
+  ["tokens", github], ["long tokens in a row", [segment, segment, "c".repeat(4095) + "-"].join(".")], ["spaces", " "],
+]) {
+  test(`1 MiB of ${name} in small pieces is masked in under 2000 ms and holds at most 32 KiB`, () => {
+    const size = 1024 * 1024;
+    const whole = fragment.repeat(Math.ceil(size / fragment.length)).slice(0, size);
+    const expected = maskSecrets(whole).text;
+    const start = performance.now();
+    const { text, held } = stream(whole.match(/[^]{1,8}/g)!);
+    const elapsed = performance.now() - start;
+    assert.ok(text === expected);
+    assert.ok(held <= 32 * 1024, `${held} characters`);
     assert.ok(elapsed < 2000, `${elapsed} ms`);
   });
 }

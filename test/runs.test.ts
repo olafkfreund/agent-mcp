@@ -921,7 +921,7 @@ test("terminal status waits for completion and returns only the allowed event fi
   t.after(() => clearTimeout(keepAlive));
   const started = performance.now();
   const first = manager.status(id, { ...deadline(), wait_s: 2 });
-  emit({ t: 1, type: "message_delta", text: "private" });
+  emit({ t: 1, type: "message_delta", text: "private\n" });
   const page = await first;
   assert.equal(page?.state, "running");
   assert.ok(performance.now() - started < 1500);
@@ -956,7 +956,7 @@ test("terminal status waits a second through a queued run's start and first even
   const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
   const start = adapter.start;
   adapter.start = (spec, sink) => {
-    sink({ t: 1, type: "message_delta", text: "private" });
+    sink({ t: 1, type: "message_delta", text: "private\n" });
     return start(spec, sink);
   };
   const { manager, request, adapters } = await setup(t, adapter);
@@ -3209,7 +3209,7 @@ test("a failed event write is ignored, but a failed meta write still ends the ru
   });
 
 test("a burst of 200 events lands in order with fewer than 10 appends", async (t) => {
-  const events = Array.from({ length: 200 }, (_, t) => ({ t, type: "message_delta" as const, text: String(t) }));
+  const events = Array.from({ length: 200 }, (_, t) => ({ t, type: "message" as const, text: String(t) }));
   const firstAppend = deferred<void>();
   const release = deferred<void>();
   const adapter = fakeAdapter();
@@ -3263,7 +3263,7 @@ for (const storeFailure of [false, true]) {
     const releaseFirst = deferred<void>();
     const last = deferred<void>();
     const releaseLast = deferred<void>();
-    const events = [1, 2, 3].map(t => ({ t, type: "message_delta" as const, text: String(t) }));
+    const events = [1, 2, 3].map(t => ({ t, type: "message" as const, text: String(t) }));
     const { manager, request, stateDir } = await setup(t, adapter, {
       async appendEvents(path, text) {
         if (text.includes(JSON.stringify(events[0]))) {
@@ -5135,6 +5135,85 @@ test("event values and the result's denial path are masked (#174)", async (t) =>
   ]);
   assert.deepEqual(result?.denials, [denial]);
 });
+
+test("a secret split over streamed text is masked, whatever passes by between the pieces", async (t) => {
+  const github = "gh" + "p_" + "a".repeat(36);
+  const usage = { type: "usage" as const, usage: { total_tokens: 1 } };
+  const { log, result } = await recordToolEvents(t, [
+    { t: 1, type: "message_delta", text: "first line\nkey " + github.slice(0, 9) },
+    { t: 2, ...usage },
+    { t: 3, type: "warning", text: "slow" },
+    { t: 4, type: "message_delta", text: github.slice(9) + " is" },
+    { t: 5, type: "tool_call", name: "Read" },
+    { t: 6, type: "message_delta", text: "DB_PASSWORD=\n" },
+    { t: 7, type: "message_delta", text: "b".repeat(20) },
+    { t: 8, type: "message", text: "whole" },
+    { t: 9, type: "message_delta", text: "last words" },
+  ]);
+  assert.deepEqual(log, [
+    { t: 1, type: "message_delta", text: "first line\n" },
+    { t: 2, ...usage },
+    { t: 3, type: "warning", text: "slow" },
+    { t: 4, type: "message_delta", text: "key [redacted:github] is" },
+    { t: 5, type: "tool_call", name: "Read" },
+    { t: 7, type: "message_delta", text: "DB_PASSWORD=\n[redacted:assignment]" },
+    { t: 8, type: "message", text: "whole" },
+    { t: 9, type: "message_delta", text: "last words" },
+  ]);
+  assert.equal(result?.tool_calls, 1);
+});
+
+test("Claude's text blocks are whole, so blocks of side-by-side subagents are masked apart", async (t) => {
+  const github = "gh" + "p_" + "a".repeat(36);
+  const adapter = fakeAdapter({ id: "claude" });
+  adapter.start = async (_spec, sink) => {
+    for (const [t, text] of ["my token:", "word", github].entries()) sink({ t, type: "message_delta", text });
+    return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: Promise.resolve({ status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: [] }) };
+  };
+  const { manager, request, stateDir } = await setup(t, adapter);
+  manager.useConfig(configSchema.parse({
+    backends: { claude: { enabled: true } }, roles: { explorer: { claude: { model: "fake-model" } } },
+  }), new Map([["claude", adapter]]));
+  const id = idOf(await manager.start({ ...request, backend: "claude", wait_s: 3 }, deadline()));
+  const log = await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8");
+  assert.deepEqual(log.trimEnd().split("\n").map((line) => (JSON.parse(line) as Wire).text), ["my token:", "word", "[redacted:github]"]);
+});
+
+for (const end of ["cancelled", "failed", "timed_out", "shutdown", "retried"] as const) {
+  test(`a run that is ${end} in the middle of a line keeps its last words, masked`, async (t) => {
+    const github = "gh" + "p_" + "a".repeat(36);
+    const adapter = fakeAdapter();
+    const started = deferred<void>();
+    let attempts = 0;
+    adapter.start = async (_spec, sink) => {
+      for (const text of ["last words " + github.slice(0, 20), github.slice(20)]) sink({ t: 1, type: "message_delta", text });
+      started.resolve();
+      attempts++;
+      const failed = { status: "failed" as const, exit_code: 1, signal: null, final_text: "", denied_actions: [], error: end === "retried" ? "overloaded" : "broken" };
+      return {
+        pid: undefined, sessionId: () => undefined, send: async () => {},
+        // A backend that never answers its cancellation makes shutdown abandon the run.
+        cancel: () => end === "shutdown" ? new Promise<void>(() => {}) : Promise.resolve(),
+        done: end === "failed" || end === "retried" ? Promise.resolve(failed) : new Promise<BackendOutcome>(() => {}),
+      };
+    };
+    const { manager, request, stateDir } = await setup(t, adapter, {
+      config: { ...config, policy: { ...config.policy, transient_errors: ["overloaded"] } },
+    });
+    const keepAlive = setTimeout(() => {}, 6000);
+    t.after(() => clearTimeout(keepAlive));
+    const id = idOf(await manager.start({ ...request, ...(end === "timed_out" && { timeout_s: 1 }) }, deadline()));
+    await started.promise;
+    if (end === "cancelled") await manager.cancel(id, deadline());
+    if (end === "shutdown") await manager.shutdown(deadline(50));
+    await statusIs(manager, id, end === "shutdown" ? "cancelled" : end === "retried" ? "failed" : end);
+    const log = (await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line) as Wire);
+    assert.equal(attempts, end === "retried" ? 2 : 1);
+    assert.deepEqual(log.filter((event) => event.type === "message_delta").map((event) => event.text),
+      Array<string>(attempts).fill("last words [redacted:github]"));
+  });
+}
 
 test("the original answer and final.md survive one sorted warning (#174)", async (t) => {
   const aws = "AK" + "IA" + "A".repeat(16);
