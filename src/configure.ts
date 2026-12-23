@@ -4,7 +4,7 @@ import { access, chmod, lstat, mkdir, readFile, stat, unlink, writeFile } from "
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { codexHomes, configDir, configSchema, expandHome, loadRawBase, parseConfigJson, stateDir, type Config } from "./config.ts";
+import { codexHomes, ConfigError, configDir, configSchema, expandHome, loadRawBase, parseConfigJson, stateDir, type Config } from "./config.ts";
 import { apply, unifiedDiff, writable } from "./install.ts";
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -242,14 +242,15 @@ function mergeOverlay(base: unknown, overlay: unknown, overrides?: string[], pat
   };
 }
 
-function readOverlay(): Record<string, unknown> | undefined {
+function readOverlay(): Record<string, unknown> {
   const path = process.env.AGENT_MCP_CONFIG;
   if (!path) return {};
   try {
     const overlay = parseConfigJson(readFileSync(expandHome(path), "utf8"));
-    if (isObject(overlay)) return overlay;
-  } catch {
-    return undefined;
+    if (!isObject(overlay)) throw new Error("expected a JSON object");
+    return overlay;
+  } catch (error) {
+    throw new ConfigError("overlay", (error as Error).message);
   }
 }
 
@@ -275,10 +276,23 @@ function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, over
 
 export async function previewConfig(patch: unknown) {
   const target = join(configDir(), "config.json");
-  const base = loadRawBase();
-  const overlay = readOverlay();
-  const change = overlay && configChange(base, patch, overlay, target);
-  if (!change) return { reason: "invalid_patch" };
+  let file = target;
+  let change, base;
+  try {
+    base = loadRawBase();
+    // The base on its own first, as loadConfig does: an overlay or the patch could hide its error (#223).
+    if (!configSchema.safeParse(base.raw).success) return { reason: "invalid_config", target };
+    file = process.env.AGENT_MCP_CONFIG || target;
+    const overlay = readOverlay();
+    change = configChange(base, patch, overlay, target);
+    if (!change) {
+      if (!configSchema.safeParse(mergeOverlay(base.raw, overlay)).success) return { reason: "invalid_config", target: file };
+      return { reason: "invalid_patch" };
+    }
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return { reason: "invalid_config", target: file }; // The file only: its contents can hold anything.
+  }
   const { before, after, diff, loosening, overlay_overrides } = change;
   const managed = await isManaged(target, before);
   const preview_id = await savePreview({ patch, sha256_of_base_bytes: sha256(base.bytes), loosening });
@@ -322,7 +336,6 @@ export async function prepareConfigApply(id: string) {
   const base = loadRawBase();
   if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" } as const;
   const overlay = readOverlay();
-  if (!overlay) return { reason: "invalid_patch" } as const;
   const change = configChange(base, preview.patch, overlay, target);
   if (!change) return { reason: "invalid_patch" } as const;
   const managed = { reason: "managed", config: settingsJson(redact(change.raw)) } as const;

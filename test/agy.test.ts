@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -255,6 +255,22 @@ test("agy keeps only a configured transient error from stderr", { timeout: 20_00
   assert.equal(result.status, "failed");
   assert.equal(result.exit_code, 1);
   assert.equal(result.error, "connecting to sandbox server");
+});
+
+test("agy agents are read again at every start (#223)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  const [binary, agents] = [join(fake.cwd, "agy"), join(fake.cwd, "agents")];
+  await rename(binary, `${binary}.fake`);
+  await writeFile(binary, `#!/bin/sh\nif [ "$1" = agents ]; then exec cat ${quote(agents)}; fi\nexec ${quote(`${binary}.fake`)} "$@"\n`, { mode: 0o700 });
+  const started = async (agent: string) => (await (await fake.start({ agent })).done).status;
+  await writeFile(agents, "one\n");
+  assert.equal(await started("one"), "succeeded");
+  await assert.rejects(fake.start({ agent: "two" }), /unknown agy agent: two/);
+  await writeFile(agents, "two\n");
+  assert.equal(await started("two"), "succeeded");
+  await assert.rejects(fake.start({ agent: "one" }), /unknown agy agent: one/);
+  await rm(agents);
+  await assert.rejects(fake.start({ agent: "two" }), /agy agent discovery failed/);
 });
 
 test("agy probe and describe read the CLI", { timeout: 20_000 }, async (t) => {

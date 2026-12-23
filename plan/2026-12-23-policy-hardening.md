@@ -122,7 +122,8 @@ Revert the merge. Older versions ignore the added fields of the recorded probe r
 
 ## Deviations
 
-None yet.
+- Step 2: the public fix #223 (`plan/2026-12-23-223-small-fixes.md`) is merged into this branch, because both change
+  `src/configure.ts`. A broken overlay therefore gives #223's `invalid_config` with the file, not `invalid_patch`.
 
 ## Evidence
 

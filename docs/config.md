@@ -659,8 +659,9 @@ See [project-policy.md](project-policy.md) to diagnose and fix it.
 Under `$XDG_STATE_HOME/agent-mcp/` (`~/.local/state/agent-mcp/` by default):
 
 - `runs/<id>/`: `meta.json`, `events.ndjson`, `final.md` and files generated
-  for the backend. The directory is private (mode 0700). Runs are not pruned;
-  delete old directories yourself.
+  for the backend. The directory is private (mode 0700). Finished runs
+  are pruned after [`policy.retain_days`](#retain_days), 30 by default; `0`
+  keeps them.
 - `probes.json`: per backend `{version, ok, at, guard?}`, plus the herdr probe
   result. `ok` counts for that exact version only.
 - `config-previews/<id>.json`: saved merge patches and their base hashes.

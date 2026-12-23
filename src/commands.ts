@@ -14,7 +14,7 @@ import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
 import { backendAdapters } from "./server.ts";
-import { BACKENDS, FINAL_STATES, KINDS, UNFINISHED, validId } from "./states.ts";
+import { BACKENDS, FINAL_STATES, KINDS, RUN_STATES, UNFINISHED, validId } from "./states.ts";
 import { cleanConfirmed, cleanWorktrees } from "./worktrees.ts";
 import { saveCleanupToken, useCleanupToken, type CleanupKind } from "./cleanup.ts";
 
@@ -358,6 +358,10 @@ async function runsCommand(args: string[]): Promise<number> {
   if (action === "list") {
     const { values } = parse(rest, { state: { type: "string" }, limit: { type: "string" } });
     const limit = integer(values.limit, "limit");
+    if (limit !== undefined && (limit < 1 || limit > 200)) throw new UsageError("--limit must be 1 to 200");
+    if (values.state !== undefined && !(RUN_STATES as readonly string[]).includes(values.state)) {
+      throw new UsageError(`--state must be one of ${RUN_STATES.join(", ")}`);
+    }
     let runs;
     try {
       runs = await manage().manager.list({ state: values.state as RunState | undefined, limit });

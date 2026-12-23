@@ -396,7 +396,8 @@ Outside git the workspace checks are skipped and the verdict says
 ### 9. Retry and limits
 
 One retry, only for a configured transient error. A wall-clock timeout per run
-(default 1200 s), at most 4 concurrent runs, and cancellation of the whole
+(default 1200 s), at most 4 concurrent runs per
+server process (`policy.max_concurrent_runs`), and cancellation of the whole
 process group: a graceful stop, then SIGTERM, then SIGKILL after 10 s.
 
 ### 10. Output hygiene

@@ -313,7 +313,8 @@ test("preview validates the serialized base and the overlay with the config read
     assert.equal((await previewConfig(patch)).reason, "invalid_patch");
   }
   await writeFile(overlay, JSON.stringify(reserved));
-  assert.equal((await previewConfig({})).reason, "invalid_patch");
+  const broken = await previewConfig({});
+  assert.deepEqual(broken, { reason: "invalid_config", target: overlay });
   assert.equal(await readFile(target, "utf8"), "{}");
 });
 
