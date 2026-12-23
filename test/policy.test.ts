@@ -161,6 +161,26 @@ test("recovery rechecks the same worktree lock contents under the reap marker", 
   }
 });
 
+test("a reap marker that cannot be written leaves no recovery folder behind (#224)", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ pid: process.pid, start_time: "0", run_id: "stale" }));
+  const write = fs.writeFileSync;
+  const mock = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
+    if (String(args[0]).startsWith(`${lock}.reap/`)) throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+    return write(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(removeStaleLock(lock, "stale"), false);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(fs.existsSync(`${lock}.reap`), false, "the folder this call made is gone");
+  assert.equal(removeStaleLock(lock, "stale"), true, "the next recovery is not blocked");
+});
+
 test("several processes taking over one stale worktree lock admit one holder", {
   skip: process.platform !== "linux", timeout: 6000,
 }, async (t) => {

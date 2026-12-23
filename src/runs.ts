@@ -219,6 +219,10 @@ type Run = {
   /** A settled run's outcome and schema check, for a server that stops before finish() saved them (#224). */
   outcome?: BackendOutcome;
   schema?: SchemaMatch;
+  /** What finish() worked out from the checked snapshots, for a server that takes the run over before it is saved (#224). */
+  decided?: { verdict: Verdict; outcome: BackendOutcome; files: ResultFields["changed_files"] };
+  /** Inside adapter.start(): a process may exist that no handle can stop yet (#224). */
+  starting?: boolean;
   /** Who writes the final record. Checked and set with no await in between, so there is only one (#224). */
   writer?: "run" | "shutdown";
   /** finish() left the run reviewing; followReview() owns the rest (#35). */
@@ -297,9 +301,9 @@ function errorCode(error: string, transient: string[]): string {
 }
 
 /** A chained review as its implement run records it. */
-function reviewOf(child: Run, backend: string, result: RunResult | undefined): Review {
+function reviewOf(meta: Pick<Meta, "run_id" | "state" | "reason">, backend: string, result: RunResult | undefined): Review {
   return {
-    run_id: child.meta.run_id, backend, state: child.meta.state, ...(child.meta.reason && { reason: child.meta.reason }),
+    run_id: meta.run_id, backend, state: meta.state, ...(meta.reason && { reason: meta.reason }),
     ...(result && { final_text: result.final_text }),
     ...(result?.truncated && { truncated: true as const, final: result.final }),
     // A reviewer that is signed out or out of quota says so here too (#89).
@@ -383,6 +387,8 @@ export class RunManager {
   private readonly active = new Map<string, Run>();
   /** Final records of reviewed runs whose write failed, for the next reconcile (#224). */
   private readonly unsaved = new Map<string, Meta>();
+  /** Unsaved records whose last write has not ended yet (#224). */
+  private readonly writing = new Set<string>();
   /** Reviewing parents of a dead server whose review may be in an unreadable record: their worktree stays locked (#224). */
   private readonly keptParents = new Set<string>();
   /** Runs whose record could not be read last time: one may hold a worktree with its agent still at work (#224). */
@@ -1214,7 +1220,8 @@ export class RunManager {
             run.acpUnprobed = false;
             record({ t: Date.now(), type: "warning", text: "acp_unprobed" });
           }
-          const handle = await run.adapter.start(run.spec, record);
+          run.starting = true;
+          const handle = await run.adapter.start(run.spec, record).finally(() => { run.starting = false; });
           run.handle = handle;
           // Kept the moment it arrives: a stop during the write below no longer replaces it (#224).
           const done = handle.done.then((result) => {
@@ -1248,7 +1255,7 @@ export class RunManager {
         const error = outcome.error;
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
         if (run.stop || run.reviewStop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
-          error === "mcp_inventory_unexpected" || error === EVENT_UNHANDLED ||
+          error === "mcp_inventory_unexpected" || error === EVENT_UNHANDLED || error === "cleanup_failed" ||
           // Nobody can tell from here whether the session was already compacted (#209).
           run.spec.compact ||
           // The copy exists and may have worked already: a retry would fork the source a second time (#202).
@@ -1359,6 +1366,7 @@ export class RunManager {
     if (run.stop) outcome = { ...outcome, status: run.stop };
     outcome = withoutPrivateAnswer(outcome);
     const decision = verdict(before, after, outcome, run.spec.kind, schema);
+    run.decided = { verdict: decision, outcome, files };
     const session = outcome.session_id ?? run.handle?.sessionId();
     const prompt = run.originalPrompt;
     if (outcome.diagnostic) {
@@ -1461,7 +1469,7 @@ export class RunManager {
           await this.persist(run, { review: { run_id, backend, state: "queued" } });
           if (run.reviewStop) this.requestStop(child, run.reviewStop);
           await child.done;
-          review = reviewOf(child, backend, await this.result(run_id));
+          review = reviewOf(child.meta, backend, await this.result(run_id));
         }
       }
     } catch (error) {
@@ -1488,18 +1496,26 @@ export class RunManager {
     }
   }
 
-  /** Three tries within a second. After that the record waits in memory for a reconcile, and its active marker stays (#224). */
+  /**
+   * At most three tries, within one second for writes and pauses together. After that the record waits in memory for a
+   * reconcile, and its active marker stays (#224).
+   */
   private async saveReviewed(run: Run): Promise<void> {
     const meta = { ...run.meta };
+    const at = this.now() + 1_000;
+    const late = Symbol("late");
     for (let tries = 1; ; tries++) {
-      run.writes = run.writes.catch(() => {}).then(() => this.writeMeta(run.spec.runDir, meta));
-      try {
-        return await run.writes;
-      } catch (error) {
-        if (tries === 3) {
-          this.unsaved.set(meta.run_id, meta);
-          throw error;
+      const write = run.writes = run.writes.catch(() => {}).then(() => this.writeMeta(run.spec.runDir, meta));
+      const failure = await this.within(write.then(() => undefined, (error: unknown) => error ?? new Error("write failed")), at, () => late);
+      if (failure === undefined) return;
+      if (failure === late || tries === 3 || this.now() + 300 >= at) {
+        this.unsaved.set(meta.run_id, meta);
+        if (failure === late) {
+          // A recovery write must not land before this one, which would then overwrite it.
+          this.writing.add(meta.run_id);
+          void write.catch(() => {}).finally(() => this.writing.delete(meta.run_id));
         }
+        throw failure === late ? new Error("run record write timed out") : failure;
       }
       await sleep(300);
     }
@@ -1507,6 +1523,7 @@ export class RunManager {
 
   private async writeUnsaved(): Promise<void> {
     for (const [id, meta] of this.unsaved) {
+      if (this.writing.has(id)) continue;
       // The failure was logged when the run ended; the next reconcile tries again.
       if (!(await this.writeMeta(this.dir(id), meta).then(() => true, () => false))) continue;
       this.unsaved.delete(id);
@@ -1727,46 +1744,54 @@ export class RunManager {
   /**
    * A run that outlasted the shutdown budget is recorded now, because this process is about to exit. A settled run may
    * first finish saving itself and keeps its own result either way; any other is killed and recorded as cancelled.
+   * One whose process (or whose review's) is not known to be gone keeps its lock and a record that is not final: the
+   * next server's reconcile stops its group and recovers it (#224).
    */
   private async abandon(run: Run, until: number): Promise<void> {
     if (run.settled) {
       run.reviewStop ??= "cancelled";
       await this.within(run.done, until - TAKEOVER_MS, () => undefined);
     }
-    const child = run.review;
-    // The KILL sent to the review is not waited for: give its process a moment to be gone before the lock goes.
-    const gone = child?.handle?.done.then(() => undefined, () => undefined) ?? Promise.resolve();
-    await this.within(gone, this.now() + 500, () => undefined);
     if (run.writer) return;
-    run.writer = "shutdown";
-    let changes: Partial<Meta>;
-    let answer: string | undefined;
-    if (run.meta.state === "reviewing") {
-      // The implementer is done: it ends with its own verdict, and with the review's result if there is one.
-      const backend = run.meta.request.review_by!;
-      changes = {
-        state: run.meta.verdict!.status,
-        review: child && terminal(child.meta.state) ? reviewOf(child, backend, child.result)
-          : { ...run.meta.review, backend, state: "cancelled", reason: "cancelled" },
-      };
-    } else {
+    const reviewing = run.meta.state === "reviewing";
+    if (!reviewing) {
       run.finishing = true;
-      const outcome = run.settled && run.outcome ? withoutPrivateAnswer(run.outcome) : undefined;
-      if (!outcome) run.stop ??= "cancelled";
+      if (!this.decisionOf(run)) run.stop ??= "cancelled";
       await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
       // The adapter's own cleanup may not get to run, and reaping skips finished runs.
       await rm(join(run.spec.runDir, "mcp.json"), { force: true }).catch(() => {});
-      const unverified: Snapshot = { workspace_unverified: true };
-      // An answer whose schema check did not end is not reported as a match.
-      const decision: Verdict = outcome
-        ? verdict(unverified, unverified, outcome, run.spec.kind, run.spec.output_schema && (run.schema ?? "timeout"))
-        : { status: "cancelled", reason: "cancelled", workspace_unverified: true };
+    }
+    const child = run.review;
+    // The KILL is not waited for: give the process a moment to be gone before the lock goes.
+    if (!(await this.exited(reviewing ? child : run.settled ? undefined : run, this.now() + 500)) || run.writer) return;
+    run.writer = "shutdown";
+    let changes: Partial<Meta>;
+    let answer: string | undefined;
+    if (reviewing) {
+      // The implementer is done: it ends with its own verdict, and with the review's result if there is one.
+      const backend = run.meta.request.review_by!;
+      const review = child && !terminal(child.meta.state) ? this.decisionOf(child) : undefined;
+      const reviewMeta = child && review && {
+        ...child.meta, state: review.verdict.status, reason: review.verdict.reason, verdict: review.verdict,
+        result: this.resultFields(child, review.outcome, review.files),
+      };
+      changes = {
+        state: run.meta.verdict!.status,
+        review: child && terminal(child.meta.state) ? reviewOf(child.meta, backend, child.result)
+          : reviewMeta ? reviewOf(reviewMeta, backend, this.toResult(reviewMeta, review!.outcome.final_text))
+            : { ...run.meta.review, backend, state: "cancelled", reason: "cancelled" },
+      };
+    } else {
+      // Read again: finish() may have got this far meanwhile.
+      const decided = this.decisionOf(run);
+      const outcome = decided?.outcome;
+      const decision: Verdict = decided?.verdict ?? { status: "cancelled", reason: "cancelled", workspace_unverified: true };
       const backend = run.meta.request.review_by;
       answer = outcome?.final_text;
       changes = {
         state: decision.status, reason: decision.reason, verdict: decision,
         ...(outcome && {
-          session_id: outcome.session_id ?? run.handle?.sessionId(), result: this.resultFields(run, outcome, []),
+          session_id: outcome.session_id ?? run.handle?.sessionId(), result: this.resultFields(run, outcome, decided!.files),
           ...(backend && {
             review: decision.status === "succeeded" ? { backend, state: "cancelled", reason: "cancelled" }
               : { state: "skipped", reason: "implement_not_succeeded" },
@@ -1787,6 +1812,23 @@ export class RunManager {
     if (answer !== undefined) run.result = this.toResult(run.meta, answer);
     await clearActive(this.stateDir, run.meta.run_id).catch(() => {});
     this.announce(run.meta);
+  }
+
+  /** A taken-over run's verdict: finish()'s when it got that far, else one from the settled outcome alone (#224). */
+  private decisionOf(run: Run): Run["decided"] {
+    if (run.decided) return run.decided;
+    if (!run.settled || !run.outcome) return;
+    const outcome = withoutPrivateAnswer(run.outcome);
+    const unverified: Snapshot = { workspace_unverified: true };
+    // An answer whose schema check did not end is not reported as a match.
+    const decision = verdict(unverified, unverified, outcome, run.spec.kind, run.spec.output_schema && (run.schema ?? "timeout"));
+    return { verdict: decision, outcome, files: [] };
+  }
+
+  /** Whether a run's process is known to be gone by `at`: it has none, or its handle ended. One inside adapter.start() is not (#224). */
+  private exited(run: Run | undefined, at: number): Promise<boolean> {
+    if (!run?.handle) return Promise.resolve(!run?.starting);
+    return this.within(run.handle.done.then(() => true, () => true), at, () => false);
   }
 
   /**

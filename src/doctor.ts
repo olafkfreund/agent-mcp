@@ -196,8 +196,11 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     }
   }
 
-  const unreadable = await new RunManager({ config, adapters, stateDir, reconcileOnStart: false, createStore: false }).unreadableRecords();
-  if (unreadable) {
+  const unreadable = await new RunManager({ config, adapters, stateDir, reconcileOnStart: false, createStore: false })
+    .unreadableRecords().catch(() => undefined);
+  if (unreadable === undefined) {
+    checks.push({ backend: "-", check: "run-records", status: "fail", message: `cannot list ${join(stateDir, "runs")}; check its permissions` });
+  } else if (unreadable) {
     checks.push({ backend: "-", check: "run-records", status: "warn",
       message: `${unreadable} unreadable run record${unreadable === 1 ? "" : "s"} in ${join(stateDir, "runs")}` });
   }

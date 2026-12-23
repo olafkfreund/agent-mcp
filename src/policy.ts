@@ -1,6 +1,6 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -96,7 +96,15 @@ export function withReapLock(lock: string, task: () => boolean): boolean {
       if (!previous) return false;
     }
     if (previous) renameSync(join(recovery, previous), marker);
-    else writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+    else {
+      try {
+        writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        // The folder this call made would hold the worktree for good. Empty, it counts as held, so it is still ours.
+        rmdirSync(recovery);
+        throw error;
+      }
+    }
   } catch {
     return false;
   }

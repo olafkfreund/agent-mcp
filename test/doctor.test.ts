@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +26,15 @@ test("doctor warns about run records it cannot read, with their number and folde
   assert.deepEqual(await records(), [{
     backend: "-", check: "run-records", status: "warn", message: `2 unreadable run records in ${join(stateDir, "runs")}`,
   }]);
+  if (process.getuid?.() === 0) return;
+  await chmod(join(stateDir, "runs"), 0);
+  try {
+    assert.deepEqual(await records(), [{
+      backend: "-", check: "run-records", status: "fail", message: `cannot list ${join(stateDir, "runs")}; check its permissions`,
+    }], "a folder that cannot be listed is reported, and doctor goes on");
+  } finally {
+    await chmod(join(stateDir, "runs"), 0o700);
+  }
 });
 
 test("doctor's Claude lean report shows the web flags a run gets (#204)", { timeout: 30_000 }, async (t) => {
