@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: GHSA-hmgf-c569-hxf2 (private advisory)
 intent: intent/2026-12-23-policy-hardening.md
 ---
