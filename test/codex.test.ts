@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { codexAdapter, codexTestedVersion, launch } from "../src/backends/codex.ts";
+import { codexAdapter, codexTestedVersion, launch, readLines } from "../src/backends/codex.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
@@ -605,6 +606,42 @@ test("Codex app-server resume carries the same credential profile, :workspace fo
   });
 });
 
+test("a record Codex's handler cannot take fails that run only, on both transports (#224)", { timeout: 20_000 }, async (t) => {
+  // Records after the app server's last turn are ignored before anything handles them, so it has no case after success.
+  for (const [mode, type] of [["exec", "message"], ["exec", "usage"], ["app-server", "message"]] as const) {
+    const fake = mode === "exec" ? await harness(t, [], { mode, execEvents }) : await harness(t, [...setup, ...first]);
+    let thrown = false;
+    const handle = await fake.start({}, (event) => {
+      if (event.type !== type || thrown) return;
+      thrown = true;
+      throw new Error("SENTINEL transient");
+    });
+    const outcome = await handle.done;
+    const label = `${mode}, ${type}`;
+    assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic],
+      ["failed", "backend_event_unhandled", "Error: SENTINEL transient"], label);
+    assert.ok(outcome.session_id, label);
+    assert.equal(outcome.session_id, handle.sessionId(), label);
+    assert.equal(fake.events.filter((event) => event.type === "error" && event.text === "backend_event_unhandled").length, 1, label);
+    assert.ok(!JSON.stringify(fake.events).includes("SENTINEL"), label);
+  }
+});
+
+test("launch handles no record after one it could not handle, and stops the child (#224)", { timeout: 20_000 }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const events: RunEvent[] = [];
+  const seen: unknown[] = [];
+  const child = await launch<unknown>("/bin/sh", ["-c", "echo '{\"n\":1}'; echo '{\"n\":2}'; echo noise; exec sleep 60"],
+    { cwd, env: { PATH: process.env.PATH ?? "" } }, (event) => { events.push(event); }, (message) => {
+      seen.push(message);
+      throw new Error("SENTINEL");
+    });
+  assert.equal((await child.closed).signal, "SIGTERM");
+  assert.deepEqual(seen, [{ n: 1 }]);
+  assert.deepEqual(events.map((event) => "text" in event && event.text), ["backend_event_unhandled"]);
+});
+
 test("Codex exec passes the credential profile instead of --sandbox; full access and an empty list keep it (#88)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });
@@ -908,6 +945,51 @@ test("launch adds no warning when the output closes with the process (#63)", { t
   assert.equal(events.some((event) => "text" in event && event.text === "output_held_open"), false);
 });
 
+test("backend output is split on \\n only, whatever the chunks (#221)", async () => {
+  const lines = async (...chunks: (string | Uint8Array)[]) => {
+    const seen: string[] = [];
+    const stream = Readable.from(chunks.map((chunk) => Buffer.from(chunk)), { objectMode: false });
+    readLines(stream, (line) => seen.push(line));
+    await new Promise((resolve) => stream.once("close", resolve));
+    return seen;
+  };
+  assert.deepEqual(await lines("a\u2028b\u2029c\nd\n"), ["a\u2028b\u2029c", "d"]);
+  const [head, tail] = [Buffer.from("x\u2028").subarray(0, 2), Buffer.from("x\u2028").subarray(2)];
+  assert.deepEqual(await lines(head, tail, "y\n"), ["x\u2028y"]);
+  assert.deepEqual(await lines("a\r", "\nb\r\n"), ["a", "b"]);
+  assert.deepEqual(await lines("on", "e\ntw", "o\nthr", "ee"), ["one", "two", "three"]);
+  assert.deepEqual(await lines("a\n\nb\n"), ["a", "", "b"]);
+  assert.deepEqual(await lines(), []);
+});
+
+test("an answer with U+2028 and U+2029 in the last, unterminated record is the run's answer (#221)", { timeout: 20_000 }, async (t) => {
+  const { events, received } = await launchScript(t, `printf '{"a":"x\\342\\200\\250y\\342\\200\\251z"}'\nexit 0\n`);
+  assert.deepEqual(received, [{ a: "x\u2028y\u2029z" }]);
+  assert.deepEqual(events, []);
+  const text = "Verdict: REJECT.\u2028It deletes data.\u2029Stop.";
+  const fake = await harness(t, [], { mode: "exec", execEvents: [
+    { type: "item.completed", item: { id: "0", type: "agent_message", text: "Let me look." } },
+    { type: "item.completed", item: { id: "1", type: "agent_message", text } },
+    { type: "turn.completed", usage: {} },
+  ] });
+  const outcome = await (await fake.start()).done;
+  assert.equal(outcome.status, "succeeded");
+  assert.equal(outcome.final_text, text);
+
+  // The answer as the last bytes before the exit, with no newline: read before the run settles.
+  const last = await harness(t, [], { mode: "exec", execEvents: [] });
+  const records = [{ type: "turn.completed", usage: {} }, { type: "item.completed", item: { id: "0", type: "agent_message", text } }];
+  await writeFile(join(last.cwd, "out"), records.map((record) => JSON.stringify(record)).join("\n"));
+  const binary = join(last.cwd, "codex");
+  await rename(binary, `${binary}.fake`);
+  // Only the run itself is replaced; the calls before it still reach the fake.
+  await writeFile(binary, `#!/bin/sh\ncase " $* " in *" exec "*) exec cat ${quote(join(last.cwd, "out"))};; esac\nexec ${quote(`${binary}.fake`)} "$@"\n`,
+    { mode: 0o700 });
+  const ended = await (await last.start()).done;
+  assert.equal(ended.status, "succeeded");
+  assert.equal(ended.final_text, text);
+});
+
 test("Codex classifies sign-in and quota failures from codexErrorInfo, in each handler (#89)", { timeout: 60_000 }, async (t) => {
   const started = first.slice(0, 8);
   const completed = first[20].msg as Message & { params: { threadId: string; turn: Record<string, unknown> } };
@@ -922,6 +1004,8 @@ test("Codex classifies sign-in and quota failures from codexErrorInfo, in each h
 
   for (const [info, failure] of [["unauthorized", "auth_required"], ["usageLimitExceeded", "quota_exhausted"],
     ["sessionBudgetExceeded", "quota_exhausted"], ["rateLimitExceeded", "quota_exhausted"],
+    ["apiKeySpendLimitExceeded", "quota_exhausted"], ["projectSpendLimitExceeded", "quota_exhausted"],
+    ["organizationSpendLimitExceeded", "quota_exhausted"], ["gatewaySpendLimitExceeded", "quota_exhausted"],
     // The shape a signed-out app-server sends (live check, codex-cli 0.172).
     [{ httpConnectionFailed: { httpStatusCode: 401 } }, "auth_required"],
     [{ httpConnectionFailed: { httpStatusCode: 503 } }, undefined], [{ httpConnectionFailed: { httpStatusCode: null } }, undefined],
@@ -959,6 +1043,8 @@ test("Codex exec classifies only the final 401 turn failure (#89)", { timeout: 3
   const recovered = await run([{ type: "thread.started", thread_id: "x" }, reconnect, ...execEvents.slice(1)]);
   assert.equal(recovered.status, "succeeded");
   assert.equal(recovered.failure, undefined);
+  assert.equal(recovered.error, undefined);
+  assert.equal(unauthorized.error, "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header");
 });
 
 test("Codex denies a symlinked credential path at its real target; bwrap can't mount on a symlink (#96)", { timeout: 20_000 },

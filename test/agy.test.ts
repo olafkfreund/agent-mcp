@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
-import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
+import { UnsupportedError, type Adapter, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
-import { fakeBackend } from "./fake-adapter.ts";
+import { RunManager } from "../src/runs.ts";
+import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
 const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const fixture = (name: string) => ndjson<any>(readFileSync(new URL(`fixtures/agy/${name}.ndjson`, import.meta.url), "utf8"));
@@ -257,6 +258,22 @@ test("agy keeps only a configured transient error from stderr", { timeout: 20_00
   assert.equal(result.error, "connecting to sandbox server");
 });
 
+test("agy agents are read again at every start (#223)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  const [binary, agents] = [join(fake.cwd, "agy"), join(fake.cwd, "agents")];
+  await rename(binary, `${binary}.fake`);
+  await writeFile(binary, `#!/bin/sh\nif [ "$1" = agents ]; then exec cat ${quote(agents)}; fi\nexec ${quote(`${binary}.fake`)} "$@"\n`, { mode: 0o700 });
+  const started = async (agent: string) => (await (await fake.start({ agent })).done).status;
+  await writeFile(agents, "one\n");
+  assert.equal(await started("one"), "succeeded");
+  await assert.rejects(fake.start({ agent: "two" }), /unknown agy agent: two/);
+  await writeFile(agents, "two\n");
+  assert.equal(await started("two"), "succeeded");
+  await assert.rejects(fake.start({ agent: "one" }), /unknown agy agent: one/);
+  await rm(agents);
+  await assert.rejects(fake.start({ agent: "two" }), /agy agent discovery failed/);
+});
+
 test("agy probe and describe read the CLI", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t);
   assert.deepEqual(await fake.adapter.probe(), { available: true, version: "1.5.18", auth: "unknown", problems: [] });
@@ -287,6 +304,52 @@ test("agy print detects a settings change during the turn", async t => {
   assert.equal(outcome.status, "failed");
   assert.equal(outcome.error, "agy_settings_changed");
 });
+
+test("a record agy's print handler cannot take fails the run, and the settings check still runs (#224)", { timeout: 20_000 }, async (t) => {
+  for (const type of ["status", "usage"] as const) {
+    const fake = await harness(t);
+    let thrown = false;
+    const handle = await fake.start({}, (event) => {
+      if (event.type !== type || thrown) return;
+      thrown = true;
+      throw new Error("SENTINEL transient");
+    });
+    const outcome = await handle.done;
+    assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic, outcome.session_id],
+      ["failed", "backend_event_unhandled", "Error: SENTINEL transient", "9e32a423-015e-4018-b8fd-d3c0e426d6ef"], type);
+    assert.equal(fake.events.filter((event) => event.type === "error" && event.text === "backend_event_unhandled").length, 1, type);
+    assert.ok(!JSON.stringify(fake.events).includes("SENTINEL"), type);
+    assert.equal(await handle.afterStop!(), undefined, type);
+  }
+});
+
+test("a malformed record is not retried, whatever the transient patterns say, and the run beside it succeeds (#224)",
+  { timeout: 30_000 }, async (t) => {
+    // Recorded as a success before the handler reaches the list it cannot read.
+    const fake = await harness(t, [{ event: "init", conversation_id: "print-session" }, answer("done", { denied_actions: 5 })]);
+    const start = fake.adapter.start;
+    const print: Adapter = { ...fake.adapter, start: (spec, sink) => start({ ...spec, env: { ...spec.env, ...fake.spec.env } }, sink) };
+    const stateDir = join(fake.cwd, "manager");
+    const healthy = fakeAdapter({ args: ["--replay", new URL("fixtures/agy/ask.ndjson", import.meta.url).pathname, "--sleep", "500"] });
+    const manager = new RunManager({
+      config: configSchema.parse({
+        backends: { agy: { enabled: true, transport: "print" }, codex: { enabled: true } },
+        roles: { explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
+        policy: { transient_errors: ["backend_event_unhandled", "is not iterable"] },
+      }), adapters: new Map([["agy", print], ["codex", healthy]]), stateDir, reconcileOnStart: false,
+    });
+    const request = { kind: "ask" as const, prompt: "test", cwd: fake.cwd, wait_s: 15 };
+    const deadline = () => ({ deadlineAt: Date.now() + 20_000 });
+    const [broken, beside] = await Promise.all([
+      manager.start({ ...request, backend: "agy" }, deadline()), manager.start({ ...request, backend: "codex" }, deadline()),
+    ]);
+    assert.equal(beside.state, "succeeded", JSON.stringify(beside));
+    assert.ok("result" in broken && broken.result, JSON.stringify(broken));
+    assert.deepEqual([broken.state, broken.result.error, broken.result.session_id], ["failed", "backend_event_unhandled", "print-session"]);
+    assert.equal((await fake.runs()).length, 1, "one launch only");
+    const entries = (await readFile(join(stateDir, "debug.log"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(entries.filter((entry) => /is not iterable/.test(entry.error)).length, 1);
+  });
 
 test("#159 agy reports each settings change once, from done or afterStop", async t => {
   const fake = await harness(t);

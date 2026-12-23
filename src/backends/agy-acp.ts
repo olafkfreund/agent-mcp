@@ -12,7 +12,7 @@ import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { commandWhere, programOf, type Denial, type DenialReason } from "../denials.ts";
 import { reviewDiff } from "../diff.ts";
-import { launch } from "./codex.ts";
+import { launch, outcomeOf } from "./codex.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type ToolRules, type Usage } from "./types.ts";
 
 /** The handshake agent-mcp was tested with; the gate compares this, not the CLI version (#87). */
@@ -796,7 +796,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     child.shutdown();
   });
 
-  const done = child.closed.then(async (exit): Promise<BackendOutcome> => {
+  const done = outcomeOf(child, child.closed.then(async (exit): Promise<BackendOutcome> => {
     await flow;
     await discovery;
     clearTimeout(cancelTimer);
@@ -823,7 +823,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       ...exit, exit_code, status, error, final_text: finalText,
       structured_output, denied_actions: denied, ...(usage && { usage }), session_id: sessionId,
     };
-  });
+  }));
   // A child that exits mid-request must not leave the flow waiting forever.
   void child.closed.then(() => {
     childExited = true;

@@ -1,4 +1,5 @@
-// `agent-mcp doctor`: fixed messages only. No identifiers, paths, environment values or child output.
+// `agent-mcp doctor`: fixed messages only. No identifiers, environment values or child output; the one path is the folder of
+// unreadable run records (#224).
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
@@ -193,6 +194,15 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     } else {
       checks.push({ backend: "-", check: "probes-file", status: "warn", message: "damaged; doctor --probe rewrites it" });
     }
+  }
+
+  const unreadable = await new RunManager({ config, adapters, stateDir, reconcileOnStart: false, createStore: false })
+    .unreadableRecords().catch(() => undefined);
+  if (unreadable === undefined) {
+    checks.push({ backend: "-", check: "run-records", status: "fail", message: `cannot list ${join(stateDir, "runs")}; check its permissions` });
+  } else if (unreadable) {
+    checks.push({ backend: "-", check: "run-records", status: "warn",
+      message: `${unreadable} unreadable run record${unreadable === 1 ? "" : "s"} in ${join(stateDir, "runs")}` });
   }
 
   // Tool rules (#114): what a run of each role gets, after delegation filtering.

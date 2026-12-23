@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, lstatSync } from "node:fs";
-import { copyFile, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, stat, utimes } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { gitEnv } from "./git-env.ts";
 import { GIT_SAFE, OFFLINE } from "./policy.ts";
@@ -52,7 +52,10 @@ async function* walk(root: Buffer, prefix = Buffer.alloc(0) as Buffer): AsyncGen
     if (name.equals(Buffer.from(".git"))) continue;
     const path = Buffer.concat([root, Buffer.from("/"), entry.name]);
     if (entry.name.equals(Buffer.from(".git"))) yield { name, path, mode: 0, kind: "nested" };
-    else if (entry.isDirectory()) yield* walk(path, Buffer.concat([name, Buffer.from("/")]));
+    else if (entry.isDirectory()) {
+      yield { name, path, mode: 0, kind: "directory" };
+      yield* walk(path, Buffer.concat([name, Buffer.from("/")]));
+    }
     else {
       const mode = (await lstat(path)).mode;
       const kind = entry.isFile() ? "file" : entry.isSymbolicLink() ? "link" : "special";
@@ -61,10 +64,23 @@ async function* walk(root: Buffer, prefix = Buffer.alloc(0) as Buffer): AsyncGen
   }
 }
 
+export function hiddenIndexEdits(tree: string, gitDir: string, commonDir: string): boolean {
+  const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
+  // Git clears visible skip-worktree flags in memory when sparse checkout is enabled.
+  const entries = run(tree, env, ["-c", "core.sparseCheckout=false", "ls-files", "-v", "-z"]).toString("latin1").split("\0");
+  return entries.some(entry => {
+    if (/^[Ss] /.test(entry)) {
+      const path = Buffer.concat([Buffer.from(tree + sep), Buffer.from(entry.slice(2), "latin1")]);
+      return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+    }
+    return /^[a-z] /.test(entry);
+  });
+}
+
 export async function refusals(tree: string, gitDir: string, commonDir: string) {
   const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
   if (run(tree, env, ["ls-files", "-u", "-z"]).length) return "unmerged entries";
-  if (/(?:^|\0)[a-zS] /.test(run(tree, env, ["ls-files", "-v", "-z"]).toString("latin1"))) return "index flags";
+  if (hiddenIndexEdits(tree, gitDir, commonDir)) return "index flags";
   if (/(?:^|\0)160000 /.test(run(tree, env, ["ls-files", "-s", "-z"]).toString("latin1")) ||
       lstatSync(join(tree, ".gitmodules"), { throwIfNoEntry: false })) return "submodules";
   let special = false;
@@ -127,17 +143,22 @@ export async function capture(tree: string, gitDir: string, commonDir: string, o
   });
 }
 
-async function inventory(tree: string) {
+async function inventory(tree: string, includeDirectories: boolean) {
   const files = new Map<string, string>();
+  const modeMask = includeDirectories ? 0o7777 : 0o100;
   for await (const { name, path, kind, mode } of walk(Buffer.from(tree))) {
     if (kind === "link") files.set(name.toString("hex"), "link " + (await readlink(path, { encoding: "hex" })));
-    else if (kind === "file") files.set(name.toString("hex"), `${mode & 0o100} ${await digest(path)}`);
+    else if (kind === "file") files.set(name.toString("hex"), `${mode & modeMask} ${await digest(path)}`);
+    else if (kind === "directory") {
+      if (includeDirectories) files.set(name.toString("hex"), `directory ${(await lstat(path)).mode & modeMask}`);
+    }
     else throw new Error(inexact);
   }
   return files;
 }
 
-export async function compare(tree: string, gitDir: string, commonDir: string, patchDir: string): Promise<{ok: true} | {ok: false, reason: string}> {
+export async function compare(tree: string, gitDir: string, commonDir: string, patchDir: string, recoveryHead?: string): Promise<{ok: true} | {ok: false, reason: string}> {
+  const allowMissing = recoveryHead !== undefined;
   try {
     return await scratch(tree, gitDir, commonDir, patchDir, async (dir, env) => {
       const entries = ["ls-files", "-s", "-z"];
@@ -146,21 +167,44 @@ export async function compare(tree: string, gitDir: string, commonDir: string, p
       await mkdir(dest);
       env.GIT_WORK_TREE = dest;
       env.GIT_INDEX_FILE = join(dir, "restore-index");
-      run(dest, env, ["read-tree", "HEAD"]);
+      run(dest, env, ["read-tree", recoveryHead ?? "HEAD"]);
       run(dest, env, ["checkout-index", "-a", "-u"]);
       for (const half of ["staged", "worktree"]) {
         const patch = resolve(patchDir, half + ".patch");
         if ((await stat(patch)).size) run(dest, env, ["apply", ...(half === "staged" ? ["--index"] : []), "--binary", "--whitespace=nowarn", patch]);
       }
       if (!expected.equals(run(dest, env, entries))) throw new Error(inexact);
-      const real = await inventory(tree);
-      const restored = await inventory(dest);
-      if (real.size !== restored.size || [...real].some(([k, v]) => restored.get(k) !== v)) throw new Error(inexact);
+      const real = await inventory(tree, allowMissing);
+      const restored = await inventory(dest, allowMissing);
+      if ((!allowMissing && real.size !== restored.size) || [...real].some(([k, v]) => restored.get(k) !== v)) throw new Error(inexact);
+      if (recoveryHead && run(tree, env, ["rev-parse", "--verify", "HEAD"]).toString().trim() !== recoveryHead) {
+        return { ok: false as const, reason: "HEAD changed" };
+      }
       return { ok: true as const };
     });
   } catch (error) {
     return { ok: false, reason: error instanceof Error && error.message === "state directory inside a worktree" ? error.message : inexact };
   }
+}
+
+export async function readRestoreHead(patchDir: string): Promise<string | undefined> {
+  const file = join(patchDir, "restore.md");
+  if (!(await lstat(file)).isFile()) return;
+  const instructions = await readFile(file, "utf8");
+  return /^git worktree add --detach restored '([0-9a-f]{40,64})'$/m.exec(instructions)?.[1];
+}
+
+export async function savedIndexMatches(gitDir: string, commonDir: string, patchDir: string, head: string): Promise<boolean> {
+  return scratch(gitDir, gitDir, commonDir, patchDir, async (dir, env) => {
+    env.GIT_WORK_TREE = dir;
+    const entries = ["ls-files", "-s", "-z"];
+    const actual = run(dir, env, entries);
+    env.GIT_INDEX_FILE = join(dir, "restore-index");
+    run(dir, env, ["read-tree", head]);
+    const patch = join(patchDir, "staged.patch");
+    if ((await stat(patch)).size) run(dir, env, ["apply", "--cached", "--binary", "--whitespace=nowarn", patch]);
+    return actual.equals(run(dir, env, entries));
+  });
 }
 
 export function writeRestoreMd(patchDir: string, info: { head: string, branch: string, path: string }) {

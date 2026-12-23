@@ -732,7 +732,7 @@ test("config show prints the effective config and config commands redact secret 
   await writeFile(overlay, "{SECRET-SENTINEL");
   const failed = await exec([cli, "config", "preview", join(root, "patch.json")], { ...env, AGENT_MCP_CONFIG: overlay }, root);
   assert.equal(failed.code, 1);
-  assert.deepEqual(JSON.parse(failed.stdout), { reason: "internal_error" });
+  assert.deepEqual(JSON.parse(failed.stdout), { reason: "invalid_config", target: overlay });
   assert.doesNotMatch(failed.stdout + failed.stderr, /SECRET-SENTINEL/);
 });
 
@@ -1076,6 +1076,79 @@ test("install agy merges its entry, allows tools only on request and masks other
   await assert.rejects(run("agy"), (error: Error) => !error.message.includes("SENTINEL"));
 });
 
+test("install codex refuses a root inline mcp_servers and accepts what a table can follow (#223)", async (t) => {
+  const { root, run } = await installing(t);
+  const path = join(root, ".codex", "config.toml");
+  await mkdir(join(root, ".codex"), { recursive: true });
+  for (const existing of ['mcp_servers = { docs = { command = "SENTINEL" } }\n', 'a = 1\n"mcp_servers"={}\n[other]\nb = 2\n', "  'mcp_servers' = {}\n",
+    'note = """\n[context]\n"""\nmcp_servers = {}\n', "note = '''\n[context]\n'''\nmcp_servers = {}\n", '# """ [x]\nlist = [\n  ["a"],\n]\nmcp_servers = {}\n']) {
+    await writeFile(path, existing);
+    const said: string[] = [];
+    await assert.rejects(run("codex", { yes: true, out: (line: string) => said.push(line) }), /inside it by hand/);
+    const text = said.join("\n");
+    assert.match(text, /left unchanged[^]*\nagent_mcp = \{ command = "agent-mcp", args = \["serve"\], tool_timeout_sec = 60, env_vars = \["AGENT_MCP_DEPTH"\] \}$/);
+    assert.ok(!text.includes("[mcp_servers.agent_mcp]") && !text.includes("SENTINEL"));
+    assert.equal(await readFile(path, "utf8"), existing);
+  }
+  assert.deepEqual((await readdir(join(root, ".codex"))).filter((name) => name.endsWith(".bak")), []);
+  for (const existing of ['mcp_servers.docs = { command = "x" }\n', '[profiles.a]\nmcp_servers = {}\n', '[mcp_servers]\ndocs = { command = "x" }\n',
+    'note = """\nsay \\""" and\nmcp_servers = {}\n"""\n', "note = '''\nmcp_servers = {}\n'''\n", '# mcp_servers = {}\n']) {
+    await writeFile(path, existing);
+    await run("codex", { yes: true });
+    assert.equal(await readFile(path, "utf8"), `${existing}\n${codexBlock}\n`);
+  }
+});
+
+test("install agy keeps a tool's other settings and refuses one that is no object (#223)", async (t) => {
+  const { root, run } = await installing(t);
+  const path = join(root, ".gemini", "config", "mcp_config.json");
+  await mkdir(dirname(path), { recursive: true });
+  const write = (run_status: unknown) => writeFile(path, JSON.stringify({ mcpServers: { "agent-mcp": { tools: { run_status, custom: { note: "y" } } } } }));
+  await write({ note: "x", eager: false });
+  await run("agy", { yes: true });
+  const { tools } = JSON.parse(await readFile(path, "utf8")).mcpServers["agent-mcp"];
+  assert.deepEqual([tools.run_status, tools.custom, tools.run_result], [{ note: "x", eager: true }, { note: "y" }, { eager: true }]);
+  await write("x");
+  const before = await readFile(path, "utf8");
+  await assert.rejects(run("agy", { yes: true }));
+  assert.equal(await readFile(path, "utf8"), before);
+});
+
+test("runs list refuses a state or a limit it does not know (#223)", async (t) => {
+  const { root, env } = await home(t);
+  const list = (...args: string[]) => exec([cli, "runs", "list", ...args], env, root);
+  const [state, zero, above, one, most] = await Promise.all([
+    list("--state", "bogus"), list("--limit", "0"), list("--limit", "201"), list("--limit", "1"), list("--limit", "200", "--state", "failed"),
+  ]);
+  for (const refused of [state, zero, above]) assert.ok(refused.code !== 0 && refused.stdout === "", refused.stderr);
+  assert.match(state.stderr, /--state must be one of .*succeeded/);
+  assert.match(zero.stderr + above.stderr, /--limit must be 1 to 200[^]*--limit must be 1 to 200/);
+  assert.deepEqual([one.code, most.code], [0, 0], one.stderr + most.stderr);
+});
+
+test("config preview blames an invalid configuration, not the patch (#223)", async (t) => {
+  const { root, env, target, original } = await configHome(t);
+  const patch = join(root, "patch.json");
+  const overlay = join(root, "overlay.json");
+  const preview = async (base: string, change: object, over?: string) => {
+    await writeFile(target, base);
+    await writeFile(patch, JSON.stringify(change));
+    if (over !== undefined) await writeFile(overlay, over);
+    const result = await exec([cli, "config", "preview", patch], { ...env, ...(over !== undefined && { AGENT_MCP_CONFIG: overlay }) }, root);
+    assert.equal(result.code, 1);
+    assert.doesNotMatch(result.stdout + result.stderr, /SENTINEL/);
+    return JSON.parse(result.stdout);
+  };
+  const good = { policy: { max_depth: 1 } };
+  assert.deepEqual(await preview('{ "SENTINEL": ', good), { reason: "invalid_config", target });
+  assert.deepEqual(await preview('{ "policy": { "max_depth": "SENTINEL" } }', good), { reason: "invalid_config", target });
+  // The overlay and the patch both hide the base's error, but the server would still refuse the base.
+  assert.deepEqual(await preview('{ "policy": { "max_depth": "SENTINEL" } }', good, JSON.stringify(good)), { reason: "invalid_config", target });
+  assert.deepEqual(await preview(original, good, "{ SENTINEL"), { reason: "invalid_config", target: overlay });
+  assert.deepEqual(await preview(original, good, '{ "policy": { "max_depth": "SENTINEL" } }'), { reason: "invalid_config", target: overlay });
+  assert.deepEqual(await preview(original, { policy: { max_depth: "deep" } }), { reason: "invalid_patch" });
+});
+
 test("install agy removes eager from run_start in place and leaves a clean entry alone (#112)", async (t) => {
   const { root, run } = await installing(t);
   const dir = join(root, ".gemini", "config");
@@ -1417,13 +1490,15 @@ test("runs report validates UTC bounds and fails without totals when the store c
     };
     await writeFile(await metaPath("valid"), JSON.stringify({ ...record, run_id: "valid" }));
     const broken = await metaPath("broken");
-    for (const content of ['{"SENTINEL-ACCOUNT":',
-      JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" })]) {
-      await writeFile(broken, content);
-      assert.deepEqual(await report("--since", since, "--until", until), {
-        code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
-      });
-    }
+    await writeFile(broken, '{"SENTINEL-ACCOUNT":');
+    const partial = await report("--since", since, "--until", until);
+    assert.deepEqual([partial.code, partial.stderr], [0, ""], "an unreadable record is left out (#224)");
+    assert.deepEqual(JSON.parse(partial.stdout).groups.map((group: { runs: number }) => group.runs), [1]);
+    assert.ok(!partial.stdout.includes("SENTINEL"));
+    await writeFile(broken, JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" }));
+    assert.deepEqual(await report("--since", since, "--until", until), {
+      code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
+    });
     const config = join(root, "broken-config.json");
     await writeFile(config, '{"SENTINEL-ACCOUNT":');
     const invalidConfig = await exec([cli, "runs", "report", "--since", since, "--until", until],
@@ -1490,7 +1565,7 @@ test("worktree clean previews with a token, drops a stale record only on --confi
   assert.equal((unknown as { code: number }).code, 2);
 });
 
-test("worktree clean: --include-dirty is preview-only, and an open journal is recovered first (#182)", { timeout: 30_000 }, async (t) => {
+test("worktree clean: --include-dirty is preview-only, and an empty journal is finalized (#225)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const clean = (...args: string[]) => exec([cli, "worktree", ...args], env, root);
   assert.equal((await clean("clean", "--include-dirty")).stdout, "would remove 0 worktrees\n");
@@ -1503,7 +1578,7 @@ test("worktree clean: --include-dirty is preview-only, and an open journal is re
   await writeFile(join(journal, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" }, items: [] }));
   const preview = await clean("clean");
   assert.match(preview.stdout, new RegExp(
-    `^would recover ${journal}\\nwould recover 1 unfinished cleanups\\nrecover first, then preview again\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
+    `^would recover ${journal} \\(finish journal\\)\\nwould recover 1 unfinished cleanups\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
   if (process.platform !== "linux") return;
   const confirmed = await clean("clean", "--confirm", /--confirm (\S+)$/m.exec(preview.stdout)![1]);
   assert.equal(confirmed.code, 0);
