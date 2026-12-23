@@ -117,7 +117,9 @@ function credentialWords(line: string, cwd: string, directory: string, home: str
   const expand = (word: string) => word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home);
   const canonical = (path: string): string => {
     // Any other word, such as an inline script, need not be a path at all: its nearest real parent decides.
-    try { return realpathSync.native(path); } catch { return join(canonical(dirname(path)), basename(path)); }
+    for (let head = path, tail = ""; ; tail = join(basename(head), tail), head = dirname(head)) {
+      try { return join(realpathSync.native(head), tail); } catch { if (head === dirname(head)) return path; }
+    }
   };
   try {
     const roots = paths.flatMap(path => [resolve(path), canonical(isAbsolute(path) ? path : resolve(path))]);
@@ -315,8 +317,11 @@ export function answerPermission(
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     const line = call.rawInput?.CommandLine;
     const directory = typeof call.rawInput?.Cwd === "string" ? call.rawInput.Cwd : ".";
-    allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home) && !namesAgySetting(line, settingsHome ?? home)
-      && !credentialWords(line, cwd, directory, home, [...credentialPaths, ...agySettingsPaths(settingsHome ?? home)]);
+    // The command's shell expands ~ to its own HOME, which can differ from the server's.
+    const childHome = settingsHome ?? home;
+    allowed = typeof line === "string" && ![home, childHome].some((at) => namesCredential(line, credentialPaths, at))
+      && !namesAgySetting(line, childHome)
+      && !credentialWords(line, cwd, directory, childHome, [...credentialPaths, ...agySettingsPaths(childHome)]);
     if (typeof line === "string" && !allowed) reason = "credential_path";
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];

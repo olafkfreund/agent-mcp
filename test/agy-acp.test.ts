@@ -42,6 +42,16 @@ test("command guard checks relative fixture paths", async (t) => {
   assert.equal(decide("build", "../private folder"), false);
   assert.equal(decide("inspect alias/new-file"), false);
   assert.equal(decide("build && test --input=../fixtures/data"), true);
+  // The command's own HOME decides what ~ means, not the server's.
+  const ownHome = (line: string) => answerPermission("implement", {
+    toolCall: command(line), options: [{ kind: "allow_once", optionId: "a" }, { kind: "reject_once", optionId: "r" }],
+  }, [], [root + "/private folder"], "/elsewhere", undefined, [], root, false, root + "/work").allowed;
+  for (const line of ["inspect ~/.gemini/./config/hooks.json", "inspect $HOME/.gemini/config/../config/hooks.json",
+    "inspect ~/'private folder'/file", "sh -c 'inspect \"$HOME/private folder/file\"'"]) {
+    assert.equal(ownHome(line), false, line);
+  }
+  assert.equal(ownHome("inspect ~/work/file"), true);
+  assert.equal(decide("inspect " + "x/".repeat(30_000)), true);
   // A whole script is one word, longer than any path can be.
   assert.equal(decide(`node -e '${"let a = 1; ".repeat(1_000)}'`), true);
   assert.equal(decide(`node -e '${"x/".repeat(3_000)}'`), true);

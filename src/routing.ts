@@ -158,6 +158,9 @@ export function next(
   const index = ladder.findIndex((rung) => rung.id === latest.rung);
   if (failures >= 3 || modelFailures >= 2 || index < 0) return { reason: "routing_blocked", floor };
 
-  const target = latest.outcome === "model-fail" ? differentPair(ladder, backend, index, 1) : index;
-  return resolveChoice(ladder, backend, target, floor, [`${latest.outcome} at ${latest.rung}`], skipped, "routing_blocked");
+  const resolve = (rungs: Ladder, exhausted: "no_rung" | "routing_blocked") => resolveChoice(rungs, backend,
+    latest.outcome === "model-fail" ? differentPair(rungs, backend, index, 1) : index,
+    floor, [`${latest.outcome} at ${latest.rung}`], skipped, exhausted);
+  // Blocked only when the full ladder has no rung left either; otherwise the role's models are in the way.
+  return resolve(ladder, "rung" in resolve(routing.ladder, "routing_blocked") ? "no_rung" : "routing_blocked");
 }

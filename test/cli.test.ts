@@ -783,10 +783,9 @@ setsid -w sh -c '
 ' "$$" "$@"`);
     const pidFile = join(root, "stubborn.pid");
     const stubborn = await script("stubborn", `trap '' TERM\necho $$ > ${quote(pidFile)}\nsleep 60`);
-    for (const change of ["unset AGENT_MCP_DEPTH", "export AGENT_MCP_DEPTH=0"]) {
-      const wrapper = await script("depth-wrapper", `shift\n${change}\nexec "$@"`);
-      assert.equal(await probeHerdr(wrapper, "agy", env), false);
-    }
+    const dropsDepth = await script("drops-depth", `shift\nunset AGENT_MCP_DEPTH\nexec "$@"`);
+    const resetsDepth = await script("resets-depth", `shift\nexport AGENT_MCP_DEPTH=0\nexec "$@"`);
+    for (const wrapper of [dropsDepth, resetsDepth]) assert.equal(await probeHerdr(wrapper, "agy", env), false);
     assert.equal(await probeHerdr(through, "agy", env), true);
     assert.equal(await probeHerdr(bridging, "agy", env), true, "bridging should pass");
     assert.equal(await probeHerdr(decorating, "agy", env), false);
@@ -812,11 +811,16 @@ setsid -w sh -c '
     assert.throws(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0), { code: "ESRCH" });
 
     const config = configSchema.parse({ herdr: { enabled: true, wrapper: through } });
-    const checks = await doctor({
-      config: configSchema.parse({ herdr: { enabled: true, wrapper: holding }, backends: { agy: { transport: "print", binary: "absent", enabled: true } } }),
-      adapters: new Map([["agy", agyAdapter(config)]]), stateDir, env, herdrTimeoutMs: 500,
-    });
-    assert.equal(checks.find(({ check }) => check === "herdr")?.message, "herdr stdio not interactive, spawning directly");
+    for (const [wrapper, herdrTimeoutMs, message] of [
+      [holding, 500, "herdr stdio not interactive, spawning directly"],
+      [dropsDepth, 20_000, "herdr changed AGENT_MCP_DEPTH, spawning directly"],
+    ] as const) {
+      const checks = await doctor({
+        config: configSchema.parse({ herdr: { enabled: true, wrapper }, backends: { agy: { transport: "print", binary: "absent", enabled: true } } }),
+        adapters: new Map([["agy", agyAdapter(config)]]), stateDir, env, herdrTimeoutMs,
+      });
+      assert.equal(checks.find(({ check }) => check === "herdr")?.message, message);
+    }
 
     const capture = join(root, "capture");
     await mkdir(capture);

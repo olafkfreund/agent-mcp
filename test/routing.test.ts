@@ -23,6 +23,18 @@ test("role model filters apply to picks and retries", () => {
   assert.equal("rung" in retry && retry.rung, "top");
   const empty = pick(routing, [], request, now, []);
   assert.equal("reason" in empty && empty.reason, "no_rung");
+  // Only the role's models are in the way of the next rung, so that is what the refusal says.
+  const floor = { rung: "heavy", reasons: [] };
+  for (const [failed, floored, allowed, reason] of [
+    ["standard", undefined, ["small"], "no_rung"],
+    ["light", floor, ["small"], "no_rung"],
+    ["light", undefined, [], "no_rung"],
+    ["top", undefined, ["largest"], "routing_blocked"],
+  ] as const) {
+    const refused = next(routing, [entry(failed, "model-fail")], "codex", floored, now, [...allowed]);
+    assert.equal("reason" in refused && refused.reason, reason, failed);
+    assert.match(refused.reasons?.join() ?? "", /skipped/);
+  }
 });
 
 function entry(rung: string, outcome: RouteOutcome, fields: Partial<RouteEntry> = {}): RouteEntry {
@@ -129,6 +141,7 @@ test("a configured pair without effort leaves effort absent", () => {
 test("rungOf returns the highest matching index and matches only the configured effort", () => {
   assert.equal(rungOf(ladder, "codex", "large", "high"), 3);
   assert.equal(rungOf(ladder, "codex", "large", "low"), undefined);
+  assert.equal(rungOf(ladder, "codex", "large"), undefined);
   assert.equal(rungOf(ladder, "codex", "largest", "low"), undefined);
   assert.equal(rungOf(ladder, "agy", "flash"), 1);
   assert.equal(rungOf(ladder, "claude", "flash"), undefined);

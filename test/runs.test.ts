@@ -4764,6 +4764,23 @@ test("routing: an explicit pair below the floor or off the ladder is refused wit
   assert.deepEqual([admitted.admitted, admitted.rung, admitted.floor], [true, "r3", floor]);
 });
 
+test("routing: with a floor, an effort must match a rung exactly; without one it runs off the ladder", async (t) => {
+  const ladder = [
+    { id: "r1", codex: { model: "cheap", effort: "low" } }, { id: "r2", codex: { model: "mid", effort: "high" } }, { id: "r3", codex: { model: "big" } },
+  ];
+  for (const floors of [{ roles: { explorer: "r2" } }, undefined]) {
+    const { manager, request } = await routed(t, { ladder, start: { light: "r1", standard: "r2", heavy: "r3" }, ...(floors && { floors }) });
+    for (const [pair, rung] of [
+      [{ model: "mid", effort: "high" }, "r2"], [{ model: "big" }, "r3"],
+      [{ model: "mid" }, undefined], [{ model: "mid", effort: "low" }, undefined], [{ model: "big", effort: "high" }, undefined],
+    ] as const) {
+      const dry = await dryStart(manager, { ...request, backend: "codex", ...pair });
+      const admitted = !!rung || !floors;
+      assert.deepEqual([dry.admitted, dry.rung, dry.reason], [admitted, rung, admitted ? undefined : "off_ladder"], JSON.stringify(pair));
+    }
+  }
+});
+
 test("routing: review kind takes the reviewer floor whatever the role, and a resumed run is checked too", async (t) => {
   const { manager, request } = await routed(t, { floors: { roles: { reviewer: "r3" } } });
   const review = await dryStart(manager, { ...request, kind: "review", role: "worker", model: "fake-model" });
