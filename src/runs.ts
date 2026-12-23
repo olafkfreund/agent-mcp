@@ -1744,7 +1744,7 @@ export class RunManager {
   /**
    * A run that outlasted the shutdown budget is recorded now, because this process is about to exit. A settled run may
    * first finish saving itself and keeps its own result either way; any other is killed and recorded as cancelled.
-   * One whose process (or whose review's) is not known to be gone keeps its lock and a record that is not final: the
+   * An implement run whose process (or whose review's) is not known to be gone keeps its lock and a record that is not final: the
    * next server's reconcile stops its group and recovers it (#224).
    */
   private async abandon(run: Run, until: number): Promise<void> {
@@ -1762,8 +1762,11 @@ export class RunManager {
       await rm(join(run.spec.runDir, "mcp.json"), { force: true }).catch(() => {});
     }
     const child = run.review;
-    // The KILL is not waited for: give the process a moment to be gone before the lock goes.
-    if (!(await this.exited(reviewing ? child : run.settled ? undefined : run, this.now() + 500)) || run.writer) return;
+    // The KILL is not waited for: give the process a moment to be gone before the lock goes. A run that has no worktree
+    // to guard, its own or its implement run's, is recorded in any case.
+    const guards = run.release || run.meta.review_of;
+    const gone = await this.exited(reviewing ? child : run.settled ? undefined : run, this.now() + 500);
+    if ((guards && !gone) || run.writer) return;
     run.writer = "shutdown";
     let changes: Partial<Meta>;
     let answer: string | undefined;
