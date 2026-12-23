@@ -1,4 +1,12 @@
-type Span = { start: number; end: number; kind: string };
+type Span = {
+  from: number; start: number; end: number; kind: string;
+  /** The marker that closes a private key. */
+  closing?: string;
+};
+
+// The start of an assignment up to its separator. `\w` is enough for the name: after a "-" a new word starts anyway.
+const label = String.raw`(?<!\w)\w{0,64}(?:api[-_]?key|token|secret|password|passwd|client[-_]?secret|access[-_]?key)["']?\s{0,255}`;
+const separator = String.raw`[:=]\s{0,255}["']?`;
 
 // A capture selects just the value when the surrounding syntax must be preserved.
 const patterns: [string, RegExp][] = [
@@ -10,53 +18,138 @@ const patterns: [string, RegExp][] = [
   ["slack", /(?<!\w)xox[abprs]-[A-Za-z0-9-]{10,255}/g],
   ["jwt", /(?<!\w)eyJ[A-Za-z0-9_-]{7,4093}\.eyJ[A-Za-z0-9_-]{7,4093}\.[A-Za-z0-9_-]{10,4096}/g],
   ["bearer", /(?<!\w)Bearer ([A-Za-z0-9+/=_.~-]{20,4096})/g],
-  ["assignment", /(?<!\w)(?:api[-_]?key|token|secret|password|passwd|client[-_]?secret|access[-_]?key)["']?\s{0,255}[:=]\s{0,255}["']?([A-Za-z0-9+/=_.-]{16,4096})/gi],
+  ["assignment", new RegExp(`${label}${separator}([A-Za-z0-9+/=_.-]{16,4096})`, "gi")],
 ];
 
-export function maskSecrets(text: string): { text: string; kinds: string[] } {
-  const spans: Span[] = [];
+const pemMarker = /(?<!\w)-----(BEGIN|END) ([A-Z0-9 -]{0,64}PRIVATE KEY)-----/g;
+const PEM_MAX = 16 * 1024;
+
+/** The matches from an index on; the lookbehinds still see the text before it. */
+function matches(text: string, pattern: RegExp, index: number) {
+  pattern.lastIndex = index;
+  return text.matchAll(pattern);
+}
+
+/** Every secret from an index on. `covered` holds the ends of secrets that began before it, by kind. */
+function findSecrets(text: string, index = 0, covered = new Map<string, number>()): Span[] {
+  const spans = [...covered].map(([kind, end]): Span => ({ from: index, start: index, end, kind }));
   // Resolve each BEGIN at its matching END or 16 KiB, even when blocks overlap.
   const pending = new Map<string, Span[]>();
-  text.replace(/(?<!\w)-----(BEGIN|END) ([A-Z0-9 -]{0,64}PRIVATE KEY)-----/g,
-    (match: string, marker: string, label: string, start: number) => {
-      const blocks = pending.get(label);
-      if (marker === "BEGIN") {
-        const span = { start, end: Math.min(start + 16384, text.length), kind: "private_key" };
-        spans.push(span);
-        if (blocks) blocks.push(span);
-        else pending.set(label, [span]);
-      } else if (blocks) {
-        for (const span of blocks) span.end = Math.min(span.end, start + match.length);
-        pending.delete(label);
-      }
-      return match;
-    });
-  for (const [kind, pattern] of patterns) {
-    text.replace(pattern, (match: string, first: number | string, offset: number) => {
-      const end = (typeof first === "number" ? first : offset) + match.length;
-      spans.push({ start: end - (typeof first === "number" ? match.length : first.length), end, kind });
-      return match;
-    });
+  for (const { index: start, 0: match, 1: marker, 2: name } of matches(text, pemMarker, index)) {
+    const blocks = pending.get(name);
+    if (marker === "BEGIN") {
+      const span = { from: start, start, end: start + PEM_MAX, kind: "private_key", closing: match.replace("BEGIN", "END") };
+      spans.push(span);
+      if (blocks) blocks.push(span);
+      else pending.set(name, [span]);
+    } else if (blocks) {
+      for (const span of blocks) span.end = Math.min(span.end, start + match.length);
+      pending.delete(name);
+    }
   }
-  if (!spans.length) return { text, kinds: [] };
-  spans.sort((a, b) => a.start - b.start);
+  for (const [kind, pattern] of patterns) {
+    for (const { index: from, 0: match, 1: value = match } of matches(text, pattern, Math.max(index, covered.get(kind) ?? 0))) {
+      const end = from + match.length;
+      spans.push({ from, start: end - value.length, end, kind });
+    }
+  }
+  return spans;
+}
+
+/** Masks text[index, to). Secrets that reach `to` are returned in `covered`, and their marker is left to the next part. */
+function mask(text: string, spans: Span[], index = 0, to = Infinity) {
+  spans = spans.filter((span) => span.start < to).sort((a, b) => a.start - b.start);
   const kinds = new Set<string>();
+  const covered = new Map<string, number>();
   let masked = "";
-  let cursor = 0;
+  let cursor = index;
   for (let i = 0; i < spans.length;) {
     const start = spans[i].start;
     let end = start;
-    const merged = new Set<string>();
+    const merged = new Map<string, number>();
     do {
       const span = spans[i++];
       end = Math.max(end, span.end);
       kinds.add(span.kind);
-      merged.add(span.kind);
+      merged.set(span.kind, Math.max(merged.get(span.kind) ?? 0, span.end));
     } while (i < spans.length && spans[i].start <= end);
-    masked += text.slice(cursor, start) + `[redacted:${[...merged].sort().join("+")}]`;
+    masked += text.slice(cursor, start);
     cursor = end;
+    if (end < to) masked += `[redacted:${[...merged.keys()].sort().join("+")}]`;
+    else for (const [kind, last] of merged) covered.set(kind, last);
   }
-  return { text: masked + text.slice(cursor), kinds: [...kinds].sort() };
+  return { text: masked + text.slice(cursor, Math.max(cursor, to)), kinds: [...kinds].sort(), covered };
+}
+
+export function maskSecrets(text: string): { text: string; kinds: string[] } {
+  const { text: masked, kinds } = mask(text, findSecrets(text));
+  return { text: masked, kinds };
+}
+
+// An assignment that more text could still complete or extend. It is shorter than WAITING_MAX.
+const waiting = new RegExp(`${label}(?:${separator}[A-Za-z0-9+/=_.-]{0,4096})?$`, "i");
+const WAITING_MAX = 5000;
+/** Without a line break to release at, text is released once more than HELD_MAX is held. */
+const HELD_MAX = 32 * 1024;
+/** What is then kept back: no secret is longer, with the text after a key's END marker that can still change its label. */
+const HELD_TAIL = PEM_MAX + 128;
+
+/** Masks text that arrives in pieces: the released parts together are maskSecrets() of the whole text. */
+export class StreamMask {
+  /** Not released yet, after one released character that the patterns look back at. */
+  held = "";
+  private index = 0;
+  private covered = new Map<string, number>();
+  /** The key block that nothing can be released before the end of, so that it is not searched again for each of its lines. */
+  private block?: { closing: string; end: number; searched: number };
+
+  /** Adds a piece and returns what can be released, masked. */
+  feed(piece: string): string {
+    this.held += piece;
+    const full = this.held.length > HELD_MAX;
+    if (!full && !piece.includes("\n")) return "";
+    const { held, index, block } = this;
+    if (!full && block && held.length < block.end && !held.includes(block.closing, block.searched)) {
+      block.searched = held.length - block.closing.length;
+      return "";
+    }
+    this.block = undefined;
+    const spans = findSecrets(held, index, this.covered);
+    let to = full ? held.length - HELD_TAIL : 0;
+    // Half a marker could be read as another one.
+    for (const { index: from, 0: marker } of matches(held, pemMarker, index)) if (from < to && to < from + marker.length) to = from;
+    const line = held.lastIndexOf("\n") + 1;
+    if (line > Math.max(index, to)) {
+      const tail = Math.max(0, held.length - WAITING_MAX);
+      const label = held.slice(tail).search(waiting);
+      let open = label < 0 ? held.length : tail + label;
+      for (const { start, end } of spans) if (end > line) open = Math.min(open, start);
+      to = Math.max(to, held.lastIndexOf("\n", open - 1) + 1);
+    }
+    // A label stays with its value. From the last to the first, since moving back can reach an earlier label.
+    for (const { from, start } of spans.sort((a, b) => b.from - a.from)) if (from < to && to <= start) to = from;
+    if (to <= index) {
+      const open = spans.findLast(({ closing, end }) => closing && end > held.length);
+      // The room after the end keeps a row of unclosed blocks from being searched again for each of them.
+      if (open) this.block = { closing: open.closing!, end: open.end + PEM_MAX / 4, searched: held.length - open.closing!.length };
+      return "";
+    }
+    const { text, covered } = mask(held, spans, index, to);
+    this.held = held.slice(to - 1);
+    this.index = 1;
+    this.covered = new Map([...covered].map(([kind, end]) => [kind, end - to + 1]));
+    return text;
+  }
+
+  /** Ends the text: returns the rest, masked. The next piece starts a new text. */
+  flush(): string {
+    const { text } = mask(this.held, findSecrets(this.held, this.index, this.covered), this.index);
+    this.held = "";
+    this.index = 0;
+    this.covered.clear();
+    this.block = undefined;
+    return text;
+  }
 }
 
 export function maskEvent<T extends object>(event: T): T {

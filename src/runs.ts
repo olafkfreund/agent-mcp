@@ -27,7 +27,7 @@ import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts"
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 import { within } from "./deadline.ts";
 import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
-import { maskEvent, maskSecrets } from "./secrets.ts";
+import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
 import { captureDiff, changedFiles } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, compare, progress, routeReport } from "./report.ts";
@@ -231,6 +231,8 @@ type Run = {
   pending: string[];
   pendingDenials: Denial[];
   flushQueued: boolean;
+  /** Logs the streamed text that is still held back for masking; set once the run executes. */
+  releaseText?: () => void;
   done: Promise<void>;
   resolveDone: () => void;
 };
@@ -1093,8 +1095,24 @@ export class RunManager {
         unverified = true;
         record({ t: this.now(), type: "error", text: "cleanup_unverified" });
       };
+      const stream = new StreamMask();
+      let streamedAt = 0;
+      const logText = (text: string) => {
+        if (text) append({ t: streamedAt, type: "message_delta", text });
+      };
+      run.releaseText = () => logText(stream.flush());
       const record = (event: RunEvent) => {
         if (run.finishing) return;
+        if (event.type === "message_delta") {
+          if (event.first) run.releaseText?.();
+          streamedAt = event.t;
+          logText(stream.feed(event.text));
+          // Claude sends whole text blocks, and those of its subagents side by side: they are not one text.
+          if (run.meta.request.backend === "claude") run.releaseText?.();
+          return;
+        }
+        // Events that can arrive within a message must not split a secret in it.
+        if (!["usage", "warning", "status", "diff", "subagent"].includes(event.type)) run.releaseText?.();
         if (event.type === "tool_rules") {
           event = { ...event, name: safeToolName(event.name), tools: event.tools.map(safeToolName) };
         } else if (event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_denied"
@@ -1104,6 +1122,9 @@ export class RunManager {
         event = maskEvent(event);
         if ((event.type === "error" || event.type === "warning") && echoesImage(run.spec, event.text)) event = { ...event, text: IMAGE_ECHO };
         if (event.type === "tool_call") run.toolCalls++;
+        append(event);
+      };
+      const append = (event: RunEvent) => {
         run.pending.push(JSON.stringify(event) + "\n");
         if (event.type === "permission_denied") {
           const { t: _t, type: _type, ...denial } = event;
@@ -1168,6 +1189,8 @@ export class RunManager {
             ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
         }
+        // A stopped backend may still send the rest of a secret: finish() releases its text.
+        if (!run.stop) run.releaseText();
         const failure = outcome.status === "failed" || (outcome.status === "succeeded" && outcome.exit_code !== 0);
         const error = outcome.error;
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
@@ -1267,6 +1290,7 @@ export class RunManager {
     // it is handled like a stop during the snapshot above (#82).
     const schema = run.spec.output_schema && !run.stop && verdict(run.before, after, outcome, run.spec.kind).status === "succeeded"
       ? await schemaMatch(run.spec.output_schema, outcome.structured_output, this.schemaLimitMs) : undefined;
+    run.releaseText?.();
     run.finishing = true;
     await run.stopping;
     if (run.stop) outcome = { ...outcome, status: run.stop };
@@ -1391,11 +1415,15 @@ export class RunManager {
     try {
       await run.writes.catch(() => {});
       if (!terminal(run.meta.state)) {
-        if (run.handle) this.stopHandle(run);
-        await run.stopping;
-        await run.release?.();
-        // The handle may have emitted while it stopped: its events land before the terminal meta (#60 review).
-        await run.writes.catch(() => {});
+        try {
+          if (run.handle) this.stopHandle(run);
+          await run.stopping;
+          await run.release?.();
+        } finally {
+          run.releaseText?.();
+          // The handle may have emitted while it stopped: its events land before the terminal meta (#60 review).
+          await run.writes.catch(() => {});
+        }
         const decision: Verdict = { status: "failed", reason: "run_store_failed", workspace_unverified: true };
         await atomicMeta(run.spec.runDir, Object.assign(run.meta, {
           state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
@@ -1602,6 +1630,7 @@ export class RunManager {
       return;
     }
     run.stop ??= "cancelled";
+    run.releaseText?.();
     run.finishing = true;
     await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
     // The adapter's own cleanup may not get to run, and reaping skips finished runs.

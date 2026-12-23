@@ -126,6 +126,12 @@ Revert the merge. Older versions ignore the added fields of the recorded probe r
   `src/configure.ts`. A broken overlay therefore gives #223's `invalid_config` with the file, not `invalid_patch`.
 - Step 3: a word that is no path, such as a long inline script, is judged by its nearest real parent folder. The first version
   denied such commands.
+- Step 5: the bound is 32,768 characters, not bytes, like every other length in `src/secrets.ts`. 16 KiB and 128 characters
+  are kept back after a forced cut, and released pieces are merged into fewer `message_delta` events.
+- Step 5: a key block that never closes is released at a line break about 4 KiB after its 16 KiB limit. Without that room,
+  1 MiB of unclosed key headers took 27 seconds to mask instead of 0.7.
+- Step 5: the adapters mark the first piece of a message (`src/backends/{types,agy,agy-acp,codex}.ts`), so that two answers
+  are never joined. The mark is not logged. Four existing tests in `test/runs.test.ts` changed with the merged events.
 
 ## Evidence
 
@@ -136,6 +142,8 @@ Revert the merge. Older versions ignore the added fields of the recorded probe r
 - 3 red: `the same command on the old code` → both failed (Codex's run)
 - 4: `node --test test/policy.test.ts test/agy-acp.test.ts test/routing.test.ts test/runs.test.ts test/doctor.test.ts test/probes.test.ts test/cli.test.ts` → 545 passed, 0 failed (Codex's run)
 - 4 red: `node --test --test-name-pattern='role model filters|rungOf|herdr probe passes|doctor adds a tools' test/routing.test.ts test/cli.test.ts` → 4 failed on the old code (Codex's run)
+- 5: `node --test test/secrets.test.ts test/runs.test.ts test/codex.test.ts test/agy-acp.test.ts test/agy.test.ts test/follow.test.ts` → 627 passed, 0 failed, rerun by the manager
+- 5 red: `the same command with the tests of 33e672c on the code of 188e26b` → 8 failures (Claude's run)
 
 ## Review triage
 
@@ -149,3 +157,15 @@ Revert the merge. Older versions ignore the added fields of the recorded probe r
 - codex-plan r1 F7 old wrapper results of other backends survive => fixed (plan/2026-12-23-policy-hardening.md)
 - codex-plan r1 F8 the overlay is read with another parser => fixed (plan/2026-12-23-policy-hardening.md)
 - codex-plan r1 F9 the folder test cannot show file system detection => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] two turns are masked as one text => fixed (33e672c)
+- codex-diff r1 F2 the bound counts characters, not bytes => rejected: every length in the masker counts characters; the plan's wording is corrected under Deviations
+- codex-diff r1 F3 a forced cut inside an END marker => fixed (33e672c)
+- codex-diff r1 F4 a safe line waits for the retry threshold => fixed (33e672c)
+- codex-diff r1 F5 `dispose()` skips the release when the clean-up fails => fixed (33e672c)
+- agy-diff r1: 5 findings
+- agy-diff r1 F1 the guard expands `~` with the server's HOME, not the command's => fixed (b91e840)
+- agy-diff r1 F2 `next()` says `routing_blocked` when only the role's models are in the way => fixed (b91e840)
+- agy-diff r1 F3 no tests for the effort cases with a floor => fixed (b91e840)
+- agy-diff r1 F4 a word with very many slashes overflows the stack => fixed (b91e840)
+- agy-diff r1 F5 the doctor's depth message has no test => fixed (b91e840)

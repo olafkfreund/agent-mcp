@@ -518,6 +518,15 @@ test("agy acp sends no prompt after a failed handshake or set_mode, and keeps ag
   }
 });
 
+test("agy acp marks the first text of each answer", { timeout: 30_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ chunks: ["a", "b"] }, { chunks: ["c", "d"] }] });
+  const handle = await fake.start();
+  await handle.send("again", "follow_up");
+  assert.equal((await handle.done).status, "succeeded");
+  assert.deepEqual(fake.events.flatMap((event) => event.type === "message_delta" ? [[event.text, event.first ?? false]] : []),
+    [["a", true], ["b", false], ["c", true], ["d", false]]);
+});
+
 test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_000 }, async (t) => {
   const followed = await harness(t, { turns: [{ permissions: [command("ls")], chunks: ["first"] }, { chunks: ["second"] }] });
   const handle = await followed.start();

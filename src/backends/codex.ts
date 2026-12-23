@@ -489,6 +489,8 @@ async function startAppServer(
   const approvalTimers = new Set<NodeJS.Timeout>();
   let completedTurn: TurnCompletedNotification["turn"] | undefined;
   let reviewDone = false;
+  /** The message that sent the last text; one whose stream broke off never completes. */
+  let textItem: string | undefined;
   let lastFiles: number | undefined;
   let pendingFiles: number | undefined;
   let nextDiffAt = 0;
@@ -631,9 +633,12 @@ async function startAppServer(
         if (cancelled) interrupt();
         break;
       }
-      case "item/agentMessage/delta":
-        sink({ t, type: "message_delta", text: (msg.params as AgentMessageDeltaNotification).delta });
+      case "item/agentMessage/delta": {
+        const { itemId, delta } = msg.params as AgentMessageDeltaNotification;
+        sink({ t, type: "message_delta", text: delta, ...(itemId !== textItem && { first: true }) });
+        textItem = itemId;
         break;
+      }
       case "item/started":
       case "item/completed": {
         const { item } = msg.params as ItemStartedNotification | ItemCompletedNotification;
