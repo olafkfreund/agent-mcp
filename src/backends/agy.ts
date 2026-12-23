@@ -5,7 +5,7 @@ import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
 import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, parseServers, settingsChanges, settingsFingerprint, startAcp, workspaceServers } from "./agy-acp.ts";
-import { launch, type Launch } from "./codex.ts";
+import { launch, outcomeOf, type Launch } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type QuotaLaunch, type QuotaWindow, type RunSpec, type Usage } from "./types.ts";
 
 export const agyTestedVersion = "1.5.18";
@@ -213,7 +213,7 @@ export function agyAdapter(config: Config): Adapter {
       spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
       .filter(Boolean).join("\n\n"));
 
-    const done = child.closed.then((exit): BackendOutcome => {
+    const done = outcomeOf(child, child.closed.then((exit): BackendOutcome => {
       const answered = !pending && !queued.length && result?.status === "SUCCESS";
       // A shutdown the server started counts as success.
       // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
@@ -236,7 +236,7 @@ export function agyAdapter(config: Config): Adapter {
         ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied,
         usage: result?.usage, session_id: sessionId,
       };
-    });
+    }));
 
     return {
       pid: child.pid, sessionId: () => sessionId, done,

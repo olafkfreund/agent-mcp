@@ -51,7 +51,7 @@ owner-only directory. Treat each answer as advice that needs verification.
 - `implement` needs a linked git worktree, on a branch (not detached) that is
   not protected, with an empty index. A lock file in the worktree allows one
   `implement` run at a time.
-- Before the run, agent-mcp records the branch, HEAD, the staged tree and a
+- Right before the backend starts, agent-mcp records the branch, HEAD, the staged tree and a
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 

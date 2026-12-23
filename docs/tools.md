@@ -466,7 +466,16 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
-`no_rung`, `routing_blocked`, `label_missing`, `routing_unconfigured` (see [routing](#routing)).
+`no_rung`, `routing_blocked`, `label_missing`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+
+An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
+that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
+as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or with `preflight_failed` if the check
+itself failed.
+
+`worktree_locked` is also the answer when agent-mcp cannot tell that the old holder is gone: `/proc` hides other
+processes (`hidepid`), or the record of the run that held the lock, or of its review, cannot be read. `agent-mcp doctor`
+warns about unreadable records and names their folder. Repair or remove the record once no agent works there.
 
 For `worktree_locked` caused by an abandoned empty recovery directory, first
 confirm that no agent-mcp server is using it. Run this from the affected
@@ -488,7 +497,8 @@ git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock
 **`error` on a result** is always a code, never free text:
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
 `owner_action`, `interrupted`, `agent_selection`, `effective_settings_mismatch`,
-`agy_settings_changed`, `mcp_inventory_unexpected`, `auth_required`,
+`agy_settings_changed`, `backend_event_unhandled` (agent-mcp could not handle a record of the backend; never retried),
+`mcp_inventory_unexpected`, `auth_required`,
 `quota_exhausted`, a configured transient pattern, or `backend_error`. The
 backend's own words are only in the event log.
 
@@ -556,7 +566,8 @@ A `route` without `model` and `effort` picks a rung from route memory: the cheap
 passes and more passes than model failures, one rung lower if that is untested, else the tier's start rung,
 always raised to the floor. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
 the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
-three failures or two model failures. An unlabelled newest attempt is `label_missing`. Without a routing block
+three failures or two model failures. An unlabelled newest attempt is `label_missing`. A retry is refused with
+`routing_history_unreadable` while an unreadable run record without a label may be one of its attempts. Without a routing block
 the pick is `routing_unconfigured`.
 
 Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
@@ -766,7 +777,8 @@ limit. Both bounds use ISO 8601 UTC timestamps ending in `Z`, with whole
 seconds or up to three fractional digits. `--since` must precede `--until`,
 which defaults to the time the command runs. The report includes succeeded,
 failed, cancelled and timed-out runs that finished at or after `--since`
-and before `--until`.
+and before `--until`. Records that cannot be read
+are left out; `agent-mcp doctor` counts them.
 
 The command prints one JSON object with normalized `since` and `until` and
 a `groups` array sorted by `backend`, `model` and `tier`. Unlabelled runs

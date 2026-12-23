@@ -194,6 +194,26 @@ async function harness(t: TestContext, scenario: object) {
   };
 }
 
+test("a record the ACP handler cannot take fails the run, before and after its answer (#224)", { timeout: 20_000 }, async t => {
+  for (const [turn, type] of [[{ chunks: ["done"] }, "message_delta"], [{ chunks: ["done"], latePermission: true }, "warning"]] as const) {
+    const fake = await harness(t, { turns: [turn] });
+    let thrown = false;
+    const handle = await fake.start({}, (event) => {
+      if (event.type !== type || thrown) return;
+      thrown = true;
+      throw new Error("SENTINEL transient");
+    });
+    const outcome = await handle.done;
+    assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic],
+      ["failed", "backend_event_unhandled", "Error: SENTINEL transient"], type);
+    assert.ok(outcome.session_id, type);
+    assert.equal(outcome.session_id, handle.sessionId(), type);
+    assert.equal(fake.events.filter((event) => event.type === "error" && event.text === "backend_event_unhandled").length, 1, type);
+    assert.ok(!JSON.stringify(fake.events).includes("SENTINEL"), type);
+    assert.equal(await handle.afterStop!(), undefined, type);
+  }
+});
+
 for (const resume_session of [undefined, "old-session"]) {
   test(`read_dirs ACP session params (resume=${Boolean(resume_session)})`, async t => {
     for (const read_dirs of [undefined, ["/extra", "/more"]]) {

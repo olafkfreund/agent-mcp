@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { z } from "zod";
 import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
-import { UnsupportedError } from "./backends/types.ts";
+import { EVENT_UNHANDLED, UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
@@ -254,6 +254,16 @@ function emptyOutcome(status: BackendOutcome["status"], error?: string): Backend
   return { status, error, final_text: "", exit_code: null, signal: null, denied_actions: [] };
 }
 
+/** The store's records, and the ids of those that could not be read (#224). */
+type Records = { records: Meta[]; unreadable: string[] };
+
+function noStore(error: unknown): Records {
+  if ((error as NodeJS.ErrnoException).code === "ENOENT") return { records: [], unreadable: [] };
+  throw error;
+}
+
+const historyUnreadable = () => new PolicyError("routing_history_unreadable", "a run record that may be an earlier attempt cannot be read");
+
 function classified(outcome: BackendOutcome): Failure | undefined {
   return outcome.status === "failed" ? outcome.failure : undefined;
 }
@@ -275,7 +285,7 @@ function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
   if (error.startsWith("review_diff_failed")) return "review_diff_failed";
   if (error.startsWith("owner_action:")) return "owner_action";
-  if (["agy_settings_changed", "approval_unanswered", "cleanup_failed", "interrupted", "mcp_inventory_unexpected"].includes(error)
+  if (["agy_settings_changed", "approval_unanswered", "cleanup_failed", "interrupted", "mcp_inventory_unexpected", EVENT_UNHANDLED].includes(error)
     || LAUNCH_REFUSALS.includes(error)) return error;
   if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
   if (error.startsWith("effective_settings_mismatch")) return "effective_settings_mismatch";
@@ -373,6 +383,12 @@ export class RunManager {
   private readonly active = new Map<string, Run>();
   /** Final records of reviewed runs whose write failed, for the next reconcile (#224). */
   private readonly unsaved = new Map<string, Meta>();
+  /** Reviewing parents of a dead server whose review may be in an unreadable record: their worktree stays locked (#224). */
+  private readonly keptParents = new Set<string>();
+  /** Runs whose record could not be read last time: one may hold a worktree with its agent still at work (#224). */
+  private readonly unreadableRuns = new Set<string>();
+  /** Unreadable records already in the debug log (#224). */
+  private readonly loggedUnreadable = new Set<string>();
   private readonly queue: Run[] = [];
   private running = 0;
   /** Runs already announced (#40): every exit path may call announce(), only the first one counts. */
@@ -803,7 +819,7 @@ export class RunManager {
       }
       // A new worktree is on a fresh branch with an empty index, so a dry run has nothing more to check there.
       const workspace = dry && request.worktree !== undefined ? { workspace_unverified: false as const, lock: undefined, release: undefined }
-        : await checkWorkspace(kind, cwd, config, { ...this.owner, run_id }, dry ? { probe: true } : undefined);
+        : await checkWorkspace(kind, cwd, config, { ...this.owner, run_id }, { probe: dry, kept: new Set([...this.keptParents, ...this.unreadableRuns]) });
       release = workspace.workspace_unverified ? undefined : workspace.release;
       const labels = link?.labels ?? (request.route ? parseRoute(request.route) : undefined);
       // A route without a pair asks for the automatic pick (#118); a chained review only inherits labels.
@@ -1232,7 +1248,7 @@ export class RunManager {
         const error = outcome.error;
         // A sign-in or quota failure is never retried, whatever a transient pattern says (#89).
         if (run.stop || run.reviewStop || run.meta.retried || !failure || !error || outcome.failure || error === "agy_settings_changed" ||
-          error === "mcp_inventory_unexpected" ||
+          error === "mcp_inventory_unexpected" || error === EVENT_UNHANDLED ||
           // Nobody can tell from here whether the session was already compacted (#209).
           run.spec.compact ||
           // The copy exists and may have worked already: a retry would fork the source a second time (#202).
@@ -1577,9 +1593,12 @@ export class RunManager {
   /** A run's task root (#118): its parent's root, from the parent's record or its last log line, else the parent. */
   private async rootOf(escalated_from: string | undefined, run_id: string): Promise<string> {
     if (escalated_from === undefined) return run_id;
-    const parent = await this.meta(escalated_from);
+    const unreadable: string[] = [];
+    const parent = await this.readRecord(escalated_from, unreadable);
     if (parent) return parent.root ?? parent.run_id;
-    return (await readAll(this.stateDir)).find((line) => line.run_id === escalated_from)?.root ?? escalated_from;
+    const line = (await readAll(this.stateDir)).find(({ run_id: id }) => id === escalated_from);
+    if (!line && unreadable.length) throw historyUnreadable();
+    return line?.root ?? escalated_from;
   }
 
   /**
@@ -1587,19 +1606,19 @@ export class RunManager {
    * plus its retained routed runs without a line, which count as unlabelled.
    */
   private async chain(root: string): Promise<RouteAttempt[]> {
-    return (await this.routeAttempts()).filter((attempt) => attempt.root === root)
+    const { attempts, hidden } = await this.routeAttempts();
+    if (hidden) throw historyUnreadable();
+    return attempts.filter((attempt) => attempt.root === root)
       .sort((a, b) => compare(a.attempt_at, b.attempt_at) || compare(a.run_id, b.run_id));
   }
 
-  private async routeAttempts(): Promise<RouteAttempt[]> {
+  /** `hidden`: an unreadable record without a log line, which may be an attempt of any task (#224). */
+  private async routeAttempts(): Promise<{ attempts: RouteAttempt[]; hidden: boolean }> {
     const lines: RouteAttempt[] = await readAll(this.stateDir);
     const logged = new Set(lines.map(({ run_id }) => run_id));
     await this.ready;
     // A dry run never creates the store, so it may not exist yet.
-    const records = await this.records().catch((error) => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    });
+    const { records, unreadable } = await this.records().catch(noStore);
     for (const meta of records) {
       if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id)) continue;
       lines.push({
@@ -1608,7 +1627,7 @@ export class RunManager {
         ...(meta.domain && { domain: meta.domain }),
       });
     }
-    return lines;
+    return { attempts: lines, hidden: unreadable.some((id) => !logged.has(id)) };
   }
 
   private routing() {
@@ -1642,7 +1661,7 @@ export class RunManager {
 
   /** runs report --by route (#118). */
   async routeReport({ since, until }: { since: number; until: number }) {
-    return routeReport(await this.routeAttempts(), since, until);
+    return routeReport((await this.routeAttempts()).attempts, since, until);
   }
 
   /**
@@ -1962,10 +1981,7 @@ export class RunManager {
    */
   async newsRecords(since: number): Promise<{ finished: Meta[]; pending: Meta[] }> {
     await this.ready;
-    const records = (await this.records().catch((error) => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    })).filter((meta) => !meta.refused && !meta.review_of);
+    const records = (await this.records().catch(noStore)).records.filter((meta) => !meta.refused && !meta.review_of);
     return {
       finished: records.filter((meta) => FINAL_STATES.has(meta.state) && typeof meta.finished_at === "number"
         && meta.finished_at > since).sort((a, b) => b.finished_at! - a.finished_at!),
@@ -1976,7 +1992,7 @@ export class RunManager {
   async list(options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
     const read = async () => {
       await this.ready;
-      const records = await this.records();
+      const { records } = await this.records();
       return records.filter((meta) => !options.state || meta.state === options.state)
         .sort((a, b) => b.created_at - a.created_at)
         .slice(0, Math.max(0, options.limit ?? 50))
@@ -1990,39 +2006,68 @@ export class RunManager {
     const read = async () => {
       await this.ready;
       const { since, until } = options;
-      return aggregate(await this.records({ deadlineAt }), since, until);
+      return aggregate((await this.records({ deadlineAt })).records, since, until);
     };
     return this.bounded(read(), { deadlineAt });
   }
 
-  private async records(report?: Deadline): Promise<Meta[]> {
+  /** How many records of the store cannot be read, for doctor (#224). */
+  async unreadableRecords(): Promise<number> {
+    return (await this.records().catch(noStore)).unreadable.length;
+  }
+
+  /** The record of this id, undefined when there is none. One that cannot be read is added to `unreadable` instead (#224). */
+  private async readRecord(id: string, unreadable: string[]): Promise<Meta | undefined> {
+    try {
+      const meta = await this.readMeta(id);
+      if (meta === undefined || meta?.run_id === id) {
+        this.unreadableRuns.delete(id);
+        return meta;
+      }
+      await this.noteUnreadable(id, new Error("invalid run id in metadata"), unreadable);
+    } catch (error) {
+      if (error instanceof PolicyError) throw error;
+      // The parser's own message quotes the record.
+      await this.noteUnreadable(id, error instanceof SyntaxError ? new Error("meta.json is not valid JSON") : error, unreadable);
+    }
+  }
+
+  private async noteUnreadable(id: string, error: unknown, unreadable: string[]): Promise<void> {
+    unreadable.push(id);
+    this.unreadableRuns.add(id);
+    if (this.loggedUnreadable.has(id)) return;
+    this.loggedUnreadable.add(id);
+    await debugLog(this.stateDir, "meta_read", error, id);
+  }
+
+  private async records(report?: Deadline): Promise<Records> {
+    const unreadable: string[] = [];
     const entries = await readdir(this.directory, { withFileTypes: true });
     if (report && this.now() >= report.deadlineAt) throw new PolicyError("deadline_exceeded", "the deadline passed");
     const names = entries.filter((entry) => entry.isDirectory() && validId.test(entry.name)).map((entry) => entry.name);
-    return mapPool(names, READ_CONCURRENCY, async (name) => {
+    const records = await mapPool(names, READ_CONCURRENCY, async (name) => {
       if (report && this.now() >= report.deadlineAt) throw new PolicyError("deadline_exceeded", "the deadline passed");
-      const meta = await this.readMeta(name);
-      if (report && meta?.refused === true) return;
-      if (meta?.run_id === name) return meta;
-      if (report && meta !== undefined) throw new Error("invalid run id in metadata");
+      const meta = await this.readRecord(name, unreadable);
+      if (!report || meta?.refused !== true) return meta;
     });
+    return { records, unreadable };
   }
 
-  private async indexedRecords(): Promise<Meta[]> {
+  private async indexedRecords(): Promise<Records> {
+    const unreadable: string[] = [];
     const names = await readdir(join(this.stateDir, "active")).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
       throw error;
     });
     const valid = names.filter((name) => validId.test(name));
-    return mapPool(valid, READ_CONCURRENCY, async (name) => {
-      const info = await lstat(join(this.directory, name)).catch((error) => {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-        throw error;
+    const records = await mapPool(valid, READ_CONCURRENCY, async (name) => {
+      const info = await lstat(join(this.directory, name)).catch(async (error) => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") await this.noteUnreadable(name, error, unreadable);
+        else this.unreadableRuns.delete(name);
       });
-      if (!info?.isDirectory()) return;
-      const meta = await this.readMeta(name);
-      if (meta?.run_id === name) return meta;
+      if (info?.isDirectory()) return this.readRecord(name, unreadable);
     });
+    return { records, unreadable };
   }
 
   /** Reads the bindings for eligible items without creating or reconciling the store. */
@@ -2469,8 +2514,8 @@ export class RunManager {
     await this.ready;
     await this.writeUnsaved();
     if (process.platform !== "linux") return;
-    const listed = scope === "index" ? await this.indexedRecords() : await this.records();
-    const orphans = listed.filter((meta) => !terminal(meta.state) && ownerGone(meta.owner));
+    const { records } = scope === "index" ? await this.indexedRecords() : await this.records();
+    const orphans = records.filter((meta) => !terminal(meta.state) && ownerGone(meta.owner));
     // Two passes: chained reviews are stopped before a reviewing parent's lock is removed (#35).
     await settleAll(orphans.filter((meta) => meta.state !== "reviewing").map((meta) => this.reapOne(meta, scope)));
     await settleAll(orphans.filter((meta) => meta.state === "reviewing").map((meta) => this.reapOne(meta, scope)));
@@ -2504,9 +2549,15 @@ export class RunManager {
     if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
     if (meta.state === "reviewing") {
       // A review may have started after the first listing: look again now that the owner is known to be gone (#35).
-      const listed = scope === "index" ? await this.indexedRecords() : await this.records();
-      const reviews = listed.filter((other) => other.review_of === run_id && !terminal(other.state));
+      const { records, unreadable } = scope === "index" ? await this.indexedRecords() : await this.records();
+      const reviews = records.filter((other) => other.review_of === run_id && !terminal(other.state));
       await settleAll(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other, scope)));
+      if (unreadable.length) {
+        // One of them may be this parent's review, still running in its worktree: the next reconcile looks again (#224).
+        this.keptParents.add(run_id);
+        return;
+      }
+      this.keptParents.delete(run_id);
     }
     if (worktree_lock) removeStaleLock(worktree_lock, run_id);
     // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.

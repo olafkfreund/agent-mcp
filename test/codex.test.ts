@@ -605,6 +605,42 @@ test("Codex app-server resume carries the same credential profile, :workspace fo
   });
 });
 
+test("a record Codex's handler cannot take fails that run only, on both transports (#224)", { timeout: 20_000 }, async (t) => {
+  // Records after the app server's last turn are ignored before anything handles them, so it has no case after success.
+  for (const [mode, type] of [["exec", "message"], ["exec", "usage"], ["app-server", "message"]] as const) {
+    const fake = mode === "exec" ? await harness(t, [], { mode, execEvents }) : await harness(t, [...setup, ...first]);
+    let thrown = false;
+    const handle = await fake.start({}, (event) => {
+      if (event.type !== type || thrown) return;
+      thrown = true;
+      throw new Error("SENTINEL transient");
+    });
+    const outcome = await handle.done;
+    const label = `${mode}, ${type}`;
+    assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic],
+      ["failed", "backend_event_unhandled", "Error: SENTINEL transient"], label);
+    assert.ok(outcome.session_id, label);
+    assert.equal(outcome.session_id, handle.sessionId(), label);
+    assert.equal(fake.events.filter((event) => event.type === "error" && event.text === "backend_event_unhandled").length, 1, label);
+    assert.ok(!JSON.stringify(fake.events).includes("SENTINEL"), label);
+  }
+});
+
+test("launch handles no record after one it could not handle, and stops the child (#224)", { timeout: 20_000 }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const events: RunEvent[] = [];
+  const seen: unknown[] = [];
+  const child = await launch<unknown>("/bin/sh", ["-c", "echo '{\"n\":1}'; echo '{\"n\":2}'; echo noise; exec sleep 60"],
+    { cwd, env: { PATH: process.env.PATH ?? "" } }, (event) => { events.push(event); }, (message) => {
+      seen.push(message);
+      throw new Error("SENTINEL");
+    });
+  assert.equal((await child.closed).signal, "SIGTERM");
+  assert.deepEqual(seen, [{ n: 1 }]);
+  assert.deepEqual(events.map((event) => "text" in event && event.text), ["backend_event_unhandled"]);
+});
+
 test("Codex exec passes the credential profile instead of --sandbox; full access and an empty list keep it (#88)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });

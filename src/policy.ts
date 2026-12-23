@@ -130,8 +130,11 @@ function readLockOwner(lock: string): { data: Buffer; owner: LockOwner } | undef
   }
 }
 
+/** Runs whose lock counts as held although their owner is gone: their review could not be read (#224). */
+type KeptRuns = ReadonlySet<string | null>;
+
 /** Whether acquireLock would refuse this worktree's lock now, read-only (#65). */
-export function lockHeld(gitDir: string): boolean {
+export function lockHeld(gitDir: string, kept?: KeptRuns): boolean {
   // acquireLock writes a temporary file here first: an unwritable git dir fails it whatever the lock says.
   accessSync(gitDir, constants.W_OK | constants.X_OK);
   const lock = join(gitDir, "agent-mcp.lock");
@@ -142,7 +145,7 @@ export function lockHeld(gitDir: string): boolean {
     throw error;
   }
   const found = readLockOwner(lock);
-  return !found || !ownerGone(found.owner) || reapOwner(`${lock}.reap`) === undefined;
+  return !found || !ownerGone(found.owner) || !!kept?.has(found.owner.run_id) || reapOwner(`${lock}.reap`) === undefined;
 }
 
 export function removeStaleLock(lock: string, runId?: string): boolean {
@@ -390,7 +393,7 @@ export async function checkBranchAndIndex(cwd: string, config: Config, extra?: R
 
 /** `probe` (#65): the same checks, but the lock is only read (lockHeld), never taken. */
 export async function checkWorkspace(
-  kind: RunKind, path: string, config: Config, owner?: LockOwner, options?: { probe?: boolean },
+  kind: RunKind, path: string, config: Config, owner?: LockOwner, options?: { probe?: boolean; kept?: KeptRuns },
 ): Promise<Workspace> {
   const cwd = await resolveCwd(path, config);
   if (!(await stat(cwd)).isDirectory()) throw new PolicyError("invalid_cwd", "cwd must be a directory");
@@ -408,11 +411,11 @@ export async function checkWorkspace(
     throw new PolicyError("linked_worktree_required", "implement requires a linked git worktree");
   }
   if (options?.probe) {
-    if (lockHeld(gitDir)) throw worktreeLocked();
+    if (lockHeld(gitDir, options.kept)) throw worktreeLocked();
     await checkBranchAndIndex(cwd, config, OFFLINE);
     return { workspace_unverified: false };
   }
-  const lock = await acquireLock(gitDir, owner);
+  const lock = await acquireLock(gitDir, owner, options?.kept);
   let release: Promise<void> | undefined;
   // The lock goes away with a created worktree that was rolled back first.
   const releaseLock = () => release ??= unlink(lock).catch((error) => {
@@ -428,7 +431,9 @@ export async function checkWorkspace(
 }
 
 /** Takes a worktree's implement lock (replacing a stale one) and returns its path; worktree_locked when held. */
-export async function acquireLock(gitDir: string, owner?: LockOwner | (ProcessOwner & { run_id: null })): Promise<string> {
+export async function acquireLock(
+  gitDir: string, owner?: LockOwner | (ProcessOwner & { run_id: null }), kept?: KeptRuns,
+): Promise<string> {
   const lock = join(gitDir, "agent-mcp.lock");
   const temp = await mkdtemp(join(gitDir, "agent-mcp-lock-"));
   try {
@@ -442,7 +447,8 @@ export async function acquireLock(gitDir: string, owner?: LockOwner | (ProcessOw
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (!removeStaleLock(lock)) throw worktreeLocked();
+        const found = readLockOwner(lock);
+        if ((found && kept?.has(found.owner.run_id)) || !removeStaleLock(lock)) throw worktreeLocked();
       }
     }
   } finally {

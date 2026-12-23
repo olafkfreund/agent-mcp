@@ -11,7 +11,7 @@ import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
 import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
+import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
 import { toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
@@ -363,7 +363,9 @@ export async function launch<T>(
       resolve({ exit_code, signal });
     });
   });
+  let unhandled: { error: unknown } | undefined;
   createInterface({ input: child.stdout! }).on("line", (line) => {
+    if (unhandled) return;
     let message: T;
     try {
       message = JSON.parse(line);
@@ -372,7 +374,15 @@ export async function launch<T>(
       sink({ t: Date.now(), type: "warning", text: "ignored a non-JSON output line" });
       return;
     }
-    if (message && typeof message === "object") receive(message);
+    if (!message || typeof message !== "object") return;
+    try {
+      receive(message);
+    } catch (error) {
+      // Uncaught, it would end the server and every run in it (#224).
+      unhandled = { error };
+      sink({ t: Date.now(), type: "error", text: EVENT_UNHANDLED });
+      terminate();
+    }
   });
 
   // Whether the signal reached the group.
@@ -403,7 +413,23 @@ export async function launch<T>(
   // Our SIGTERM ended it: by signal, or by the conventional 128+15 code a child that traps SIGTERM exits with (#158).
   const stoppedByUs = (exit: Pick<BackendOutcome, "exit_code" | "signal">) =>
     signalled && (exit.signal !== null || exit.exit_code === 143);
-  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs };
+  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs, unhandled: () => unhandled };
+}
+
+/** Wraps every adapter's `done`: a record that could not be handled fails the run, whatever was recorded before (#224). */
+export async function outcomeOf(
+  child: Pick<Awaited<ReturnType<typeof launch>>, "unhandled">, done: Promise<BackendOutcome>,
+): Promise<BackendOutcome> {
+  const outcome = await done;
+  const unhandled = child.unhandled();
+  if (!unhandled) return outcome;
+  return {
+    ...outcome, status: "failed", diagnostic: String(unhandled.error),
+    // Credentials left on disk outrank this too.
+    error: outcome.error === "cleanup_failed" ? outcome.error : EVENT_UNHANDLED,
+    // A classified failure's answer can carry account text (#89): dropped with the class.
+    ...(outcome.failure && { failure: undefined, final_text: "", structured_output: undefined }),
+  };
 }
 
 async function connect(
@@ -506,13 +532,7 @@ async function startAppServer(
   let ownLatest = -1;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
-  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => {
-    try {
-      receive(msg);
-    } catch (error) {
-      finish("failed", errorText(error));
-    }
-  });
+  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => receive(msg));
 
   function sendDiff(files: number) {
     lastFiles = files;
@@ -814,7 +834,7 @@ async function startAppServer(
     startTurn(input(spec.prompt, spec.images), native);
   })().catch((error) => finish(cancelled ? "cancelled" : "failed", errorText(error)));
 
-  const done = rpc.closed.then((exit): BackendOutcome => {
+  const done = outcomeOf(rpc, rpc.closed.then((exit): BackendOutcome => {
     if (!terminal) {
       if (inventoryCheck) finish("failed", "mcp_inventory_unexpected");
       else if (approvalTimers.size) finish("failed", "approval_unanswered");
@@ -822,7 +842,7 @@ async function startAppServer(
       else finish("failed", "Codex app-server exited before the turn completed");
     }
     return { ...outcome, ...exit, exit_code: shuttingDown ? 0 : exit.exit_code, session_id: sessionId };
-  });
+  }));
 
   return {
     pid: rpc.pid, sessionId: () => sessionId, done,
@@ -943,7 +963,7 @@ async function startExec(
     }
   });
   child.stdin.end(argv.at(-1) === "-" ? spec.prompt : undefined);
-  const done = child.closed.then(async (exit): Promise<BackendOutcome> => {
+  const done = outcomeOf(child, child.closed.then(async (exit): Promise<BackendOutcome> => {
     const status = cancelled ? "cancelled" : completed && exit.exit_code === 0 ? "succeeded" : "failed";
     if (status === "succeeded" && !finalText) finalText = await readFile(last, "utf8").catch(() => "");
     // Reconnect attempts arrive as `error` events ("Reconnecting... (unexpected status 401 …)"); only the final failure counts.
@@ -954,7 +974,7 @@ async function startExec(
       ...(failure && { failure }),
       structured_output: status === "succeeded" ? parseStructured(finalText, spec.output_schema, sink) : undefined,
     };
-  });
+  }));
 
   return {
     pid: child.pid, sessionId: () => sessionId, done,

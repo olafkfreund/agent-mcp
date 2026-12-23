@@ -195,6 +195,11 @@ async function runPrompt(id, params) {
   }
   send({ id, result: { stopReason: spec.stopReason ?? "end_turn",
     ...(!spec.noUsage && { usage: spec.usage ?? { inputTokens: 100, outputTokens: 10, totalTokens: 110 } }) } });
+  if (spec.latePermission) {
+    send({ id: nextId++, method: "session/request_permission", params: { sessionId,
+      toolCall: { toolCallId: "late", name: "run_command", kind: "execute", rawInput: { CommandLine: "touch late" } },
+      options: [{ optionId: "deny", kind: "reject_once" }] } });
+  }
 }
 
 for await (const line of createInterface({ input: process.stdin })) {

@@ -1055,8 +1055,12 @@ test("usage report aggregates the whole retained window by backend, model and ti
   assert.deepEqual((await manager.report({ since: until + 1, until: until + 2 })).groups, []);
   await assert.rejects(manager.report({ since, until, deadlineAt: 0 }), { reason: "deadline_exceeded" });
 
+  const foreign = await write("invalid", { run_id: "other" });
+  assert.deepEqual(await manager.report({ since, until }), report, "an unreadable record is left out (#224)");
+  await rm(foreign, { recursive: true });
+
   for (const fields of [
-    { run_id: "other" }, { finished_at: null }, { request: {} }, { model: "" }, { state: "unknown" },
+    { finished_at: null }, { request: {} }, { model: "" }, { state: "unknown" },
     { tier: { private: "PRIVATE-ACCOUNT" } }, { escalated_from: "invalid parent" },
   ]) {
     const invalid = await write("invalid", fields);
@@ -4233,6 +4237,8 @@ test("a failed review rescan leaves the reviewing parent's lock in place", { ski
     request: { backend: "agy", kind: "implement", cwd: "/x", review_by: "codex" },
   });
   await writeFile(join(active, "parent"), "");
+  await plant("orphan", { state: "running", owner: gone, created_at: 2, request: { backend: "agy", kind: "ask", cwd: "/x" } });
+  await writeFile(join(active, "orphan"), "");
 
   let parentReads = 0;
   const manager = new RunManager({
@@ -4242,7 +4248,8 @@ test("a failed review rescan leaves the reviewing parent's lock in place", { ski
       return readJson<Meta>(join(runs, id, "meta.json"));
     },
   });
-  await assert.rejects(manager.reconcile({ ...deadline(), scope: "index" }), /EIO: review rescan failed/);
+  await manager.reconcile({ ...deadline(), scope: "index" });
+  assert.equal((await readJson<Meta>(join(runs, "orphan", "meta.json")))?.state, "failed", "the other orphan is recovered");
   assert.equal(existsSync(lock), true, "the parent's lock stays in place");
   assert.equal((await readJson<Meta>(join(runs, "parent", "meta.json")))?.state, "reviewing");
   assert.equal(existsSync(join(active, "parent")), true, "the active entry stays on read error");
@@ -6028,4 +6035,106 @@ test("a reviewed run whose final write fails still ends with its own verdict (#2
     assert.equal(existsSync(marker), false, `${name}: the marker is gone`);
     if (name !== "until a restart") assert.equal(finals.filter((final) => final.run_id === parentId).length, failures + 1, name);
   }
+});
+
+const GONE = { pid: 2 ** 22 - 3, start_time: "1" };
+
+/** Writes a run's record into a store, as text when it has to be damaged; `active` also marks it in the index. */
+async function plantRecord(stateDir: string, id: string, record: string | Record<string, unknown>, active = false) {
+  const dir = join(stateDir, "runs", id);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, "meta.json"), typeof record === "string" ? record : JSON.stringify({ run_id: id, ...record }));
+  if (!active) return;
+  await mkdir(join(stateDir, "active"), { recursive: true, mode: 0o700 });
+  await writeFile(join(stateDir, "active", id), "");
+}
+
+test("an unreadable record stops neither lists, reports, reconcile nor an implement start (#224)",
+  { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+    const { root, cwd, manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+    const linked = await linkedWorktree(root, cwd);
+    const orphan = { state: "running", owner: GONE, created_at: Date.now(), model: "m", request: { backend: "agy", kind: "ask", cwd: "/x" } };
+    await plantRecord(stateDir, "damaged", '{"run_id":"damaged","result":"SENTINEL', true);
+    await plantRecord(stateDir, "foreign", { ...orphan, run_id: "another" });
+    await plantRecord(stateDir, "denied", orphan);
+    await chmod(join(stateDir, "runs", "denied", "meta.json"), 0);
+    await plantRecord(stateDir, "orphan", orphan, true);
+
+    await manager.reconcile(deadline());
+    assert.equal((await metaOf(stateDir, "orphan")).state, "failed", "the readable orphan is recovered");
+    assert.deepEqual((await manager.list(deadline())).map((run) => run.run_id), ["orphan"]);
+    assert.deepEqual((await manager.newsRecords(0)).finished.map((meta) => meta.run_id), ["orphan"]);
+    await manager.report({ ...deadline(), since: 0, until: Date.now() + 1_000 });
+    const started = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
+    assert.equal(started.reason, "empty_diff", `it ran: ${JSON.stringify(started)}`);
+    assert.ok(existsSync(join(stateDir, "active", "damaged")), "the marker stays");
+    const entries = await debugEntries(stateDir, "meta_read");
+    assert.deepEqual(entries.map(({ run_id }) => run_id).sort((a, b) => String(a).localeCompare(String(b))), ["damaged", "denied", "foreign"], "one line per id");
+    assert.ok(!(await debugText(stateDir)).includes("SENTINEL"));
+  });
+
+test("a parent whose review cannot be read keeps its worktree until it can (#224)", { skip: !linux }, async (t) => {
+  const { root, cwd, manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const { linked, lock } = await lockedTree(cwd, root);
+  const input = { ...request, kind: "implement" as const, cwd: linked, wait_s: 3 };
+  await writeFile(lock, JSON.stringify({ ...GONE, run_id: "parent" }));
+  await plantRecord(stateDir, "parent", {
+    state: "reviewing", verdict: { status: "succeeded", workspace_unverified: false }, owner: GONE, created_at: 1,
+    worktree_lock: lock, request: { backend: "agy", kind: "implement", cwd: linked, review_by: "codex" },
+  }, true);
+  await plantRecord(stateDir, "review", "{ damaged", true);
+
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await manager.start(input, deadline())).reason, "worktree_locked");
+    assert.equal((await dryStart(manager, input)).reason, "worktree_locked");
+    assert.equal((await metaOf(stateDir, "parent")).state, "reviewing");
+    assert.ok(existsSync(lock));
+  }
+  await plantRecord(stateDir, "review", {
+    state: "running", owner: GONE, created_at: 2, review_of: "parent", request: { backend: "codex", kind: "review", cwd: linked },
+  });
+  assert.equal((await manager.start(input, deadline())).reason, "empty_diff", "the next start finds the worktree free");
+  assert.deepEqual([(await metaOf(stateDir, "parent")).state, (await metaOf(stateDir, "review")).state], ["succeeded", "failed"]);
+});
+
+test("a worktree whose own run has an unreadable record stays locked until the record is readable or gone (#224)", { skip: !linux }, async (t) => {
+  for (const repair of ["readable", "gone"]) {
+    const { root, cwd, manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+    const { linked, lock } = await lockedTree(cwd, root);
+    const input = { ...request, kind: "implement" as const, cwd: linked, wait_s: 3 };
+    await writeFile(lock, JSON.stringify({ ...GONE, run_id: "lost" }));
+    await plantRecord(stateDir, "lost", "{ damaged", true);
+    assert.equal((await manager.start(input, deadline())).reason, "worktree_locked", "its agent may still be at work");
+    assert.equal((await dryStart(manager, input)).reason, "worktree_locked");
+    if (repair === "gone") await rm(join(stateDir, "runs", "lost"), { recursive: true });
+    else {
+      await plantRecord(stateDir, "lost", {
+        state: "running", owner: GONE, created_at: 1, worktree_lock: lock, request: { backend: "agy", kind: "implement", cwd: linked },
+      });
+    }
+    assert.equal((await manager.start(input, deadline())).reason, "empty_diff", repair);
+  }
+});
+
+test("routing: a retry is refused while an attempt may be hidden in an unreadable record (#224)", async (t) => {
+  const { manager, request, stateDir } = await routed(t);
+  const attempt = {
+    request: { backend: "agy", kind: "ask", cwd: request.cwd, timeout_s: 60 }, model: "cheap", state: "succeeded", created_at: 1_000,
+    owner: GONE, work_class: "ask", rung: "r0",
+  };
+  await plantRecord(stateDir, "first", attempt);
+  await remember(stateDir, "first", { outcome: "brief-fail", attempt_at: new Date(1_000).toISOString() });
+  await plantRecord(stateDir, "second", "{ damaged");
+  const retry = async (escalated_from: string) => (await dryStart(manager, { ...request, route: "ask", escalated_from }));
+
+  assert.equal((await retry("first")).reason, "routing_history_unreadable");
+  assert.equal((await retry("second")).reason, "routing_history_unreadable", "the parent itself");
+  assert.equal((await dryStart(manager, { ...request, model: "fake-model", escalated_from: "second" })).reason,
+    "routing_history_unreadable", "an explicit pair needs the parent's root too");
+  await assert.rejects(manager.routeNext("first"), (error: { reason?: string }) => error.reason === "routing_history_unreadable");
+  assert.equal((await dryStart(manager, { ...request, route: "ask" })).admitted, true, "a first pick reads only the log");
+  await manager.routeReport({ since: 0, until: Date.now() });
+
+  await remember(stateDir, "second", { root: "first", outcome: "brief-fail", attempt_at: new Date(2_000).toISOString() });
+  for (const parent of ["first", "second"]) assert.equal((await retry(parent)).admitted, true, `${parent}: the log has every attempt`);
 });

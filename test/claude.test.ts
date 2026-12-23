@@ -78,6 +78,24 @@ const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 const readTools = "Bash,Read,Glob,Grep,ToolSearch";
 const writeTools = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
 
+test("a record Claude's handler cannot take fails the run, and its MCP file is still deleted (#224)", { timeout: 20_000 }, async (t) => {
+  for (const type of ["status", "usage"] as const) {
+    const fake = await harness(t, [init(), answer("done", used)]);
+    let thrown = false;
+    const handle = await fake.start({}, (event) => {
+      if (event.type !== type || thrown) return;
+      thrown = true;
+      throw new Error("SENTINEL transient");
+    });
+    const outcome = await handle.done;
+    assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic, outcome.session_id],
+      ["failed", "backend_event_unhandled", "Error: SENTINEL transient", "s"], type);
+    assert.equal(fake.events.filter((event) => event.type === "error" && event.text === "backend_event_unhandled").length, 1, type);
+    assert.ok(!JSON.stringify(fake.events).includes("SENTINEL"), type);
+    assert.equal(fake.exists("mcp.json"), false, type);
+  }
+});
+
 test("Claude lean defaults follow the run kind", () => {
   for (const kind of ["implement", "review", "ask"] as const) {
     const flags = ["--exclude-dynamic-system-prompt-sections", "--tools", kind === "implement" ? writeTools : readTools];

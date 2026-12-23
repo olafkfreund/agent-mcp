@@ -1417,13 +1417,15 @@ test("runs report validates UTC bounds and fails without totals when the store c
     };
     await writeFile(await metaPath("valid"), JSON.stringify({ ...record, run_id: "valid" }));
     const broken = await metaPath("broken");
-    for (const content of ['{"SENTINEL-ACCOUNT":',
-      JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" })]) {
-      await writeFile(broken, content);
-      assert.deepEqual(await report("--since", since, "--until", until), {
-        code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
-      });
-    }
+    await writeFile(broken, '{"SENTINEL-ACCOUNT":');
+    const partial = await report("--since", since, "--until", until);
+    assert.deepEqual([partial.code, partial.stderr], [0, ""], "an unreadable record is left out (#224)");
+    assert.deepEqual(JSON.parse(partial.stdout).groups.map((group: { runs: number }) => group.runs), [1]);
+    assert.ok(!partial.stdout.includes("SENTINEL"));
+    await writeFile(broken, JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" }));
+    assert.deepEqual(await report("--since", since, "--until", until), {
+      code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
+    });
     const config = join(root, "broken-config.json");
     await writeFile(config, '{"SENTINEL-ACCOUNT":');
     const invalidConfig = await exec([cli, "runs", "report", "--since", since, "--until", until],

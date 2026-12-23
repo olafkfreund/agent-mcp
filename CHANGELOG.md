@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: a run that waited in the queue is judged from the moment it starts. Changes made by others while it waited are no
+  longer blamed on it, and an implement run checks its branch and index again right before each launch (#224).
+- Fixed: a server that stops keeps the result of a run whose backend had already finished, instead of recording it as
+  cancelled (#224).
+- Fixed: only one server at a time recovers a stale worktree lock, and a lock whose owner `/proc` hides is left alone (#224).
+- Fixed: a backend record that agent-mcp cannot handle fails that run with `backend_event_unhandled`; it could end the
+  server and every run in it. One unreadable run record no longer stops lists, reports or new runs elsewhere (#224).
 - Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
   mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session
