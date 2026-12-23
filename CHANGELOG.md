@@ -4,6 +4,8 @@
 
 - Added: `agent-mcp runs observe [<id> [--after-event N]]` prints all runs, or one run's event times and types in pages, as
   JSON for a viewer. It reads the store only (#234).
+- Changed: the tested Claude Code version is 2.1.357. Its interrupt was checked live, during a command and during a file
+  write (#236).
 
 ## 0.2.0 — 2026-12-23
 

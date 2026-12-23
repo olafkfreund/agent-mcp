@@ -13,7 +13,7 @@ import { toolName } from "../states.ts";
 import { launch, outcomeOf } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
 
-export const claudeTestedVersion = "2.1.332";
+export const claudeTestedVersion = "2.1.357";
 
 // In plan mode Claude Code answers the alias `haiku` with Sonnet, but keeps the full name (#210).
 // shortcut: pinned to one version, raise it when the alias moves to a newer Haiku.

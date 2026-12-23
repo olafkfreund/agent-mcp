@@ -140,7 +140,7 @@ The verdict detects problems after the fact; it is not a sandbox. Read
 | --- | --- |
 | Codex CLI | 0.178.0 |
 | agy | 1.5.18 |
-| Claude Code | 2.1.332 |
+| Claude Code | 2.1.357 |
 
 On any other version `run_start` answers `backend_unverified` until
 `agent-mcp doctor --probe` has passed for that exact version. The probe
