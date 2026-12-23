@@ -40,12 +40,16 @@ Line numbers are at aa1f9b8.
 
 - **Confirmation (O2).** `prepareConfigApply()` also returns the new values of changed `guard_probe` and `coder_markers`
   entries, and only the names of removed ones. The confirmation form (`src/server.ts:718-724`) and the terminal prompt
-  (`src/commands.ts:544-548`) show them. They are in no preview, tool reply, stored preview or log. The recorded guard
-  result gets a hash of the command (`src/doctor.ts:306,340`); a missing or different hash counts as no result.
+  (`src/commands.ts:544-548`) show them, the prompt only on an interactive terminal that can confirm (after the checks at `:545-554`). They are in
+  no tool reply, printed preview or log. The stored preview holds the patch, as today, in a file only the owner can read. The recorded guard
+  result gets a hash of the command (`src/doctor.ts:306,340`); a missing or different hash counts as no result, at admission (`src/runs.ts:844`, `src/policy.ts:755`), in
+  `agents_list` (`src/server.ts:566`) and in `doctor`.
 - **Secrets (O3).** The assignment pattern (`src/secrets.ts:13`) accepts up to 64 letters, digits, `_` or `-` before its
-  keyword. The value still needs 16 characters. Streamed text is held back to the last line break and masked line by line;
-  an open private key block is held until its end or 16 KiB; a line over 4 KiB is released up to its last space. Any other
-  event and the end of the run release what is held first. A killed server can lose at most 16 KiB of the log.
+  keyword. The value still needs 16 characters. Streamed text is held back and masked together: it is
+  released up to the last line break that does not follow a label waiting for its value (`token=`, `Bearer`). Without such a
+  break, 16 KiB are kept back once 32 KiB are held, and no cut falls inside a match. An open private key block follows the
+  existing 16 KiB rule. Events that can arrive within a message (usage, warnings, progress) pass by without releasing it; a
+  tool event, a whole message, a stop and the end of the run release it first. A killed server can lose at most 32 KiB.
 - **Folders (O4).** `resolveReadDirs()` (`src/policy.ts:296-327`) refuses `/proc`, `/sys`, anything below them, and any
   folder on such a file system under another path.
 - **agy guard (O5).** `src/backends/agy-acp.ts:100-114`: the command line is split into words; each relative word is resolved
@@ -53,28 +57,29 @@ Line numbers are at aa1f9b8.
   there. Without a working directory in the request, the run's `cwd` is used. `docs/security.md` says that this reads text
   and is not a sandbox.
 - **Nesting (O6).** The herdr probe (`src/herdr.ts:44-113`) passes a random `AGENT_MCP_DEPTH` and requires it back. If it is
-  lost, the probe fails and backends start directly, with the cause named by `doctor`. Older recorded results do not count.
+  lost, the probe fails and backends start directly, with the cause named by `doctor`. Older recorded results do not count and are dropped for all backends
+  at the first new record (`src/probes.ts:234-237`).
 - **Routing (O7).** `pick()`, `next()` and the dry run get a ladder without the pairs whose model the role does not allow;
   floors use the full one. Nothing left gives `no_rung`, and `reasons` lists the skipped rungs. In `rungOf()`
   (`src/routing.ts:27-33`) a rung without an effort matches only a run without one. An explicit effort that no rung names is
   off the ladder: with a floor `off_ladder`, without one the run goes on without a rung.
 - **Patches (O8).** Before a preview is accepted, the exact text to be written is read with the loader's own parser, which
-  refuses `__proto__` at any depth (`src/configure.ts:257-269`). A failure gives `invalid_patch`.
-- **New versions (O9), decided by the owner:** the probe (`src/doctor.ts:110`) runs as `explorer`, without MCP servers and
-  therefore without tool rules. The bar for trust stays what it is today; proof of enforcement is a separate task.
+  refuses `__proto__` at any depth (`src/configure.ts:257-269`). The overlay is read with that parser too (`:245-250,295`). A failure gives `invalid_patch`.
+- **New versions (O9), decided by the owner:** the probe (`src/doctor.ts:110`) runs as `explorer` with no allowed MCP
+  server and therefore without tool rules. agy may still start servers from its own settings; their tools are denied. The bar for trust stays what it is today; proof of enforcement is a separate task.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O2 The owner sees what they confirm | tests: form and prompt show new values; previews, replies, stored files and logs hold none; a changed command is probed again | pre-merge |
-| O3 Logs hold no recognised secret | tests: prefixed names; each kind split at every position; cancel, failure and timeout mid-line; 1 MiB without a line break | pre-merge |
-| O4 System folders are refused | tests: `/proc`, `/proc/self`, `/sys` and links to them | pre-merge |
+| O2 The owner sees what they confirm | tests: form and prompt show new values; replies, printed previews, redirected output and logs hold none; the stored preview is mode 0600 and applies from a fresh process; a changed command gives `guard_unprobed` before `doctor` runs | pre-merge |
+| O3 Logs hold no recognised secret | tests: prefixed names; each kind split at every position; a label and its value on two lines; usage between two pieces; cancel, failure and timeout mid-line; 1 MiB without a space, with a bound on what is held | pre-merge |
+| O4 System folders are refused | tests: `/proc`, `/proc/self`, `/sys`, links to them, and a system file system reported at an ordinary path | pre-merge |
 | O5 Relative paths do not pass the guard | tests: relative, `..`, credential working directory denied; common build commands allowed | pre-merge |
-| O6 The nesting limit survives a wrapper | tests: wrappers that keep, drop and change the variable | pre-merge |
+| O6 The nesting limit survives a wrapper | tests: wrappers that keep, drop and change the variable; two old results of which one backend is probed again | pre-merge |
 | O7 Routing respects the role | tests: a disallowed model on the picked, the next and every rung; explicit, missing and unknown efforts with a floor | pre-merge |
-| O8 An accepted patch always loads | tests: `__proto__` at the top, nested and in an array; file unchanged | pre-merge |
-| O9 A new version can be verified | tests: rules on `explorer`; no MCP server in the probe; a version below the minimum still refused | pre-merge |
+| O8 An accepted patch always loads | tests: `__proto__` at the top, nested and in an array, and in the overlay; file unchanged | pre-merge |
+| O9 A new version can be verified | tests: rules on `explorer`; no allowed MCP server in the probe; a version below the minimum still refused | pre-merge |
 
 ## Steps
 
@@ -122,3 +127,14 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 9 findings
+- codex-plan r1 F1 the stored preview holds the new values => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F2 the command hash must be compared at admission too => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F3 the release points can split a secret => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F4 the terminal would print values on redirected output => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F5 an empty MCP list does not stop agy from starting servers => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F6 no bound for a line without spaces => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F7 old wrapper results of other backends survive => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F8 the overlay is read with another parser => fixed (plan/2026-12-23-policy-hardening.md)
+- codex-plan r1 F9 the folder test cannot show file system detection => fixed (plan/2026-12-23-policy-hardening.md)

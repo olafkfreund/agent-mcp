@@ -31,13 +31,16 @@ time, so a switch to a stricter policy is missed. It becomes a string for each f
 - `missing` when there is no file;
 - `null` for any other error, which gives `invalid_config` as today.
 
+`refresh()` skips the check for two seconds after the last one (`:951`). Calls that start or continue a run (`run_start`,
+`run_batch`, `run_send`) check without that pause; the others keep it.
+
 `fileIdentity()` in `src/binary.ts` is not used: it reports a missing and an unreadable file alike.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 A policy change applies at the next call | test: a link moved to another file with the same time and size; removed, unreadable and broken files keep today's behaviour | pre-merge |
+| O1 A policy change applies at the next call | test: a link moved to another file with the same time and size, with the default pause; removed, unreadable and broken files keep today's behaviour | pre-merge |
 
 The other outcomes, O2 to O9, belong to part B (`plan/2026-12-23-policy-hardening.md`).
 
@@ -62,3 +65,6 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 1 finding
+- codex-plan r1 F1 the next call can use the old policy for two seconds => fixed (plan/2026-12-23-policy-reload.md)

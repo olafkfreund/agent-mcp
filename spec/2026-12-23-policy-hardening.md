@@ -125,3 +125,21 @@ Temporary HOME and state directories, and made-up secrets only.
 - O8: `__proto__` at the top, nested, and in an array: refused, and the file is unchanged.
 - O9: with rules on `explorer`, a new version of a fake backend is verified; the probe starts no MCP server; a run with rules
   on a version below the minimum is still refused.
+
+## Amendments after the plan review (2026-12-23)
+
+Codex reviewed the plan. These points replace what the sections above say on the same subject:
+
+- **O1:** the files are also checked, without the two-second pause, by every call that starts or continues a run.
+- **O2, where values are:** the stored preview holds the patch, as today, because the terminal needs it to apply the change. It
+  is a private file of the owner, like the config. The new values are printed only on an interactive terminal that can
+  confirm, never on redirected output. The hash of the guard command is compared everywhere the recorded result is used: at
+  admission, in `agents_list` and in `doctor`.
+- **O3, how text is held back:** streamed text is released up to the last line break that does not follow a label waiting for
+  its value. Without such a break, 16 KiB are kept back once 32 KiB are held, because no recognised secret other than a
+  private key is longer. Events that can arrive in the middle of a message, such as usage, pass by without releasing it. A
+  killed server can lose at most 32 KiB of the log.
+- **O6:** results recorded before this change are dropped for all backends at the first new record.
+- **O8:** the project overlay is read with the loader's parser too.
+- **O9:** the probe has no allowed MCP server. agy may still start servers from its own settings, as in every run without
+  MCP; their tools are denied.
