@@ -780,12 +780,16 @@ export class RunManager {
         routed.root = await this.rootOf(request.escalated_from, run_id);
         if (auto) {
           const target = backend as RoutingBackend;
+          const allowed = config.roles[role]?.allowed_models;
           const now = this.now();
           const choice = request.escalated_from !== undefined
-            ? next(routing, await this.chain(routed.root), target, floor, now)
+            ? next(routing, await this.chain(routed.root), target, floor, now, allowed)
             : pick(routing, await readLabels(this.stateDir, now - routing.memory_days * 86_400_000),
-              { backend: target, work_class: labels!.work_class, domain: labels!.domain, tier: request.tier, floor }, now);
-          if ("reason" in choice) throw new PolicyError(choice.reason, "routing gave no rung", { ...(choice.floor && { floor: choice.floor }) });
+              { backend: target, work_class: labels!.work_class, domain: labels!.domain, tier: request.tier, floor }, now, allowed);
+          if ("reason" in choice) {
+            routed.reasons = choice.reasons;
+            throw new PolicyError(choice.reason, "routing gave no rung", { floor: choice.floor });
+          }
           picked = choice;
           routed = { ...routed, picked: choice.rung, reasons: choice.reasons };
         }
@@ -927,7 +931,7 @@ export class RunManager {
     if (this.closed) return { reason: "server_exiting" };
     if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason };
     if (dry) {
-      return { dry_run: true, admitted: false, reason, ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) } satisfies DryReply as DryReply;
+      return { dry_run: true, admitted: false, reason, ...(routed.reasons && { reasons: routed.reasons }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) } satisfies DryReply as DryReply;
     }
     const now = this.now();
     try {
@@ -1502,7 +1506,7 @@ export class RunManager {
     const now = this.now();
     return pick(routing, await readLabels(this.stateDir, now - routing.memory_days * 86_400_000), {
       backend: input.backend as RoutingBackend, work_class: input.work_class, domain: input.domain, tier: input.tier, floor,
-    }, now);
+    }, now, this.setup.config.roles[role]?.allowed_models);
   }
 
   /** runs next (#118): the rung a retry of this run's task would get, or why it stops. */
@@ -1513,7 +1517,7 @@ export class RunManager {
     const { kind } = meta.request;
     const role = (meta.request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer")) as Role;
     const floor = floorOf(routing, { role, kind, tier: meta.tier, domain: meta.domain });
-    return next(routing, await this.chain(meta.root ?? meta.run_id), meta.request.backend as RoutingBackend, floor, this.now());
+    return next(routing, await this.chain(meta.root ?? meta.run_id), meta.request.backend as RoutingBackend, floor, this.now(), this.setup.config.roles[role]?.allowed_models);
   }
 
   /** runs report --by route (#118). */

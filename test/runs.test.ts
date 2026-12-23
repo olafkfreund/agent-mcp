@@ -4667,7 +4667,7 @@ test("mcp inventory: mcp_inventory_unexpected stays the public error and diagnos
 
 // ---- Cheapest-first routing (#118) ----
 
-/** agy pairs carry no effort: a model-only rung matches at any effort. */
+/** agy pairs carry no effort. */
 const routingConfig = (routing: Record<string, unknown> = {}, roles: Record<string, unknown> = {}) => configSchema.parse({
   ...config,
   backends: { agy: { enabled: true }, codex: { enabled: true } },
@@ -4739,6 +4739,16 @@ async function remember(stateDir: string, run_id: string, fields: Record<string,
     work_class: "ask", outcome: "pass", ...fields,
   })}\n`, { mode: 0o600 });
 }
+
+test("routing dry runs report models skipped for the role", async (t) => {
+  for (const allowed_models of [["big"], []]) {
+    const { manager, request } = await routed(t, {}, { explorer: { agy: { model: "big" }, allowed_models } });
+    const result = await dryStart(manager, { ...request, route: "ask" });
+    assert.equal(result.admitted, !!allowed_models.length);
+    assert.equal(result.admitted ? result.rung : result.reason, result.admitted ? "r3" : "no_rung");
+    assert.match(JSON.stringify(result.reasons), /skipped r1/);
+  }
+});
 
 test("routing: an explicit pair below the floor or off the ladder is refused with the floor, and never starts", async (t) => {
   const { manager, request, starts } = await routed(t, { floors: { roles: { explorer: "r2" } } });

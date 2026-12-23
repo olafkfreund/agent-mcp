@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
 import { herdrWrap } from "../src/herdr.ts";
 import { checkGuards } from "../src/policy.ts";
-import { gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
+import { gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, recordHerdr, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 
 async function stateDir(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "agent-mcp-probes-"));
@@ -120,6 +120,14 @@ test("herdr falls back to a direct spawn when the probes file is corrupt (#62)",
   const config = configSchema.parse({ herdr: { enabled: true, wrapper: "herdr-run" } });
   assert.equal(herdrWrap(config, "probe-62", env), undefined);
   assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes("probe has not passed")));
+});
+
+test("a new wrapper probe discards all labels recorded before depth was checked", async (t) => {
+  const dir = await stateDir(t);
+  await writeFile(join(dir, "probes.json"), JSON.stringify({ herdr: { wrapper: "w", at: 1, labels: { a: true, b: true } } }));
+  assert.equal(readProbes(dir).herdr, undefined);
+  await recordHerdr(dir, "w", "a", true);
+  assert.deepEqual(readProbes(dir).herdr?.labels, { a: true });
 });
 
 test("tryProbeLock admits one holder at a time and takes over a stale lock (#124)", async (t) => {

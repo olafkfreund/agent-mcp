@@ -124,12 +124,18 @@ Revert the merge. Older versions ignore the added fields of the recorded probe r
 
 - Step 2: the public fix #223 (`plan/2026-12-23-223-small-fixes.md`) is merged into this branch, because both change
   `src/configure.ts`. A broken overlay therefore gives #223's `invalid_config` with the file, not `invalid_patch`.
+- Step 3: a word that is no path, such as a long inline script, is judged by its nearest real parent folder. The first version
+  denied such commands.
 
 ## Evidence
 
 - 1: `node agyshell.ts builtin (a scratch copy of scripts/agy-acp-probe.ts with a pwd prompt)` → agy 1.6.2 sends `CommandLine`, `WaitMsBeforeAsync` and `toolSummary`, and no working directory, also when asked to use another one: the run's `cwd` is used
 - 2: `node --test test/configure.test.ts test/server.test.ts test/cli.test.ts test/doctor.test.ts test/probes.test.ts test/policy.test.ts` → 182 passed, 0 failed (Codex's run)
 - 2 red: `node --test --test-name-pattern='serialized base|configuration forms|missing TTYs|doctor passes a tested|doctor --probe-if-changed' test/configure.test.ts test/server.test.ts test/cli.test.ts` → 6 failures on the old code (Codex's run)
+- 3: `node --test --test-name-pattern='system filesystem|relative fixture' test/policy.test.ts test/agy-acp.test.ts` → 2 passed
+- 3 red: `the same command on the old code` → both failed (Codex's run)
+- 4: `node --test test/policy.test.ts test/agy-acp.test.ts test/routing.test.ts test/runs.test.ts test/doctor.test.ts test/probes.test.ts test/cli.test.ts` → 545 passed, 0 failed (Codex's run)
+- 4 red: `node --test --test-name-pattern='role model filters|rungOf|herdr probe passes|doctor adds a tools' test/routing.test.ts test/cli.test.ts` → 4 failed on the old code (Codex's run)
 
 ## Review triage
 

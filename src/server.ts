@@ -119,7 +119,7 @@ const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "r
 const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
 const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "service_tier", "timeout_s", "caps",
   "would_queue", "project_policy", "worktree", "review_by", "child_mcp", "child_mcp_tools", "rung", "floor", "reasons"];
-const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy", "floor"];
+const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy", "floor", "reasons"];
 
 const probeStatus = z.enum(["ok", "failed", "missing", "not_needed"]);
 const recordedStatus = (passed: boolean | undefined): "ok" | "failed" | "missing" =>

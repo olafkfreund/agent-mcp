@@ -277,13 +277,17 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
 
 test("doctor adds a tools line after a model probe: ok only when the reply carries the file's nonce (#59)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
-  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: {
+    agy: { model: "fake-model" }, child_mcp: ["fixture"], child_mcp_tools: { fixture: { allow: ["read"] } },
+  } } });
   for (const [carry, status] of [[true, "ok"], [false, "warn"]] as const) {
     const args: string[] = [];
     // An untested version, so --probe spends the model turn.
     const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
     const start = adapter.start;
     adapter.start = async (spec, sink) => {
+      assert.deepEqual(spec.child_mcp, []);
+      assert.equal(spec.child_mcp_tools, undefined);
       const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
       const fixture = join(root, `reply-${status}.ndjson`);
       await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: carry ? `${nonce}\n` : "no file\n" } }));
@@ -779,6 +783,10 @@ setsid -w sh -c '
 ' "$$" "$@"`);
     const pidFile = join(root, "stubborn.pid");
     const stubborn = await script("stubborn", `trap '' TERM\necho $$ > ${quote(pidFile)}\nsleep 60`);
+    for (const change of ["unset AGENT_MCP_DEPTH", "export AGENT_MCP_DEPTH=0"]) {
+      const wrapper = await script("depth-wrapper", `shift\n${change}\nexec "$@"`);
+      assert.equal(await probeHerdr(wrapper, "agy", env), false);
+    }
     assert.equal(await probeHerdr(through, "agy", env), true);
     assert.equal(await probeHerdr(bridging, "agy", env), true, "bridging should pass");
     assert.equal(await probeHerdr(decorating, "agy", env), false);

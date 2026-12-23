@@ -107,8 +107,14 @@ async function modelProbe(
   const nonce = randomBytes(8).toString("hex");
   await writeFile(join(cwd, "probe.txt"), `${nonce}\n`, { mode: 0o600 });
   // The one run that may use a version nothing has verified yet, and it gets a single attempt.
+  const explorer = structuredClone(config.roles.explorer);
+  if (explorer) {
+    explorer.child_mcp = [];
+    delete explorer.child_mcp_tools;
+  }
   const lenient = {
     ...config,
+    roles: { ...config.roles, explorer },
     backends: { ...config.backends, [backend]: { ...config.backends[backend]!, allow_unverified: true } },
     // The whole reply, so the nonce is never cut off by max_result_chars.
     // The probe asks the model itself, so a quota read adds nothing.
@@ -349,10 +355,13 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     }
 
     if (config.herdr.enabled) {
-      const passed = await probeHerdr(config.herdr.wrapper, backend, childVars, options.herdrTimeoutMs);
+      let failure = "herdr stdio not interactive, spawning directly";
+      const passed = await probeHerdr(config.herdr.wrapper, backend, childVars, options.herdrTimeoutMs, () => {
+        failure = "herdr changed AGENT_MCP_DEPTH, spawning directly";
+      });
       await recordHerdr(stateDir, config.herdr.wrapper, backend, passed);
       add("herdr", passed ? "ok" : "warn",
-        passed ? "herdr passes stdio through" : "herdr stdio not interactive, spawning directly");
+        passed ? "herdr passes stdio through" : failure);
     }
 
     const exists = await stat(skillDirectory(backend, env)).then((found) => found.isDirectory(), () => false);

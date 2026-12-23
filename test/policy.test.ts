@@ -14,12 +14,22 @@ import { configSchema } from "../src/config.ts";
 import {
   capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
   verdict,
-  openedIs, readUpTo,
+  openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
 
 const exec = promisify(execFile);
 const defaults = configSchema.parse({});
+test("system filesystem read directories are refused", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "read-dirs-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await symlink("/proc/self", join(dir, "link"));
+  for (const path of ["/proc", "/proc/self", "/sys", join(dir, "link")]) {
+    await assert.rejects(resolveReadDirs([path], dir, defaults), { reason: "invalid_request" });
+  }
+  await assert.rejects(resolveReadDirs([dir], dir, defaults, async () => ({ type: 0x62656572 })), { reason: "invalid_request" });
+});
+
 const success: BackendOutcome = {
   status: "succeeded", exit_code: 0, signal: null, final_text: "Done", denied_actions: [],
 };

@@ -16,7 +16,7 @@ export type BackendProbe = {
 };
 type GuardResult = { passed: boolean; command_hash?: string };
 type VersionProbe = { ok?: boolean; at: number; guard?: GuardResult };
-export type HerdrProbe = { wrapper: string; at: number; labels: Record<string, boolean> };
+export type HerdrProbe = { depth_checked: true; wrapper: string; at: number; labels: Record<string, boolean> };
 export type Probes = { herdr?: HerdrProbe; [backend: string]: BackendProbe | HerdrProbe | undefined };
 
 /** The ACP probe of the isolated launch (#126). Older releases write `${backend}-acp`, so they cannot change this result. */
@@ -74,7 +74,7 @@ function clean(value: Record<string, unknown>): Probes {
   for (const [key, entry] of Object.entries(value)) {
     if (!isRecord(entry) || key === "__proto__") continue;
     if (key === "herdr") {
-      if (typeof entry.wrapper === "string" && isRecord(entry.labels)) probes.herdr = entry as HerdrProbe;
+      if (entry.depth_checked === true && typeof entry.wrapper === "string" && isRecord(entry.labels)) probes.herdr = entry as HerdrProbe;
       continue;
     }
     const record = { ...entry } as BackendProbe;
@@ -238,6 +238,6 @@ export function recordProbe(
 export function recordHerdr(stateDir: string, wrapper: string, label: string, ok: boolean): Promise<void> {
   return update(stateDir, (probes) => {
     const labels = probes.herdr?.wrapper === wrapper ? probes.herdr.labels : {};
-    probes.herdr = { wrapper, at: Date.now(), labels: { ...labels, [label]: ok } };
+    probes.herdr = { depth_checked: true, wrapper, at: Date.now(), labels: { ...labels, [label]: ok } };
   });
 }

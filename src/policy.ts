@@ -2,7 +2,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -294,7 +294,8 @@ export async function resolveImages(paths: string[], config: Config): Promise<Ru
   return images;
 }
 
-export async function resolveReadDirs(dirs: string[], cwd: string, config: Config): Promise<string[]> {
+export async function resolveReadDirs(dirs: string[], cwd: string, config: Config,
+  filesystem: (path: string) => Promise<{ type: number }> = statfs): Promise<string[]> {
   const folders = new Set<string>();
   let locations: string[] | undefined;
   const home = homedir();
@@ -305,6 +306,10 @@ export async function resolveReadDirs(dirs: string[], cwd: string, config: Confi
     });
     if (!await stat(resolved).then(info => info.isDirectory(), () => false)) {
       throw new PolicyError("invalid_request", "read_dirs entries must be directories");
+    }
+    if ([dir, resolved].some(path => atOrUnder("/proc", path) || atOrUnder("/sys", path))
+      || [0x9fa0, 0x62656572].includes((await filesystem(resolved)).type)) {
+      throw new PolicyError("invalid_request", "read_dirs must not grant procfs or sysfs directories");
     }
     await checkProtected(resolved, config);
     locations ??= await credentialLocations(config);
