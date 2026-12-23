@@ -225,6 +225,26 @@ async function harness(t: TestContext, scenario: object) {
   };
 }
 
+test("a record the ACP handler cannot take fails the run, before and after its answer (#224)", { timeout: 20_000 }, async t => {
+  for (const [turn, type] of [[{ chunks: ["done"] }, "message_delta"], [{ chunks: ["done"], latePermission: true }, "warning"]] as const) {
+    const fake = await harness(t, { turns: [turn] });
+    let thrown = false;
+    const handle = await fake.start({}, (event) => {
+      if (event.type !== type || thrown) return;
+      thrown = true;
+      throw new Error("SENTINEL transient");
+    });
+    const outcome = await handle.done;
+    assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic],
+      ["failed", "backend_event_unhandled", "Error: SENTINEL transient"], type);
+    assert.ok(outcome.session_id, type);
+    assert.equal(outcome.session_id, handle.sessionId(), type);
+    assert.equal(fake.events.filter((event) => event.type === "error" && event.text === "backend_event_unhandled").length, 1, type);
+    assert.ok(!JSON.stringify(fake.events).includes("SENTINEL"), type);
+    assert.equal(await handle.afterStop!(), undefined, type);
+  }
+});
+
 for (const resume_session of [undefined, "old-session"]) {
   test(`read_dirs ACP session params (resume=${Boolean(resume_session)})`, async t => {
     for (const read_dirs of [undefined, ["/extra", "/more"]]) {
@@ -1540,7 +1560,7 @@ test("#159 a cancel during an agy retry's cleanup keeps the handle for the final
       const call = ++calls;
       if (call === 1) await gate;
       if (call === 2) {
-        // The cancel's stop: writes after the retry's own check has run, so only a final check can see it.
+        // The final stop: writes after the retry's own check has run, so only a final check can see it.
         await until159(() => checks > 0);
         await mkdir(dirname(hooks()), { recursive: true });
         await writeFile(hooks(), "X");
@@ -1557,11 +1577,11 @@ test("#159 a cancel during an agy retry's cleanup keeps the handle for the final
   const id = await start159(h);
   await until159(() => calls > 0);
   const cancelling = h.manager.cancel(id, { deadlineAt: Date.now() + 15_000 });
-  await until159(() => calls > 1);
   release();
-  await cancelling;
+  // The backend had already settled, so the cancel keeps its outcome (#224).
+  assert.deepEqual(await cancelling, { run_id: id, state: "failed", reason: "run_finished" });
   const result = await result159(h, id);
-  assert.equal(result.verdict?.status, "cancelled");
+  assert.deepEqual([result.verdict?.status, result.verdict?.reason], ["failed", "agy_settings_changed"]);
   assert.equal(result.error, "agy_settings_changed");
   assert.equal(checks, 2);
   assert.equal(firstCheck, undefined, "the retry's own check saw nothing");

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { guardHash } from "../src/probes.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +14,7 @@ import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import {
-  capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
+  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
   verdict,
   openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
@@ -139,9 +141,8 @@ test("preflight refuses unsafe workspaces and recursion before starting a backen
   await assert.rejects(spawnCount(), { code: "ENOENT" });
 });
 
-test("a reap marker left by a killed server is recovered after 60 s", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "agent-mcp-reap-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+test("an empty reap marker stays held at any age", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await scratch(t);
   const lock = join(root, "agent-mcp.lock");
   // Our own pid with a start time it never had: an owner that is gone.
   await writeFile(lock, JSON.stringify({ pid: process.pid, start_time: "1", run_id: "r" }));
@@ -149,7 +150,110 @@ test("a reap marker left by a killed server is recovered after 60 s", async (t) 
   assert.equal(removeStaleLock(lock, "r"), false);
   const old = (Date.now() - 120_000) / 1000;
   utimesSync(`${lock}.reap`, old, old);
-  assert.equal(removeStaleLock(lock, "r"), true);
+  assert.equal(removeStaleLock(lock, "r"), false);
+  await assert.rejects(acquireLock(root), { reason: "worktree_locked", message: /remove it by hand/ });
+  assert.ok(lstatSync(`${lock}.reap`).isDirectory());
+});
+
+test("recovery rechecks the same worktree lock contents under the reap marker", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  const stale = JSON.stringify({ pid: process.pid, start_time: "0", run_id: "stale" });
+  await writeFile(lock, stale);
+  const mkdirOriginal = fs.mkdirSync;
+  const mock = t.mock.method(fs, "mkdirSync", (...args: Parameters<typeof fs.mkdirSync>) => {
+    const result = mkdirOriginal(...args);
+    if (args[0] === `${lock}.reap`) writeFileSync(lock, `${stale}\n`);
+    return result;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(removeStaleLock(lock, "stale"), false);
+    assert.equal(readFileSync(lock, "utf8"), `${stale}\n`);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a reap marker that cannot be written leaves no recovery folder behind (#224)", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ pid: process.pid, start_time: "0", run_id: "stale" }));
+  const write = fs.writeFileSync;
+  const mock = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
+    if (String(args[0]).startsWith(`${lock}.reap/`)) throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+    return write(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(removeStaleLock(lock, "stale"), false);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(fs.existsSync(`${lock}.reap`), false, "the folder this call made is gone");
+  assert.equal(removeStaleLock(lock, "stale"), true, "the next recovery is not blocked");
+});
+
+test("several processes taking over one stale worktree lock admit one holder", {
+  skip: process.platform !== "linux", timeout: 6000,
+}, async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ pid: process.pid, start_time: "0", run_id: "stale" }));
+  await mkdir(`${lock}.reap`);
+  await writeFile(join(`${lock}.reap`, `${process.pid}-0-${randomUUID()}`), "");
+  for (const name of ["ready", "done"]) await mkdir(join(root, name));
+  const count = 6;
+  const script = `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const [root, lock, count] = process.argv.slice(1);
+    const { acquireLock, processIdentity } = await import(${JSON.stringify(new URL("../src/policy.ts", import.meta.url).href)});
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    const pause = (ms) => Atomics.wait(wait, 0, 0, ms);
+    for (const name of ["mkdirSync", "lstatSync", "readdirSync", "readFileSync", "openSync", "writeFileSync", "renameSync", "unlinkSync", "rmdirSync", "rmSync"]) {
+      const original = fs[name];
+      fs[name] = (path, ...args) => {
+        const step = typeof path === "string" && (path.startsWith(lock) || path.startsWith("/proc/"));
+        if (step) pause(3);
+        try { return original(path, ...args); }
+        finally { if (step) pause(3); }
+      };
+    }
+    syncBuiltinESMExports();
+    const barrier = (name) => {
+      const dir = root + "/" + name;
+      fs.writeFileSync(dir + "/" + process.pid, "");
+      while (fs.readdirSync(dir).length < Number(count)) pause(3);
+    };
+    barrier("ready");
+    const owner = { pid: process.pid, start_time: processIdentity(process.pid).start_time, run_id: String(process.pid) };
+    const held = await acquireLock(root, owner).then(() => true, (error) => {
+      assert.equal(error.reason, "worktree_locked");
+      return false;
+    });
+    if (held) fs.writeFileSync(root + "/holder", "", { flag: "wx" });
+    barrier("done");
+    if (held) {
+      assert.deepEqual(JSON.parse(fs.readFileSync(lock, "utf8")), owner);
+      fs.unlinkSync(lock);
+    }
+    console.log(held ? "held" : "refused");
+  `;
+  const env = { HOME: root, XDG_STATE_HOME: root };
+  const results = await Promise.allSettled(Array.from({ length: count }, () => exec(process.execPath, [
+    "--input-type=module", "-e", script, root, lock, String(count),
+  ], { env, timeout: 4500 })));
+  const outcomes = results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value.stdout.trim();
+  });
+  assert.deepEqual(outcomes.sort((a, b) => a.localeCompare(b)), ["held", ...Array<string>(count - 1).fill("refused")]);
+  await assert.rejects(readFile(lock), { code: "ENOENT" });
+  assert.throws(() => lstatSync(`${lock}.reap`), { code: "ENOENT" });
 });
 
 test("a worktree lock is exclusive and its release is idempotent", async (t) => {
@@ -357,6 +461,35 @@ test("ownerState distinguishes live, gone and unknown owners", { skip: process.p
   assert.equal(ownerState({ pid, start_time: childStart }), "gone");
 });
 
+test("a live owner hidden by procfs keeps its worktree lock", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await scratch(t);
+  const owner = { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: "live" };
+  const lock = join(root, "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify(owner));
+  const script = `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const [root, lock, pid] = process.argv.slice(1);
+    const read = fs.readFileSync;
+    fs.readFileSync = (path, ...args) => {
+      if (path === "/proc/" + pid + "/stat") throw Object.assign(new Error(), { code: "ENOENT" });
+      return read(path, ...args);
+    };
+    syncBuiltinESMExports();
+    const { acquireLock, lockHeld, ownerState, removeStaleLock } = await import(${JSON.stringify(new URL("../src/policy.ts", import.meta.url).href)});
+    const owner = JSON.parse(read(lock, "utf8"));
+    assert.equal(ownerState(owner), "unknown");
+    assert.equal(lockHeld(root), true);
+    assert.equal(removeStaleLock(lock, owner.run_id), false);
+    await assert.rejects(acquireLock(root), { reason: "worktree_locked" });
+    assert.deepEqual(JSON.parse(read(lock, "utf8")), owner);
+  `;
+  await exec(process.execPath, ["--input-type=module", "-e", script, root, lock, String(owner.pid)], {
+    env: { HOME: root, XDG_STATE_HOME: root }, timeout: 3000,
+  });
+});
+
 test("lockHeld reads the lock as acquireLock would, and changes nothing (#65)", { skip: process.platform !== "linux" }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-held-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -373,7 +506,15 @@ test("lockHeld reads the lock as acquireLock would, and changes nothing (#65)", 
     ["a dangling symlink", () => symlink(join(root, "nowhere"), lock), true],
     ["a gone owner", () => writeFileSync(lock, gone), false],
     ["a gone owner, fresh .reap", () => { writeFileSync(lock, gone); mkdirSync(reap); }, true],
-    ["a gone owner, old empty .reap", () => { writeFileSync(lock, gone); mkdirSync(reap); utimesSync(reap, old, old); }, false],
+    ["a gone owner, old empty .reap", () => { writeFileSync(lock, gone); mkdirSync(reap); utimesSync(reap, old, old); }, true],
+    ["a gone owner, live reaper", () => {
+      writeFileSync(lock, gone); mkdirSync(reap);
+      writeFileSync(join(reap, `${process.pid}-${processIdentity(process.pid)!.start_time}-${randomUUID()}`), "");
+    }, true],
+    ["a gone owner, dead reaper with a reused pid", () => {
+      writeFileSync(lock, gone); mkdirSync(reap);
+      writeFileSync(join(reap, `${process.pid}-0-${randomUUID()}`), "");
+    }, false],
     ["a gone owner, old non-empty .reap", () => { writeFileSync(lock, gone); mkdirSync(reap); writeFileSync(join(reap, "x"), ""); utimesSync(reap, old, old); }, true],
     ["a gone owner, a .reap file", () => { writeFileSync(lock, gone); writeFileSync(reap, ""); utimesSync(reap, old, old); }, true],
   ];

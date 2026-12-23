@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
 import { herdrWrap } from "../src/herdr.ts";
-import { checkGuards } from "../src/policy.ts";
-import { gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordProbe, recordHerdr, tryProbeLock, type BackendProbe } from "../src/probes.ts";
+import { checkGuards, processIdentity } from "../src/policy.ts";
+import { gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 
 async function stateDir(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "agent-mcp-probes-"));
@@ -149,6 +150,31 @@ test("tryProbeLock admits one holder at a time and takes over a stale lock (#124
   assert.ok(taken);
   await taken();
   await again();
+});
+
+test("stale probe recovery takes over only a reaper with a gone owner", { skip: process.platform !== "linux" }, async (t) => {
+  const dir = await stateDir(t);
+  const lock = join(dir, "probe-agy.lock");
+  const reap = `${lock}.reap`;
+  const old = new Date(Date.now() - 120_000);
+  await mkdir(lock);
+  await utimes(lock, old, old);
+  await mkdir(reap);
+  await utimes(reap, old, old);
+  assert.equal(await tryProbeLock(dir, "agy"), undefined);
+  assert.deepEqual(await readdir(reap), []);
+
+  const live = `${process.pid}-${processIdentity(process.pid)!.start_time}-${randomUUID()}`;
+  await writeFile(join(reap, live), "");
+  assert.equal(await tryProbeLock(dir, "agy"), undefined);
+  assert.deepEqual(await readdir(reap), [live]);
+
+  await rm(join(reap, live));
+  await writeFile(join(reap, `${process.pid}-0-${randomUUID()}`), "");
+  const acquired = await tryProbeLock(dir, "agy");
+  assert.ok(acquired);
+  await acquired();
+  assert.deepEqual(await readdir(dir), []);
 });
 
 test("guardFor returns a guard result only when it names this version (#124)", () => {

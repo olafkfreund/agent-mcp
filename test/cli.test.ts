@@ -1524,13 +1524,15 @@ test("runs report validates UTC bounds and fails without totals when the store c
     };
     await writeFile(await metaPath("valid"), JSON.stringify({ ...record, run_id: "valid" }));
     const broken = await metaPath("broken");
-    for (const content of ['{"SENTINEL-ACCOUNT":',
-      JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" })]) {
-      await writeFile(broken, content);
-      assert.deepEqual(await report("--since", since, "--until", until), {
-        code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
-      });
-    }
+    await writeFile(broken, '{"SENTINEL-ACCOUNT":');
+    const partial = await report("--since", since, "--until", until);
+    assert.deepEqual([partial.code, partial.stderr], [0, ""], "an unreadable record is left out (#224)");
+    assert.deepEqual(JSON.parse(partial.stdout).groups.map((group: { runs: number }) => group.runs), [1]);
+    assert.ok(!partial.stdout.includes("SENTINEL"));
+    await writeFile(broken, JSON.stringify({ ...record, run_id: "broken", finished_at: "SENTINEL-TIME" }));
+    assert.deepEqual(await report("--since", since, "--until", until), {
+      code: 1, stdout: "", stderr: "agent-mcp runs report: could not read the run store\n",
+    });
     const config = join(root, "broken-config.json");
     await writeFile(config, '{"SENTINEL-ACCOUNT":');
     const invalidConfig = await exec([cli, "runs", "report", "--since", since, "--until", until],
@@ -1597,7 +1599,7 @@ test("worktree clean previews with a token, drops a stale record only on --confi
   assert.equal((unknown as { code: number }).code, 2);
 });
 
-test("worktree clean: --include-dirty is preview-only, and an open journal is recovered first (#182)", { timeout: 30_000 }, async (t) => {
+test("worktree clean: --include-dirty is preview-only, and an empty journal is finalized (#225)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const clean = (...args: string[]) => exec([cli, "worktree", ...args], env, root);
   assert.equal((await clean("clean", "--include-dirty")).stdout, "would remove 0 worktrees\n");
@@ -1610,7 +1612,7 @@ test("worktree clean: --include-dirty is preview-only, and an open journal is re
   await writeFile(join(journal, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" }, items: [] }));
   const preview = await clean("clean");
   assert.match(preview.stdout, new RegExp(
-    `^would recover ${journal}\\nwould recover 1 unfinished cleanups\\nrecover first, then preview again\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
+    `^would recover ${journal} \\(finish journal\\)\\nwould recover 1 unfinished cleanups\\ntoken \\S+ \\(valid 10 minutes\\)\\n`));
   if (process.platform !== "linux") return;
   const confirmed = await clean("clean", "--confirm", /--confirm (\S+)$/m.exec(preview.stdout)![1]);
   assert.equal(confirmed.code, 0);

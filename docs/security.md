@@ -51,7 +51,7 @@ owner-only directory. Treat each answer as advice that needs verification.
 - `implement` needs a linked git worktree, on a branch (not detached) that is
   not protected, with an empty index. A lock file in the worktree allows one
   `implement` run at a time.
-- Before the run, agent-mcp records the branch, HEAD, the staged tree and a
+- Right before the backend starts, agent-mcp records the branch, HEAD, the staged tree and a
   content tree of tracked and untracked non-ignored files, built in a temporary
   index. Your index is never written.
 
@@ -184,13 +184,13 @@ owner-only directory. Treat each answer as advice that needs verification.
   Ignored files are deleted with the tree; the preview names them (#190), but
   leaves out the configured `copy` and `symlink` entries, which come from the
   source checkout. The lock is agent-mcp's own, so a
-  worktree moved with plain `git` between the last check and the removal is
-  not caught.
-- `worktree clean --include-dirty` (#182) scans `/proc` for processes holding
-  the worktree before removing it, but other users' processes and same-uid
+  file saved, or a worktree moved with plain `git`, between the last check and
+  the removal is not caught.
+- `worktree clean` scans `/proc` for processes holding a worktree before
+  removing it, with or without `--include-dirty` (#182, #225), but other users' processes and same-uid
   processes the kernel will not let us inspect (non-dumpable, extra
   capabilities, or another user namespace) are not seen, and a window remains
-  between the last scan and `git worktree remove --force`. Patch capture and
+  between the last check and git's deletion. Patch capture and
   comparison use a temporary index and object directory, so nothing is added to
   the repository's object store and a partial clone never fetches. A dirty
   worktree with ignored files, submodules, nested repositories or special files

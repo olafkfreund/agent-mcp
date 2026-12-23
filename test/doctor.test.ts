@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -23,6 +24,34 @@ test("doctor binds the guard result to the configured argv before expanding home
   assert.equal(await check("~/guard", true), "passed");
   assert.equal(await check("~/guard"), "present: passed (recorded)");
   assert.equal(await check(join(root, "guard")), "missing: run doctor --probe");
+});
+
+test("doctor warns about run records it cannot read, with their number and folder (#224)", { timeout: 30_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state") };
+  const stateDir = join(root, "state", "agent-mcp");
+  const config = configSchema.parse({ backends: { claude: { binary: join(root, "missing-claude") } } });
+  const records = async () => (await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "claude", env }))
+    .filter(({ check }) => check === "run-records");
+  assert.deepEqual(await records(), []);
+  assert.equal(existsSync(join(stateDir, "runs")), false, "the check creates no store");
+  for (const [id, text] of [["one", "{ damaged"], ["two", ""], ["good", '{"run_id":"good","state":"succeeded","created_at":1}']]) {
+    await mkdir(join(stateDir, "runs", id!), { recursive: true });
+    await writeFile(join(stateDir, "runs", id!, "meta.json"), text!);
+  }
+  assert.deepEqual(await records(), [{
+    backend: "-", check: "run-records", status: "warn", message: `2 unreadable run records in ${join(stateDir, "runs")}`,
+  }]);
+  if (process.getuid?.() === 0) return;
+  await chmod(join(stateDir, "runs"), 0);
+  try {
+    assert.deepEqual(await records(), [{
+      backend: "-", check: "run-records", status: "fail", message: `cannot list ${join(stateDir, "runs")}; check its permissions`,
+    }], "a folder that cannot be listed is reported, and doctor goes on");
+  } finally {
+    await chmod(join(stateDir, "runs"), 0o700);
+  }
 });
 
 test("doctor's Claude lean report shows the web flags a run gets (#204)", { timeout: 30_000 }, async (t) => {

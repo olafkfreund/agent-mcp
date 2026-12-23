@@ -77,6 +77,9 @@ export async function reviewDiff(cwd: string, target: ReviewTarget): Promise<str
   return text || `agent-mcp: the diff for ${target} is empty`;
 }
 
+/** Two trees are compared whole, whatever `diff.relative` or `diff.ignoreSubmodules` the user has set (#222). */
+export const WHOLE_TREE = ["--no-relative", "--ignore-submodules=none"];
+
 /**
  * Runs argv and publishes at most DIFF_CAP bytes of its stdout to `file` (0600, via a temp file and rename).
  * Cutting the output kills the child and still counts as success; any other failure leaves no file (#33).
@@ -119,8 +122,8 @@ export async function changedFiles(cwd: string, before: Snapshot, after: Snapsho
   if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
   const env = gitEnv();
   const { stdout } = await exec("git", [
-    "-C", cwd, ...GIT_SAFE, "diff", "--name-status", "-z", "--no-ext-diff", "-M", before.tree, after.tree, "--",
-  ], { env });
+    "-C", cwd, ...GIT_SAFE, "diff", "--name-status", "-z", "--no-ext-diff", ...WHOLE_TREE, "-M", before.tree, after.tree, "--",
+  ], { env, maxBuffer: 64 * 1024 ** 2 });
   const fields = stdout.split("\0");
   const files: ResultFields["changed_files"] = [];
   for (let i = 0; i < fields.length - 1;) {

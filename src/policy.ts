@@ -1,12 +1,12 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
@@ -36,14 +36,7 @@ export function processIdentity(pid: number) {
 }
 
 export function ownerGone(owner: ProcessOwner): boolean {
-  if (process.platform !== "linux" || !owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
-    || typeof owner.start_time !== "string" || !/^\d+$/.test(owner.start_time)) return false;
-  try {
-    const identity = processIdentity(owner.pid);
-    return identity?.start_time !== owner.start_time || identity.state === "Z";
-  } catch {
-    return false;
-  }
+  return ownerState(owner) === "gone";
 }
 
 export function ownerState(owner: ProcessOwner): "alive" | "gone" | "unknown" {
@@ -68,33 +61,89 @@ export function ownerState(owner: ProcessOwner): "alive" | "gone" | "unknown" {
   }
 }
 
-const REAP_STALE_MS = 60_000;
+const REAP_OWNER = /^(\d+)-(\d+)-[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/;
 
-/** The lock's owner, or undefined where it can't be read: what removeStaleLock never reaps. */
-function readLockOwner(lock: string): LockOwner | undefined {
+/** null when absent, the marker to take over when its owner is gone, undefined when held. */
+function reapOwner(recovery: string): string | null | undefined {
+  try {
+    const dir = lstatSync(recovery, { throwIfNoEntry: false });
+    if (!dir) return null;
+    if (!dir.isDirectory()) return;
+    const names = readdirSync(recovery);
+    // An older server may still be reaping under an empty directory, regardless of its age.
+    if (names.length !== 1) return;
+    const name = names[0]!;
+    const owner = REAP_OWNER.exec(name);
+    if (!owner) return;
+    const marker = lstatSync(join(recovery, name));
+    if (marker.isFile() && marker.size === 0 && ownerGone({ pid: Number(owner[1]), start_time: owner[2]! })) return name;
+  } catch {
+    return;
+  }
+}
+
+export function withReapLock(lock: string, task: () => boolean): boolean {
+  const recovery = `${lock}.reap`;
+  const id = randomUUID();
+  try {
+    const start = processIdentity(process.pid)?.start_time ?? "unknown";
+    const marker = join(recovery, `${process.pid}-${start}-${id}`);
+    let previous: string | null | undefined;
+    try {
+      mkdirSync(recovery, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      previous = reapOwner(recovery);
+      if (!previous) return false;
+    }
+    if (previous) renameSync(join(recovery, previous), marker);
+    else {
+      try {
+        writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        // The folder this call made would hold the worktree for good. Empty, it counts as held, so it is still ours.
+        rmdirSync(recovery);
+        throw error;
+      }
+    }
+  } catch {
+    return false;
+  }
+  try {
+    return task();
+  } finally {
+    const released = `${recovery}-${id}`;
+    renameSync(recovery, released);
+    rmSync(released, { recursive: true });
+  }
+}
+
+function readLockOwner(lock: string): { data: Buffer; owner: LockOwner } | undefined {
   try {
     const fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const data = Buffer.alloc(1024);
       const size = readSync(fd, data);
       if (size === data.length) return undefined;
-      return JSON.parse(data.toString("utf8", 0, size)) ?? undefined;
+      const bytes = data.subarray(0, size);
+      const owner = JSON.parse(bytes.toString("utf8")) as LockOwner | null;
+      if (owner) return { data: bytes, owner };
     } finally {
       closeSync(fd);
     }
   } catch (error) {
-    if (error instanceof SyntaxError || ["ENOENT", "ELOOP", "EISDIR", "EAGAIN"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+    if (error instanceof SyntaxError || ["ENOENT", "ELOOP", "EISDIR", "EAGAIN", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) {
       return undefined;
     }
     throw error;
   }
 }
 
-/**
- * Whether acquireLock would refuse this worktree's lock now, read-only (#65): nothing is reaped, taken or unlinked.
- * A gone owner is free only when removeStaleLock could take recovery: no .reap entry, or an old empty .reap directory.
- */
-export function lockHeld(gitDir: string): boolean {
+/** Runs whose lock counts as held although their owner is gone: their review could not be read (#224). */
+type KeptRuns = ReadonlySet<string | null>;
+
+/** Whether acquireLock would refuse this worktree's lock now, read-only (#65). */
+export function lockHeld(gitDir: string, kept?: KeptRuns): boolean {
   // acquireLock writes a temporary file here first: an unwritable git dir fails it whatever the lock says.
   accessSync(gitDir, constants.W_OK | constants.X_OK);
   const lock = join(gitDir, "agent-mcp.lock");
@@ -104,51 +153,19 @@ export function lockHeld(gitDir: string): boolean {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
-  const owner = readLockOwner(lock);
-  if (!owner || !ownerGone(owner)) return true;
-  const recovery = `${lock}.reap`;
-  let info;
-  try {
-    info = lstatSync(recovery);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-  try {
-    return !(info.isDirectory() && Date.now() - info.mtimeMs > REAP_STALE_MS && readdirSync(recovery).length === 0);
-  } catch {
-    // shortcut: an unreadable .reap can't be shown empty, so it counts as held; recovery could still remove it if empty.
-    return true;
-  }
+  const found = readLockOwner(lock);
+  return !found || !ownerGone(found.owner) || !!kept?.has(found.owner.run_id) || reapOwner(`${lock}.reap`) === undefined;
 }
 
 export function removeStaleLock(lock: string, runId?: string): boolean {
-  const recovery = `${lock}.reap`;
-  // Serialize the stale-owner check and unlink across servers.
-  const take = () => {
-    try {
-      mkdirSync(recovery, { mode: 0o700 });
-      return true;
-    } catch (error) {
-      if (["EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
-      throw error;
-    }
-  };
-  if (!take()) {
-    // shortcut: a .reap dir older than REAP_STALE_MS is taken as left by a killed server; a reap running longer could race.
-    try {
-      if (Date.now() - statSync(recovery).mtimeMs > REAP_STALE_MS) rmdirSync(recovery);
-    } catch {}
-    if (!take()) return false;
-  }
-  try {
-    const owner = readLockOwner(lock);
-    if (!owner || (runId !== undefined && owner.run_id !== runId) || !ownerGone(owner)) return false;
+  const found = readLockOwner(lock);
+  if (!found || (runId !== undefined && found.owner.run_id !== runId) || !ownerGone(found.owner)) return false;
+  return withReapLock(lock, () => {
+    const current = readLockOwner(lock);
+    if (!current || !current.data.equals(found.data) || !ownerGone(current.owner)) return false;
     unlinkSync(lock);
     return true;
-  } finally {
-    rmdirSync(recovery);
-  }
+  });
 }
 export type Snapshot = Unverified | {
   workspace_unverified: false;
@@ -170,6 +187,10 @@ export class PolicyError extends Error {
     this.reason = reason;
     if (detail) this.detail = detail;
   }
+}
+
+function worktreeLocked(): PolicyError {
+  return new PolicyError("worktree_locked", "this worktree already has an implement lock. If agent-mcp.lock.reap is empty, remove it by hand only after confirming no server is using it");
 }
 
 export async function resolveCwd(path: string, config: Config): Promise<string> {
@@ -374,8 +395,8 @@ async function indexEmpty(cwd: string, extra?: Record<string, string>): Promise<
   }
 }
 
-/** `probe` (#65): the same checks, but the lock is only read (lockHeld), never taken. */
-async function checkBranchAndIndex(cwd: string, config: Config, extra?: Record<string, string>): Promise<void> {
+/** Asked at admission and again before every launch, because the worktree can change while a run waits (#224). */
+export async function checkBranchAndIndex(cwd: string, config: Config, extra?: Record<string, string>): Promise<void> {
   const branch = await git(cwd, ["branch", "--show-current"], undefined, extra);
   if (!branch) throw new PolicyError("detached_head", "implement requires a branch");
   if (config.policy.protected_branches.includes(branch)) {
@@ -384,8 +405,9 @@ async function checkBranchAndIndex(cwd: string, config: Config, extra?: Record<s
   if (!(await indexEmpty(cwd, extra))) throw new PolicyError("staged_changes", "implement requires an empty index");
 }
 
+/** `probe` (#65): the same checks, but the lock is only read (lockHeld), never taken. */
 export async function checkWorkspace(
-  kind: RunKind, path: string, config: Config, owner?: LockOwner, options?: { probe?: boolean },
+  kind: RunKind, path: string, config: Config, owner?: LockOwner, options?: { probe?: boolean; kept?: KeptRuns },
 ): Promise<Workspace> {
   const cwd = await resolveCwd(path, config);
   if (!(await stat(cwd)).isDirectory()) throw new PolicyError("invalid_cwd", "cwd must be a directory");
@@ -403,11 +425,11 @@ export async function checkWorkspace(
     throw new PolicyError("linked_worktree_required", "implement requires a linked git worktree");
   }
   if (options?.probe) {
-    if (lockHeld(gitDir)) throw new PolicyError("worktree_locked", "this worktree already has an implement lock");
+    if (lockHeld(gitDir, options.kept)) throw worktreeLocked();
     await checkBranchAndIndex(cwd, config, OFFLINE);
     return { workspace_unverified: false };
   }
-  const lock = await acquireLock(gitDir, owner);
+  const lock = await acquireLock(gitDir, owner, options?.kept);
   let release: Promise<void> | undefined;
   // The lock goes away with a created worktree that was rolled back first.
   const releaseLock = () => release ??= unlink(lock).catch((error) => {
@@ -423,7 +445,9 @@ export async function checkWorkspace(
 }
 
 /** Takes a worktree's implement lock (replacing a stale one) and returns its path; worktree_locked when held. */
-export async function acquireLock(gitDir: string, owner?: LockOwner | (ProcessOwner & { run_id: null })): Promise<string> {
+export async function acquireLock(
+  gitDir: string, owner?: LockOwner | (ProcessOwner & { run_id: null }), kept?: KeptRuns,
+): Promise<string> {
   const lock = join(gitDir, "agent-mcp.lock");
   const temp = await mkdtemp(join(gitDir, "agent-mcp-lock-"));
   try {
@@ -437,9 +461,8 @@ export async function acquireLock(gitDir: string, owner?: LockOwner | (ProcessOw
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (!removeStaleLock(lock)) {
-          throw new PolicyError("worktree_locked", "this worktree already has an implement lock");
-        }
+        const found = readLockOwner(lock);
+        if ((found && kept?.has(found.owner.run_id)) || !removeStaleLock(lock)) throw worktreeLocked();
       }
     }
   } finally {
@@ -836,6 +859,10 @@ export function schemaMatch(schema: Record<string, unknown>, value: unknown, lim
   });
 }
 
+/** Errors of agent-mcp's own checks before a launch: each is also the run's reason. */
+export const LAUNCH_REFUSALS: readonly (string | undefined)[] =
+  ["backend_unverified", "detached_head", "preflight_failed", "protected_branch", "staged_changes"];
+
 export function verdict(
   before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: SchemaMatch,
 ) {
@@ -847,7 +874,7 @@ export function verdict(
       workspace_unverified };
   }
   if (outcome.error?.startsWith("unsupported:")) return failed("unsupported");
-  if (outcome.error === "backend_unverified") return failed("backend_unverified");
+  if (LAUNCH_REFUSALS.includes(outcome.error)) return failed(outcome.error!);
   if (outcome.error === "agy_settings_changed") return failed("agy_settings_changed");
   if (outcome.exit_code !== 0) return failed("exit_nonzero");
   if (outcome.status !== "succeeded") return failed("backend_failed");

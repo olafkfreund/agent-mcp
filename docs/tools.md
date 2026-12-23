@@ -223,7 +223,9 @@ which the review never changes, and the result has `review`: `run_id?`,
 `backend?`, `state`, `reason?`, `final_text?` (cut at
 `policy.max_result_chars`, with `truncated?` and `final?`). A failed
 `implement` or one with no diff gets `review: { state: "skipped", reason:
-"implement_not_succeeded" | "no_diff" }`. Refusals, before anything starts:
+"implement_not_succeeded" | "no_diff" | "diff_unavailable" }`. The last one
+means the change could not be compared or saved, so look at the worktree
+yourself. Refusals, before anything starts:
 `review_unsupported` (not `implement`), `review_same_backend` and
 `review_backend_unavailable` (unknown or disabled). A refused or failed
 review shows in `review.state` and `review.reason`.
@@ -252,7 +254,7 @@ What the answer can't promise:
   even when this run would fit a free slot and start ahead of them.
 - In a partial clone it never fetches, so a `worktree` base that isn't local
   yet is refused as `invalid_base`, where a real run would fetch it.
-- A `.reap` directory whose contents it can't read counts as held.
+- An empty or unreadable `.reap` directory counts as held.
 - With `worktree`, it checks the base and where the worktree would go. A
   real run can still fail as `worktree_create_failed` on a name collision,
   a `git worktree add` failure, or a `worktrees.copy` or `worktrees.symlink`
@@ -468,7 +470,24 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
-`no_rung`, `routing_blocked`, `label_missing`, `routing_unconfigured` (see [routing](#routing)).
+`no_rung`, `routing_blocked`, `label_missing`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+
+An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
+that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
+as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or with `preflight_failed` if the check
+itself failed.
+
+`worktree_locked` is also the answer when agent-mcp cannot tell that the old holder is gone: `/proc` hides other
+processes (`hidepid`), or the record of the run that held the lock, or of its review, cannot be read. `agent-mcp doctor`
+warns about unreadable records and names their folder. Repair or remove the record once no agent works there.
+
+For `worktree_locked` caused by an abandoned empty recovery directory, first
+confirm that no agent-mcp server is using it. Run this from the affected
+worktree.
+
+```sh
+git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock.reap"
+```
 
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
@@ -482,7 +501,8 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 **`error` on a result** is always a code, never free text:
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
 `owner_action`, `interrupted`, `agent_selection`, `effective_settings_mismatch`,
-`agy_settings_changed`, `mcp_inventory_unexpected`, `auth_required`,
+`agy_settings_changed`, `backend_event_unhandled` (agent-mcp could not handle a record of the backend; never retried),
+`mcp_inventory_unexpected`, `auth_required`,
 `quota_exhausted`, a configured transient pattern, or `backend_error`. The
 backend's own words are only in the event log.
 
@@ -553,7 +573,9 @@ passes and more passes than model failures, one rung lower if that is untested, 
 always raised to the floor. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
 the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
 three failures or two model failures. Rungs whose model the role's `allowed_models` leaves out are skipped, and
-a dry run lists them in `reasons`; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is `label_missing`. Without a routing block
+a dry run lists them in `reasons`; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is
+`label_missing`. A retry is refused with `routing_history_unreadable` while an unreadable run record without a label may
+be one of its attempts. Without a routing block
 the pick is `routing_unconfigured`.
 
 Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
@@ -687,18 +709,21 @@ agent-mcp worktree clean --confirm <token>
   `worktrees.retain_days` with no commits. It prints one line per worktree
   (`would remove`, `kept (<why>)`, `would drop` for a record whose worktree is
   gone) and a total. It keeps any worktree with uncommitted or untracked work,
-  a live lock, or no longer matching its record. A stale lock (its process is
+  edits hidden by index flags (`assume-unchanged`, or `skip-worktree` on a file
+  that exists), a live lock, or no longer matching its record. A stale lock (its process is
   gone) does not keep it. With `--confirm <token>`, it:
   - takes the listed worktrees' locks;
   - checks each one's identity, `HEAD` and clean state again, and moves its
     record aside;
-  - right before each removal, checks the identity once more;
+  - right before each removal, checks its identity, `HEAD` and clean state once
+    more, and that no other process is using it, such as a shell or an editor;
   - runs `git worktree remove` and `git branch -d`, never with force.
 
   It prints `removed`, `dropped` and a total. If one removal fails, the others
   still run, and it exits 1 with `removed <n> of <total>` and each failure.
-  agent-mcp's lock does not stop plain `git`: a worktree you move with `git`
-  in the moment between the last check and the removal is not caught.
+  agent-mcp's lock does not stop other programs: a file saved, or a worktree
+  moved with plain `git`, in the moment between the last check and the removal
+  is not caught. Close your editors first.
 
 - `agent-mcp worktree clean --include-dirty` is a preview-only flag (passing it
   with `--confirm` is a usage error). It also previews dirty worktrees that
@@ -715,9 +740,18 @@ agent-mcp worktree clean --confirm <token>
   you delete them) before removing the worktree. To restore, `restore.md`
   gives `git worktree add --detach` at the recorded HEAD, then
   `git apply --index staged.patch`, then `git apply worktree.patch`.
-  An unfinished confirm leaves an open journal; the next preview offers only
-  `would recover` items and prints `recover first, then preview again`, and
-  `--confirm` of that token finishes or rolls it back.
+  A worktree that changed after its patches were written is moved back and
+  reported, and the others still run.
+- An unfinished `--include-dirty` cleanup leaves an open journal. The next
+  preview lists each of its worktrees with the folder it was moved to, its
+  original path and what will happen; other worktrees are offered as usual, and
+  one `--confirm` does both. Recovery removes a moved folder only when its
+  `HEAD` is the saved one and every file still in it matches the saved patches.
+  A changed one goes back to its original path. If that path is taken, or the
+  folder lost its `.git` file, it is `kept` and the line says what to do. Once
+  you have dealt with such a folder and deleted it, the next preview offers to
+  drop its registration, unless git's index there holds staged work that is not
+  in the patches. The patches always stay.
 
 - `agent-mcp runs prune` lists finished runs older than `policy.retain_days`,
   old batch records and expired config previews, then `would prune <n> runs,
@@ -763,7 +797,8 @@ limit. Both bounds use ISO 8601 UTC timestamps ending in `Z`, with whole
 seconds or up to three fractional digits. `--since` must precede `--until`,
 which defaults to the time the command runs. The report includes succeeded,
 failed, cancelled and timed-out runs that finished at or after `--since`
-and before `--until`.
+and before `--until`. Records that cannot be read
+are left out; `agent-mcp doctor` counts them.
 
 The command prints one JSON object with normalized `since` and `until` and
 a `groups` array sorted by `backend`, `model` and `tier`. Unlabelled runs

@@ -10,7 +10,7 @@ import type { ClaudeLean, Config } from "../config.ts";
 import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
 import { childEnv, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
-import { launch } from "./codex.ts";
+import { launch, outcomeOf } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
 
 export const claudeTestedVersion = "2.1.332";
@@ -416,7 +416,7 @@ export function claudeAdapter(config: Config): Adapter {
     write([spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`, spec.prompt]
       .filter(Boolean).join("\n\n"), promptId);
 
-    const done = running.closed.then(async (exit): Promise<BackendOutcome> => {
+    const done = outcomeOf(running, running.closed.then(async (exit): Promise<BackendOutcome> => {
       clearTimeout(interruptTimer);
       clearTimeout(echoTimer);
       dropSteers();
@@ -451,7 +451,7 @@ export function claudeAdapter(config: Config): Adapter {
         ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied, usage, session_id: sessionId,
         ...(failure && { failure }), ...(modelUsed && { model_used: modelUsed }),
       };
-    });
+    }));
 
     return {
       pid: running.pid, sessionId: () => sessionId, done,

@@ -1,9 +1,10 @@
 // What doctor learnt about this machine, in <stateDir>/probes.json. Nothing identifying goes in it.
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { mkdir, rename, rmdir, stat, utimes, writeFile } from "node:fs/promises";
+import { lstatSync, readFileSync, rmdirSync } from "node:fs";
+import { mkdir, rename, rmdir, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { withReapLock } from "./policy.ts";
 
 export type BackendProbe = {
   version: string;
@@ -124,8 +125,13 @@ export function gateState(
   return found?.ok === true ? "verified" : found?.ok === false ? "failed" : "unverified";
 }
 
-async function staleDirectory(path: string): Promise<boolean> {
-  return stat(path).then((found) => Date.now() - found.mtimeMs > STALE_MS, () => false);
+function staleDirectory(path: string) {
+  try {
+    const found = lstatSync(path, { throwIfNoEntry: false });
+    if (found?.isDirectory() && Date.now() - found.mtimeMs > STALE_MS) return found;
+  } catch {
+    return;
+  }
 }
 
 const take = (path: string) => mkdir(path).then(() => true, (error: NodeJS.ErrnoException) => {
@@ -134,19 +140,15 @@ const take = (path: string) => mkdir(path).then(() => true, (error: NodeJS.Errno
 });
 
 /** Removes a lock left by a killed process. Only the holder of the reaper may, so a fresh lock is never removed. */
-async function reapStale(lock: string): Promise<boolean> {
-  const reaper = `${lock}.reap`;
-  if (!(await staleDirectory(lock))) return false;
-  if (await take(reaper)) {
-    try {
-      if (await staleDirectory(lock)) await rmdir(lock);
-    } finally {
-      await rmdir(reaper);
-    }
+function reapStale(lock: string): boolean {
+  const found = staleDirectory(lock);
+  if (!found) return false;
+  return withReapLock(lock, () => {
+    const current = staleDirectory(lock);
+    if (current?.dev !== found.dev || current.ino !== found.ino || current.ctimeMs !== found.ctimeMs) return false;
+    rmdirSync(lock);
     return true;
-  }
-  if (await staleDirectory(reaper)) await rmdir(reaper).catch(() => {});
-  return false;
+  });
 }
 
 /**
@@ -157,7 +159,7 @@ async function reapStale(lock: string): Promise<boolean> {
 export async function tryProbeLock(stateDir: string, backend: string): Promise<(() => Promise<void>) | undefined> {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   const lock = join(stateDir, `probe-${encodeURIComponent(backend)}.lock`);
-  if (!(await take(lock)) && !((await reapStale(lock)) && (await take(lock)))) return undefined;
+  if (!(await take(lock)) && !(reapStale(lock) && (await take(lock)))) return undefined;
   const touch = setInterval(() => {
     const now = new Date();
     void utimes(lock, now, now).catch(() => {});
@@ -176,7 +178,7 @@ async function locked<T>(stateDir: string, task: () => Promise<T>): Promise<T> {
   const giveUpAt = Date.now() + STALE_MS + 5_000;
   while (!(await take(lock))) {
     if (Date.now() > giveUpAt) throw new ProbesError("the probes file is locked");
-    if (await reapStale(lock)) continue;
+    if (reapStale(lock)) continue;
     await sleep(20);
   }
   try {

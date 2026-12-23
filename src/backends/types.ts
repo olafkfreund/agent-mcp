@@ -6,6 +6,9 @@ import type { ServiceTier } from "../run-schemas.ts";
 export type RunKind = "implement" | "review" | "ask";
 export type ReviewTarget = "uncommitted" | `base:${string}` | `commit:${string}`;
 
+/** The run's error when agent-mcp could not handle a record of the backend (#224); never retried. */
+export const EVENT_UNHANDLED = "backend_event_unhandled";
+
 /** One backend. A new backend is one file implementing this, plus its tests. */
 export interface Adapter {
   readonly id: string;

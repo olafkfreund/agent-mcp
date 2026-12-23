@@ -110,7 +110,12 @@ function finalLine(meta: FollowMeta): string {
 async function followEvents(path: string, cursor: Cursor, line: FollowLine, signal: AbortSignal): Promise<void> {
   let previousDelta = false;
   await readNewLines(path, cursor, (raw) => {
-    const event = JSON.parse(raw);
+    let event;
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return; // A damaged line is skipped (#222).
+    }
     const type = typeof event?.type === "string" && eventType.test(event.type) ? event.type : "?";
     const delta = type === "message_delta";
     if (!delta || !previousDelta) {

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed: backend output holding U+2028 or U+2029 is read whole. Such a message was dropped, so a run could end `succeeded`
+  with an older answer, or wait for its timeout (#221).
+- Fixed: a Codex exec run that reconnects and then succeeds no longer reports `error`, and Codex's four spend-limit errors
+  end a run as `quota_exhausted` (#221).
+- Fixed: a change whose file list is over 1 MiB, or cannot be read, still gets its diff and its `review_by` review. When the
+  diff cannot be saved, the review is skipped as the new `diff_unavailable`, never as `no_diff`, and the run's events
+  carry a warning (#222).
+- Fixed: `changed_files` and the diff cover the whole repository, submodules included, whatever `diff.relative` or
+  `diff.ignoreSubmodules` say (#222).
+- Fixed: a damaged line in a run's event log is skipped by `run_status`, the events resource and `runs --follow` (#222).
 - **After updating:** with a `guard_probe`, run `agent-mcp doctor --probe` once. Guard results now belong to the exact
   command, so guarded `implement` runs return `guard_unprobed` until then. With herdr only, `agent-mcp doctor` is enough:
   older herdr results no longer count, and children are spawned directly until then.
@@ -23,6 +33,18 @@
 - Fixed: `runs list` refuses an unknown `--state` and a `--limit` outside 1 to 200, and `config preview` says
   `invalid_config`, with the file, when the existing configuration is the problem (#223).
 - Fixed: agy's agent names are read at each start, so one added or removed while the server runs is noticed (#223).
+- Fixed: a run that waited in the queue is judged from the moment it starts. Changes made by others while it waited are no
+  longer blamed on it, and an implement run checks its branch and index again right before each launch (#224).
+- Fixed: a server that stops keeps the result of a run whose backend had already finished, instead of recording it as
+  cancelled (#224).
+- Fixed: only one server at a time recovers a stale worktree lock, and a lock whose owner `/proc` hides is left alone (#224).
+- Fixed: a backend record that agent-mcp cannot handle fails that run with `backend_event_unhandled`; it could end the
+  server and every run in it. One unreadable run record no longer stops lists, reports or new runs elsewhere (#224).
+- Fixed: `worktree clean` could delete work it had not checked. It now checks each worktree again right before removing it,
+  also for edits hidden by index flags and for processes using it. Recovering an interrupted `--include-dirty` cleanup puts a
+  changed worktree back instead of deleting it, says what it will do, and no longer blocks other worktrees (#225).
+- Fixed: a changed config applies to the very next run, also when the new file has the same modification time, as every file
+  in the Nix store has. Before, a stricter policy could stay without effect until the server restarted.
 - Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
   mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session
