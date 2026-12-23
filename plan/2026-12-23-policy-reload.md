@@ -1,0 +1,64 @@
+---
+status: draft
+issue: GHSA-hmgf-c569-hxf2 (private advisory)
+spec: spec/2026-12-23-policy-hardening.md
+tiers:
+  1: "heavy — security: the owner's tightened policy must take effect"
+reviewers:
+  - codex-plan  # plan review (team policy)
+  - codex-diff  # diff review (team policy)
+files:
+  - intent/2026-12-23-policy-hardening.md
+  - spec/2026-12-23-policy-hardening.md
+  - plan/2026-12-23-policy-reload.md
+  - src/server.ts
+  - test/server.test.ts
+  - docs/config.md
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: part A, a changed config always applies
+
+Private: never push this branch to the public repository. The manager does the one step.
+
+## Decisions carried from the approved spec
+
+`readMtimes()` in `serve()` (`src/server.ts:914-954`) compares modification times only. All files in the Nix store share one
+time, so a switch to a stricter policy is missed. It becomes a string for each file:
+
+- `dev:ino:size:mtime:ctime` of the file that a link leads to;
+- `missing` when there is no file;
+- `null` for any other error, which gives `invalid_config` as today.
+
+`fileIdentity()` in `src/binary.ts` is not used: it reports a missing and an unreadable file alike.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 A policy change applies at the next call | test: a link moved to another file with the same time and size; removed, unreadable and broken files keep today's behaviour | pre-merge |
+
+The other outcomes, O2 to O9, belong to part B (`plan/2026-12-23-policy-hardening.md`).
+
+## Steps
+
+1. `src/server.ts:914-954`: the identity above → verify by a test in `test/server.test.ts` that fails before.
+   Deps: none
+   Traps: the unchanged check must stay cheap (one `stat` per file); a removed `config.json` means the defaults, not an error.
+
+## Tests
+
+`npm run lint`, both `tsc --noEmit` commands, and all of `test/**/*.test.ts`, in at most 20 parallel parts: 0 failures.
+
+## Rollback
+
+Revert the commit; nothing is stored.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
