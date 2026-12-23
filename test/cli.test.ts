@@ -1130,6 +1130,8 @@ test("install codex refuses a root inline mcp_servers and accepts what a table c
     await writeFile(path, existing);
     await run("codex", { yes: true });
     assert.equal(await readFile(path, "utf8"), `${existing}\n${codexBlock}\n`);
+    // Backup names hold the time in ms, and an existing one is refused: the next pass can be that fast.
+    for (const name of await readdir(dirname(path))) if (name.endsWith(".bak")) await rm(join(dirname(path), name));
   }
 });
 
