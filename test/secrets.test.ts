@@ -120,11 +120,42 @@ for (const [kind, secret] of secrets) {
   });
 }
 
+const markers = [header, footer, "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----", "-----END X ", "-----BEGIN ", "PRIVATE KEY-----", "-----", "A", " "];
+
+test("a cut that the length forces between key markers changes nothing", () => {
+  let seed = 1;
+  const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
+  const long = "ordinary words ".repeat(1300);
+  const check = (middle: string, at: number) => {
+    const whole = long + middle + long;
+    const cut = long.length + at + TAIL;
+    assert.ok(stream([whole.slice(0, cut), whole.slice(cut)]).text === maskSecrets(whole).text, `${JSON.stringify(middle)} cut at ${at}`);
+  };
+  const nested = "-----END X -----BEGIN " + "PRIVATE KEY-----";
+  for (let at = 0; at <= nested.length; at++) check(nested, at);
+  for (let round = 0; round < 800; round++) {
+    const middle = Array.from({ length: 1 + random(8) }, () => markers[random(markers.length)]).join("");
+    check(middle, random(middle.length + 1));
+  }
+});
+
+test("a line break after a closed key or a finished label releases at once", () => {
+  for (const [pieces, expected] of [
+    [[header + "\n" + "b ".repeat(500) + "\n", footer + "\nordinary line\n"], "[redacted:private_key]\nordinary line\n"],
+    [[header + "\n" + "b ".repeat(500) + "\n", ...footer.split(""), " ", "x ".repeat(100), "\n"], "[redacted:private_key] " + "x ".repeat(100) + "\n"],
+    [[header + "\n" + "b ".repeat(500) + "\n" + footer, " ", "\n"], "[redacted:private_key] \n"],
+    [["x ".repeat(200) + "token:\n", "short\n"], "x ".repeat(200) + "token:\nshort\n"],
+  ] as [string[], string][]) {
+    const masker = new StreamMask();
+    assert.equal(pieces.map((piece) => masker.feed(piece)).join(""), expected);
+  }
+});
+
 test("streamed text equals the masked whole for mixed, long and touching secrets", () => {
   let seed = 1;
   const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
   const parts = [...secrets.map(([, secret]) => secret), header, footer, segment + ".", "token", "secret_", "Bearer ", "=", ":", "\n", "\n", " ", "-", ".", "x",
-    "a".repeat(4096), "b".repeat(5000) + "-", " ".repeat(255), "token=" + "a".repeat(4095) + "-", [segment, segment, "c".repeat(4095) + "-"].join("."), "line\n".repeat(900)];
+    ...markers, "long words ".repeat(1500), "a".repeat(4096), "b".repeat(5000) + "-", " ".repeat(255), "token=" + "a".repeat(4095) + "-", [segment, segment, "c".repeat(4095) + "-"].join("."), "line\n".repeat(900)];
   for (let round = 0; round < 1500; round++) {
     const whole = Array.from({ length: 1 + random(30) }, () => parts[random(parts.length)]).join("");
     const pieces: string[] = [];

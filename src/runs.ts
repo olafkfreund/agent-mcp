@@ -1100,6 +1100,7 @@ export class RunManager {
       const record = (event: RunEvent) => {
         if (run.finishing) return;
         if (event.type === "message_delta") {
+          if (event.first) run.releaseText?.();
           streamedAt = event.t;
           logText(stream.feed(event.text));
           // Claude sends whole text blocks, and those of its subagents side by side: they are not one text.
@@ -1410,12 +1411,15 @@ export class RunManager {
     try {
       await run.writes.catch(() => {});
       if (!terminal(run.meta.state)) {
-        if (run.handle) this.stopHandle(run);
-        await run.stopping;
-        await run.release?.();
-        run.releaseText?.();
-        // The handle may have emitted while it stopped: its events land before the terminal meta (#60 review).
-        await run.writes.catch(() => {});
+        try {
+          if (run.handle) this.stopHandle(run);
+          await run.stopping;
+          await run.release?.();
+        } finally {
+          run.releaseText?.();
+          // The handle may have emitted while it stopped: its events land before the terminal meta (#60 review).
+          await run.writes.catch(() => {});
+        }
         const decision: Verdict = { status: "failed", reason: "run_store_failed", workspace_unverified: true };
         await atomicMeta(run.spec.runDir, Object.assign(run.meta, {
           state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),

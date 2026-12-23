@@ -580,8 +580,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     const update = message.params?.update;
     if (!update || typeof update !== "object") return;
     if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+      sink({ t, type: "message_delta", text: update.content.text, ...(!turnText && { first: true }) });
       turnText += update.content.text;
-      sink({ t, type: "message_delta", text: update.content.text });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const call = update as ToolCall;
       if (live && update.sessionUpdate === "tool_call") {

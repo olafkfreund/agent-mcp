@@ -41,7 +41,7 @@ const live = (pid: number) => {
 };
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
-  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote"
+  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "stopGroup" | "acpProbe" | "repoNote"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -5162,6 +5162,58 @@ test("a secret split over streamed text is masked, whatever passes by between th
   ]);
   assert.equal(result?.tool_calls, 1);
 });
+
+test("the first piece of an answer is masked apart from the answer before it", async (t) => {
+  const github = "gh" + "p_" + "a".repeat(36);
+  const usage = { type: "usage" as const, usage: { total_tokens: 1 } };
+  const { log } = await recordToolEvents(t, [
+    { t: 1, type: "message_delta", text: "done", first: true },
+    { t: 2, ...usage },
+    { t: 3, type: "message_delta", text: github.slice(0, 9), first: true },
+    { t: 4, ...usage },
+    { t: 5, type: "message_delta", text: github.slice(9) },
+    // Two Codex messages in one turn: the whole message between them is a boundary already.
+    { t: 6, type: "message", text: "done" },
+    { t: 7, type: "message_delta", text: github },
+  ]);
+  assert.deepEqual(log, [
+    { t: 2, ...usage },
+    { t: 1, type: "message_delta", text: "done" },
+    { t: 4, ...usage },
+    { t: 5, type: "message_delta", text: "[redacted:github]" },
+    { t: 6, type: "message", text: "done" },
+    { t: 7, type: "message_delta", text: "[redacted:github]" },
+  ]);
+});
+
+for (const broken of ["stop", "lock release"] as const) {
+  test(`held text reaches the log when the ${broken} fails while a run is disposed of`, async (t) => {
+    const adapter = fakeAdapter();
+    const started = deferred<void>();
+    adapter.start = async (_spec, sink) => {
+      sink({ t: 1, type: "message_delta", text: "last words" });
+      started.resolve();
+      if (broken === "lock release") await new Promise(() => {});
+      return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {}, done: new Promise<BackendOutcome>(() => {}) };
+    };
+    const { manager, request, stateDir } = await setup(t, adapter, {
+      // Without a message there is no error event, which would release the text by itself.
+      stopGroup: async () => { throw new Error(""); },
+    });
+    const id = idOf(await manager.start(request, deadline()));
+    await started.promise;
+    if (broken === "stop") await manager.cancel(id, deadline());
+    else {
+      type Internals = { active: Map<string, { release?: () => Promise<void> }>; dispose: (run: unknown) => Promise<void> };
+      const internals = manager as unknown as Internals;
+      const run = internals.active.get(id)!;
+      run.release = async () => { throw new Error("injected lock failure"); };
+      await assert.rejects(internals.dispose(run), /injected lock failure/);
+    }
+    const log = await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => "");
+    assert.equal(log, '{"t":1,"type":"message_delta","text":"last words"}\n');
+  });
+}
 
 test("Claude's text blocks are whole, so blocks of side-by-side subagents are masked apart", async (t) => {
   const github = "gh" + "p_" + "a".repeat(36);

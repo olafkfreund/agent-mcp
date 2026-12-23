@@ -1,4 +1,8 @@
-type Span = { from: number; start: number; end: number; kind: string };
+type Span = {
+  from: number; start: number; end: number; kind: string;
+  /** The marker that closes a private key. */
+  closing?: string;
+};
 
 // The start of an assignment up to its separator. `\w` is enough for the name: after a "-" a new word starts anyway.
 const label = String.raw`(?<!\w)\w{0,64}(?:api[-_]?key|token|secret|password|passwd|client[-_]?secret|access[-_]?key)["']?\s{0,255}`;
@@ -34,7 +38,7 @@ function findSecrets(text: string, index = 0, covered = new Map<string, number>(
   for (const { index: start, 0: match, 1: marker, 2: name } of matches(text, pemMarker, index)) {
     const blocks = pending.get(name);
     if (marker === "BEGIN") {
-      const span = { from: start, start, end: start + PEM_MAX, kind: "private_key" };
+      const span = { from: start, start, end: start + PEM_MAX, kind: "private_key", closing: match.replace("BEGIN", "END") };
       spans.push(span);
       if (blocks) blocks.push(span);
       else pending.set(name, [span]);
@@ -96,17 +100,24 @@ export class StreamMask {
   held = "";
   private index = 0;
   private covered = new Map<string, number>();
-  /** Set while a line break releases nothing, so that a long block is not searched again for each of its lines. */
-  private retryAt = 0;
+  /** The key block that nothing can be released before the end of, so that it is not searched again for each of its lines. */
+  private block?: { closing: string; end: number; searched: number };
 
   /** Adds a piece and returns what can be released, masked. */
   feed(piece: string): string {
     this.held += piece;
     const full = this.held.length > HELD_MAX;
-    if (!full && (!piece.includes("\n") || this.held.length < this.retryAt)) return "";
-    const { held, index } = this;
+    if (!full && !piece.includes("\n")) return "";
+    const { held, index, block } = this;
+    if (!full && block && held.length < block.end && !held.includes(block.closing, block.searched)) {
+      block.searched = held.length - block.closing.length;
+      return "";
+    }
+    this.block = undefined;
     const spans = findSecrets(held, index, this.covered);
     let to = full ? held.length - HELD_TAIL : 0;
+    // Half a marker could be read as another one.
+    for (const { index: from, 0: marker } of matches(held, pemMarker, index)) if (from < to && to < from + marker.length) to = from;
     const line = held.lastIndexOf("\n") + 1;
     if (line > Math.max(index, to)) {
       const tail = Math.max(0, held.length - WAITING_MAX);
@@ -118,14 +129,15 @@ export class StreamMask {
     // A label stays with its value. From the last to the first, since moving back can reach an earlier label.
     for (const { from, start } of spans.sort((a, b) => b.from - a.from)) if (from < to && to <= start) to = from;
     if (to <= index) {
-      this.retryAt = held.length * 1.25;
+      const open = spans.findLast(({ closing, end }) => closing && end > held.length);
+      // The room after the end keeps a row of unclosed blocks from being searched again for each of them.
+      if (open) this.block = { closing: open.closing!, end: open.end + PEM_MAX / 4, searched: held.length - open.closing!.length };
       return "";
     }
     const { text, covered } = mask(held, spans, index, to);
     this.held = held.slice(to - 1);
     this.index = 1;
     this.covered = new Map([...covered].map(([kind, end]) => [kind, end - to + 1]));
-    this.retryAt = 0;
     return text;
   }
 
@@ -135,7 +147,7 @@ export class StreamMask {
     this.held = "";
     this.index = 0;
     this.covered.clear();
-    this.retryAt = 0;
+    this.block = undefined;
     return text;
   }
 }
