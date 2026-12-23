@@ -1500,7 +1500,7 @@ test("#159 a cancel during an agy retry's cleanup keeps the handle for the final
       const call = ++calls;
       if (call === 1) await gate;
       if (call === 2) {
-        // The cancel's stop: writes after the retry's own check has run, so only a final check can see it.
+        // The final stop: writes after the retry's own check has run, so only a final check can see it.
         await until159(() => checks > 0);
         await mkdir(dirname(hooks()), { recursive: true });
         await writeFile(hooks(), "X");
@@ -1517,11 +1517,11 @@ test("#159 a cancel during an agy retry's cleanup keeps the handle for the final
   const id = await start159(h);
   await until159(() => calls > 0);
   const cancelling = h.manager.cancel(id, { deadlineAt: Date.now() + 15_000 });
-  await until159(() => calls > 1);
   release();
-  await cancelling;
+  // The backend had already settled, so the cancel keeps its outcome (#224).
+  assert.deepEqual(await cancelling, { run_id: id, state: "failed", reason: "run_finished" });
   const result = await result159(h, id);
-  assert.equal(result.verdict?.status, "cancelled");
+  assert.deepEqual([result.verdict?.status, result.verdict?.reason], ["failed", "agy_settings_changed"]);
   assert.equal(result.error, "agy_settings_changed");
   assert.equal(checks, 2);
   assert.equal(firstCheck, undefined, "the retry's own check saw nothing");

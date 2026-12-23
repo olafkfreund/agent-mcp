@@ -14,7 +14,7 @@ import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, ty
 import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
-import { readJson } from "../src/run-store.ts";
+import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
 import { publishOwner } from "../src/prune-claims.ts";
 import { roleContract } from "../src/roles.ts";
@@ -41,7 +41,7 @@ const live = (pid: number) => {
 };
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
-  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote"
+  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -1356,7 +1356,7 @@ test("schema_timeout: a run whose schema is too slow to check fails and keeps it
   assert.deepEqual(started.result.structured_output, slowOutput);
 });
 
-test("shutdown during a slow schema check leaves the run cancelled (#82)", { timeout: 30_000 }, async (t) => {
+test("shutdown during a slow schema check keeps the answer, but not as a match (#82, #224)", { timeout: 30_000 }, async (t) => {
   const args: string[] = [];
   const { root, stateDir, manager, request } = await setup(t, fakeAdapter({ args }), { schemaLimitMs: 4000 });
   const fixture = join(root, "slow.ndjson");
@@ -1374,7 +1374,7 @@ test("shutdown during a slow schema check leaves the run cancelled (#82)", { tim
   await manager.shutdown(deadline(100));
   await sleep(4000);
   const meta = JSON.parse(await readFile(metaPath, "utf8"));
-  assert.deepEqual([meta.state, meta.reason], ["cancelled", "cancelled"]);
+  assert.deepEqual([meta.state, meta.reason, meta.result.structured_output], ["failed", "schema_timeout", slowOutput]);
 });
 
 test("a run that already failed doesn't wait for its schema check (#82)", { timeout: 30_000 }, async (t) => {
@@ -2135,11 +2135,13 @@ function answering(adapter: Adapter, text: string, before?: (spec: Spec) => Prom
 }
 
 /** An agy implementer in a linked worktree that writes a file, and a fake codex reviewer (#35). */
-async function chained(t: TestContext, options: { reviewer?: string[]; policy?: Record<string, unknown>; write?: boolean } = {}) {
+async function chained(t: TestContext, options: {
+  reviewer?: string[]; policy?: Record<string, unknown>; write?: boolean; writeMeta?: typeof atomicMeta;
+} = {}) {
   const implementer = answering(fakeAdapter({ args: ["--replay", replay] }), "IMPLEMENTER-ANSWER", async (spec) => {
     if (options.write !== false) await writeFile(join(spec.cwd, "changed.txt"), "CHANGE-LINE\n");
   });
-  const context = await setup(t, implementer);
+  const context = await setup(t, implementer, options.writeMeta && { writeMeta: options.writeMeta });
   const { root, cwd, manager, adapters } = context;
   const specs: Spec[] = [];
   const reviewer = answering(fakeAdapter({ args: ["--replay", replay, ...(options.reviewer ?? [])] }), "REVIEW-FINDINGS",
@@ -5625,4 +5627,405 @@ test("compact needs a session and a backend that can, and reaches the adapter an
   const dry = await manager.start({ ...compact, dry_run: true }, deadline());
   assert.ok("admitted" in dry);
   assert.deepEqual([dry.admitted, dry.reason], [false, "compact_unsupported"]);
+});
+
+// A run's state is right from its start to its last write (#224).
+
+const SUCCESS: BackendOutcome = { status: "succeeded", exit_code: 0, signal: null, final_text: "ANSWER", denied_actions: [] };
+
+/** A backend whose attempts end only when the test says so. */
+function heldAdapter() {
+  const adapter = fakeAdapter();
+  const attempts: { spec: RunSpec; sink: EventSink; end: (outcome: BackendOutcome) => void }[] = [];
+  adapter.start = async (spec, sink) => {
+    const done = deferred<BackendOutcome>();
+    attempts.push({ spec, sink, end: done.resolve });
+    return {
+      pid: undefined, sessionId: () => "session-1", done: done.promise, send: async () => {},
+      cancel: async () => done.resolve({ ...SUCCESS, status: "cancelled" }),
+    };
+  };
+  return { adapter, attempts };
+}
+
+type Write = { meta: Meta; proceed: () => Promise<void> };
+/** Records every final write, and lets a test hold or fail the writes it picks. */
+function watchedWrites(on: (write: Write) => Promise<void> = ({ proceed }) => proceed()) {
+  const finals: Meta[] = [];
+  const writeMeta: typeof atomicMeta = (dir, record) => {
+    const meta = record as Meta;
+    if (["succeeded", "failed", "cancelled", "timed_out"].includes(meta.state)) finals.push(structuredClone(meta));
+    return on({ meta, proceed: () => atomicMeta(dir, meta) });
+  };
+  return { finals, writeMeta };
+}
+
+/** One slot, taken by an ask run; `cwd` is a repository on branch base and `linked` its worktree on branch worker. */
+async function oneSlot(t: TestContext, policy: Record<string, unknown> = {}) {
+  const held = heldAdapter();
+  const context = await setup(t, held.adapter);
+  const { root, cwd, manager, adapters, request } = context;
+  const linked = await linkedWorktree(root, cwd);
+  manager.useConfig(configSchema.parse({
+    ...config, policy: { ...config.policy, max_concurrent_runs: 1, protected_branches: ["guarded"], ...policy },
+  }), adapters);
+  const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
+  await manager.start(request, deadline());
+  await until(() => held.attempts.length, (count) => count === 1);
+  const implement: RunRequest = { ...request, kind: "implement", cwd: linked };
+  return { ...context, ...held, linked, lock, implement };
+}
+
+const PLAIN_PATH = process.env.PATH!;
+
+/** A git on PATH whose calls in `cwd` with the argument given to at() wait until release(). */
+async function heldGit(t: TestContext, root: string, cwd: string) {
+  const real = PLAIN_PATH.split(":").map((dir) => join(dir, "git")).find((path) => existsSync(path))!;
+  const [bin, hold, held] = [join(root, "bin"), join(root, "hold"), join(root, "held")];
+  await mkdir(bin);
+  await writeFile(join(bin, "git"), `#!/bin/sh
+if [ "$2" = '${cwd}' ] && [ -e '${hold}' ]; then
+  read -r word < '${hold}'
+  case " $* " in *" $word "*) : > '${held}'; while [ -e '${hold}' ]; do sleep 0.02; done;; esac
+fi
+exec '${real}' "$@"
+`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${PLAIN_PATH}`;
+  t.after(async () => {
+    process.env.PATH = PLAIN_PATH;
+    await rm(hold, { force: true });
+  });
+  return {
+    at: (word: string) => writeFileSync(hold, `${word}\n`),
+    reached: () => until(() => existsSync(held), Boolean),
+    release: () => rm(hold, { force: true }),
+  };
+}
+
+const unsuitable = [
+  ["a protected branch", "protected_branch", (cwd: string) => git(cwd, "switch", "-c", "guarded")],
+  ["a detached HEAD", "detached_head", (cwd: string) => git(cwd, "switch", "--detach")],
+  ["a staged file", "staged_changes", async (cwd: string) => {
+    await writeFile(join(cwd, "staged.txt"), "staged\n");
+    await git(cwd, "add", "staged.txt");
+  }],
+] as const;
+
+test("a change made while a run waits is not the run's own (#224)", { skip: !linux }, async (t) => {
+  const { cwd, linked, manager, request, implement, attempts } = await oneSlot(t);
+  const ask = idOf(await manager.start(request, deadline()));
+  await writeFile(join(cwd, "foreign.txt"), "foreign\n");
+  attempts[0]!.end(SUCCESS);
+  await until(() => attempts.length, (count) => count === 2);
+  const write = idOf(await manager.start(implement, deadline()));
+  await writeFile(join(linked, "foreign.txt"), "foreign\n");
+  attempts[1]!.end(SUCCESS);
+  await until(() => attempts.length, (count) => count === 3);
+  await writeFile(join(linked, "own.txt"), "own\n");
+  attempts[2]!.end(SUCCESS);
+  await statusIs(manager, write, "succeeded");
+  assert.equal((await manager.get(ask))?.state, "succeeded");
+  assert.deepEqual((await manager.result(ask, deadline()))?.changed_files, []);
+  assert.deepEqual((await manager.result(write, deadline()))?.changed_files, [{ status: "A", path: "own.txt" }]);
+});
+
+test("a retry still reports what the first attempt changed (#224)", { skip: !linux }, async (t) => {
+  const { linked, manager, implement, attempts } = await oneSlot(t, { transient_errors: ["busy"] });
+  attempts[0]!.end(SUCCESS);
+  const id = idOf(await manager.start(implement, deadline()));
+  await until(() => attempts.length, (count) => count === 2);
+  await writeFile(join(linked, "first.txt"), "first\n");
+  attempts[1]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+  await until(() => attempts.length, (count) => count === 3);
+  attempts[2]!.end(SUCCESS);
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [{ status: "A", path: "first.txt" }]);
+});
+
+test("an implement run whose worktree became unsuitable while it waited never starts (#224)", { skip: !linux }, async (t) => {
+  for (const [name, reason, change] of unsuitable) {
+    const { linked, lock, manager, request, implement, attempts } = await oneSlot(t);
+    const id = idOf(await manager.start(implement, deadline()));
+    await change(linked);
+    attempts[0]!.end(SUCCESS);
+    await statusIs(manager, id, "failed");
+    const result = await manager.result(id, deadline());
+    assert.deepEqual([result?.verdict?.reason, result?.changed_files], [reason, []], name);
+    assert.equal(existsSync(lock), false, `${name}: the lock is free`);
+    await manager.start(request, deadline());
+    await until(() => attempts.length, (count) => count === 2);
+    assert.equal(attempts[1]!.spec.kind, "ask", `${name}: the slot is free and the implement run never started`);
+  }
+});
+
+test("the branch and index are checked again after a held handshake and before a retry (#224)", { skip: !linux }, async (t) => {
+  for (const [name, reason, change] of unsuitable) {
+    const { linked, lock, manager, adapter, implement, attempts } = await oneSlot(t, { transient_errors: ["busy"] });
+    const id = idOf(await manager.start(implement, deadline()));
+    const [asked, answer] = [deferred<void>(), deferred<string>()];
+    adapter.version = () => { asked.resolve(); return answer.promise; };
+    attempts[0]!.end(SUCCESS);
+    await asked.promise;
+    await change(linked);
+    answer.resolve("0.0.0");
+    await statusIs(manager, id, "failed");
+    assert.equal((await manager.get(id))?.verdict?.reason, reason, `${name}, handshake`);
+    assert.equal(attempts.length, 1, `${name}, handshake: never started`);
+
+    await git(linked, "reset", "--hard");
+    await git(linked, "switch", "worker");
+    const retried = idOf(await manager.start(implement, deadline()));
+    await until(() => attempts.length, (count) => count === 2);
+    await change(linked).catch(() => git(linked, "switch", "guarded"));
+    attempts[1]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+    await statusIs(manager, retried, "failed");
+    assert.equal((await manager.get(retried))?.verdict?.reason, reason, `${name}, retry`);
+    assert.equal(attempts.length, 2, `${name}, retry: one launch only`);
+    assert.equal(existsSync(lock), false);
+  }
+});
+
+test("a run cancelled while it waits reports no changes (#224)", { skip: !linux }, async (t) => {
+  const { cwd, linked, lock, manager, request, implement, attempts } = await oneSlot(t);
+  const ids = [idOf(await manager.start(request, deadline())), idOf(await manager.start(implement, deadline()))];
+  await writeFile(join(cwd, "foreign.txt"), "foreign\n");
+  await writeFile(join(linked, "foreign.txt"), "foreign\n");
+  for (const id of ids) {
+    assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
+    const result = await manager.result(id, deadline());
+    assert.deepEqual([result?.changed_files, result?.diff], [[], undefined]);
+  }
+  assert.equal(attempts.length, 1);
+  assert.equal(existsSync(lock), false);
+});
+
+test("a stop during the checks before a launch is honoured and reports no changes (#224)", { skip: !linux }, async (t) => {
+  // write-tree is only in the baseline; the branch is read next once the version was answered.
+  for (const step of ["write-tree", "--show-current"]) {
+    for (const stop of ["cancelled", "timed_out"] as const) {
+      const { root, linked, lock, manager, adapter, implement, attempts } = await oneSlot(t);
+      const gate = await heldGit(t, root, linked);
+      const id = idOf(await manager.start({ ...implement, ...(stop === "timed_out" && { timeout_s: 3 }) }, deadline()));
+      if (step === "write-tree") gate.at(step);
+      else adapter.version = async () => { gate.at(step); return "0.0.0"; };
+      attempts[0]!.end(SUCCESS);
+      await gate.reached();
+      await writeFile(join(linked, "foreign.txt"), "foreign\n");
+      if (stop === "cancelled") await manager.cancel(id, deadline(50));
+      else await statusIs(manager, id, "cancelling");
+      await gate.release();
+      await statusIs(manager, id, stop);
+      assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [], `${step}, ${stop}`);
+      assert.equal(attempts.length, 1, `${step}, ${stop}: never started`);
+      assert.equal(existsSync(lock), false);
+    }
+  }
+});
+
+test("a baseline that cannot be taken ends the run before its backend starts (#224)", { skip: !linux }, async (t) => {
+  const { cwd, manager, request, attempts, stateDir } = await oneSlot(t);
+  const id = idOf(await manager.start(request, deadline()));
+  await writeFile(join(cwd, ".git", "index"), "not an index");
+  attempts[0]!.end(SUCCESS);
+  await statusIs(manager, id, "failed");
+  assert.equal((await manager.get(id))?.verdict?.reason, "preflight_failed");
+  assert.equal(attempts.length, 1);
+  assert.deepEqual((await debugEntries(stateDir, "preflight")).map(({ run_id }) => run_id), [id]);
+});
+
+test("a settled run keeps its result when the server stops before it is saved (#224)", { skip: !linux }, async (t) => {
+  for (const step of ["the group stop", "the final snapshot", "the diff"]) {
+    const { adapter, attempts } = heldAdapter();
+    const { finals, writeMeta } = watchedWrites();
+    const [stopping, stopped] = [deferred<void>(), deferred<boolean>()];
+    const { root, cwd, manager, stateDir, request } = await setup(t, adapter, {
+      writeMeta, stopGroup: async () => { stopping.resolve(); return stopped.promise; },
+    });
+    const linked = await linkedWorktree(root, cwd);
+    const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
+    const gate = await heldGit(t, root, linked);
+    if (step === "the group stop") {
+      const start = adapter.start;
+      const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+      await once(child, "spawn");
+      t.after(() => { child.kill("SIGKILL"); });
+      adapter.start = async (spec, sink) => ({ ...await start(spec, sink), pid: child.pid });
+    }
+    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+    await until(() => attempts.length, (count) => count === 1);
+    await writeFile(join(linked, "own.txt"), "own\n");
+    if (step !== "the group stop") gate.at(step === "the diff" ? "-M" : "write-tree");
+    attempts[0]!.end({ ...SUCCESS, session_id: "session-2", usage: { input_tokens: 7 } });
+    await (step === "the group stop" ? stopping.promise : gate.reached());
+
+    const began = Date.now();
+    await manager.shutdown(deadline(50));
+    assert.ok(Date.now() - began < 2_500, `${step}: the stop took ${Date.now() - began} ms`);
+    const read = () => readFile(join(stateDir, "runs", id, "meta.json"), "utf8");
+    const saved = await read();
+    const meta = JSON.parse(saved) as Meta;
+    assert.deepEqual([meta.state, meta.session_id, meta.verdict, meta.result?.usage],
+      ["succeeded", "session-2", { status: "succeeded", workspace_unverified: true }, { input_tokens: 7 }], step);
+    assert.equal((await manager.result(id, deadline()))?.final_text, "ANSWER", step);
+    assert.equal(existsSync(lock), false, step);
+
+    // The run's own save goes on afterwards, and must not write a second record.
+    stopped.resolve(true);
+    await gate.release();
+    await until(() => manager.busy(), (busy) => !busy);
+    assert.equal(await read(), saved, step);
+    assert.equal(finals.length, 1, `${step}: one final write`);
+  }
+});
+
+test("a stop while a settled run's process id is saved keeps its outcome and starts no retry (#224)", async (t) => {
+  for (const [outcome, state] of [[SUCCESS, "succeeded"], [{ ...SUCCESS, status: "failed", error: "busy" }, "failed"]] as const) {
+    for (const stop of ["cancel", "shutdown"] as const) {
+      const { adapter, attempts } = heldAdapter();
+      const [saving, saved] = [deferred<void>(), deferred<void>()];
+      const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+        // The first write after the launch is the process id's.
+        if (attempts.length === 1 && meta.state === "running") {
+          saving.resolve();
+          await saved.promise;
+        }
+        await proceed();
+      });
+      const { manager, adapters, request } = await setup(t, adapter, { writeMeta });
+      manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["busy"] } }, adapters);
+      const id = idOf(await manager.start(request, deadline()));
+      await saving.promise;
+      attempts[0]!.end(outcome);
+      await sleep(0);
+      const stopped = stop === "cancel" ? manager.cancel(id, deadline()) : manager.shutdown(deadline(50));
+      saved.resolve();
+      await stopped;
+      assert.equal((await manager.get(id))?.state, state, stop);
+      assert.equal(attempts.length, 1, `${stop}: no retry`);
+      assert.deepEqual(finals.map((meta) => meta.state), [state], stop);
+    }
+  }
+});
+
+test("a stop during the cleanup before a retry keeps the first outcome (#224)", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  await once(child, "spawn");
+  t.after(() => { child.kill("SIGKILL"); });
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => ({ ...await start(spec, sink), pid: child.pid });
+  const [stopping, stopped] = [deferred<void>(), deferred<boolean>()];
+  const { manager, adapters, request, stateDir } = await setup(t, adapter, {
+    stopGroup: async () => { stopping.resolve(); return stopped.promise; },
+  });
+  manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["busy"] } }, adapters);
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => attempts.length, (count) => count === 1);
+  attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+  await stopping.promise;
+  const cancelled = manager.cancel(id, deadline());
+  stopped.resolve(true);
+  assert.deepEqual(await cancelled, { run_id: id, state: "failed", reason: "run_finished" });
+  assert.equal(attempts.length, 1);
+  assert.equal((await metaOf(stateDir, id)).retried, undefined);
+});
+
+test("a final write already queued when the server stops is the only one, also when it never ends (#224)", async (t) => {
+  for (const answers of [true, false]) {
+    const { adapter, attempts } = heldAdapter();
+    const [writing, written] = [deferred<void>(), deferred<void>()];
+    const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+      if (meta.state === "succeeded") {
+        writing.resolve();
+        await written.promise;
+      }
+      await proceed();
+    });
+    const { manager, request, stateDir } = await setup(t, adapter, { writeMeta });
+    const id = idOf(await manager.start(request, deadline()));
+    await until(() => attempts.length, (count) => count === 1);
+    attempts[0]!.end(SUCCESS);
+    await writing.promise;
+    const began = Date.now();
+    // A pending write keeps a real server alive; the held promise does not.
+    const alive = setInterval(() => {}, 1_000);
+    const stopped = manager.shutdown(deadline(50)).finally(() => clearInterval(alive));
+    if (answers) setTimeout(() => written.resolve(), 200);
+    await stopped;
+    assert.ok(Date.now() - began < 2_500, `the stop took ${Date.now() - began} ms`);
+    assert.equal((await metaOf(stateDir, id)).state, answers ? "succeeded" : "running");
+    written.resolve();
+    await statusIs(manager, id, "succeeded");
+    assert.deepEqual(finals.map((meta) => meta.state), ["succeeded"]);
+  }
+});
+
+test("a real review result survives a server stop while the parent saves it (#224)", { skip: !linux }, async (t) => {
+  for (const step of ["reading the review", "the parent's final write"]) {
+    let parentId = "";
+    const [holding, held] = [deferred<void>(), deferred<void>()];
+    const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+      if (step === "the parent's final write" && meta.run_id === parentId && meta.state === "succeeded") {
+        holding.resolve();
+        await held.promise;
+      }
+      await proceed();
+    });
+    const { manager, input, lock, stateDir } = await chained(t, { writeMeta });
+    const result = manager.result.bind(manager);
+    if (step === "reading the review") {
+      manager.result = async (id, options) => {
+        holding.resolve();
+        await held.promise;
+        return result(id, options);
+      };
+    }
+    parentId = idOf(await manager.start(input, deadline()));
+    await holding.promise;
+    const alive = setInterval(() => {}, 1_000);
+    const stopped = manager.shutdown(deadline(50)).finally(() => clearInterval(alive));
+    if (step === "the parent's final write") setTimeout(() => held.resolve(), 200);
+    await stopped;
+    const meta = await metaOf(stateDir, parentId) as unknown as Meta;
+    assert.deepEqual([meta.state, meta.review?.state, meta.review?.final_text], ["succeeded", "succeeded", "REVIEW-FINDINGS"], step);
+    assert.equal(existsSync(lock), false, step);
+    held.resolve();
+    await until(() => manager.busy(), (busy) => !busy);
+    assert.equal(finals.filter((final) => final.run_id === parentId).length, 1, `${step}: one final write`);
+  }
+});
+
+test("a reviewed run whose final write fails still ends with its own verdict (#224)", { skip: !linux }, async (t) => {
+  for (const [name, failures] of [["once", 1], ["until a later reconcile", 3], ["until a restart", Infinity]] as const) {
+    let failed = 0;
+    let parentId = "";
+    const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+      if (meta.run_id === parentId && meta.state === "succeeded" && failed < failures) {
+        failed++;
+        throw new Error("disk full");
+      }
+      await proceed();
+    });
+    const { manager, input, lock, stateDir, adapters } = await chained(t, { writeMeta });
+    parentId = idOf(await manager.start(input, deadline()));
+    await until(() => manager.busy(), (busy) => !busy);
+    const marker = join(stateDir, "active", parentId);
+    assert.equal(existsSync(lock), false, `${name}: the lock is free`);
+    if (name !== "once") {
+      assert.equal(failed, 3, `${name}: three tries`);
+      assert.equal((await metaOf(stateDir, parentId)).state, "reviewing", name);
+      assert.ok(existsSync(marker), `${name}: the marker stays`);
+    }
+    let review = "succeeded";
+    if (name === "until a restart") {
+      const path = join(stateDir, "runs", parentId, "meta.json");
+      await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), owner: { pid: 2 ** 22 - 3, start_time: "1" } }));
+      await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline());
+      review = "failed";
+    } else await manager.reconcile(deadline());
+    const meta = await metaOf(stateDir, parentId) as unknown as Meta;
+    assert.deepEqual([meta.state, meta.verdict?.status, meta.review?.state], ["succeeded", "succeeded", review], name);
+    assert.equal(existsSync(marker), false, `${name}: the marker is gone`);
+    if (name !== "until a restart") assert.equal(finals.filter((final) => final.run_id === parentId).length, failures + 1, name);
+  }
 });

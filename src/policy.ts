@@ -378,8 +378,8 @@ async function indexEmpty(cwd: string, extra?: Record<string, string>): Promise<
   }
 }
 
-/** `probe` (#65): the same checks, but the lock is only read (lockHeld), never taken. */
-async function checkBranchAndIndex(cwd: string, config: Config, extra?: Record<string, string>): Promise<void> {
+/** Asked at admission and again before every launch, because the worktree can change while a run waits (#224). */
+export async function checkBranchAndIndex(cwd: string, config: Config, extra?: Record<string, string>): Promise<void> {
   const branch = await git(cwd, ["branch", "--show-current"], undefined, extra);
   if (!branch) throw new PolicyError("detached_head", "implement requires a branch");
   if (config.policy.protected_branches.includes(branch)) {
@@ -388,6 +388,7 @@ async function checkBranchAndIndex(cwd: string, config: Config, extra?: Record<s
   if (!(await indexEmpty(cwd, extra))) throw new PolicyError("staged_changes", "implement requires an empty index");
 }
 
+/** `probe` (#65): the same checks, but the lock is only read (lockHeld), never taken. */
 export async function checkWorkspace(
   kind: RunKind, path: string, config: Config, owner?: LockOwner, options?: { probe?: boolean },
 ): Promise<Workspace> {
@@ -837,6 +838,10 @@ export function schemaMatch(schema: Record<string, unknown>, value: unknown, lim
   });
 }
 
+/** Errors of agent-mcp's own checks before a launch: each is also the run's reason. */
+export const LAUNCH_REFUSALS: readonly (string | undefined)[] =
+  ["backend_unverified", "detached_head", "preflight_failed", "protected_branch", "staged_changes"];
+
 export function verdict(
   before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: SchemaMatch,
 ) {
@@ -848,7 +853,7 @@ export function verdict(
       workspace_unverified };
   }
   if (outcome.error?.startsWith("unsupported:")) return failed("unsupported");
-  if (outcome.error === "backend_unverified") return failed("backend_unverified");
+  if (LAUNCH_REFUSALS.includes(outcome.error)) return failed(outcome.error!);
   if (outcome.error === "agy_settings_changed") return failed("agy_settings_changed");
   if (outcome.exit_code !== 0) return failed("exit_nonzero");
   if (outcome.status !== "succeeded") return failed("backend_failed");
