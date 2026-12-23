@@ -6,7 +6,8 @@ export type Progress = {
   tool_calls: number; last_event_at?: number; last_event?: string; last_tool?: string;
   files_changed?: number;
 };
-const parsed = (line: string): Record<string, unknown> | undefined => {
+/** One line of an events log, or undefined when it is damaged. */
+export const parsed = (line: string): Record<string, unknown> | undefined => {
   try {
     const value: unknown = JSON.parse(line);
     return value && typeof value === "object" ? value as Record<string, unknown> : undefined;

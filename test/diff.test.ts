@@ -4,8 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { reviewDiff, REVIEW_DIFF_CAP } from "../src/diff.ts";
-import { git } from "../src/policy.ts";
+import { changedFiles, reviewDiff, REVIEW_DIFF_CAP } from "../src/diff.ts";
+import { git, snapshot } from "../src/policy.ts";
 
 async function scratch(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "review-diff-"));
@@ -89,6 +89,36 @@ test("all targets scope changes and untracked names to the workspace", async (t)
     assert.doesNotMatch(diff, /sibling/);
     if (target === "uncommitted") assert.match(diff, /sub-new/);
   }
+});
+
+test("changed files do not depend on the user's git diff settings (#222)", async (t) => {
+  const dir = await repo(t);
+  const [sub, inner] = [join(dir, "sub"), join(dir, "inner")];
+  await mkdir(sub);
+  await writeFile(join(sub, "x"), "x");
+  await git(dir, ["init", inner]);
+  await git(inner, ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", "one"]);
+  await commit(dir, "a folder and a nested repository");
+  const before = await snapshot(sub);
+  await writeFile(join(dir, "tracked"), "changed\n");
+  await git(inner, ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", "two"]);
+  const after = await snapshot(sub);
+  const expected = [{ status: "M", path: "inner" }, { status: "M", path: "tracked" }];
+  assert.deepEqual(await changedFiles(sub, before, after), expected);
+  await git(dir, ["config", "diff.relative", "true"]);
+  assert.deepEqual(await changedFiles(sub, before, after), expected);
+  await git(dir, ["config", "--unset", "diff.relative"]);
+  await git(dir, ["config", "diff.ignoreSubmodules", "all"]);
+  assert.deepEqual(await changedFiles(sub, before, after), expected);
+});
+
+test("more than 1 MiB of changed file names is listed in full (#222)", async (t) => {
+  const dir = await repo(t);
+  const before = await snapshot(dir);
+  const names = Array.from({ length: 4600 }, (_, i) => `${String(i).padStart(5, "0")}${"n".repeat(230)}`);
+  await Promise.all(names.map((name) => writeFile(join(dir, name), "")));
+  const files = await changedFiles(dir, before, await snapshot(dir));
+  assert.deepEqual(files?.map(({ path }) => path), names);
 });
 
 test("clean worktree returns the empty-diff message", async (t) => {

@@ -221,7 +221,9 @@ which the review never changes, and the result has `review`: `run_id?`,
 `backend?`, `state`, `reason?`, `final_text?` (cut at
 `policy.max_result_chars`, with `truncated?` and `final?`). A failed
 `implement` or one with no diff gets `review: { state: "skipped", reason:
-"implement_not_succeeded" | "no_diff" }`. Refusals, before anything starts:
+"implement_not_succeeded" | "no_diff" | "diff_unavailable" }`. The last one
+means the change could not be compared or saved, so look at the worktree
+yourself. Refusals, before anything starts:
 `review_unsupported` (not `implement`), `review_same_backend` and
 `review_backend_unavailable` (unknown or disabled). A refused or failed
 review shows in `review.state` and `review.reason`.

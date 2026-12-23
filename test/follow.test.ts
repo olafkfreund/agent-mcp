@@ -190,18 +190,23 @@ test("follow prints only the summary for a named final run, including a refusal 
 });
 
 test("follow validates metadata and events, and malformed NDJSON cannot leak input", { timeout }, async (t) => {
-  const { plant, events, run } = await store(t);
+  const { plant, events, meta, run, follow } = await store(t);
   await plant("guard", {
     state: "queued", request: { backend: "sentinel", kind: "sentinel" }, model: "sentinel with spaces",
   });
   await appendFile(events("guard"), event("tool_call", { name: "sentinel with spaces", text: "SECRET-TEXT" })
-    + event("sentinel\n", { text: "SECRET-TEXT" }, eventTime + 1000) + "{sentinel\n");
+    + event("sentinel\n", { text: "SECRET-TEXT" }, eventTime + 1000) + "{sentinel\n" + event("tool_result", { name: "Read" }, eventTime + 2000));
+  const view = follow("guard");
+  await view.until("14:00:32 guard tool_result Read");
+  await meta("guard", { state: "succeeded", request: { backend: "sentinel", kind: "sentinel" }, model: "sentinel with spaces" });
+  assert.equal(await view.done, 0);
+  assert.doesNotMatch(view.lines.join("\n"), /sentinel|SECRET-TEXT/);
+  assert.deepEqual(view.lines.map((line) => line.slice(9)), [
+    "guard queued ? ? (model ?)", "guard tool_call", "guard ?", "guard tool_result Read", "guard succeeded in ?",
+  ]);
   const { stdout, stderr } = await run(["--follow", "guard"]);
   assert.doesNotMatch(stdout + stderr, /sentinel|SECRET-TEXT/);
   assert.equal(stderr, "");
-  assert.deepEqual(stdout.trimEnd().split("\n").map((line) => line.slice(9)), [
-    "guard queued ? ? (model ?)", "guard tool_call", "guard ?", "guard gone",
-  ]);
 });
 
 test("follow reports unknown IDs, invalid arguments, and discovery errors with fixed stderr", { timeout: 2 * timeout }, async (t) => {

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed: a change whose file list is over 1 MiB, or cannot be read, still gets its diff and its `review_by` review. When the
+  diff cannot be saved, the review is skipped as the new `diff_unavailable`, never as `no_diff`, and the run's events
+  carry a warning (#222).
+- Fixed: `changed_files` and the diff cover the whole repository, submodules included, whatever `diff.relative` or
+  `diff.ignoreSubmodules` say (#222).
+- Fixed: a damaged line in a run's event log is skipped by `run_status`, the events resource and `runs --follow` (#222).
 - Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
   mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session

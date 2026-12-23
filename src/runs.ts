@@ -28,9 +28,9 @@ import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./projec
 import { within } from "./deadline.ts";
 import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
 import { maskEvent, maskSecrets } from "./secrets.ts";
-import { captureDiff, changedFiles } from "./diff.ts";
+import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
-import { aggregate, compare, progress, routeReport } from "./report.ts";
+import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
 import {
   batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
@@ -1258,7 +1258,8 @@ export class RunManager {
   private async finish(run: Run, outcome: BackendOutcome): Promise<void> {
     await run.stopping;
     const after = await snapshot(run.spec.cwd, run.exclude).catch((): Snapshot => ({ workspace_unverified: true }));
-    const files = await changedFiles(run.spec.cwd, run.before, after).catch(() => []);
+    const listed = await changedFiles(run.spec.cwd, run.before, after).catch(() => undefined);
+    const files = listed ?? [];
     // Only a run that would otherwise succeed waits for its schema. The check runs before `finishing`, so a stop during
     // it is handled like a stop during the snapshot above (#82).
     const schema = run.spec.output_schema && !run.stop && verdict(run.before, after, outcome, run.spec.kind).status === "succeeded"
@@ -1276,12 +1277,20 @@ export class RunManager {
       const diagnostic = echoesImage(run.spec, outcome.diagnostic) ? IMAGE_ECHO : outcome.diagnostic;
       run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter_diagnostic", new Error(diagnostic), run.meta.run_id, prompt));
     }
+    const before = run.before;
+    const comparable = !before.workspace_unverified && !after.workspace_unverified;
+    // The trees decide, not the list: an unreadable list must not hide the change (#222).
+    const changed = comparable && before.tree !== after.tree;
+    const has_diff = changed && await captureDiff(["git", "-C", run.spec.cwd, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv",
+      "--no-color", ...WHOLE_TREE, "-M", before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
+    const warnings = [...(listed ? [] : ["changed_files_unavailable"]), ...(changed && !has_diff ? ["diff_unavailable"] : [])];
+    if (warnings.length) {
+      const text = warnings.map((text) => JSON.stringify({ t: this.now(), type: "warning", text } satisfies RunEvent) + "\n").join("");
+      run.writes = run.writes.then(() => this.appendEvents(join(run.spec.runDir, "events.ndjson"), text)
+        .catch((error) => debugLog(this.stateDir, "event_append", error, run.meta.run_id, prompt)));
+    }
     await run.writes;
     if (!failure) await writeFile(join(run.spec.runDir, "final.md"), outcome.final_text, { mode: 0o600 });
-    const before = run.before;
-    const has_diff = files.length > 0 && !before.workspace_unverified && !after.workspace_unverified
-      && await captureDiff(["git", "-C", run.spec.cwd, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
-        before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
     const review_by = run.meta.request.review_by;
     const chained = review_by !== undefined && decision.status === "succeeded" && has_diff;
     // A chained review keeps the lock, so no other implement changes the tree it reads.
@@ -1308,7 +1317,8 @@ export class RunManager {
       ...(!chained && { finished_at: this.now() }),
       session_id: session, result, ...(has_diff && { has_diff: true as const }),
       ...(review_by !== undefined && !chained && {
-        review: { state: "skipped" as const, reason: decision.status === "succeeded" ? "no_diff" : "implement_not_succeeded" },
+        review: { state: "skipped" as const, reason: decision.status !== "succeeded" ? "implement_not_succeeded"
+          : comparable && !changed ? "no_diff" : "diff_unavailable" },
       }),
     };
     await atomicMeta(run.spec.runDir, meta);
@@ -1558,8 +1568,10 @@ export class RunManager {
   async events(id: string, after: number, limit: number, options?: Partial<Deadline>) {
     if (!(await this.get(id, options))) return;
     const lines = await this.bounded(this.log(id), options);
-    const events = lines.slice(after, after + limit).map((line) => JSON.parse(line) as RunEvent);
-    const next = after + events.length;
+    const page = lines.slice(after, after + limit);
+    // A damaged line is skipped, but the cursor counts it (#222).
+    const events = page.map(parsed).filter((event) => event !== undefined) as RunEvent[];
+    const next = after + page.length;
     return { events, total: lines.length, ...(next < lines.length && { next }) };
   }
 
@@ -1717,8 +1729,9 @@ export class RunManager {
         previousLog = logStat;
       }
       if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
-        const events = lines.map((line) => {
-          const event = JSON.parse(line) as RunEvent;
+        const events = lines.flatMap((line) => {
+          const event = parsed(line) as RunEvent | undefined;
+          if (!event) return [];
           const { t } = event;
           // The type is shown only when it is a plain word, as in the follow view (#66).
           const type = typeof event.type === "string" && eventType.test(event.type) ? event.type : "?";
@@ -1730,11 +1743,11 @@ export class RunManager {
           };
         });
         status.events = events;
-        status.after_event += events.length;
+        status.after_event += lines.length; // Damaged lines count too (#222).
         if (ACTIVE.has(meta.state)) status.progress = activity.value();
         update(status);
         if (terminal(meta.state) || performance.now() >= stop ||
-          (mode === "event" && (events.length || (previousState && previousState !== meta.state)))) return status;
+          (mode === "event" && (lines.length || (previousState && previousState !== meta.state)))) return status;
       }
       delay = nextDelay(delay, changed);
       await sleep(Math.min(delay, Math.max(0, stop - performance.now())), undefined, { ref: false });
