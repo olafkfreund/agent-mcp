@@ -39,10 +39,24 @@ async function readText(path: string): Promise<string> {
   });
 }
 
+/** The same entry for a file that already gives `mcp_servers` one inline value. */
+const codexInline = `agent_mcp = { ${codexBlock.split("\n").slice(1).join(", ")} }`;
+class InlineServersError extends Error {}
+
 /** Appends the table when it is absent. An existing one is never rewritten: TOML is edited by hand then. */
 function codexChange(text: string): string {
   const header = /^[ \t]*\[mcp_servers\.agent_mcp\][ \t]*(#.*)?$/m.exec(text);
   if (!header) {
+    // A root `mcp_servers = { … }` is closed: a table added after it makes the whole file invalid (#223).
+    // shortcut: an escaped spelling of the key ("mcp\u005fservers") is not caught, nor one after an array whose last line is
+    // a bare `["a"]`; use a TOML parser if one ever turns up.
+    // Comments and multi-line strings can hold any text, so they are taken out first.
+    const code = text.replace(/"""(?:\\[^]|[^\\])*?"""|'''[^]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|#.*/g,
+      (part) => /^(?:"""|'''|#)/.test(part) ? "" : part);
+    const root = code.slice(0, /^[ \t]*\[[^\n]*\][ \t]*$/m.exec(code)?.index);
+    if (/^[ \t]*(?:mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=/m.test(root)) {
+      throw new InlineServersError("config.toml sets mcp_servers in one value, so agent_mcp must be added inside it by hand");
+    }
     // Another spelling of the same table would make a second definition, which Codex rejects.
     if (/^[^#\n]*\bagent_mcp\b/m.test(text)) throw new Error("config.toml already mentions agent_mcp in another form");
     const gap = !text ? "" : text.endsWith("\n\n") ? "" : text.endsWith("\n") ? "\n" : "\n\n";
@@ -204,7 +218,9 @@ export async function install(options: InstallOptions): Promise<void> {
     try {
       changes.push({ path, before, after: codexChange(before), snippet: `${codexBlock}\n` });
     } catch (error) {
-      out(`${path} was left unchanged. Make this table read:\n\n${codexBlock}`);
+      out(error instanceof InlineServersError
+        ? `${path} was left unchanged. Add this inside the existing mcp_servers value:\n\n${codexInline}`
+        : `${path} was left unchanged. Make this table read:\n\n${codexBlock}`);
       throw error;
     }
   } else if (client === "agy") {
@@ -213,8 +229,9 @@ export async function install(options: InstallOptions): Promise<void> {
       expect(servers, optional(value.mcpServers, isObject));
       const current = value.mcpServers?.["agent-mcp"];
       expect(servers, optional(current, isObject) && optional(current?.tools, isObject)
-        && optional(current?.tools?.run_start, isObject));
-      const tools = { ...current?.tools, ...agyEntry.tools };
+        && agyTools.every((tool) => optional(current?.tools?.[tool], isObject)));
+      const tools = { ...current?.tools,
+        ...Object.fromEntries(eagerTools.map((tool) => [tool, { ...current?.tools?.[tool], eager: true }])) };
       if (tools.run_start && Object.hasOwn(tools.run_start, "eager")) {
         // Replacing the value keeps the key in place, so an entry already without eager is never rewritten.
         const { eager: _eager, ...rest } = tools.run_start;

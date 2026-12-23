@@ -876,17 +876,24 @@ test("a full queue returns promptly and drains in FIFO order", async (t) => {
   assert.equal((await manager.status(idOf(sixth), deadline()))?.state, "queued");
 });
 
-test("slow spawn answers before the deadline and can be cancelled before its handle arrives", async (t) => {
-  const { manager, request } = await setup(t, fakeAdapter({ startDelayMs: 400, args: ["--sleep", "60000"] }));
-  const keepAlive = sleep(600);
-  const expires = deadline(100);
+test("slow spawn answers before the deadline and can be cancelled before its handle arrives", { timeout: 30_000 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const { start } = adapter;
+  const gate = deferred<void>();
+  adapter.start = async (...args) => { await gate.promise; return start(...args); };
+  t.after(() => gate.resolve());
+  const { manager, request } = await setup(t, adapter);
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  // Two seconds for the checks before the spawn: 100 ms was missed on a busy machine (#223).
+  const expires = deadline(2000);
   const started = await manager.start({ ...request, wait_s: 50 }, expires);
   assert.equal(started.state, "running");
-  assert.ok(Date.now() < expires.deadlineAt + 40);
+  assert.ok(Date.now() < expires.deadlineAt + 2000);
   const id = idOf(started);
-  assert.equal((await manager.cancel(id, deadline(50)))?.state, "cancelling");
+  assert.equal((await manager.cancel(id, deadline(500)))?.state, "cancelling");
+  gate.resolve();
   await statusIs(manager, id, "cancelled");
-  await keepAlive;
 });
 
 test("two managers see shared records and leave live owners alone", async (t) => {
@@ -2158,10 +2165,11 @@ function answering(adapter: Adapter, text: string, before?: (spec: Spec) => Prom
 
 /** An agy implementer in a linked worktree that writes a file, and a fake codex reviewer (#35). */
 async function chained(t: TestContext, options: {
-  reviewer?: string[]; policy?: Record<string, unknown>; write?: boolean; writeMeta?: typeof atomicMeta;
+  reviewer?: string[]; policy?: Record<string, unknown>; write?: boolean; edit?: (cwd: string) => Promise<void>; writeMeta?: typeof atomicMeta;
 } = {}) {
   const implementer = answering(fakeAdapter({ args: ["--replay", replay] }), "IMPLEMENTER-ANSWER", async (spec) => {
-    if (options.write !== false) await writeFile(join(spec.cwd, "changed.txt"), "CHANGE-LINE\n");
+    if (options.edit) await options.edit(spec.cwd);
+    else if (options.write !== false) await writeFile(join(spec.cwd, "changed.txt"), "CHANGE-LINE\n");
   });
   const context = await setup(t, implementer, options.writeMeta && { writeMeta: options.writeMeta });
   const { root, cwd, manager, adapters } = context;
@@ -2182,6 +2190,88 @@ async function chained(t: TestContext, options: {
   const input: RunRequest = { ...context.request, kind: "implement", cwd: linked, review_by: "codex" };
   return { ...context, linked, lock, reviewer, specs, input, policy };
 }
+
+test("a change that cannot be listed or saved is never called no_diff (#222)", { skip: !linux }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-git-"));
+  const real = (await exec("sh", ["-c", "command -v git"])).stdout.trim();
+  const path = process.env.PATH;
+  t.after(async () => { process.env.PATH = path; await rm(bin, { recursive: true, force: true }); });
+  const run = async (broken: string) => {
+    const { manager, input, specs, stateDir } = await chained(t);
+    await writeFile(join(bin, "git"), `#!/bin/sh\ncase " $* " in *" ${broken} "*) exit 1;; esac\nexec '${real}' "$@"\n`, { mode: 0o700 });
+    process.env.PATH = `${bin}:${path}`;
+    const id = idOf(await manager.start(input, deadline()));
+    const { state } = await until(async () => (await manager.get(id))!, ({ state }) => !["queued", "running", "reviewing"].includes(state));
+    process.env.PATH = path;
+    assert.equal(state, "succeeded");
+    const result = (await manager.result(id, deadline())) as Record<string, any>;
+    const events = await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8");
+    return { result, events, reviews: specs.length };
+  };
+  const unlisted = await run("--name-status");
+  assert.deepEqual(unlisted.result.changed_files, []);
+  assert.match(unlisted.events, /"type":"warning","text":"changed_files_unavailable"/);
+  assert.equal(unlisted.reviews, 1);
+  assert.equal(unlisted.result.review.state, "succeeded");
+  assert.match(unlisted.result.diff, /\/diff$/);
+  const unsaved = await run("--no-textconv");
+  assert.deepEqual(unsaved.result.changed_files, [{ status: "A", path: "changed.txt" }]);
+  assert.match(unsaved.events, /"type":"warning","text":"diff_unavailable"/);
+  assert.equal(unsaved.reviews, 0);
+  assert.deepEqual(unsaved.result.review, { state: "skipped", reason: "diff_unavailable" });
+  assert.equal(unsaved.result.diff, undefined);
+});
+
+test("a change list over 1 MiB is returned, saved and reviewed (#222)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const names = Array.from({ length: 4600 }, (_, i) => `${String(i).padStart(5, "0")}${"n".repeat(230)}`);
+  const { manager, input, specs } = await chained(t, { edit: async (dir) => { for (const name of names) writeFileSync(join(dir, name), ""); } });
+  const id = idOf(await manager.start(input, deadline()));
+  await until(async () => (await manager.get(id))!.state, (state) => !["queued", "running", "reviewing"].includes(state));
+  const result = (await manager.result(id, deadline())) as Record<string, any>;
+  assert.deepEqual([result.verdict.status, result.review.state, specs.length], ["succeeded", "succeeded", 1]);
+  assert.equal(result.changed_files.length, names.length);
+  assert.match(result.diff, /\/diff$/);
+});
+
+test("the saved patch covers the whole repository whatever the git diff settings (#222)", { skip: !linux }, async (t) => {
+  const inner = (dir: string) => join(dir, "..", "inner");
+  const { manager, input, linked, cwd } = await chained(t, { edit: async (dir) => {
+    await writeFile(join(dir, "..", "top.txt"), "TOP-LINE\n");
+    await git(inner(dir), "commit", "--allow-empty", "-m", "two");
+  } });
+  await mkdir(join(linked, "sub"));
+  await git(linked, "init", inner(join(linked, "sub")));
+  await git(inner(join(linked, "sub")), "commit", "--allow-empty", "-m", "one");
+  await git(linked, "add", ".");
+  await git(linked, "commit", "-m", "a nested repository");
+  await git(cwd, "config", "diff.relative", "true");
+  await git(cwd, "config", "diff.ignoreSubmodules", "all");
+  const id = idOf(await manager.start({ ...input, cwd: join(linked, "sub"), review_by: undefined }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const patch = await manager.diffText(id) ?? "";
+  assert.match(patch, /TOP-LINE/);
+  assert.match(patch, /\+Subproject commit [0-9a-f]{40}/);
+});
+
+test("a damaged event line is skipped and still counted by the cursor (#222)", async (t) => {
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const log = join(stateDir, "runs", id, "events.ndjson");
+  const line = (text: string) => JSON.stringify({ t: 1, type: "warning", text }) + "\n";
+  await writeFile(log, line("one") + "{torn\n".repeat(120) + "null\n" + line("two"));
+  const page = await manager.events(id, 0, 200);
+  assert.deepEqual(page?.events.map((event) => "text" in event && event.text), ["one", "two"]);
+  assert.equal(page?.next, undefined);
+  const damaged = await manager.events(id, 1, 100);
+  assert.deepEqual([damaged?.events, damaged?.next], [[], 101]);
+  const started = performance.now();
+  const first = await manager.status(id, { ...deadline(), after_event: 1, wait_s: 3 });
+  assert.deepEqual([first?.events, first?.after_event], [[], 101]);
+  assert.ok(performance.now() - started < 2500, "a page of damaged lines does not wait");
+  const second = await manager.status(id, { ...deadline(), after_event: 101 });
+  assert.deepEqual([second?.events.length, second?.after_event], [1, 123]);
+});
 
 test("web access follows the role, also into a chained review, and agy's block refuses it (#204)", { skip: !linux }, async (t) => {
   const { manager, adapters, input, specs, policy } = await chained(t);

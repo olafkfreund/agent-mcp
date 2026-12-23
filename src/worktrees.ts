@@ -1,14 +1,14 @@
 import { constants, existsSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
 import { worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
 import { scanTree } from "./process-scan.ts";
-import { capture, compare, fsyncDir, fsyncPublish, refusals, resolvedParent, writeRestoreMd } from "./worktree-patches.ts";
+import { capture, compare, fsyncDir, fsyncPublish, hiddenIndexEdits, readRestoreHead, refusals, resolvedParent, savedIndexMatches, writeRestoreMd } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
@@ -287,6 +287,8 @@ const recoverItemSchema = z.strictObject({
   kind: z.literal("recover"),
   journal: z.string().regex(journalName),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  deleteRunIds: z.array(z.string().regex(validId)),
+  unregisterRunIds: z.array(z.string().regex(validId)),
 });
 
 export const worktreeCleanItemSchema = z.discriminatedUnion("kind", [
@@ -315,6 +317,7 @@ export type CleanConfirmHooks = {
 
 export type CleanConfirmResult = {
   recovered?: string[];
+  recoveryNotes?: string[];
   refused?: string;
   removed: { path: string; branchKept: boolean; patches?: string }[];
   dropped: string[];
@@ -398,8 +401,35 @@ async function checkWorktreeIdentity(
   }
 }
 
+const showUntracked = ["-c", "status.showUntrackedFiles=normal"];
+
 async function isWorktreeClean(path: string): Promise<boolean> {
-  return (await probe(path, ["status", "--porcelain", "--untracked-files=all"])) === "";
+  return (await probe(path, [...showUntracked, "status", "--porcelain"])) === "";
+}
+
+async function recheck(
+  record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker">,
+  expected: { gitDir: string; head: string },
+  compareContent?: (gitDir: string) => ReturnType<typeof compare>,
+): Promise<string | undefined> {
+  const { path, common_dir } = record;
+  try {
+    const identity = await checkWorktreeIdentity(record, expected);
+    if (!identity.ok) return identity.reason;
+    const scan = await scanTree(path);
+    if ("refuse" in scan) return scan.refuse;
+    if (compareContent) {
+      const reason = await refusals(path, identity.gitDir, common_dir);
+      if (reason) return reason;
+      const compared = await compareContent(identity.gitDir);
+      if (!compared.ok) return compared.reason;
+    } else {
+      if (hiddenIndexEdits(path, identity.gitDir, common_dir)) return "index flags";
+      if (!await isWorktreeClean(path)) return "uncommitted changes";
+    }
+  } catch {
+    return "could not recheck worktree";
+  }
 }
 
 async function removalReason(
@@ -433,24 +463,15 @@ export async function cleanWorktrees(
   { stateDir, config, now = Date.now(), includeDirty = false }:
   { stateDir: string; config: Config; now?: number; includeDirty?: boolean },
 ): Promise<CleanPreviewResult> {
-  // An unfinished dirty confirm comes first: only its recovery is offered until it is done (#182).
-  const journals = await openJournals(stateDir);
-  if (journals.length) {
-    return {
-      entries: journals.map(({ path }) => ({ path, outcome: "would recover" })),
-      items: journals.map(({ journal, sha256: hash }) => ({ kind: "recover", journal, sha256: hash })),
-    };
-  }
+  const { entries, items, journalRuns } = await previewRecoveries(stateDir, await openJournals(stateDir));
   const dir = recordsDir(stateDir);
   const names = await readdir(dir).catch((error) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
     throw new Error("the worktree records could not be read");
   });
   const loaded = (await Promise.all(names.map((name) => readRecord(dir, name))))
-    .filter((item): item is { record: WorktreeRecord; sha256: string } => item !== undefined)
+    .filter((item): item is { record: WorktreeRecord; sha256: string } => item !== undefined && !journalRuns.has(item.record.run_id))
     .sort((a, b) => a.record.created_at - b.record.created_at);
-  const entries: CleanEntry[] = [];
-  const items: WorktreeCleanItem[] = [];
   // The patch and scratch folders must resolve outside every tree in the batch, not only the one captured (#182).
   let stateInside = false;
   if (includeDirty) {
@@ -470,22 +491,25 @@ export async function cleanWorktrees(
 }
 
 /** Confirm journals without a `done` marker, oldest name first. */
-async function openJournals(stateDir: string): Promise<{ journal: string; path: string; sha256: string }[]> {
+async function openJournals(stateDir: string) {
   const dir = patchesDir(stateDir);
   const names = await readdir(dir).catch((error) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
     throw error;
   });
-  const open: { journal: string; path: string; sha256: string }[] = [];
+  const open: { journal: string; path: string; bytes?: Buffer }[] = [];
   for (const journal of names.filter((name) => journalName.test(name)).sort()) {
     const path = join(dir, journal);
-    if (await exists(join(path, "done"))) continue;
-    // No journal.json: the confirm stopped before claiming anything, so there is nothing to recover.
-    const bytes = await readFile(join(path, "journal.json")).catch((error) => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
-    });
-    if (bytes) open.push({ journal, path, sha256: sha256(bytes) });
+    try {
+      if (!(await lstat(path)).isDirectory()) throw new Error("invalid journal folder");
+      if (await exists(join(path, "done"))) continue;
+      const file = join(path, "journal.json");
+      if (!await exists(file)) continue;
+      if (!(await lstat(file)).isFile()) throw new Error("invalid journal file");
+      open.push({ journal, path, bytes: await readFile(file) });
+    } catch {
+      open.push({ journal, path });
+    }
   }
   return open;
 }
@@ -579,6 +603,7 @@ async function previewOne(
   try {
     const idCheck = await checkWorktreeIdentity(record, { gitDir });
     if (!idCheck.ok) return kept(idCheck.reason);
+    if (hiddenIndexEdits(path, gitDir, common_dir)) return kept("index flags");
     if (!(await isWorktreeClean(path))) {
       // The default path never captures (#182 O1).
       if (dirtyStateDir === undefined) return kept("uncommitted changes");
@@ -631,6 +656,96 @@ const journalItem = z.discriminatedUnion("kind", [
 const journalSchema = z.object({
   owner: z.object({ pid: z.number(), start_time: z.string().nullable() }), items: z.array(journalItem),
 });
+type JournalItem = z.infer<typeof journalItem>;
+type DirtyJournalItem = Extract<JournalItem, { kind: "remove-dirty" }>;
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function validateJournalPaths(stateDir: string, journal: string, item: JournalItem) {
+  const uuid = journal.slice("confirm-".length);
+  if (item.recordPath !== join(recordsDir(stateDir), item.run_id + ".json")
+    || item.claimPath !== join(recordsDir(stateDir), `.pruning-${item.run_id}-${uuid}.json`)
+    || (item.kind !== "drop" && dirname(item.gitDir) !== join(item.common_dir, "worktrees"))
+    || (item.kind === "remove-dirty" && item.to !== join(dirname(item.path), `.agent-mcp-removing-${item.run_id}-${uuid}`))) {
+    throw new Error("invalid journal paths; inspect the journal manually");
+  }
+}
+
+async function recoveryAction(folder: string, item: JournalItem): Promise<"done" | "discard" | "restore" | "move" | "remove" | "unregister"> {
+  const { path, recordPath, claimPath } = item;
+  if (!await exists(claimPath) && await exists(recordPath)) {
+    if (item.kind !== "remove-dirty" || !await exists(item.to)) return "done";
+    throw new Error("record already present; inspect the journal manually");
+  }
+  if (item.kind === "drop") return "discard";
+  const valid = async (at: string) => (await lstat(join(at, ".git")).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }))?.isFile() && (await checkWorktreeIdentity({ ...item, path: at }, { gitDir: item.gitDir })).ok;
+  if (item.kind === "remove") {
+    if (await valid(path)) return "restore";
+    if (await dropEligible(path, item.common_dir)) return "discard";
+    throw new Error("worktree no longer matches journal; inspect the worktree manually");
+  }
+  const { to } = item;
+  if (!await exists(to)) {
+    if (await valid(path)) return "restore";
+    if (await exists(path)) throw new Error("invalid original worktree; preserve the folder and recover its files manually");
+    if (await exists(item.gitDir)) {
+      await checkRegistration(folder, item);
+      return "unregister";
+    }
+    if (await dropEligible(path, item.common_dir) && await dropEligible(to, item.common_dir)) return "discard";
+    throw new Error("worktree missing or invalid; inspect the registration and saved patches manually");
+  }
+  if (await exists(path)) throw new Error("original path taken; free it and preview again");
+  if (await exists(recordPath)) throw new Error("record path taken; preserve the claim and resolve it manually");
+  const patches = join(folder, item.run_id);
+  if (!await valid(to)) throw new Error(`invalid worktree or missing .git; copy out its files and see the saved patches at ${patches}`);
+  if (!await exists(join(folder, `removing-${item.run_id}`))) return "move";
+  const head = await readRestoreHead(patches).catch(() => undefined);
+  if (!head) throw new Error(`saved HEAD unavailable; inspect ${join(patches, "restore.md")} and preserve the folder manually`);
+  const reason = await recheck({ ...item, path: to }, { gitDir: item.gitDir, head },
+    gitDir => compare(to, gitDir, item.common_dir, patches, head));
+  if (!reason) return "remove";
+  if (["HEAD changed", "index flags", "ignored files", "work can't be saved exactly", "unmerged entries", "submodules", "nested repository", "special file"].includes(reason)) return "move";
+  throw new Error(`${reason}; resolve it and preview again`);
+}
+
+async function previewRecoveries(stateDir: string, journals: Awaited<ReturnType<typeof openJournals>>) {
+  const entries: CleanEntry[] = [];
+  const items: WorktreeCleanItem[] = [];
+  const journalRuns = new Set<string>();
+  for (const { journal, path: folder, bytes } of journals) {
+    try {
+      if (!bytes) throw new Error("unreadable journal");
+      const parsed = journalSchema.parse(JSON.parse(bytes.toString("utf8")));
+      const deleteRunIds: string[] = [];
+      const unregisterRunIds: string[] = [];
+      for (const item of parsed.items) {
+        journalRuns.add(item.run_id);
+        const path = item.kind === "remove-dirty" ? item.to : item.path;
+        const original = item.kind === "remove-dirty" ? `original path ${item.path}; ` : "";
+        try {
+          validateJournalPaths(stateDir, journal, item);
+          if (ownerState(parsed.owner) !== "gone") throw new Error("journal owner is live or unknown; wait for it to exit");
+          if (item.kind !== "drop" && await exists(item.gitDir) && lockHeld(item.gitDir)) throw new Error("worktree in use; wait for its lock to be released");
+          const action = await recoveryAction(folder, item);
+          if (action === "remove") deleteRunIds.push(item.run_id);
+          if (action === "unregister") unregisterRunIds.push(item.run_id);
+          const why = { done: "finish journal", discard: "drop claim", restore: "restore record", move: "restore worktree and record",
+            remove: "remove worktree with saved patches", unregister: `remove registration and claim; patches at ${join(folder, item.run_id)}` }[action];
+          entries.push({ path, outcome: "would recover", why: terminalSafe(original + why) });
+        } catch (error) {
+          entries.push({ path, outcome: "kept", why: terminalSafe(original + errorMessage(error)) });
+        }
+      }
+      if (!parsed.items.length) entries.push({ path: folder, outcome: "would recover", why: "finish journal" });
+      items.push({ kind: "recover", journal, sha256: sha256(bytes), deleteRunIds, unregisterRunIds });
+    } catch {
+      entries.push({ path: folder, outcome: "kept", why: "invalid journal; inspect journal.json manually" });
+    }
+  }
+  return { entries, items, journalRuns };
+}
 
 async function withRecoveryLock(dir: string, act: () => Promise<void>) {
   const lock = await acquireLock(dir);
@@ -651,36 +766,52 @@ async function withRecoveryLock(dir: string, act: () => Promise<void>) {
   }
 }
 
-async function removeRegistration(item: Extract<z.infer<typeof journalItem>, { kind: "remove-dirty" }>, lockedDir?: string) {
-  const { to } = item;
-  const registrations = join(item.common_dir, "worktrees");
-  if (!await exists(registrations)) return;
-  for (const entry of await readdir(registrations, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const dir = join(registrations, entry.name);
-    const matches = async () => await exists(join(dir, "gitdir"))
-      && (await readFile(join(dir, "gitdir"), "utf8")).replace(/\n$/, "") === join(to, ".git")
-      && await exists(join(dir, MARKER)) && await readFile(join(dir, MARKER), "utf8") === item.marker;
-    if (!await matches()) continue;
-    const remove = async () => {
-      if (await exists(to) || !await matches()) throw new Error("registration changed");
-      await rm(dir, { recursive: true });
-    };
-    if (dir === lockedDir) await remove();
-    else await withRecoveryLock(dir, remove);
+async function checkLostRegistration(item: DirtyJournalItem) {
+  const { gitDir, to, path } = item;
+  if (await exists(to) || await exists(path)) throw new Error("worktree path reappeared; run a new preview");
+  if (!(await lstat(gitDir)).isDirectory() || await exists(join(gitDir, "locked"))) {
+    throw new Error("registration is invalid or locked; inspect it before retrying");
+  }
+  const pointer = (await readFile(join(gitDir, "gitdir"), "utf8")).replace(/\n$/, "");
+  if (![path, to].some(at => resolve(gitDir, pointer) === join(at, ".git"))
+    || await readFile(join(gitDir, MARKER), "utf8") !== item.marker) throw new Error("registration changed; inspect it manually");
+}
+
+async function checkRegistration(folder: string, item: DirtyJournalItem) {
+  await checkLostRegistration(item);
+  const patches = join(folder, item.run_id);
+  const head = await readRestoreHead(patches).catch(() => undefined);
+  const matches = head && await savedIndexMatches(item.gitDir, item.common_dir, patches, head).catch(() => false);
+  if (!matches) {
+    const dir = "'" + item.gitDir.replaceAll("'", "'\\''") + "'";
+    throw new Error(`staged state changed or could not be verified; recover staged work with GIT_DIR=${dir} git diff --cached --binary HEAD; saved patches at ${patches}`);
   }
 }
 
-async function recoverItem(folder: string, item: z.infer<typeof journalItem>, result: CleanConfirmResult, lockedDir?: string) {
-  const { path, recordPath, claimPath } = item;
-  if (!await exists(claimPath) && await exists(recordPath)) {
-    if (item.kind !== "remove-dirty" || !await exists(item.to)) return;
-    throw new Error(`worktree kept at ${item.to}`);
+async function verifyUnregistered(item: DirtyJournalItem) {
+  const listed = await probe(item.common_dir, ["worktree", "list", "--porcelain", "-z"]);
+  if (listed.split("\0").some(line => line.startsWith("worktree ")
+    && [item.path, item.to].includes(resolve(item.common_dir, line.slice("worktree ".length))))) {
+    throw new Error("git still lists the worktree; inspect its registration manually");
   }
-  const discard = () => rm(claimPath, { force: true });
-  if (item.kind === "drop") return discard();
-  const verified = async (at: string) => lockedDir === item.gitDir
-    && (await checkWorktreeIdentity({ ...item, path: at }, { gitDir: item.gitDir })).ok;
+}
+
+async function removeRegistration(item: DirtyJournalItem) {
+  await checkLostRegistration(item);
+  await rm(item.gitDir, { recursive: true });
+  await verifyUnregistered(item);
+}
+
+async function recoverItem(folder: string, item: JournalItem, result: CleanConfirmResult, token: z.infer<typeof recoverItemSchema>, hooks?: CleanConfirmHooks, lockedDir?: string) {
+  const { path, recordPath, claimPath } = item;
+  const action = await recoveryAction(folder, item);
+  if (action === "done") return;
+  if (action === "discard") {
+    await rm(claimPath, { force: true });
+    if (item.kind === "remove-dirty") result.recoveryNotes?.push(`worktree gone; saved patches at ${join(folder, item.run_id)}`);
+    return;
+  }
+  if (item.kind === "drop" || lockedDir !== item.gitDir) throw new Error("worktree registration not locked; inspect it manually");
   const restore = async () => {
     const put = await putBackFile(claimPath, recordPath);
     if ("left" in put) {
@@ -689,59 +820,57 @@ async function recoverItem(folder: string, item: z.infer<typeof journalItem>, re
     }
     if (!await exists(recordPath)) throw new Error("record and claim missing");
   };
-  if (item.kind === "remove") {
-    if (await verified(path)) return restore();
-    if (await dropEligible(path, item.common_dir)) return discard();
-  } else {
-    const { to } = item;
-    if (await exists(join(folder, `removing-${item.run_id}`))) {
-      if (await exists(to)) {
-        if (!await verified(to)) throw new Error(`unexpected folder at ${to}`);
-        await git(item.common_dir, ["worktree", "remove", "--force", "--", to]);
-      } else {
-        await removeRegistration(item, lockedDir);
-      }
-      return discard();
+  if (action === "restore") return restore();
+  if (item.kind !== "remove-dirty") throw new Error("invalid recovery action");
+  if (action === "remove" || action === "unregister") {
+    const confirmed = action === "remove" ? token.deleteRunIds : token.unregisterRunIds;
+    if (!confirmed.includes(item.run_id)) throw new Error("removal was not confirmed; run a new preview");
+    if (action === "unregister") await removeRegistration(item);
+    else {
+      if (await exists(path)) throw new Error("original path taken; free it and preview again");
+      if (!(await lstat(join(item.to, ".git"))).isFile()) throw new Error("missing or invalid .git; preserve the folder and preview again");
+      await git(item.common_dir, ["worktree", "remove", "--force", "--", item.to]);
+      await verifyUnregistered(item);
     }
-    if (!await exists(to) && await verified(path)) return restore();
-    if (await verified(to)) {
-      if (await exists(path)) throw new Error(`original path taken; worktree kept at ${to}`);
-      await git(item.common_dir, ["worktree", "move", "--", to, path]);
-      if (await verified(path)) return restore();
-    }
+    await rm(claimPath, { force: true });
+    result.recoveryNotes?.push(`saved patches at ${join(folder, item.run_id)}`);
+    return;
   }
-  throw new Error("worktree no longer matches journal");
+  if (await exists(recordPath)) throw new Error("record path taken; preserve the claim and resolve it manually");
+  await git(item.common_dir, ["worktree", "move", "--", item.to, path]);
+  await hooks?.duringMoveBack?.(item.run_id);
+  if (!(await checkWorktreeIdentity(item, { gitDir: item.gitDir })).ok) throw new Error(`inspect the moved-back worktree at ${path}`);
+  await restore();
 }
 
 async function recoverJournals(stateDir: string, tokens: z.infer<typeof recoverItemSchema>[], hooks?: CleanConfirmHooks): Promise<CleanConfirmResult> {
   const recovered: string[] = [];
-  const result: CleanConfirmResult = { recovered, removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
-  const fail = (path: string, error: unknown) => result.failures.push({ path, reason: error instanceof Error ? error.message : String(error) });
-  for (const { journal, sha256: expected } of tokens) {
+  const result: CleanConfirmResult = { recovered, recoveryNotes: [], removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
+  const fail = (path: string, error: unknown) => result.failures.push({ path, reason: errorMessage(error) });
+  for (const token of tokens) {
+    const { journal, sha256: expected } = token;
     const folder = join(patchesDir(stateDir), journal);
-    const uuid = journal.slice("confirm-".length);
     try {
+      if (!(await lstat(folder)).isDirectory()) throw new Error("invalid journal folder");
       await withRecoveryLock(folder, async () => {
         await hooks?.afterRecoveryLease?.(journal);
         if (await exists(join(folder, "done"))) throw new Error("already recovered");
-        const bytes = await readFile(join(folder, "journal.json"));
+        const file = join(folder, "journal.json");
+        if (!(await lstat(file)).isFile()) throw new Error("invalid journal file");
+        const bytes = await readFile(file);
         if (sha256(bytes) !== expected) throw new Error("journal changed");
         const { owner, items } = journalSchema.parse(JSON.parse(bytes.toString("utf8")));
         if (ownerState(owner) !== "gone") throw new Error("journal owner is live or unknown");
         const before = result.failures.length;
         for (const item of items) {
           try {
-            if (item.recordPath !== join(recordsDir(stateDir), item.run_id + ".json")
-              || item.claimPath !== join(recordsDir(stateDir), `.pruning-${item.run_id}-${uuid}.json`)
-              || (item.kind !== "drop" && dirname(item.gitDir) !== join(item.common_dir, "worktrees"))
-              || (item.kind === "remove-dirty" && item.to !== join(dirname(item.path), `.agent-mcp-removing-${item.run_id}-${uuid}`))) {
-              throw new Error("invalid journal paths");
-            }
+            validateJournalPaths(stateDir, journal, item);
             if (item.kind !== "drop" && await exists(item.gitDir)) {
-              await withRecoveryLock(item.gitDir, () => recoverItem(folder, item, result, item.gitDir));
-            } else await recoverItem(folder, item, result);
+              if (!(await lstat(item.gitDir)).isDirectory()) throw new Error("invalid registration; inspect it manually");
+              await withRecoveryLock(item.gitDir, () => recoverItem(folder, item, result, token, hooks, item.gitDir));
+            } else await recoverItem(folder, item, result, token, hooks);
           } catch (error) {
-            fail(`${journal} (${item.path})`, error);
+            fail(item.kind === "remove-dirty" ? `${item.to} (original path ${item.path})` : item.path, error);
           }
         }
         if (result.failures.length === before) {
@@ -773,10 +902,16 @@ export async function cleanConfirmed(
   const items = parsed.data;
   const recover = items.filter(item => item.kind === "recover");
   if (recover.length) {
-    if (recover.length !== items.length) {
-      return { refused: "mixed recovery token", removed: [], dropped: [], failures: [], leftClaims: [], leftLocks: [] };
-    }
-    return recoverJournals(stateDir, recover, hooks);
+    const result = await recoverJournals(stateDir, recover, hooks);
+    if (recover.length === items.length) return result;
+    const ordinary = await cleanConfirmed({ token: items.filter(item => item.kind !== "recover"), stateDir, config, now, hooks });
+    result.removed.push(...ordinary.removed);
+    result.dropped.push(...ordinary.dropped);
+    result.failures.push(...ordinary.failures);
+    result.leftClaims.push(...ordinary.leftClaims);
+    result.leftLocks.push(...ordinary.leftLocks);
+    if (ordinary.refused) result.failures.push({ path: "worktree cleanup", reason: ordinary.refused });
+    return result;
   }
   const removals = items.filter((item) => item.kind === "remove" || item.kind === "remove-dirty");
   const drops = items.filter((item): item is z.infer<typeof dropItemSchema> => item.kind === "drop");
@@ -826,6 +961,11 @@ export async function cleanConfirmed(
     heldLocks.clear();
   };
 
+  const restoreClaim = async ({ claimPath, recordPath }: { claimPath: string; recordPath: string }) => {
+    const put = await putBackFile(claimPath, recordPath);
+    if ("left" in put) leftClaims.push(put.left);
+  };
+
   const rollbackClaims = async (stranded = new Set<string>()) => {
     for (const claim of claims) {
       // A tree that didn't move back keeps its claim, so the open journal still owns it (#182 diff review).
@@ -833,8 +973,7 @@ export async function cleanConfirmed(
         leftClaims.push(claim.claimPath);
         continue;
       }
-      const put = await putBackFile(claim.claimPath, claim.recordPath);
-      if ("left" in put) leftClaims.push(put.left);
+      await restoreClaim(claim);
     }
   };
 
@@ -953,11 +1092,11 @@ export async function cleanConfirmed(
         gitDir: gitDirByRunId.get(item.run_id),
       });
       await hooks?.afterClaim?.(item.run_id);
-      const recheck = await readRecordFile(claimPath, item.run_id);
-      if (!recheck || recheck.sha256 !== item.sha256) {
+      const claimed = await readRecordFile(claimPath, item.run_id);
+      if (!claimed || claimed.sha256 !== item.sha256) {
         return await refuse(`${item.path}: record changed`);
       }
-      if (item.kind === "drop" && !(await dropEligible(item.path, recheck.record.common_dir))) {
+      if (item.kind === "drop" && !(await dropEligible(item.path, claimed.record.common_dir))) {
         return await refuse(`${item.path}: no longer eligible to drop`);
       }
     }
@@ -966,35 +1105,41 @@ export async function cleanConfirmed(
 
     phaseOne = false;
     const moved: typeof dirty = [];
+    const recheckMoved = (item: typeof dirty[number]) => {
+      const record = recordsByRunId.get(item.run_id)!;
+      const { to, patches } = paths(item);
+      return recheck({ ...record, path: to }, { gitDir: gitDirByRunId.get(item.run_id)!, head: item.head },
+        gitDir => compare(to, gitDir, record.common_dir, patches));
+    };
+    const moveBack = async (item: typeof dirty[number]) => {
+      const { to } = paths(item);
+      const record = recordsByRunId.get(item.run_id)!;
+      // A HEAD change is a reason to roll back, never a reason to leave the tree at `to`.
+      const expected = { gitDir: gitDirByRunId.get(item.run_id)! };
+      if (await exists(item.path)) throw new Error(`original path taken; worktree kept at ${to}`);
+      const check = await checkWorktreeIdentity({ ...record, path: to }, expected);
+      if (!check.ok) throw new Error(check.reason);
+      await git(record.common_dir, ["worktree", "move", "--", to, item.path]);
+      const back = await checkWorktreeIdentity(record, expected);
+      if (!back.ok) throw new Error(back.reason);
+    };
     try {
       for (const item of dirty) {
         const record = recordsByRunId.get(item.run_id)!;
-        const gitDir = gitDirByRunId.get(item.run_id)!;
-        const { to, patches } = paths(item);
+        const { to } = paths(item);
         if (await exists(to)) throw new Error(`destination exists: ${to}`);
         await git(record.common_dir, ["worktree", "move", "--", item.path, to]);
         moved.push(item);
         await hooks?.afterMove?.(item.run_id);
-        const checked = await checkWorktreeIdentity({ ...record, path: to }, { gitDir, head: item.head });
-        if (!checked.ok) throw new Error(checked.reason);
-        await checkDirty(to, gitDir, record.common_dir);
-        const compared = await compare(to, gitDir, record.common_dir, patches);
-        if (!compared.ok) throw new Error(compared.reason);
+        const reason = await recheckMoved(item);
+        if (reason) throw new Error(reason);
       }
     } catch (error) {
       const stranded = new Set<string>();
       for (const item of moved.reverse()) {
         const { to } = paths(item);
-        const record = recordsByRunId.get(item.run_id)!;
-        // gitDir only: a HEAD change is a reason to roll back, never a reason to leave the tree at `to`.
-        const expected = { gitDir: gitDirByRunId.get(item.run_id)! };
         try {
-          if (await exists(item.path)) throw new Error(`original path taken; worktree kept at ${to}`);
-          const check = await checkWorktreeIdentity({ ...record, path: to }, expected);
-          if (!check.ok) throw new Error(check.reason);
-          await git(record.common_dir, ["worktree", "move", "--", to, item.path]);
-          const back = await checkWorktreeIdentity(record, expected);
-          if (!back.ok) throw new Error(back.reason);
+          await moveBack(item);
           if (item === moved[0]) await hooks?.duringMoveBack?.(item.run_id);
         } catch (failure) {
           failures.push({ path: to, reason: message(failure) });
@@ -1011,6 +1156,21 @@ export async function cleanConfirmed(
     for (const item of dirty) {
       const { to, patches } = paths(item);
       const record = recordsByRunId.get(item.run_id)!;
+      const claim = claimPaths(item.run_id);
+      const reason = await recheckMoved(item);
+      if (reason) {
+        const changed = `changed during cleanup: ${reason}`;
+        try {
+          await moveBack(item);
+          await hooks?.duringMoveBack?.(item.run_id);
+          await restoreClaim(claim);
+          failures.push({ path: item.path, reason: changed });
+        } catch (error) {
+          leftClaims.push(claim.claimPath);
+          failures.push({ path: to, reason: `${changed}; could not restore worktree at ${item.path}: ${message(error)}` });
+        }
+        continue;
+      }
       try {
         await fsyncPublish(join(journal, `removing-${item.run_id}`), "");
         await hooks?.afterRemoving?.(item.run_id);
@@ -1019,30 +1179,26 @@ export async function cleanConfirmed(
         await hooks?.afterRemove?.(item.run_id);
         const branchGone = await succeeds(record.common_dir, ["branch", "-d", "--", record.branch]);
         removed.push({ path: item.path, branchKept: !branchGone, patches });
-        await unlink(claimPaths(item.run_id).claimPath);
+        await unlink(claim.claimPath);
       } catch (error) {
         failures.push({ path: to, reason: message(error) });
-        leftClaims.push(...claims.filter(c => existsSync(c.claimPath)).map(c => c.claimPath));
-        return { failures, leftClaims, leftLocks, removed, dropped };
+        leftClaims.push(claim.claimPath);
       }
     }
-    // Phase 2: remove each worktree, re-verifying identity right before removal.
     for (const claim of claims) {
       if (claim.item.kind !== "remove") continue;
       const record = claim.record!;
-      const idCheck = await checkWorktreeIdentity(record, { gitDir: claim.gitDir, head: claim.item.head });
-      if (!idCheck.ok) {
-        const put = await putBackFile(claim.claimPath, claim.recordPath);
-        if ("left" in put) leftClaims.push(put.left);
-        failures.push({ path: claim.item.path, reason: idCheck.reason });
+      const reason = await recheck(record, { gitDir: claim.gitDir!, head: claim.item.head });
+      if (reason) {
+        await restoreClaim(claim);
+        failures.push({ path: claim.item.path, reason });
         continue;
       }
       try {
         // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
-        await git(record.common_dir, ["worktree", "remove", "--", claim.item.path]);
+        await git(record.common_dir, [...showUntracked, "worktree", "remove", "--", claim.item.path]);
       } catch {
-        const put = await putBackFile(claim.claimPath, claim.recordPath);
-        if ("left" in put) leftClaims.push(put.left);
+        await restoreClaim(claim);
         failures.push({ path: claim.item.path, reason: "git worktree remove failed" });
         continue;
       }

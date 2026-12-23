@@ -80,21 +80,6 @@ function parseQuota(raw: string): QuotaWindow[] {
 
 export function agyAdapter(config: Config): Adapter {
   const binary = pinnedBinary(config.backends.agy.binary ?? "agy");
-  const discovery = new Map<string, Promise<string[]>>();
-
-  function discover(spec: RunSpec, argv: string[], parse: (text: string) => string[]): Promise<string[]> {
-    const key = JSON.stringify([argv, spec.cwd, spec.env.HOME, spec.env.PATH, spec.binary]);
-    let found = discovery.get(key);
-    if (!found) {
-      found = run(() => spec.binary ?? binary(), argv, { cwd: spec.cwd, env: spec.env }).then(parse).catch((error) => {
-        discovery.delete(key);
-        throw error;
-      });
-      discovery.set(key, found);
-    }
-    return found;
-  }
-
   async function denyRules(spec: RunSpec): Promise<string[]> {
     const allowed = spec.child_mcp;
     if (allowed === "inherit") return [];
@@ -114,7 +99,8 @@ export function agyAdapter(config: Config): Adapter {
 
   async function startTransport(spec: RunSpec, sink: EventSink) {
     if (spec.agent) {
-      const agents = await discover(spec, ["agents"], lines).catch(() => {
+      // Fresh on every launch: agents come and go while the server runs (#223).
+      const agents = await run(() => spec.binary ?? binary(), ["agents"], { cwd: spec.cwd, env: spec.env }).then(lines).catch(() => {
         throw new Error("agy agent discovery failed");
       });
       // agy silently ignores an unknown name.

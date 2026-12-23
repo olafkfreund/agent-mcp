@@ -184,13 +184,13 @@ owner-only directory. Treat each answer as advice that needs verification.
   Ignored files are deleted with the tree; the preview names them (#190), but
   leaves out the configured `copy` and `symlink` entries, which come from the
   source checkout. The lock is agent-mcp's own, so a
-  worktree moved with plain `git` between the last check and the removal is
-  not caught.
-- `worktree clean --include-dirty` (#182) scans `/proc` for processes holding
-  the worktree before removing it, but other users' processes and same-uid
+  file saved, or a worktree moved with plain `git`, between the last check and
+  the removal is not caught.
+- `worktree clean` scans `/proc` for processes holding a worktree before
+  removing it, with or without `--include-dirty` (#182, #225), but other users' processes and same-uid
   processes the kernel will not let us inspect (non-dumpable, extra
   capabilities, or another user namespace) are not seen, and a window remains
-  between the last scan and `git worktree remove --force`. Patch capture and
+  between the last check and git's deletion. Patch capture and
   comparison use a temporary index and object directory, so nothing is added to
   the repository's object store and a partial clone never fetches. A dirty
   worktree with ignored files, submodules, nested repositories or special files
@@ -396,7 +396,8 @@ Outside git the workspace checks are skipped and the verdict says
 ### 9. Retry and limits
 
 One retry, only for a configured transient error. A wall-clock timeout per run
-(default 1200 s), at most 4 concurrent runs, and cancellation of the whole
+(default 1200 s), at most 4 concurrent runs per
+server process (`policy.max_concurrent_runs`), and cancellation of the whole
 process group: a graceful stop, then SIGTERM, then SIGKILL after 10 s.
 
 ### 10. Output hygiene

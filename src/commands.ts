@@ -14,7 +14,7 @@ import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
 import { backendAdapters } from "./server.ts";
-import { BACKENDS, FINAL_STATES, KINDS, UNFINISHED, validId } from "./states.ts";
+import { BACKENDS, FINAL_STATES, KINDS, RUN_STATES, UNFINISHED, validId } from "./states.ts";
 import { cleanConfirmed, cleanWorktrees } from "./worktrees.ts";
 import { saveCleanupToken, useCleanupToken, type CleanupKind } from "./cleanup.ts";
 
@@ -358,6 +358,10 @@ async function runsCommand(args: string[]): Promise<number> {
   if (action === "list") {
     const { values } = parse(rest, { state: { type: "string" }, limit: { type: "string" } });
     const limit = integer(values.limit, "limit");
+    if (limit !== undefined && (limit < 1 || limit > 200)) throw new UsageError("--limit must be 1 to 200");
+    if (values.state !== undefined && !(RUN_STATES as readonly string[]).includes(values.state)) {
+      throw new UsageError(`--state must be one of ${RUN_STATES.join(", ")}`);
+    }
     let runs;
     try {
       runs = await manage().manager.list({ state: values.state as RunState | undefined, limit });
@@ -580,12 +584,11 @@ async function worktreeCommand(args: string[]): Promise<number> {
     if (confirm === undefined) {
       const { entries, items } = await cleanWorktrees({ stateDir: stateDir(), config, includeDirty: values["include-dirty"] });
       for (const { path, outcome, why } of entries) {
-        process.stdout.write(`${outcome} ${printable(path)}${why ? ` (${why})` : ""}\n`);
+        process.stdout.write(`${outcome} ${printable(path)}${why ? ` (${printable(why)})` : ""}\n`);
       }
       const recovering = items.filter((item) => item.kind === "recover").length;
-      if (recovering) {
-        process.stdout.write(`would recover ${recovering} unfinished cleanups\nrecover first, then preview again\n`);
-      } else {
+      if (recovering) process.stdout.write(`would recover ${recovering} unfinished cleanups\n`);
+      if (!recovering || recovering < items.length) {
         process.stdout.write(`would remove ${items.filter((item) => item.kind === "remove" || item.kind === "remove-dirty").length} worktrees\n`);
       }
       await printToken("worktree-clean", items, "worktree clean");
@@ -596,29 +599,26 @@ async function worktreeCommand(args: string[]): Promise<number> {
       process.stderr.write(`agent-mcp worktree clean: ${used.reason}; nothing was removed\n`);
       return 1;
     }
-    const total = used.token.items.filter((item) => item.kind !== "drop").length;
+    const total = used.token.items.filter((item) => item.kind !== "drop" && item.kind !== "recover").length;
     const result = await cleanConfirmed({ token: used.token.items, stateDir: stateDir(), config });
     const left = [...result.leftClaims, ...result.leftLocks].map((path) => `left at ${printable(path)}\n`).join("");
     if (result.refused !== undefined) {
       process.stderr.write(`agent-mcp worktree clean: ${printable(result.refused)}; nothing was removed\n${left}`);
       return 1;
     }
-    if (result.recovered) {
-      for (const journal of result.recovered) process.stdout.write(`recovered ${printable(journal)}\n`);
-      for (const { path, reason } of result.failures) process.stderr.write(`${printable(path)}: ${printable(reason)}\n`);
-      process.stderr.write(left);
-      return result.failures.length || left ? 1 : 0;
-    }
+    for (const journal of result.recovered ?? []) process.stdout.write(`recovered ${printable(journal)}\n`);
+    for (const note of result.recoveryNotes ?? []) process.stdout.write(`${printable(note)}\n`);
     for (const { path, branchKept, patches } of result.removed) {
       process.stdout.write(`removed ${printable(path)}${patches ? ` (work saved in ${printable(patches)})` : ""}${branchKept ? " (branch kept)" : ""}\n`);
     }
     for (const path of result.dropped) process.stdout.write(`dropped ${printable(path)}\n`);
     if (result.failures.length || left) {
-      const failed = result.failures.map(({ path, reason }) => `${printable(path)}: ${reason}\n`).join("");
-      process.stderr.write(`agent-mcp worktree clean: removed ${result.removed.length} of ${total}\n${failed}${left}`);
+      const failed = result.failures.map(({ path, reason }) => `${printable(path)}: ${printable(reason)}\n`).join("");
+      if (total || !result.recovered) process.stderr.write(`agent-mcp worktree clean: removed ${result.removed.length} of ${total}\n`);
+      process.stderr.write(failed + left);
       return 1;
     }
-    process.stdout.write(`removed ${result.removed.length} worktrees\n`);
+    if (total || !result.recovered) process.stdout.write(`removed ${result.removed.length} worktrees\n`);
     return 0;
   } catch (error) {
     if (error instanceof ConfigError) throw error;
