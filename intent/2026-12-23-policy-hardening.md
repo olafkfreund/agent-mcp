@@ -33,6 +33,10 @@ All line numbers are at aa1f9b8.
 7. **Routing against policy.** A route can pick a model outside `allowed_models` and is then refused every time
    (`src/runs.ts:784-794`). A rung without an effort matches any effort, so a lower effort passes a floor
    (`src/routing.ts:27-33`). Both traced.
+8. **A patch can make the config unreadable.** A nested `__proto__` key passes the check and is written, and the config then
+   no longer loads (`src/configure.ts:257-269`, `src/config.ts:339-350`). It needs the owner's confirmation. Reproduced.
+9. **The version probe can refuse itself.** `doctor --probe` runs as `explorer`. If that role has `child_mcp_tools`, a new
+   backend version is refused as unverified (`src/doctor.ts:110`, `src/runs.ts:738-749`), so it can never be verified. Traced.
 
 ## Proposed outcome
 
@@ -43,6 +47,8 @@ All line numbers are at aa1f9b8.
 - **O5.** The agy guard also checks the command's working directory, and the docs state plainly what it cannot stop.
 - **O6.** `doctor` reports a wrapper that loses the nesting depth.
 - **O7.** A route picks only models the role allows, and an explicit lower effort cannot pass as a higher rung.
+- **O8.** No accepted patch produces a config that does not load.
+- **O9.** A new backend version can be verified whatever tool rules the explorer role has, without weakening those rules.
 
 ## Affected users and systems
 
@@ -61,4 +67,6 @@ Every host whose config comes from Home Manager; owners who confirm config chang
    Recommended: a private advisory, as SECURITY.md describes.
 2. For O2, show the new values or refuse these two settings in patches altogether? Recommended: show them, since refusing
    would remove a documented feature.
-3. Should O1 ship first on its own? Recommended: yes. It is small and affects every Home Manager host.
+3. For O9, is one successful model turn without MCP servers enough to trust a version to enforce tool rules? That is what a
+   probe proves today for roles without rules. No recommendation yet: the spec should look at what the version check protects.
+4. Should O1 ship first on its own? Recommended: yes. It is small and affects every Home Manager host.
