@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
@@ -12,6 +12,7 @@ import { saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
 import { configSchema, type Config } from "../src/config.ts";
 import { checkWorktreeBase, cleanConfirmed, cleanWorktrees, createWorktree, type CleanEntry, type WorktreeRecord } from "../src/worktrees.ts";
 import { acquireLock, processIdentity, snapshot } from "../src/policy.ts";
+import { capture, writeRestoreMd } from "../src/worktree-patches.ts";
 
 const exec = promisify(execFile);
 const linux = process.platform === "linux";
@@ -1119,9 +1120,10 @@ test("#182 O2: --include-dirty previews a dirty tree with its counts and binds b
   assert.deepEqual((await readdir(restored)).sort(), [".git", ".gitignore", "new.txt", "tracked.txt"]);
 });
 
-test("#182: an open confirm journal makes the preview offer only its recovery", { skip: !linux }, async (t) => {
+test("#225 O5: an invalid journal keeps its claims and allows unrelated preview items", { skip: !linux }, async (t) => {
   const { stateDir, config, create } = await cleaning(t);
-  await create();
+  const ordinary = await create("HEAD", "ordinary-invalid");
+  const claimed = await create("HEAD", "claimed-invalid");
   const now = Date.now() + 30 * DAY;
   const patches = join(stateDir, "worktree-patches");
   const open = "confirm-00000000-0000-4000-8000-000000000001";
@@ -1132,13 +1134,19 @@ test("#182: an open confirm journal makes the preview offer only its recovery", 
   await writeFile(join(patches, done, "journal.json"), '{"items":[]}');
   await writeFile(join(patches, done, "done"), "");
   await mkdir(join(patches, "not-a-journal"));
+  const records = join(stateDir, "worktrees");
+  const claim = join(records, ".pruning-claimed-invalid-00000000-0000-4000-8000-000000000001.json");
+  await rename(join(records, "claimed-invalid.json"), claim);
   for (const includeDirty of [false, true]) {
     const { entries, items } = await cleanWorktrees({ stateDir, config, now, includeDirty });
-    assert.deepEqual(entries, [{ path: join(patches, open), outcome: "would recover" }]);
-    assert.deepEqual(items, [{
-      kind: "recover", journal: open, sha256: createHash("sha256").update('{"items":[]}').digest("hex"),
-    }]);
+    assert.deepEqual(entries.map(({ path, outcome }) => ({ path, outcome })), [
+      { path: join(patches, open), outcome: "kept" }, { path: ordinary.path, outcome: "would remove" },
+    ]);
+    assert.match(entries[0]?.why ?? "", /inspect journal.json/);
+    assert.deepEqual(items.map(item => item.kind), ["remove"]);
   }
+  assert.ok(existsSync(claim));
+  assert.equal(await readFile(join(claimed.path, "tracked.txt"), "utf8"), "tracked\n");
 });
 
 test("#182 a changed dirty binding refuses the whole batch before claiming", { skip: !linux }, async t => {
@@ -1276,6 +1284,226 @@ for (const hook of ["afterJournal", "afterClaim", "afterMove", "duringMoveBack",
   });
 }
 
+async function recoveryFixture(t: TestContext, shared?: Awaited<ReturnType<typeof cleaning>>, sequence = 1) {
+  const context = shared ?? await cleaning(t);
+  const { stateDir, config, create, source } = context;
+  const id = sequence === 1 ? "recover-test" : "blocked-test";
+  const { path } = await create("HEAD", id);
+  const recordPath = join(stateDir, "worktrees", `${id}.json`);
+  const record = JSON.parse(await readFile(recordPath, "utf8")) as WorktreeRecord;
+  const uuid = `00000000-0000-4000-8000-00000000000${sequence}`;
+  const folder = join(stateDir, "worktree-patches", `confirm-${uuid}`);
+  const patches = join(folder, id);
+  const to = join(dirname(path), `.agent-mcp-removing-${id}-${uuid}`);
+  const gitDir = await git(path, "rev-parse", "--absolute-git-dir");
+  const claimPath = join(dirname(recordPath), `.pruning-${id}-${uuid}.json`);
+  await writeFile(join(path, "work"), "saved");
+  await mkdir(folder, { recursive: true });
+  await capture(path, gitDir, record.common_dir, patches);
+  await writeRestoreMd(patches, { ...record, head: record.base_commit });
+  await writeFile(join(folder, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" },
+    items: [{ ...record, kind: "remove-dirty", gitDir, recordPath, claimPath, to }] }));
+  await rename(recordPath, claimPath);
+  const move = () => git(source, "worktree", "move", path, to);
+  const mark = () => writeFile(join(folder, `removing-${id}`), "");
+  return { ...context, args: { stateDir, config }, path, to, folder, patches, gitDir, claimPath, recordPath, move, mark };
+}
+
+for (const change of ["unchanged", "partial", "edited", "added", "ignored", "commit", "other commit", "mode", "link", "directory", "no git", "unknown HEAD", "taken", "moved back", "after preview"]) {
+  test(`#225 recovery O1/O2: ${change}`, { skip: !linux }, async t => {
+    const { args, path, to, folder, patches, recordPath, claimPath, move, mark, source } = await recoveryFixture(t);
+    await move();
+    await mark();
+    let file = "work";
+    let content = "saved";
+    if (change === "edited") await writeFile(join(to, file), content = "edited");
+    if (change === "added" || change === "ignored") await writeFile(join(to, file = change === "ignored" ? ".env" : "new"), content = "new bytes");
+    if (change === "commit" || change === "other commit") {
+      file = change === "commit" ? "work" : "other";
+      await writeFile(join(to, file), content = "committed bytes");
+      await git(to, "add", file);
+      await git(to, "commit", "-m", "after marker");
+    }
+    if (change === "mode") await chmod(join(to, file), 0o600);
+    if (change === "link") {
+      await rm(join(to, file));
+      await symlink("tracked.txt", join(to, file));
+      content = "tracked\n";
+    }
+    if (change === "directory") {
+      await rm(join(to, file));
+      await mkdir(join(to, file));
+    }
+    if (change === "partial") await rm(join(to, "tracked.txt"));
+    if (change === "no git") await rm(join(to, ".git"));
+    if (change === "unknown HEAD") await rm(join(patches, "restore.md"));
+    if (change === "taken") await writeFile(path, "occupied");
+    if (change === "moved back") await git(source, "worktree", "move", to, path);
+    const { entries, items } = await cleanWorktrees(args);
+    if (change === "after preview") await writeFile(join(to, file), content = "late edit");
+    const result = await cleanConfirmed({ ...args, token: items });
+    const blocked = ["no git", "unknown HEAD", "taken"].includes(change);
+    const deleted = ["unchanged", "partial"].includes(change);
+    if (change === "directory") {
+      assert.ok((await lstat(join(path, file))).isDirectory());
+      assert.equal(await readFile(join(path, "tracked.txt"), "utf8"), "tracked\n");
+    } else if (!deleted) assert.equal(await readFile(join(blocked ? to : path, file), "utf8"), content);
+    if (change === "link") assert.equal(await readlink(join(path, file)), "tracked.txt");
+    if (change === "mode") assert.equal((await stat(join(path, file))).mode & 0o777, 0o600);
+    assert.equal(result.failures.length, Number(blocked));
+    assert.equal(existsSync(to), blocked);
+    assert.equal(existsSync(join(folder, "done")), !blocked);
+    assert.equal(existsSync(recordPath), !blocked && !deleted);
+    assert.equal(existsSync(claimPath), blocked);
+    if (change === "taken") assert.equal(await readFile(path, "utf8"), "occupied");
+    if (deleted) assert.match(await readFile(join(patches, "worktree.patch"), "utf8"), /saved/);
+    assert.equal(entries[0]?.path, to);
+    assert.ok(entries[0]?.why?.includes(path));
+    assert.match(entries[0]?.why ?? "", blocked ? /copy out|free|restore/ : deleted || change === "after preview" ? /remove/ : /restore/);
+  });
+}
+
+test("#225 recovery O2: confirmation cannot delete a tree previewed for restoration", { skip: !linux }, async t => {
+  const { args, path, to, folder, move, mark } = await recoveryFixture(t);
+  await move();
+  await mark();
+  const file = join(to, "work");
+  await writeFile(file, "different");
+  const { items } = await cleanWorktrees(args);
+  await writeFile(file, "saved");
+  const result = await cleanConfirmed({ ...args, token: items });
+  assert.equal(await readFile(file, "utf8"), "saved");
+  assert.ok(!existsSync(path) && !existsSync(join(folder, "done")));
+  assert.match(result.failures[0]?.reason ?? "", /new preview/);
+});
+
+test("#225 recovery O1: a kill after the recovery move back leaves the record restorable", { skip: !linux }, async t => {
+  const { args, path, to, claimPath, recordPath, move, mark } = await recoveryFixture(t);
+  await move();
+  await mark();
+  await writeFile(join(to, "work"), "late edit");
+  const { items } = await cleanWorktrees(args);
+  const script = `import { cleanConfirmed } from ${JSON.stringify(new URL("../src/worktrees.ts", import.meta.url).href)};
+    await cleanConfirmed({ ...JSON.parse(process.argv[1]), hooks: { duringMoveBack: () => process.kill(process.pid, "SIGKILL") } });`;
+  await assert.rejects(exec(process.execPath, ["--input-type=module", "-e", script, JSON.stringify({ ...args, token: items })]), { signal: "SIGKILL" });
+  assert.equal(await readFile(join(path, "work"), "utf8"), "late edit");
+  assert.ok(existsSync(claimPath) && !existsSync(recordPath));
+  const preview = await cleanWorktrees(args);
+  assert.deepEqual((await cleanConfirmed({ ...args, token: preview.items })).failures, []);
+  assert.equal(await readFile(join(path, "work"), "utf8"), "late edit");
+  assert.ok(!existsSync(claimPath) && existsSync(recordPath));
+});
+
+test("#225 recovery O1: HEAD changing during the comparison keeps the worktree", { skip: !linux }, async t => {
+  const { root, args, path, to, move, mark } = await recoveryFixture(t);
+  await move();
+  await mark();
+  const { items } = await cleanWorktrees(args);
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const ran = join(root, "commit-ran");
+  await writeFile(join(bin, "git"), `#!/bin/sh
+for arg; do
+  if [ "$arg" = -u ] && [ ! -f '${ran}' ]; then
+    touch '${ran}'
+    '${real}' -C '${to}' -c user.name=Test -c user.email=test@example.invalid -c commit.gpgSign=false commit --allow-empty -qm late || exit 1
+  fi
+done
+exec '${real}' "$@"
+`, { mode: 0o700 });
+  const originalPath = process.env.PATH;
+  t.after(() => { process.env.PATH = originalPath; });
+  process.env.PATH = `${bin}:${originalPath}`;
+  const result = await cleanConfirmed({ ...args, token: items });
+  assert.ok(existsSync(ran));
+  assert.equal(await readFile(join(path, "work"), "utf8"), "saved");
+  assert.equal(await git(path, "log", "-1", "--format=%s"), "late");
+  assert.deepEqual(result.failures, []);
+});
+
+for (const variant of ["moved", "original", "relative gitdir", "saved staged change", "changed index", "live lock"]) {
+  test(`#225 O5: lost worktree with ${variant}`, { skip: !linux }, async t => {
+    const { args, path, to, folder, patches, gitDir, claimPath, move, mark, source } = await recoveryFixture(t);
+    const moved = variant !== "original";
+    const gone = moved ? to : path;
+    if (variant === "saved staged change") {
+      await writeFile(join(path, "staged-saved"), Buffer.from([0, 1, 255]));
+      await git(path, "add", "staged-saved");
+      await capture(path, gitDir, join(source, ".git"), patches);
+    }
+    if (moved) { await move(); await mark(); }
+    if (variant === "relative gitdir") await writeFile(join(gitDir, "gitdir"), relative(gitDir, join(gone, ".git")) + "\n");
+    if (variant === "changed index") {
+      await writeFile(join(gone, "staged-only"), "late staged bytes");
+      await git(gone, "add", "staged-only");
+    }
+    const index = await readFile(join(gitDir, "index"));
+    await rm(gone, { recursive: true });
+    if (variant === "live lock") await acquireLock(gitDir);
+    const { items, entries } = await cleanWorktrees(args);
+    const result = await cleanConfirmed({ ...args, token: items });
+    const keep = ["changed index", "live lock"].includes(variant);
+    if (keep) assert.deepEqual(await readFile(join(gitDir, "index")), index);
+    assert.equal(result.failures.length, Number(keep));
+    assert.equal(existsSync(claimPath), keep);
+    assert.equal(existsSync(join(folder, "done")), !keep);
+    assert.equal(existsSync(gitDir), keep);
+    if (!keep) {
+      assert.ok(!(await git(source, "worktree", "list", "--porcelain")).includes(gone));
+      assert.ok(result.recoveryNotes?.some(note => note.includes(patches)));
+    }
+    if (variant === "changed index") {
+      assert.match(entries[0]?.why ?? "", /git diff --cached --binary/);
+      assert.match(await git(source, `--git-dir=${gitDir}`, "diff", "--cached", "--binary", "HEAD"), /late staged bytes/);
+    }
+    assert.match(await readFile(join(patches, "worktree.patch"), "utf8"), /saved/);
+    assert.equal(await readFile(join(source, "tracked.txt"), "utf8"), "tracked\n");
+  });
+}
+
+test("#225 O5: one CLI preview and confirmation handle recoverable, blocked and ordinary worktrees", { skip: !linux, timeout: 90_000 }, async t => {
+  const context = await cleaning(t);
+  const { root, stateDir, create } = context;
+  const ready = await recoveryFixture(t, context);
+  const blocked = await recoveryFixture(t, context, 2);
+  for (const item of [ready, blocked]) { await item.move(); await item.mark(); }
+  await rm(join(blocked.to, ".git"));
+  const ordinary = await create("HEAD", "ordinary-clean");
+  const recordPath = join(stateDir, "worktrees", "ordinary-clean.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8")) as WorktreeRecord;
+  await writeFile(recordPath, JSON.stringify({ ...record, created_at: Date.now() - 90 * DAY }));
+  const xdg = join(root, "xdg");
+  await mkdir(xdg);
+  const cliState = join(xdg, "agent-mcp");
+  await rename(stateDir, cliState);
+  await symlink(cliState, stateDir);
+  for (const item of [ready, blocked]) {
+    const journal = join(item.folder, "journal.json");
+    await writeFile(journal, (await readFile(journal, "utf8")).replaceAll(stateDir, cliState));
+  }
+  const run = (...args: string[]) => exec(process.execPath, ["src/cli.ts", "worktree", "clean", ...args], {
+    env: { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: xdg },
+  });
+  const preview = await run();
+  assert.ok(preview.stdout.includes(`would recover ${ready.to} (original path ${ready.path}; remove`), preview.stdout);
+  assert.ok(preview.stdout.includes(`kept ${blocked.to} (original path ${blocked.path}; invalid worktree`));
+  assert.ok(preview.stdout.includes(`would remove ${ordinary.path}`));
+  const token = /--confirm (\S+)$/m.exec(preview.stdout)?.[1];
+  assert.ok(token);
+  await assert.rejects(run("--confirm", token), (error: { code: number; stdout: string; stderr: string }) => {
+    assert.equal(error.code, 1);
+    assert.match(error.stdout, /recovered confirm-/);
+    assert.ok(error.stdout.includes(`removed ${ordinary.path}`));
+    assert.ok(error.stderr.includes(blocked.to));
+    return true;
+  });
+  assert.equal(await readFile(join(blocked.to, "work"), "utf8"), "saved");
+  assert.ok(existsSync(blocked.claimPath) && !existsSync(join(blocked.folder, "done")));
+  assert.ok(!existsSync(ready.to) && !existsSync(ordinary.path));
+  assert.match(await readFile(join(ready.patches, "worktree.patch"), "utf8"), /saved/);
+});
+
 for (const row of ["1", "2a", "2b", "2c", "2d", "3a", "3b", "3c", "4-present", "4-gone", "5", "6", "left", "locked"]) {
   test(`#182 seeded recovery row ${row}`, { skip: !linux }, async t => {
     const { stateDir, config, create, source } = await cleaning(t);
@@ -1291,6 +1519,10 @@ for (const row of ["1", "2a", "2b", "2c", "2d", "3a", "3b", "3c", "4-present", "
     const to = join(dirname(path), `.agent-mcp-removing-${id}-${uuid}`);
     const kind = row.startsWith("4") ? "remove" : row === "5" ? "drop" : "remove-dirty";
     const item = { ...record, recordPath, claimPath, kind, gitDir, to, patches: join(journal, id) };
+    if (["2a", "2c", "6"].includes(row)) {
+      await capture(path, gitDir, record.common_dir, item.patches);
+      await writeRestoreMd(item.patches, { ...record, head: record.base_commit });
+    }
     await writeFile(join(journal, "journal.json"), JSON.stringify({ owner: { pid: process.pid, start_time: "0" }, items: [item] }));
     if (row !== "1") await rename(recordPath, claimPath);
     if (row.startsWith("2")) await writeFile(join(journal, "removing-" + id), "");
@@ -1306,7 +1538,7 @@ for (const row of ["1", "2a", "2b", "2c", "2d", "3a", "3b", "3c", "4-present", "
     const result = await cleanConfirmed({ token, stateDir, config, hooks: {
       afterRecoveryLease: async () => { if (row === "locked") await acquireLock(gitDir); },
     } });
-    const open = ["2b", "3c", "6", "left", "locked"].includes(row);
+    const open = ["2b", "3c", "left", "locked"].includes(row);
     assert.equal(result.refused, undefined);
     assert.equal(result.failures.length, Number(open));
     assert.equal(existsSync(join(journal, "done")), !open);
@@ -1319,11 +1551,10 @@ for (const row of ["1", "2a", "2b", "2c", "2d", "3a", "3b", "3c", "4-present", "
   });
 }
 
-test("#182 mixed recovery is refused and busy, changed and live journals leave other journals recoverable", { skip: !linux }, async t => {
+test("#225 O5: busy, changed and live journals leave other journals and ordinary cleanup actionable", { skip: !linux }, async t => {
   const { stateDir, config, create } = await cleaning(t);
-  await create();
+  const ordinary = await create();
   const args = { stateDir, config, now: Date.now() + 30 * DAY };
-  const { items: clean } = await cleanWorktrees(args);
   const folders = [];
   for (let i = 0; i < 4; i++) {
     const folder = join(stateDir, "worktree-patches", `confirm-00000000-0000-4000-8000-00000000000${i}`);
@@ -1333,7 +1564,6 @@ test("#182 mixed recovery is refused and busy, changed and live journals leave o
     await writeFile(join(folder, "journal.json"), JSON.stringify({ owner, items: [] }));
   }
   const { items: token } = await cleanWorktrees(args);
-  assert.match((await cleanConfirmed({ ...args, token: [...token, ...clean] })).refused!, /mixed/);
   assert.ok(folders.every(folder => !existsSync(join(folder, "done"))));
   await acquireLock(folders[0]);
   await writeFile(join(folders[1], "journal.json"), "{}");
@@ -1341,6 +1571,8 @@ test("#182 mixed recovery is refused and busy, changed and live journals leave o
   assert.equal(result.failures.length, 3);
   assert.ok(folders.slice(0, 3).every(folder => !existsSync(join(folder, "done"))));
   assert.ok(existsSync(join(folders[3], "done")));
+  assert.deepEqual(result.removed.map(item => item.path), [ordinary.path]);
+  assert.ok(!existsSync(ordinary.path));
 });
 
 test("#182 concurrent recoverers finish a journal once", { skip: !linux }, async t => {
@@ -1420,7 +1652,7 @@ test("#182 a HEAD change after the move rolls the tree back to its path", { skip
   assert.ok(existsSync(join(base, journal, "done")));
 });
 
-test("#182 an unreadable journal stops the preview instead of offering removals", { skip: !linux || process.getuid?.() === 0 }, async t => {
+test("#225 O5: an unreadable journal leaves unrelated removals available", { skip: !linux || process.getuid?.() === 0 }, async t => {
   const { stateDir, config, create } = await cleaning(t);
   await create();
   const folder = join(stateDir, "worktree-patches", "confirm-00000000-0000-4000-8000-000000000009");
@@ -1428,7 +1660,9 @@ test("#182 an unreadable journal stops the preview instead of offering removals"
   await writeFile(join(folder, "journal.json"), "{}");
   await chmod(join(folder, "journal.json"), 0o000);
   t.after(() => chmod(join(folder, "journal.json"), 0o600).catch(() => {}));
-  await assert.rejects(cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY, includeDirty: true }));
+  const preview = await cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY, includeDirty: true });
+  assert.deepEqual(preview.items.map(item => item.kind), ["remove"]);
+  assert.deepEqual(preview.entries.map(entry => entry.outcome), ["kept", "would remove"]);
 });
 
 test("#182 a state directory resolving inside another tree of the batch keeps dirty trees", { skip: !linux }, async t => {
