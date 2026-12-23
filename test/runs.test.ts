@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -1098,6 +1098,8 @@ for (const leaderGone of [false, true]) test(`reconciliation terminates an orpha
   const dir = join(stateDir, "runs", id);
   await mkdir(dir, { mode: 0o700 });
   await writeFile(lock, JSON.stringify({ ...owner, run_id: id }));
+  await mkdir(`${lock}.reap`);
+  await writeFile(join(`${lock}.reap`, `${owner.pid}-${owner.start_time}-${randomUUID()}`), "");
   await writeFile(join(dir, "meta.json"), JSON.stringify({
     run_id: id, request, state: "running", owner, pgid, pgid_start_time, worktree_lock: lock, created_at: Date.now(),
   }));
@@ -1115,6 +1117,7 @@ for (const leaderGone of [false, true]) test(`reconciliation terminates an orpha
   assert.equal((await manager.status(id, deadline()))?.reason, "server_exited");
   assert.equal((await manager.status(id, deadline()))?.state, "failed");
   assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(`${lock}.reap`), false);
   assert.equal(existsSync(join(dir, "mcp.json")), false);
   await until(() => [live(pgid), live(grandchildPid)], (members) => members.every((member) => !member));
   await keepAlive;
@@ -3563,7 +3566,9 @@ test("dry and real runs agree on the worktree lock (#65)", { skip: !linux }, asy
       await writeFile(lock, JSON.stringify(stale)); await mkdir(reap); await writeFile(join(reap, "x"), ""); await utimes(reap, old, old);
     }, "worktree_locked"],
     ["a stale owner with a .reap file", async () => { await writeFile(lock, JSON.stringify(stale)); await writeFile(reap, ""); }, "worktree_locked"],
-    ["a stale owner with an old empty .reap", async () => { await writeFile(lock, JSON.stringify(stale)); await mkdir(reap); await utimes(reap, old, old); }, undefined],
+    ["a stale owner with an old empty .reap", async () => {
+      await writeFile(lock, JSON.stringify(stale)); await mkdir(reap); await utimes(reap, old, old);
+    }, "worktree_locked"],
     ["a stale owner alone", () => writeFile(lock, JSON.stringify(stale)), undefined],
   ];
   for (const [name, arrange, reason] of cases) {

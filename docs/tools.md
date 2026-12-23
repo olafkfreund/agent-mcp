@@ -250,7 +250,7 @@ What the answer can't promise:
   even when this run would fit a free slot and start ahead of them.
 - In a partial clone it never fetches, so a `worktree` base that isn't local
   yet is refused as `invalid_base`, where a real run would fetch it.
-- A `.reap` directory whose contents it can't read counts as held.
+- An empty or unreadable `.reap` directory counts as held.
 - With `worktree`, it checks the base and where the worktree would go. A
   real run can still fail as `worktree_create_failed` on a name collision,
   a `git worktree add` failure, or a `worktrees.copy` or `worktrees.symlink`
@@ -467,6 +467,14 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
 `no_rung`, `routing_blocked`, `label_missing`, `routing_unconfigured` (see [routing](#routing)).
+
+For `worktree_locked` caused by an abandoned empty recovery directory, first
+confirm that no agent-mcp server is using it. Run this from the affected
+worktree.
+
+```sh
+git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock.reap"
+```
 
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
