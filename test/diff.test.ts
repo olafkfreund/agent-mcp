@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,7 +116,7 @@ test("more than 1 MiB of changed file names is listed in full (#222)", async (t)
   const dir = await repo(t);
   const before = await snapshot(dir);
   const names = Array.from({ length: 4600 }, (_, i) => `${String(i).padStart(5, "0")}${"n".repeat(230)}`);
-  await Promise.all(names.map((name) => writeFile(join(dir, name), "")));
+  for (const name of names) writeFileSync(join(dir, name), "");
   const files = await changedFiles(dir, before, await snapshot(dir));
   assert.deepEqual(files?.map(({ path }) => path), names);
 });

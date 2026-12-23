@@ -2188,13 +2188,35 @@ test("a change that cannot be listed or saved is never called no_diff (#222)", {
   assert.equal(unsaved.result.diff, undefined);
 });
 
+test("a change list over 1 MiB is returned, saved and reviewed (#222)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const names = Array.from({ length: 4600 }, (_, i) => `${String(i).padStart(5, "0")}${"n".repeat(230)}`);
+  const { manager, input, specs } = await chained(t, { edit: async (dir) => { for (const name of names) writeFileSync(join(dir, name), ""); } });
+  const id = idOf(await manager.start(input, deadline()));
+  await until(async () => (await manager.get(id))!.state, (state) => !["queued", "running", "reviewing"].includes(state));
+  const result = (await manager.result(id, deadline())) as Record<string, any>;
+  assert.deepEqual([result.verdict.status, result.review.state, specs.length], ["succeeded", "succeeded", 1]);
+  assert.equal(result.changed_files.length, names.length);
+  assert.match(result.diff, /\/diff$/);
+});
+
 test("the saved patch covers the whole repository whatever the git diff settings (#222)", { skip: !linux }, async (t) => {
-  const { manager, input, linked, cwd } = await chained(t, { edit: (dir) => writeFile(join(dir, "..", "top.txt"), "TOP-LINE\n") });
+  const inner = (dir: string) => join(dir, "..", "inner");
+  const { manager, input, linked, cwd } = await chained(t, { edit: async (dir) => {
+    await writeFile(join(dir, "..", "top.txt"), "TOP-LINE\n");
+    await git(inner(dir), "commit", "--allow-empty", "-m", "two");
+  } });
   await mkdir(join(linked, "sub"));
+  await git(linked, "init", inner(join(linked, "sub")));
+  await git(inner(join(linked, "sub")), "commit", "--allow-empty", "-m", "one");
+  await git(linked, "add", ".");
+  await git(linked, "commit", "-m", "a nested repository");
   await git(cwd, "config", "diff.relative", "true");
+  await git(cwd, "config", "diff.ignoreSubmodules", "all");
   const id = idOf(await manager.start({ ...input, cwd: join(linked, "sub"), review_by: undefined }, deadline()));
   await statusIs(manager, id, "succeeded");
-  assert.match(await manager.diffText(id) ?? "", /TOP-LINE/);
+  const patch = await manager.diffText(id) ?? "";
+  assert.match(patch, /TOP-LINE/);
+  assert.match(patch, /\+Subproject commit [0-9a-f]{40}/);
 });
 
 test("a damaged event line is skipped and still counted by the cursor (#222)", async (t) => {
