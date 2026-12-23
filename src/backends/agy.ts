@@ -138,6 +138,8 @@ export function agyAdapter(config: Config): Adapter {
     const denied: string[] = [];
     const queued: string[] = [];
     const tools = new Set<number>();
+    /** The step of this turn that sent the last text. */
+    let textStep: number | undefined;
     const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
 
     const options = { cwd: spec.cwd, env, herdr: { config, label: "agy" } };
@@ -151,6 +153,7 @@ export function agyAdapter(config: Config): Adapter {
       pending = true;
       // A turn that never answers must not report the previous turn's answer.
       result = undefined;
+      textStep = undefined;
       child.stdin.write(`${JSON.stringify({ event: "user", message: { content } })}\n`);
     }
 
@@ -161,7 +164,10 @@ export function agyAdapter(config: Config): Adapter {
         sink({ t, type: "status", status: "init" });
       } else if (message.event === "step_update" && message.step_update) {
         const { step_index: index, state, step_type, text_delta, tool_name, tool_info } = message.step_update;
-        if (text_delta) sink({ t, type: "message_delta", text: text_delta });
+        if (text_delta) {
+          sink({ t, type: "message_delta", text: text_delta, ...(index !== textStep && { first: true }) });
+          textStep = index;
+        }
         if (step_type !== "tool") return;
         const { ServerName, ToolName } = tool_info?.parameters ?? {};
         const name = ServerName && ToolName ? `${ServerName}/${ToolName}` : tool_name ?? "tool";

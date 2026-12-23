@@ -1,11 +1,11 @@
 // agy over the Agent Client Protocol (#87): `agy acp` speaks JSON-RPC 2.0 on stdio, and agent-mcp answers every
 // permission request agy sends. Probed on agy 1.5.26: shell commands and MCP tool calls ask; workspace edits don't.
 import { createHash } from "node:crypto";
-import { constants as F, type BigIntStats } from "node:fs";
+import { constants as F, realpathSync, type BigIntStats } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { activeStateDir } from "../active.ts";
 import { git, stripSecrets, toolAllowed } from "../policy.ts";
 import { homedir, tmpdir } from "node:os";
@@ -111,6 +111,43 @@ export function namesCredential(line: string, paths: string[], home: string): bo
     const homes = ["~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'];
     return [path, ...rest === undefined ? [] : homes.map((form) => form + rest)].some((form) => line.includes(form));
   });
+}
+
+function credentialWords(line: string, cwd: string, directory: string, home: string, paths: string[]): boolean {
+  const expand = (word: string) => word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home);
+  const canonical = (path: string): string => {
+    // Any other word, such as an inline script, need not be a path at all: its nearest real parent decides.
+    for (let head = path, tail = ""; ; tail = join(basename(head), tail), head = dirname(head)) {
+      try { return join(realpathSync.native(head), tail); } catch { if (head === dirname(head)) return path; }
+    }
+  };
+  try {
+    const roots = paths.flatMap(path => [resolve(path), canonical(isAbsolute(path) ? path : resolve(path))]);
+    const from = (base: string, word: string) => isAbsolute(word) ? word : base + "/" + word;
+    const base = from(cwd, expand(directory));
+    const protectedPath = (word: string) => {
+      const path = from(base, expand(word));
+      return [resolve(path), canonical(path)].some(candidate => roots.some(root => candidate === root || candidate.startsWith(root === "/" ? "/" : root + "/")));
+    };
+    if (protectedPath(".")) return true;
+    let word = "", quote = "";
+    const matches = () => !!word && (protectedPath(word) || (word.includes("=") && protectedPath(word.slice(word.indexOf("=") + 1))));
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i];
+      if (char === "\\" && quote !== "'" && i + 1 < line.length && (!quote || /["\\$\x60\n]/.test(line[i + 1]))) {
+        const escaped = line[++i];
+        if (escaped !== "\n") word += escaped;
+      } else if (!quote && (char === "'" || char === '"')) quote = char;
+      else if (quote && char === quote) quote = "";
+      else if (!quote && /[\s;&|<>()]/.test(char)) {
+        if (matches()) return true;
+        word = "";
+      } else word += char;
+    }
+    return matches();
+  } catch {
+    return true;
+  }
 }
 
 export function agySettingsPaths(home: string): string[] {
@@ -235,7 +272,7 @@ function acpDenial(name: string, reason: DenialReason | undefined, liveCall: Too
     : name === "call_mcp_tool" || name.startsWith("mcp_") || name === "list_resources" || name === "read_resource" ? "mcp" : "other";
   const line = kind === "command" ? liveCall?.rawInput?.CommandLine : undefined;
   const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: homedir() };
-  const where = namesAgySetting(line, spec.env.HOME ?? homedir()) ? "credential" : commandWhere(line, ctx);
+  const where = reason === "credential_path" || namesAgySetting(line, spec.env.HOME ?? homedir()) ? "credential" : commandWhere(line, ctx);
   const program = programOf(line);
   return { name, kind, ...(where && { where }), ...(program && { program }), ...(reason && { reason }) };
 }
@@ -250,6 +287,7 @@ export function answerPermission(
   servers: string[] = [],
   settingsHome?: string,
   allowDelegate = false,
+  cwd = process.cwd(),
 ): { answer: PermissionAnswer; allowed: boolean; name: string; ruleDenied?: string; reason?: DenialReason } {
   const request = params && typeof params === "object" ? params as { toolCall?: ToolCall; options?: unknown } : {};
   const call = request.toolCall && typeof request.toolCall === "object" ? request.toolCall : undefined;
@@ -278,7 +316,12 @@ export function answerPermission(
     if (!allowDelegate) reason = "delegation";
   } else if (kind === "implement" && call?.name === "run_command" && call.kind === "execute") {
     const line = call.rawInput?.CommandLine;
-    allowed = typeof line === "string" && !namesCredential(line, credentialPaths, home) && !namesAgySetting(line, settingsHome ?? home);
+    const directory = typeof call.rawInput?.Cwd === "string" ? call.rawInput.Cwd : ".";
+    // The command's shell expands ~ to its own HOME, which can differ from the server's.
+    const childHome = settingsHome ?? home;
+    allowed = typeof line === "string" && ![home, childHome].some((at) => namesCredential(line, credentialPaths, at))
+      && !namesAgySetting(line, childHome)
+      && !credentialWords(line, cwd, directory, childHome, [...credentialPaths, ...agySettingsPaths(childHome)]);
     if (typeof line === "string" && !allowed) reason = "credential_path";
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];
@@ -529,7 +572,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
         const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined,
-          spec.child_mcp_tools, servers, spec.env.HOME, spec.allow_delegate);
+          spec.child_mcp_tools, servers, spec.env.HOME, spec.allow_delegate, spec.cwd);
         if (live) {
           const permCall = message.params?.toolCall as ToolCall | undefined;
           const permId = typeof permCall?.toolCallId === "string" ? permCall.toolCallId.slice(0, 128) : undefined;
@@ -580,8 +623,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     const update = message.params?.update;
     if (!update || typeof update !== "object") return;
     if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+      sink({ t, type: "message_delta", text: update.content.text, ...(!turnText && { first: true }) });
       turnText += update.content.text;
-      sink({ t, type: "message_delta", text: update.content.text });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const call = update as ToolCall;
       if (live && update.sessionUpdate === "tool_call") {

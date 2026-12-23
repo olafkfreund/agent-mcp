@@ -159,7 +159,7 @@ export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refu
   timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
   child_mcp: RunSpec["child_mcp"]; child_mcp_tools?: RunSpec["child_mcp_tools"];
   rung?: string; floor?: RouteLabels["floor"]; reasons?: string[];
-} | { admitted: false; reason: string; gate?: Refusal["gate"]; floor?: RouteLabels["floor"] });
+} | { admitted: false; reason: string; reasons?: string[]; gate?: Refusal["gate"]; floor?: RouteLabels["floor"] });
 /** The review chained to an implement run (#35). */
 export type Review = {
   run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;

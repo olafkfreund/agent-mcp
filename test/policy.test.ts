@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { guardHash } from "../src/probes.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs, { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
@@ -15,12 +16,22 @@ import { configSchema } from "../src/config.ts";
 import {
   acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
   verdict,
-  openedIs, readUpTo,
+  openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
 
 const exec = promisify(execFile);
 const defaults = configSchema.parse({});
+test("system filesystem read directories are refused", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "read-dirs-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await symlink("/proc/self", join(dir, "link"));
+  for (const path of ["/proc", "/proc/self", "/sys", join(dir, "link")]) {
+    await assert.rejects(resolveReadDirs([path], dir, defaults), { reason: "invalid_request" });
+  }
+  await assert.rejects(resolveReadDirs([dir], dir, defaults, async () => ({ type: 0x62656572 })), { reason: "invalid_request" });
+});
+
 const success: BackendOutcome = {
   status: "succeeded", exit_code: 0, signal: null, final_text: "Done", denied_actions: [],
 };
@@ -115,7 +126,11 @@ test("preflight refuses unsafe workspaces and recursion before starting a backen
   await assert.rejects(checkGuards("codex", "implement", config, {
     version: "2", guard: { version: "1", passed: true },
   }), { reason: "guard_unprobed" });
-  await checkGuards("codex", "implement", config, { version: "1", guard: { version: "1", passed: true } });
+  for (const command_hash of [undefined, guardHash([guard, "other"])]) {
+    await assert.rejects(checkGuards("codex", "implement", config, { version: "1", guard: { version: "1", passed: true, command_hash } }),
+      { reason: "guard_unprobed" });
+  }
+  await checkGuards("codex", "implement", config, { version: "1", guard: { version: "1", passed: true, command_hash: guardHash([guard]) } });
   const noProbe = configSchema.parse({ policy: { required_guards: config.policy.required_guards } });
   await checkGuards("codex", "implement", noProbe, {});
   await checkGuards("codex", "review", config, {});

@@ -294,6 +294,17 @@ test("Codex sends images on the initial turn, queues a follow-up, and keeps the 
     [{ type: "text", text: "Continue", text_elements: [] }]);
 });
 
+test("Codex marks the first text of each message, also when the one before it never completed", { timeout: 20_000 }, async (t) => {
+  const at = first.findIndex(({ msg }) => typeof msg === "object" && msg.method === "item/agentMessage/delta");
+  const { msg } = first[at];
+  assert.ok(typeof msg === "object");
+  const delta = (itemId: string, text: string) => ({ ...first[at], msg: { ...msg, params: { ...msg.params as object, itemId, delta: text } } });
+  const fake = await harness(t, [...setup, ...first.slice(0, at), delta("x", "a"), delta("x", "b"), delta("y", "c"), delta("y", "d"), ...first.slice(at)]);
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  assert.deepEqual(fake.events.flatMap((event) => event.type === "message_delta" ? [[event.text, event.first ?? false]] : []).slice(0, 4),
+    [["a", true], ["b", false], ["c", true], ["d", false]]);
+});
+
 test("Codex advertises images for app-server turns that accept them", async (t) => {
   const { adapter, spec } = await harness(t);
   assert.equal(adapter.capabilities(spec).images, true);

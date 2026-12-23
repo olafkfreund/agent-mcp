@@ -5,9 +5,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { leanParts } from "../src/backends/claude.ts";
-import { configSchema } from "../src/config.ts";
+import { configSchema, loadConfig } from "../src/config.ts";
 import { doctor } from "../src/doctor.ts";
 import { backendAdapters } from "../src/server.ts";
+import { fakeAdapter } from "./fake-adapter.ts";
+
+test("doctor binds the guard result to the configured argv before expanding home", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { HOME: root, XDG_CONFIG_HOME: root, AGENT_MCP_CONFIG: join(root, "overlay.json") };
+  const adapters = new Map([["agy", fakeAdapter({ id: "agy" })]]);
+  await writeFile(join(root, "guard"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const check = async (path: string, probeIfChanged = false) => {
+    await writeFile(env.AGENT_MCP_CONFIG, JSON.stringify({ backends: { agy: { enabled: true } }, policy: { guard_probe: { agy: [path] } } }));
+    const checks = await doctor({ config: loadConfig(env), adapters, stateDir: root, env, probeIfChanged });
+    return checks.find(({ check }) => check === "guard-probe")?.message;
+  };
+  assert.equal(await check("~/guard", true), "passed");
+  assert.equal(await check("~/guard"), "present: passed (recorded)");
+  assert.equal(await check(join(root, "guard")), "missing: run doctor --probe");
+});
 
 test("doctor warns about run records it cannot read, with their number and folder (#224)", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));

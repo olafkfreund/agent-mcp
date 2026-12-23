@@ -12,7 +12,8 @@ commands identify the file kind (config or overlay).
 completion and shows the mistake.
 
 The server reloads the config when the files change. The reload happens on the
-next `agents_list`, `run_start`, `config_preview` or `config_apply`, checked at
+next call that starts or continues a run (`run_start`, `run_batch`, `run_send`),
+and on `agents_list`, `config_preview` or `config_apply`, for these checked at
 most every 2 s. Runs already started keep their settings. An invalid file is
 ignored: the previous config stays in force, and `agents_list` reports
 `server.config_error: "invalid_config"` until the files load again. See
@@ -437,7 +438,12 @@ Per-backend command arguments for testing a guard. Defaults to `{}`.
 When configured, `implement` requires a passed probe for the current
 backend version or returns `guard_unprobed`. The command runs with the
 child environment during `agent-mcp doctor --probe`. Exit 0 means passed.
-Changes are **loosening**.
+The result belongs to this exact command: after a change, and once after an
+update from a version that did not record the command, `implement` returns
+`guard_unprobed` until `agent-mcp doctor --probe` has run again.
+Changes are **loosening**. The confirmation shows the new command (and new
+`coder_markers`) to you only, on the form or your terminal; replies, printed
+previews and logs name the setting without its value.
 
 ### `transient_errors`
 
@@ -547,6 +553,12 @@ gets one warning per backend and reason. Run `agent-mcp doctor --probe`
 from the context you use; one recorded result covers both. Only the `HERDR_*`
 variables the wrapper needs, plus `HC_TERMINAL_ID`, are passed to the
 wrapper; a child spawned directly gets neither.
+
+The probe also checks that the wrapper passes `AGENT_MCP_DEPTH` on unchanged,
+which the delegation limit needs. If not, `doctor` says
+`herdr changed AGENT_MCP_DEPTH, spawning directly`. Results recorded before
+this check do not count: run `agent-mcp doctor` once after the update, and
+again whenever you change the wrapper, since the recorded result is reused.
 
 ### `herdr.enabled`
 

@@ -26,6 +26,37 @@ const noShellNote = "agent-mcp: this run is read-only and has no shell. Do not r
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const command = (commandLine: string) => ({ name: "run_command", kind: "execute", rawInput: { CommandLine: commandLine } });
+
+test("command guard checks relative fixture paths", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agy-guard-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "work"));
+  await mkdir(join(root, "private folder"));
+  await symlink(join(root, "private folder"), join(root, "work", "alias"));
+  const decide = (line: string, Cwd?: string) => answerPermission("implement", {
+    toolCall: { ...command(line), rawInput: { CommandLine: line, Cwd } }, options: [{ kind: "allow_once", optionId: "a" }, { kind: "reject_once", optionId: "r" }],
+  }, [], [root + "/private folder"], root, undefined, [], undefined, false, root + "/work").allowed;
+  for (const line of ["inspect '../private folder/file'", "build>../private\\ folder/log", "inspect --input='../private folder/file'"]) {
+    assert.equal(decide(line), false);
+  }
+  assert.equal(decide("build", "../private folder"), false);
+  assert.equal(decide("inspect alias/new-file"), false);
+  assert.equal(decide("build && test --input=../fixtures/data"), true);
+  // The command's own HOME decides what ~ means, not the server's.
+  const ownHome = (line: string) => answerPermission("implement", {
+    toolCall: command(line), options: [{ kind: "allow_once", optionId: "a" }, { kind: "reject_once", optionId: "r" }],
+  }, [], [root + "/private folder"], "/elsewhere", undefined, [], root, false, root + "/work").allowed;
+  for (const line of ["inspect ~/.gemini/./config/hooks.json", "inspect $HOME/.gemini/config/../config/hooks.json",
+    "inspect ~/'private folder'/file", "sh -c 'inspect \"$HOME/private folder/file\"'"]) {
+    assert.equal(ownHome(line), false, line);
+  }
+  assert.equal(ownHome("inspect ~/work/file"), true);
+  assert.equal(decide("inspect " + "x/".repeat(30_000)), true);
+  // A whole script is one word, longer than any path can be.
+  assert.equal(decide(`node -e '${"let a = 1; ".repeat(1_000)}'`), true);
+  assert.equal(decide(`node -e '${"x/".repeat(3_000)}'`), true);
+  assert.equal(decide(`inspect '../private folder/${"x".repeat(5_000)}'`), false);
+});
 const mcp = (server: string, tool: unknown = "echo", extra: object = {}) => ({
   name: "call_mcp_tool", kind: "execute",
   rawInput: { ServerName: server, ToolName: tool, Arguments: {} }, ...extra,
@@ -505,6 +536,15 @@ test("agy acp sends no prompt after a failed handshake or set_mode, and keeps ag
     assert.ok(!JSON.stringify(fake.events).includes("SENTINEL_SECRET"));
     assert.match(out.error ?? "", /^agy acp (handshake failed|request failed: session\/(new|set_mode))$/);
   }
+});
+
+test("agy acp marks the first text of each answer", { timeout: 30_000 }, async (t) => {
+  const fake = await harness(t, { turns: [{ chunks: ["a", "b"] }, { chunks: ["c", "d"] }] });
+  const handle = await fake.start();
+  await handle.send("again", "follow_up");
+  assert.equal((await handle.done).status, "succeeded");
+  assert.deepEqual(fake.events.flatMap((event) => event.type === "message_delta" ? [[event.text, event.first ?? false]] : []),
+    [["a", true], ["b", false], ["c", true], ["d", false]]);
 });
 
 test("agy acp follow-up, resume, cancel and an early exit (#87)", { timeout: 30_000 }, async (t) => {

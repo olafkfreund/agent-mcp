@@ -1,5 +1,5 @@
 // What doctor learnt about this machine, in <stateDir>/probes.json. Nothing identifying goes in it.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, rmdirSync } from "node:fs";
 import { mkdir, rename, rmdir, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,12 +11,13 @@ export type BackendProbe = {
   /** The one-turn probe passed for this exact version. */
   ok?: boolean;
   at: number;
-  guard?: { version: string; passed: boolean };
+  guard?: GuardResult & { version: string };
   /** One entry per version (#59), the 8 most recently written; the fields above are for older readers. */
   versions?: Record<string, VersionProbe>;
 };
-type VersionProbe = { ok?: boolean; at: number; guard?: { passed: boolean } };
-export type HerdrProbe = { wrapper: string; at: number; labels: Record<string, boolean> };
+type GuardResult = { passed: boolean; command_hash?: string };
+type VersionProbe = { ok?: boolean; at: number; guard?: GuardResult };
+export type HerdrProbe = { depth_checked: true; wrapper: string; at: number; labels: Record<string, boolean> };
 export type Probes = { herdr?: HerdrProbe; [backend: string]: BackendProbe | HerdrProbe | undefined };
 
 /** The ACP probe of the isolated launch (#126). Older releases write `${backend}-acp`, so they cannot change this result. */
@@ -74,7 +75,7 @@ function clean(value: Record<string, unknown>): Probes {
   for (const [key, entry] of Object.entries(value)) {
     if (!isRecord(entry) || key === "__proto__") continue;
     if (key === "herdr") {
-      if (typeof entry.wrapper === "string" && isRecord(entry.labels)) probes.herdr = entry as HerdrProbe;
+      if (entry.depth_checked === true && typeof entry.wrapper === "string" && isRecord(entry.labels)) probes.herdr = entry as HerdrProbe;
       continue;
     }
     const record = { ...entry } as BackendProbe;
@@ -100,15 +101,18 @@ export function probeFor(record: BackendProbe | undefined, version: string | und
   if (record.versions) {
     if (!Object.hasOwn(record.versions, version)) return;
     const { ok, at, guard } = record.versions[version]!;
-    return { version, ok, at, guard: guard && { version, passed: guard.passed } };
+    return { version, ok, at, guard: guard && { ...guard, version } };
   }
   return record.version === version ? record : undefined;
 }
 
-/** This version's guard result, and only when it names this version: a legacy top level may hold an older one. */
-export function guardFor(record: BackendProbe | undefined, version: string | undefined): BackendProbe["guard"] {
+export function guardHash(command: string[]): string {
+  return createHash("sha256").update(JSON.stringify(command)).digest("hex");
+}
+
+export function guardFor(record: BackendProbe | undefined, version: string | undefined, command: string[] | undefined): BackendProbe["guard"] {
   const guard = probeFor(record, version)?.guard;
-  return guard?.version === version ? guard : undefined;
+  return guard && guard.version === version && command && guard.command_hash === guardHash(command) ? guard : undefined;
 }
 
 /** Whether runs may use this backend version. */
@@ -217,18 +221,18 @@ export function recordProbe(
     // A file from before per-version entries keeps its result; a guard for another version says nothing about it.
     if (previous?.version && !previous.versions) {
       const { ok, at, guard } = previous;
-      versions[previous.version] = { ok, at, guard: guard?.version === previous.version ? { passed: guard.passed } : undefined };
+      versions[previous.version] = { ok, at, guard: guard?.version === previous.version ? { passed: guard.passed, command_hash: guard.command_hash } : undefined };
     }
     const seen = Object.hasOwn(versions, version);
     const { guard, ...rest } = changes;
-    const entry: VersionProbe = { ...versions[version], ...rest, ...(guard && { guard: { passed: guard.passed } }), at: Date.now() };
+    const entry: VersionProbe = { ...versions[version], ...rest, ...(guard && { guard: { passed: guard.passed, command_hash: guard.command_hash } }), at: Date.now() };
     versions[version] = entry;
     const others = Object.keys(versions).filter((key) => key !== version).sort((a, b) => versions[a]!.at - versions[b]!.at);
     for (const key of others.slice(0, Math.max(0, others.length - KEPT_VERSIONS + 1))) delete versions[key];
     // Older readers see the newest version seen: updating an older version's entry leaves the top level alone.
     const top = previous?.version && previous.version !== version && seen
       ? { version: previous.version, ok: previous.ok, at: previous.at, guard: previous.guard }
-      : { version, ok: entry.ok, at: entry.at, guard: entry.guard && { version, passed: entry.guard.passed } };
+      : { version, ok: entry.ok, at: entry.at, guard: entry.guard && { ...entry.guard, version } };
     probes[backend] = { ...top, versions };
   });
 }
@@ -236,6 +240,6 @@ export function recordProbe(
 export function recordHerdr(stateDir: string, wrapper: string, label: string, ok: boolean): Promise<void> {
   return update(stateDir, (probes) => {
     const labels = probes.herdr?.wrapper === wrapper ? probes.herdr.labels : {};
-    probes.herdr = { wrapper, at: Date.now(), labels: { ...labels, [label]: ok } };
+    probes.herdr = { depth_checked: true, wrapper, at: Date.now(), labels: { ...labels, [label]: ok } };
   });
 }

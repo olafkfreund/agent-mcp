@@ -449,11 +449,17 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 | --- | --- | --- | --- |
 | Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
 | Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
-| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a symlink or another variable that reaches a path is not caught |
+| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a path the command builds itself, for example from another variable, is not caught (see below) |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
 
 Denials go into `denied_actions` by tool name only; no event names a path
 outside the workspace.
+
+On ACP, the check on agy's shell commands also resolves each word: relative paths,
+`..`, symlinks and `name=path` words, from the command's working directory. It
+reads text and does not run a shell. A path built by the command itself, from
+another variable, a `cd`, a script or a pattern such as `*`, is not seen. agy
+1.6.2 does not report a working directory, so the run's `cwd` is used.
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
 
@@ -619,7 +625,13 @@ Assigned skills are instructions, not code, and only come from trusted folders (
   written, agent-mcp replaces text that looks like a secret with
   `[redacted:<kind>]`: private keys, GitHub, Anthropic, OpenAI, Google, AWS
   and Slack tokens, JWTs, `Bearer` values, and values assigned to keys such as
-  `api_key`, `token`, `secret` or `password`. The child's answer is kept as
+  `api_key`, `token`, `secret` or `password`, also with a prefix
+  (`DB_PASSWORD`). An assigned value is recognised from 16 characters on, so a
+  short password stays, and at most its first 4,096 characters are replaced.
+  Streamed text is held back until a line is complete, at most 32,768
+  characters, so a secret split over the pieces of one message is found; one
+  split over two messages, or by a tool call between them, is not. A server that
+  is killed outright loses the text it still holds from the log. The child's answer is kept as
   written; a match there adds the warning `secret_pattern_in_answer: <kinds>`
   to the log. Patterns can miss a secret in another shape, and logs written
   before this change are not rewritten (#174).

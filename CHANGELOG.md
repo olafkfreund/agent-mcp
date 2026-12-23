@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-23
+
 - Fixed: backend output holding U+2028 or U+2029 is read whole. Such a message was dropped, so a run could end `succeeded`
   with an older answer, or wait for its timeout (#221).
 - Fixed: a Codex exec run that reconnects and then succeeds no longer reports `error`, and Codex's four spend-limit errors
@@ -12,6 +14,22 @@
 - Fixed: `changed_files` and the diff cover the whole repository, submodules included, whatever `diff.relative` or
   `diff.ignoreSubmodules` say (#222).
 - Fixed: a damaged line in a run's event log is skipped by `run_status`, the events resource and `runs --follow` (#222).
+- **After updating:** with a `guard_probe`, run `agent-mcp doctor --probe` once. Guard results now belong to the exact
+  command, so guarded `implement` runs return `guard_unprobed` until then. With herdr only, `agent-mcp doctor` is enough:
+  older herdr results no longer count, and children are spawned directly until then.
+- Fixed: `doctor --probe` can verify a new backend version when `explorer` has `child_mcp_tools`. The probe runs without
+  those rules, so it does not test that the new version enforces them.
+- Fixed: confirming a changed `guard_probe` or `coder_markers` shows you the new command. Before, only the setting's name was
+  shown. A config object with a `__proto__` key is refused.
+- Fixed: `read_dirs` refuses `/proc`, `/sys` and folders on those file systems.
+- Fixed: on agy's ACP transport, an `implement` command that names a credential path by a relative path or a symlink, or
+  runs in one, is denied. Paths a command builds itself are still not seen; see `docs/security.md`.
+- Fixed: a herdr wrapper that `doctor` sees dropping `AGENT_MCP_DEPTH` is not used, so the delegation limit holds.
+- Fixed: routing skips models the role does not allow, and a run whose effort does not match its rung no longer counts as
+  that rung: with a floor it is now `off_ladder`.
+- Fixed: event logs mask values of prefixed names such as `DB_PASSWORD`, and secrets split over the pieces of one message.
+- Fixed: a changed config applies to the very next run, also when the new file has the same modification time, as every file
+  in the Nix store has. Before, a stricter policy could stay without effect until the server restarted.
 - Fixed: `install codex` leaves `config.toml` alone when it sets `mcp_servers` in one inline value, and shows what to add.
   It appended a table there, which made the file invalid. `install agy` keeps a tool's other settings (#223).
 - Fixed: `runs list` refuses an unknown `--state` and a `--limit` outside 1 to 200, and `config preview` says
@@ -27,6 +45,8 @@
 - Fixed: `worktree clean` could delete work it had not checked. It now checks each worktree again right before removing it,
   also for edits hidden by index flags and for processes using it. Recovering an interrupted `--include-dirty` cleanup puts a
   changed worktree back instead of deleting it, says what it will do, and no longer blocks other worktrees (#225).
+- Fixed: a changed config applies to the very next run, also when the new file has the same modification time, as every file
+  in the Nix store has. Before, a stricter policy could stay without effect until the server restarted.
 - Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
   mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session

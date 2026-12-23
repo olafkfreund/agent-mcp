@@ -1,6 +1,6 @@
 {
   "name": "@olafkfreund/agent-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "An MCP server for cross-agent subagents",
   "mcpName": "io.github.olafkfreund/agent-mcp",
   "license": "MIT",

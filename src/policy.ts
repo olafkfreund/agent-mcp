@@ -2,7 +2,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { BackendOutcome, Capabilities, RunImage, RunKind, RunSpec } from "./backends/types.ts";
 import type { Config } from "./config.ts";
+import { guardHash, type BackendProbe } from "./probes.ts";
 import { gitEnv } from "./git-env.ts";
 
 type Role = NonNullable<Config["roles"][keyof Config["roles"]]>;
@@ -314,7 +315,8 @@ export async function resolveImages(paths: string[], config: Config): Promise<Ru
   return images;
 }
 
-export async function resolveReadDirs(dirs: string[], cwd: string, config: Config): Promise<string[]> {
+export async function resolveReadDirs(dirs: string[], cwd: string, config: Config,
+  filesystem: (path: string) => Promise<{ type: number }> = statfs): Promise<string[]> {
   const folders = new Set<string>();
   let locations: string[] | undefined;
   const home = homedir();
@@ -325,6 +327,10 @@ export async function resolveReadDirs(dirs: string[], cwd: string, config: Confi
     });
     if (!await stat(resolved).then(info => info.isDirectory(), () => false)) {
       throw new PolicyError("invalid_request", "read_dirs entries must be directories");
+    }
+    if ([dir, resolved].some(path => atOrUnder("/proc", path) || atOrUnder("/sys", path))
+      || [0x9fa0, 0x62656572].includes((await filesystem(resolved)).type)) {
+      throw new PolicyError("invalid_request", "read_dirs must not grant procfs or sysfs directories");
     }
     await checkProtected(resolved, config);
     locations ??= await credentialLocations(config);
@@ -762,7 +768,7 @@ export function checkDepth(env: Env, config: Config): number {
 
 export interface GuardProbes {
   version?: string;
-  guard?: { version: string; passed: boolean };
+  guard?: BackendProbe["guard"];
 }
 
 export async function checkGuards(backend: string, kind: RunKind, config: Config, probes: GuardProbes): Promise<void> {
@@ -775,8 +781,9 @@ export async function checkGuards(backend: string, kind: RunKind, config: Config
       throw new PolicyError("guard_missing", "a required guard is missing or unusable");
     }
   }
-  if (config.policy.guard_probe[backend]
-    && (!probes.version || probes.guard?.passed !== true || probes.guard.version !== probes.version)) {
+  const command = config.policy.guard_probe[backend];
+  if (command
+    && (!probes.version || probes.guard?.passed !== true || probes.guard.version !== probes.version || probes.guard.command_hash !== guardHash(command))) {
     throw new PolicyError("guard_unprobed", "the guard probe has not passed for the current backend version");
   }
 }

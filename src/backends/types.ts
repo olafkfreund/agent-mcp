@@ -172,7 +172,9 @@ export interface Usage {
 }
 /** A backend event in common form; `t` is Unix time in milliseconds. */
 export type RunEvent = { t: number } & (
-  | { type: "message_delta" | "message" | "warning" | "error"; text: string }
+  // `first` marks the first piece of a message, which is not joined to the text before it. It is not logged.
+  | { type: "message_delta"; text: string; first?: boolean }
+  | { type: "message" | "warning" | "error"; text: string }
   | { type: "tool_call"; name: string; id?: string; input?: unknown }
   | { type: "tool_result"; name: string; id?: string; ok: boolean; output?: string }
   | { type: "subagent"; name: string; status: string }

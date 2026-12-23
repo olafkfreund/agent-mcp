@@ -17,7 +17,7 @@ import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
 import { childEnv, PolicyError } from "../src/policy.ts";
 import { createWorktree } from "../src/worktrees.ts";
-import { ACP_PROBE_KEY, guardFor, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
+import { ACP_PROBE_KEY, guardFor, guardHash, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { backendAdapters } from "../src/server.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -199,9 +199,10 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   assert.deepEqual([(await guardCheck()).status, (await guardCheck()).message], ["ok", "present: passed (recorded)"]);
   assert.equal(await readFile(marker, "utf8"), "ran\n");
   assert.match((await guardCheck(newer)).message, /^stale/);
+  assert.match((await run({ policy: { guard_probe: { codex: [probing, "different"] } } }))["guard-probe"].message, /^missing/);
 
   const record = JSON.parse(await readFile(join(stateDir, "probes.json"), "utf8")).codex;
-  assert.deepEqual([record.version, record.guard, "ok" in record], ["0.178.0", { version: "0.178.0", passed: true }, false]);
+  assert.deepEqual([record.version, record.guard, "ok" in record], ["0.178.0", { version: "0.178.0", passed: true, command_hash: guardHash([probing]) }, false]);
   assert.equal((await stat(join(stateDir, "probes.json"))).mode & 0o777, 0o600);
   assert.ok(!JSON.stringify([passing, keyed, keyLogin, missing]).includes("SENTINEL"));
 });
@@ -276,13 +277,17 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
 
 test("doctor adds a tools line after a model probe: ok only when the reply carries the file's nonce (#59)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
-  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: { agy: { model: "fake-model" } } } });
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, roles: { explorer: {
+    agy: { model: "fake-model" }, child_mcp: ["fixture"], child_mcp_tools: { fixture: { allow: ["read"] } },
+  } } });
   for (const [carry, status] of [[true, "ok"], [false, "warn"]] as const) {
     const args: string[] = [];
     // An untested version, so --probe spends the model turn.
     const adapter = { ...fakeAdapter({ args }), testedVersion: "1.0.0" };
     const start = adapter.start;
     adapter.start = async (spec, sink) => {
+      assert.deepEqual(spec.child_mcp, []);
+      assert.equal(spec.child_mcp_tools, undefined);
       const nonce = (await readFile(join(spec.cwd, "probe.txt"), "utf8")).trim();
       const fixture = join(root, `reply-${status}.ndjson`);
       await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: carry ? `${nonce}\n` : "no file\n" } }));
@@ -577,12 +582,16 @@ esac`);
     ["ok", "headless use as a subagent is permitted by Google's terms; see README#vendor-terms"]);
 });
 
-function exec(args: string[], env: Record<string, string>, cwd: string, input?: string, binary = process.execPath) {
+function exec(args: string[], env: Record<string, string>, cwd: string, input?: string | ((prompt: string) => string | undefined), binary = process.execPath) {
   return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
     const child = execFile(binary, args, { env, cwd }, (error, stdout, stderr) => {
       resolve({ code: error ? Number(error.code) : 0, stdout, stderr });
     });
-    if (input !== undefined) child.stdin?.end(input);
+    if (typeof input === "function") child.stdout?.on("data", (text: string) => {
+      const reply = input(text);
+      if (reply) child.stdin?.end(reply);
+    });
+    else if (input !== undefined) child.stdin?.end(input);
   });
 }
 
@@ -691,8 +700,13 @@ test("config apply --yes writes a safe preview, creates a backup and preserves t
 });
 
 test("config apply refuses --yes on a loosening preview, missing TTYs, delegation and a wrong code", async (t) => {
-  const { root, env, directory, target, original, run, preview } = await configHome(t);
-  const result = await preview(2);
+  const { root, env, directory, target, original, run } = await configHome(t);
+  const patch = join(root, "patch.json");
+  await writeFile(patch, JSON.stringify({ policy: { guard_probe: { codex: ["new-command"] }, coder_markers: { codex: { SAMPLE: "new-marker" } } } }));
+  const printed = await run("preview", patch);
+  assert.doesNotMatch(printed.stdout + printed.stderr, /new-command|new-marker|SECRET-SENTINEL/);
+  const result = JSON.parse(printed.stdout);
+  assert.equal((await stat(join(env.XDG_STATE_HOME, "agent-mcp", "config-previews", result.preview_id + ".json"))).mode & 0o777, 0o600);
   const args = ["apply", result.preview_id];
   const tty = `
     process.stdin.isTTY = process.stdout.isTTY = true;
@@ -710,10 +724,22 @@ test("config apply refuses --yes on a loosening preview, missing TTYs, delegatio
     assert.equal(denied.code, 1, denied.stderr);
     assert.match(denied.stderr, refusal);
     if (prompt) assert.match(denied.stdout, prompt);
+    if (prompt) {
+      assert.match(denied.stdout, /new-command/);
+      assert.match(denied.stdout, /new-marker/);
+    } else assert.doesNotMatch(denied.stdout + denied.stderr, /new-command|new-marker/);
     assert.doesNotMatch(denied.stdout + denied.stderr, /SECRET-SENTINEL/);
     assert.equal(await readFile(target, "utf8"), original);
     assert.deepEqual(await readdir(directory), ["config.json"]);
   }
+  const applied = await exec(["--input-type=module", "--eval", tty], env, root, (prompt) => {
+    const code = /Type ([0-9a-f]{6}) to apply this preview/.exec(prompt)?.[1];
+    return code && code + "\n";
+  });
+  assert.equal(applied.code, 0, applied.stderr);
+  const policy = JSON.parse(await readFile(target, "utf8")).policy;
+  assert.deepEqual(policy.guard_probe.codex, ["new-command"]);
+  assert.equal(policy.coder_markers.codex.SAMPLE, "new-marker");
 });
 
 test("config show prints the effective config and config commands redact secret values", async (t) => {
@@ -757,6 +783,9 @@ setsid -w sh -c '
 ' "$$" "$@"`);
     const pidFile = join(root, "stubborn.pid");
     const stubborn = await script("stubborn", `trap '' TERM\necho $$ > ${quote(pidFile)}\nsleep 60`);
+    const dropsDepth = await script("drops-depth", `shift\nunset AGENT_MCP_DEPTH\nexec "$@"`);
+    const resetsDepth = await script("resets-depth", `shift\nexport AGENT_MCP_DEPTH=0\nexec "$@"`);
+    for (const wrapper of [dropsDepth, resetsDepth]) assert.equal(await probeHerdr(wrapper, "agy", env), false);
     assert.equal(await probeHerdr(through, "agy", env), true);
     assert.equal(await probeHerdr(bridging, "agy", env), true, "bridging should pass");
     assert.equal(await probeHerdr(decorating, "agy", env), false);
@@ -782,11 +811,16 @@ setsid -w sh -c '
     assert.throws(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0), { code: "ESRCH" });
 
     const config = configSchema.parse({ herdr: { enabled: true, wrapper: through } });
-    const checks = await doctor({
-      config: configSchema.parse({ herdr: { enabled: true, wrapper: holding }, backends: { agy: { transport: "print", binary: "absent", enabled: true } } }),
-      adapters: new Map([["agy", agyAdapter(config)]]), stateDir, env, herdrTimeoutMs: 500,
-    });
-    assert.equal(checks.find(({ check }) => check === "herdr")?.message, "herdr stdio not interactive, spawning directly");
+    for (const [wrapper, herdrTimeoutMs, message] of [
+      [holding, 500, "herdr stdio not interactive, spawning directly"],
+      [dropsDepth, 20_000, "herdr changed AGENT_MCP_DEPTH, spawning directly"],
+    ] as const) {
+      const checks = await doctor({
+        config: configSchema.parse({ herdr: { enabled: true, wrapper }, backends: { agy: { transport: "print", binary: "absent", enabled: true } } }),
+        adapters: new Map([["agy", agyAdapter(config)]]), stateDir, env, herdrTimeoutMs,
+      });
+      assert.equal(checks.find(({ check }) => check === "herdr")?.message, message);
+    }
 
     const capture = join(root, "capture");
     await mkdir(capture);
@@ -2064,11 +2098,13 @@ test("doctor --probe-if-changed skips a disabled backend and fails without recor
   const missing = await guarded.run("0.0.1", { guard: [join(guarded.stateDir, "no-such-guard")] });
   assert.equal(missing.checks.find(({ check }) => check === "guard-probe")?.message, "not probed: the guard command could not run");
   assert.equal(missing.failed, true);
-  assert.equal(guardFor(guarded.probes(), "0.0.1"), undefined);
+  assert.equal(guardFor(guarded.probes(), "0.0.1", [process.execPath, "-e", "0"]), undefined);
   const present = await guarded.run("0.0.1", { guard: [process.execPath, "-e", "0"] });
   assert.equal(present.failed, false, JSON.stringify(present.checks));
-  assert.deepEqual(guardFor(guarded.probes(), "0.0.1"), { version: "0.0.1", passed: true });
+  assert.deepEqual(guardFor(guarded.probes(), "0.0.1", [process.execPath, "-e", "0"]), { version: "0.0.1", passed: true, command_hash: guardHash([process.execPath, "-e", "0"]) });
   assert.equal(guarded.turns.n, 0);
+  const changed = await guarded.run("0.0.1", { guard: [process.execPath, "-e", "1"] });
+  assert.equal(changed.probed[0]!.probes[0]!.result, "ok");
 
   // (f) no readable version: not_run and a failure.
   const unknown = await (await changing(t)).run(undefined);
@@ -2085,7 +2121,7 @@ test("doctor --probe-if-changed probes only a legacy record's stale guard, and o
   const repaired = await legacy.run("0.0.1");
   assert.equal(legacy.turns.n, 0);
   assert.deepEqual(repaired.probed[0]!.probes, [{ kind: "guard", result: "ok" }, { kind: "model", result: "recorded" }]);
-  assert.deepEqual(guardFor(legacy.probes(), "0.0.1"), { version: "0.0.1", passed: true });
+  assert.deepEqual(guardFor(legacy.probes(), "0.0.1", [process.execPath, "-e", "0"]), { version: "0.0.1", passed: true, command_hash: guardHash([process.execPath, "-e", "0"]) });
 
   // (h) two overlapping calls on one missing result spend one turn.
   const racing = await changing(t, { startDelayMs: 500 });

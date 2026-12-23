@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { configDir, configSchema, loadConfig, loadRawBase, stateDir } from "../src/config.ts";
-import { isManaged, loadPreview, loosening, mergePatch, redact, savePreview, sha256 } from "../src/configure.ts";
+import { isManaged, loadPreview, loosening, mergePatch, previewConfig, redact, savePreview, sha256 } from "../src/configure.ts";
 import { apply, writable } from "../src/install.ts";
 
 function schemaPaths(schema: z.core.$ZodType, prefix = ""): string[] {
@@ -299,6 +299,23 @@ test("first-time setup can merge a patch into the missing base and validate it",
   assert.equal(existsSync(target), false);
   const invalid = mergePatch(base.raw, { policy: { max_depth: -1 } });
   assert.equal(configSchema.safeParse(invalid).success, false);
+});
+
+test("preview validates the serialized base and the overlay with the config reader", async (t) => {
+  const { root, env, target } = await setup(t);
+  const overlay = join(root, "overlay.json");
+  t.mock.property(process, "env", { ...env, AGENT_MCP_CONFIG: overlay });
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, "{}");
+  await writeFile(overlay, "{}");
+  const reserved = { ["__proto__"]: "fixture" };
+  for (const patch of [reserved, { policy: { coder_markers: { codex: reserved } } }, { policy: { required_guards: { codex: [{ path: "/fixture", kind: "file", ...reserved }] } } }]) {
+    assert.equal((await previewConfig(patch)).reason, "invalid_patch");
+  }
+  await writeFile(overlay, JSON.stringify(reserved));
+  const broken = await previewConfig({});
+  assert.deepEqual(broken, { reason: "invalid_config", target: overlay });
+  assert.equal(await readFile(target, "utf8"), "{}");
 });
 
 test("redaction keeps environment names and removes environment values and guard arguments", () => {

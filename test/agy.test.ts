@@ -202,6 +202,20 @@ test("agy queues a follow-up until the result, and refuses steer", { timeout: 20
   assert.deepEqual((await fake.turns()).map(({ message }) => message.content), ["Test prompt", "again"]);
 });
 
+test("agy marks the first text of each answer and of each step", { timeout: 20_000 }, async (t) => {
+  const text = (step_index: number, text_delta: string) =>
+    ({ event: "step_update", step_update: { step_index, state: "ACTIVE", step_type: "agent_response", text_delta } });
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { event: "init", conversation_id: "c" }, text(1, "a"), text(1, "b"), text(2, "c"), answer("one"),
+    { note: { send: 2 } }, text(2, "d"), text(2, "e"), answer("two"),
+  ]);
+  const handle = await fake.start();
+  await handle.send("again", "follow_up");
+  assert.equal((await handle.done).status, "succeeded");
+  assert.deepEqual(fake.events.flatMap((event) => event.type === "message_delta" ? [[event.text, event.first ?? false]] : []),
+    [["a", true], ["b", false], ["c", true], ["d", true], ["e", false]]);
+});
+
 test("agy does not report an earlier answer when a follow-up never answers", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { send: 1 } }, answer("one"), { note: { send: 2 } }, { note: { exit: 1, now: true } },

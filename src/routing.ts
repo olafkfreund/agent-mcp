@@ -22,12 +22,12 @@ export type RouteAttempt = Omit<RouteEntry, "date" | "outcome"> & Partial<Pick<R
 export type RouteFloor = { rung: string; reasons: string[] };
 
 type RouteChoice = Pair & { rung: string; floor: RouteFloor | undefined; reasons: string[] };
-type RouteRefusal = { reason: "no_rung" | "routing_blocked" | "label_missing"; floor: RouteFloor | undefined };
+type RouteRefusal = { reasons?: string[]; reason: "no_rung" | "routing_blocked" | "label_missing"; floor: RouteFloor | undefined };
 
 export function rungOf(ladder: readonly Ladder[number][], backend: RoutingBackend, model: string, effort?: string): number | undefined {
   const index = ladder.findLastIndex((rung) => {
     const pair = rung[backend];
-    return pair?.model === model && (pair.effort === undefined || pair.effort === effort);
+    return pair?.model === model && pair.effort === effort;
   });
   return index < 0 ? undefined : index;
 }
@@ -63,7 +63,7 @@ function differentPair(ladder: Ladder, backend: RoutingBackend, index: number, d
 
 function resolveChoice(
   ladder: Ladder, backend: RoutingBackend, index: number, floor: RouteFloor | undefined,
-  reasons: string[], exhausted: "no_rung" | "routing_blocked",
+  reasons: string[], skipped: string[], exhausted: "no_rung" | "routing_blocked",
 ): RouteChoice | RouteRefusal {
   const minimum = ladder.findIndex((rung) => rung.id === floor?.rung);
   if (index < minimum) reasons.push(`raised to floor ${floor?.rung}`);
@@ -72,9 +72,9 @@ function resolveChoice(
     const pair = ladder[i][backend];
     if (!pair) continue;
     if (i > start) reasons.push(`first available ${backend} pair is at ${ladder[i].id}`);
-    return { rung: ladder[i].id, ...pair, floor, reasons };
+    return { rung: ladder[i].id, ...pair, floor, reasons: [...skipped, ...reasons] };
   }
-  return { reason: exhausted, floor };
+  return { reason: exhausted, floor, ...(skipped.length && { reasons: skipped }) };
 }
 
 function historyChoice(ladder: Ladder, backend: RoutingBackend, entries: readonly RouteEntry[]) {
@@ -101,36 +101,50 @@ function historyChoice(ladder: Ladder, backend: RoutingBackend, entries: readonl
   }
 }
 
+function roleLadder(ladder: Ladder, backend: RoutingBackend, allowed?: string[]) {
+  const skipped: string[] = [];
+  const filtered = allowed ? ladder.map(rung => {
+    const pair = rung[backend];
+    if (!pair || allowed.includes(pair.model)) return rung;
+    skipped.push(`skipped ${rung.id}: model ${pair.model} is not allowed`);
+    return { ...rung, [backend]: undefined };
+  }) : ladder;
+  return { ladder: filtered, skipped };
+}
+
 export function pick(
   routing: Routing,
   entries: readonly RouteEntry[],
   { backend, work_class, domain, tier, floor }: {
     backend: RoutingBackend; work_class: string; domain?: string; tier?: string; floor?: RouteFloor;
   },
-  now: number,
+  now: number, allowed?: string[],
 ): RouteChoice | RouteRefusal {
-  const { ladder, floors, start, memory_days } = routing;
+  const { floors, start, memory_days } = routing;
+  const { ladder, skipped } = roleLadder(routing.ladder, backend, allowed);
   const since = now - memory_days * 86_400_000;
   const recent = entries.filter((entry) =>
     entry.backend === backend && entry.work_class === work_class && Date.parse(entry.date) >= since);
   const domainChoice = domain === undefined ? undefined
     : historyChoice(ladder, backend, recent.filter((entry) => entry.domain === domain));
   if (domainChoice) {
-    return resolveChoice(ladder, backend, domainChoice.index, floor, [`${work_class}/${domain}: ${domainChoice.reason}`], "no_rung");
+    return resolveChoice(ladder, backend, domainChoice.index, floor, [`${work_class}/${domain}: ${domainChoice.reason}`], skipped, "no_rung");
   }
   if (domain === undefined || !Object.hasOwn(floors.domains, domain)) {
     const choice = historyChoice(ladder, backend, recent);
-    if (choice) return resolveChoice(ladder, backend, choice.index, floor, [`${work_class}: ${choice.reason}`], "no_rung");
+    if (choice) return resolveChoice(ladder, backend, choice.index, floor, [`${work_class}: ${choice.reason}`], skipped, "no_rung");
   }
 
   const tierStart = tier === "light" || tier === "standard" || tier === "heavy" ? start[tier] : undefined;
   const id = tierStart ?? start.standard ?? floor?.rung ?? ladder[0].id;
-  return resolveChoice(ladder, backend, ladder.findIndex((rung) => rung.id === id), floor, [`cold start at ${id}`], "no_rung");
+  return resolveChoice(ladder, backend, ladder.findIndex((rung) => rung.id === id), floor, [`cold start at ${id}`], skipped, "no_rung");
 }
 
 export function next(
-  { ladder }: Routing, chain: readonly RouteAttempt[], backend: RoutingBackend, floor: RouteFloor | undefined, _now: number,
+  routing: Routing, chain: readonly RouteAttempt[], backend: RoutingBackend, floor: RouteFloor | undefined, _now: number, allowed?: string[],
 ): RouteChoice | RouteRefusal {
+  const { ladder, skipped } = roleLadder(routing.ladder, backend, allowed);
+  if (skipped.length && !ladder.some(rung => rung[backend])) return { reason: "no_rung", reasons: skipped, floor };
   const latest = chain.at(-1);
   if (!latest?.outcome) return { reason: "label_missing", floor };
 
@@ -144,6 +158,9 @@ export function next(
   const index = ladder.findIndex((rung) => rung.id === latest.rung);
   if (failures >= 3 || modelFailures >= 2 || index < 0) return { reason: "routing_blocked", floor };
 
-  const target = latest.outcome === "model-fail" ? differentPair(ladder, backend, index, 1) : index;
-  return resolveChoice(ladder, backend, target, floor, [`${latest.outcome} at ${latest.rung}`], "routing_blocked");
+  const resolve = (rungs: Ladder, exhausted: "no_rung" | "routing_blocked") => resolveChoice(rungs, backend,
+    latest.outcome === "model-fail" ? differentPair(rungs, backend, index, 1) : index,
+    floor, [`${latest.outcome} at ${latest.rung}`], skipped, exhausted);
+  // Blocked only when the full ladder has no rung left either; otherwise the role's models are in the way.
+  return resolve(ladder, "rung" in resolve(routing.ladder, "routing_blocked") ? "no_rung" : "routing_blocked");
 }
