@@ -557,7 +557,8 @@ wrapper; a child spawned directly gets neither.
 The probe also checks that the wrapper passes `AGENT_MCP_DEPTH` on unchanged,
 which the delegation limit needs. If not, `doctor` says
 `herdr changed AGENT_MCP_DEPTH, spawning directly`. Results recorded before
-this check do not count: run `agent-mcp doctor` once after the update.
+this check do not count: run `agent-mcp doctor` once after the update, and
+again whenever you change the wrapper, since the recorded result is reused.
 
 ### `herdr.enabled`
 

@@ -2,17 +2,20 @@
 
 ## Unreleased
 
-- **After updating:** run `agent-mcp doctor --probe` once if you use `guard_probe` or herdr. Guard results now belong to the
-  exact command, so guarded `implement` runs return `guard_unprobed` until then, and older herdr results no longer count.
+- **After updating:** with a `guard_probe`, run `agent-mcp doctor --probe` once. Guard results now belong to the exact
+  command, so guarded `implement` runs return `guard_unprobed` until then. With herdr only, `agent-mcp doctor` is enough:
+  older herdr results no longer count, and children are spawned directly until then.
+- Fixed: `doctor --probe` can verify a new backend version when `explorer` has `child_mcp_tools`. The probe runs without
+  those rules, so it does not test that the new version enforces them.
 - Fixed: confirming a changed `guard_probe` or `coder_markers` shows you the new command. Before, only the setting's name was
   shown. A config object with a `__proto__` key is refused.
 - Fixed: `read_dirs` refuses `/proc`, `/sys` and folders on those file systems.
-- Fixed: agy `implement` commands that reach a credential path through a relative path, a symlink or their working directory
-  are denied.
-- Fixed: a herdr wrapper that drops `AGENT_MCP_DEPTH` is not used, so the delegation limit holds.
+- Fixed: on agy's ACP transport, an `implement` command that names a credential path by a relative path or a symlink, or
+  runs in one, is denied. Paths a command builds itself are still not seen; see `docs/security.md`.
+- Fixed: a herdr wrapper that `doctor` sees dropping `AGENT_MCP_DEPTH` is not used, so the delegation limit holds.
 - Fixed: routing skips models the role does not allow, and a run whose effort does not match its rung no longer counts as
   that rung: with a floor it is now `off_ladder`.
-- Fixed: event logs mask values of prefixed names such as `DB_PASSWORD`, and secrets split over streamed pieces.
+- Fixed: event logs mask values of prefixed names such as `DB_PASSWORD`, and secrets split over the pieces of one message.
 - Fixed: a changed config applies to the very next run, also when the new file has the same modification time, as every file
   in the Nix store has. Before, a stricter policy could stay without effect until the server restarted.
 - Fixed: `install codex` leaves `config.toml` alone when it sets `mcp_servers` in one inline value, and shows what to add.

@@ -553,7 +553,7 @@ passes and more passes than model failures, one rung lower if that is untested, 
 always raised to the floor. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
 the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
 three failures or two model failures. Rungs whose model the role's `allowed_models` leaves out are skipped, and
-`reasons` lists them; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is `label_missing`. Without a routing block
+a dry run lists them in `reasons`; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is `label_missing`. Without a routing block
 the pick is `routing_unconfigured`.
 
 Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
