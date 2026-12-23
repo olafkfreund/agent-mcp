@@ -454,9 +454,9 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       const at = Date.now() + deadlineMs;
       const done = progress(ctx, name);
       let output: z.input<(typeof outputSchemas)[Name]> | InputRequiredResult;
-      if (name === "agents_list" || name === "run_start" || name === "run_batch" || name === "config_preview" || name === "config_apply") {
-        source.refresh();
-      }
+      // A call that starts or continues a run never uses a policy the owner has already replaced.
+      if (name === "run_start" || name === "run_batch" || name === "run_send") source.refresh(true);
+      else if (name === "agents_list" || name === "config_preview" || name === "config_apply") source.refresh();
       const snapshot = source.current();
       try {
         output = stopping() ? failure(input as z.output<Input>, "server_exiting", snapshot)
@@ -911,14 +911,16 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   // A reader that went away (EPIPE) loses the log lines, never the server: an unhandled stream error would end the
   // process mid-call (#63).
   process.stderr.on("error", () => {});
-  const readMtimes = () => configFiles().map((path) => {
+  // Every file in the Nix store has the same modification time, so the time alone misses a switch.
+  const readIdentities = () => configFiles().map((path) => {
     try {
-      return statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+      const info = statSync(path, { throwIfNoEntry: false });
+      return info ? [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":") : "missing";
     } catch {
       return null;
     }
   });
-  let mtimes = readMtimes();
+  let identities = readIdentities();
   let checkedAt = Date.now();
   const config = loadConfig();
   const adapters = options.adapters ?? backendAdapters(config);
@@ -950,9 +952,9 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       const now = Date.now();
       if (!force && now - checkedAt < (options.configTtlMs ?? 2000)) return;
       checkedAt = now;
-      const next = readMtimes();
-      if (next.length === mtimes.length && next.every((mtime, i) => mtime === mtimes[i])) return;
-      mtimes = next;
+      const next = readIdentities();
+      if (next.length === identities.length && next.every((identity, i) => identity === identities[i])) return;
+      identities = next;
       let replacement: ConfigSnapshot;
       try {
         if (next.includes(null)) throw new Error("config stat failed");

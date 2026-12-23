@@ -176,6 +176,33 @@ test("run_start reloads policy and agents_list reports invalid config until reco
   assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
 });
 
+test("a stricter config with the same time and size applies to the very next run", async (t) => {
+  // The files in the Nix store all carry one modification time; a switch only moves the link.
+  const { call, request, configPath } = await setup(t);
+  const original = await readFile(configPath, "utf8");
+  const strict = JSON.stringify({ backends: { claude: { enabled: false } } }).padEnd(original.length);
+  assert.equal(strict.length, original.length);
+  const [before, after] = [configPath + ".before", configPath + ".after"];
+  await writeFile(before, original);
+  await writeFile(after, strict);
+  await utimes(before, 1, 1);
+  await utimes(after, 1, 1);
+  const point = async (to: string) => {
+    await symlink(to, configPath + ".link");
+    await rename(configPath + ".link", configPath);
+  };
+  await point(before);
+  assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
+  await point(after);
+  assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
+  await rm(configPath);
+  await call("run_start", request(), undefined, true);
+  assert.equal((await call("agents_list")).server.config_error, undefined, "no file means the defaults");
+  await symlink(configPath, configPath);
+  await call("run_start", request(), undefined, true);
+  assert.equal((await call("agents_list")).server.config_error, "invalid_config");
+});
+
 test("the tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
   const { tools } = await setup(t);
   const hints = (readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean) =>

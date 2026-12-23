@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a changed config applies to the very next run, also when the new file has the same modification time, as every file
+  in the Nix store has. Before, a stricter policy could stay without effect until the server restarted.
 - Fixed: a read-only Claude run asked for `haiku` is answered by Haiku. Claude Code answers that alias with Sonnet in plan
   mode, so agent-mcp now passes Haiku's full name there (#210).
 - Added: `compact: true` with `resume_session` (CLI `--compact`) compacts a Codex (app server) or agy (ACP) session

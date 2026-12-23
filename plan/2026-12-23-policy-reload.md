@@ -64,6 +64,10 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test --test-name-pattern="very next run|reloads policy" test/server.test.ts` → 2 passed, 0 failed
+- 1 red: `node --test --test-name-pattern="very next run" test/server.test.ts` → failed: the run started under the replaced policy
+- O1: `lint, both type checks and all tests, in 12 parallel parts` → 1078 passed, 0 failed, 1 skipped
+
 ## Review triage
 
 - codex-plan r1: 1 finding
