@@ -915,10 +915,10 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   // Every file in the Nix store has the same modification time, so the time alone misses a switch.
   const readIdentities = () => configFiles().map((path) => {
     try {
-      const info = statSync(path, { throwIfNoEntry: false });
-      return info ? [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":") : "missing";
-    } catch {
-      return null;
+      const info = statSync(path);
+      return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : null;
     }
   });
   let identities = readIdentities();

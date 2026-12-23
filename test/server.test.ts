@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { ACP_PROBE_KEY, guardHash, recordProbe } from "../src/probes.ts";
 import { dirname, join } from "node:path";
@@ -195,12 +195,28 @@ test("a stricter config with the same time and size applies to the very next run
   assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
   await point(after);
   assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
+  const listed = async () => {
+    await call("run_start", request("claude", { kind: "implement" }), undefined, true);
+    const { server, backends } = await call("agents_list");
+    return { error: server.config_error, claude: !backends[0].problems.includes("disabled in config") };
+  };
+  assert.deepEqual(await listed(), { error: undefined, claude: false });
   await rm(configPath);
-  await call("run_start", request(), undefined, true);
-  assert.equal((await call("agents_list")).server.config_error, undefined, "no file means the defaults");
-  await symlink(configPath, configPath);
-  await call("run_start", request(), undefined, true);
-  assert.equal((await call("agents_list")).server.config_error, "invalid_config");
+  assert.deepEqual(await listed(), { error: undefined, claude: true }, "no file means the defaults");
+  const folder = dirname(configPath);
+  await rename(folder, folder + ".away");
+  await writeFile(folder, "");
+  assert.deepEqual(await listed(), { error: "invalid_config", claude: true });
+  await rm(folder);
+  await rename(folder + ".away", folder);
+  await writeFile(configPath, strict);
+  assert.deepEqual(await listed(), { error: undefined, claude: false });
+  if (process.getuid?.() === 0) return;
+  await writeFile(configPath, original, { mode: 0o600 });
+  await chmod(configPath, 0);
+  assert.deepEqual(await listed(), { error: "invalid_config", claude: false }, "the last valid policy stays");
+  await chmod(configPath, 0o600);
+  assert.deepEqual(await listed(), { error: undefined, claude: true });
 });
 
 test("the tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
