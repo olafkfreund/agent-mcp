@@ -209,7 +209,7 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
 
 test("doctor reports Claude interrupt support only for the tested version", { timeout: 30_000 }, async (t) => {
   const { env, stateDir, script } = await home(t);
-  for (const [version, status] of [["2.1.332", "ok"], ["2.9.0", "warn"]]) {
+  for (const [version, status] of [["2.1.357", "ok"], ["2.9.0", "warn"]]) {
     const binary = await script(`claude-${status}`, `case "$1" in
   --version) echo "${version} (Claude Code)" ;;
   auth) echo '{"loggedIn":true,"authMethod":"claude.ai","email":"SENTINEL@example.invalid"}' ;;
@@ -563,7 +563,7 @@ test("doctor --json prints one object without identifiers and exits nonzero on a
 test("doctor exits 0 with the claude terms warning and no failure, and agy terms is ok", { timeout: 30_000 }, async (t) => {
   const { root, env, script } = await home(t);
   const claude = await script("claude", `case "$1" in
-  --version) echo "2.1.332 (Claude Code)" ;;
+  --version) echo "2.1.357 (Claude Code)" ;;
   auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
 esac`);
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
@@ -2140,7 +2140,7 @@ test("doctor --probe-if-changed probes only a legacy record's stale guard, and o
 test("doctor --probe-if-changed --json adds probed and keeps the exit status; plain --json is unchanged (#124)", { timeout: 30_000 }, async (t) => {
   const { root, env, script } = await home(t);
   const claude = await script("claude", `case "$1" in
-  --version) echo "2.1.332 (Claude Code)" ;;
+  --version) echo "2.1.357 (Claude Code)" ;;
   auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
 esac`);
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
@@ -2150,7 +2150,7 @@ esac`);
   const changed = await exec([cli, "doctor", "--backend", "claude", "--json", "--probe-if-changed"], env, root);
   assert.deepEqual(Object.keys(JSON.parse(plain.stdout)), ["checks"]);
   assert.deepEqual(JSON.parse(changed.stdout).checks, JSON.parse(plain.stdout).checks);
-  assert.deepEqual(JSON.parse(changed.stdout).probed, [{ backend: "claude", version: "2.1.332", result: "skipped", probes: [] }]);
+  assert.deepEqual(JSON.parse(changed.stdout).probed, [{ backend: "claude", version: "2.1.357", result: "skipped", probes: [] }]);
   assert.equal(changed.code, plain.code);
   // A backend whose binary is missing: version null, not_run, exit 1.
   await write({ claude: { binary: join(root, "no-such-claude") } });
