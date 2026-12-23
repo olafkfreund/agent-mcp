@@ -66,9 +66,13 @@ None yet.
 
 - 1: `node --test --test-name-pattern="very next run|reloads policy" test/server.test.ts` → 2 passed, 0 failed
 - 1 red: `node --test --test-name-pattern="very next run" test/server.test.ts` → failed: the run started under the replaced policy
-- O1: `lint, both type checks and all tests, in 12 parallel parts` → 1078 passed, 0 failed, 1 skipped
+- O1: `lint, both type checks and all tests, in 12 parallel parts` → 1078 passed, 0 failed, 1 skipped; after the review fixes, `node --test test/server.test.ts test/config.test.ts test/configure.test.ts` → 113 passed, 0 failed
 
 ## Review triage
 
 - codex-plan r1: 1 finding
 - codex-plan r1 F1 the next call can use the old policy for two seconds => fixed (plan/2026-12-23-policy-reload.md)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 a parent that is not a folder counts as a missing config => fixed (src/server.ts)
+- codex-diff r1 F2 the test does not prove that removing the file restores the defaults => fixed (test/server.test.ts)
+- codex-diff r1 F3 no test for a file that cannot be read => fixed (test/server.test.ts)
