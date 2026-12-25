@@ -243,6 +243,9 @@ test("the follow CLI skips config and the run manager and leaves all state bytes
     '    throw new Error("unexpected import");',
     '  }',
     '  return result;',
+    '}, load(url, context, next) {',
+    '  if (url.includes("/node_modules/ajv/")) throw new Error("unexpected import");',
+    '  return next(url, context);',
     '} });',
   ].join("\n"));
   await plant("orphan", { state: "running", owner: { pid: process.pid, start_time: "0" } });

@@ -13,7 +13,7 @@ import { clients, install, type Client } from "./install.ts";
 import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
-import { backendAdapters } from "./server.ts";
+import { backendAdapters } from "./backends/all.ts";
 import { BACKENDS, FINAL_STATES, KINDS, RUN_STATES, UNFINISHED, validId } from "./states.ts";
 import { cleanConfirmed, cleanWorktrees } from "./worktrees.ts";
 import { saveCleanupToken, useCleanupToken, type CleanupKind } from "./cleanup.ts";

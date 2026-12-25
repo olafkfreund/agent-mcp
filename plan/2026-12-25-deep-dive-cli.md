@@ -365,7 +365,7 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1: both new guards failed first with `unexpected import` (follow CLI loading `ajv`, `config show` loading the MCP SDK); after the change `test/follow.test.ts` 14/14, `test/schema-check.test.ts` 3/3, `--test-name-pattern="MCP SDK" test/cli.test.ts` 1/1; `active`, `cli`, `policy`, `server`, `doctor`, `package` tests 186/186; lint and both `tsc` runs clean.
 
 ## Review triage
 

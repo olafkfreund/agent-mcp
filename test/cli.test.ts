@@ -762,6 +762,20 @@ test("config show prints the effective config and config commands redact secret 
   assert.doesNotMatch(failed.stdout + failed.stderr, /SECRET-SENTINEL/);
 });
 
+test("config show does not load the MCP SDK", async (t) => {
+  const { root, env } = await configHome(t);
+  const hook = join(root, "preload.mjs");
+  await writeFile(hook, [
+    'import { registerHooks } from "node:module";',
+    'registerHooks({ load(url, context, next) {',
+    '  if (url.includes("/node_modules/@modelcontextprotocol/")) throw new Error("unexpected import");',
+    '  return next(url, context);',
+    '} });',
+  ].join("\n"));
+  const shown = await exec(["--import", hook, cli, "config", "show"], env, root);
+  assert.equal(shown.code, 0, shown.stderr);
+});
+
 test("the herdr probe passes only when stdio passes through, and launch uses the recorded result",
   { timeout: 30_000 }, async (t) => {
     const { root, env, stateDir, script, shim } = await home(t);

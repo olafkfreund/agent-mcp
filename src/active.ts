@@ -1,5 +1,5 @@
 // `agent-mcp runs --active [--short]` (#37): the active runs from the index, for a status line.
-// Lightweight imports only: no config, no zod, no reconcile, no writes.
+// Lightweight imports only: no config, no zod, no Ajv, no reconcile, no writes.
 import { constants } from "node:fs";
 import { open, readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
