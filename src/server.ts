@@ -503,13 +503,6 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         fitted.add(name);
         log(`${name}: dropped reply fields this version does not declare`);
       }
-      if (name === "runs_list") {
-        // A record this version cannot show (an unknown state, a missing field) must not fail the whole list.
-        const rows = structuredContent.runs as unknown[];
-        const shown = rows.filter((row) => outputSchemas.runs_list.shape.runs.element.safeParse(row).success);
-        if (shown.length < rows.length) log(`runs_list left out ${rows.length - shown.length} runs this version cannot show`);
-        structuredContent.runs = shown;
-      }
       if (ignored) structuredContent.ignored_input = true;
       const isBatch = name === "run_batch" || name === "batch_status";
       // A dry run_start (#65) has neither `refused` nor `state`: its answer, admitted or refused, is not an error.
@@ -524,7 +517,8 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       // The runs this reply reports: its own run, or a batch's members (#36).
       const reports = [structuredContent, ...(Array.isArray(structuredContent.members) ? structuredContent.members : [])]
         .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && typeof entry.run_id === "string");
-      const own = new Set(reports.map((entry) => entry.run_id as string));
+      // A tool failure reports no run, so the run's own notice still goes out.
+      const own = new Set(toolFailed ? [] : reports.map((entry) => entry.run_id as string));
       for (const entry of reports) {
         // A real final report carries the verdict or result; a tool error that names the run (a read past its
         // deadline) does not, and must not hide the run's own notice later.
@@ -717,7 +711,21 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       cwd: z.string().refine(isAbsolute, "must be an absolute path").optional(),
       backend: runRequestSchema.shape.backend.optional(), kind: runRequestSchema.shape.kind.optional(),
     }),
-    async (input, at) => ({ runs: await manager.list({ ...input, deadlineAt: at }) }),
+    async (input, at) => {
+      const schema = outputSchemas.runs_list.shape.runs.element;
+      let hidden = 0;
+      // A record this version cannot show (an unknown state, a missing field) must not fail the whole list.
+      const shows = (run: unknown) => {
+        const row: unknown = JSON.parse(JSON.stringify(run));
+        dropUnknownKeys(schema, row);
+        const shown = schema.safeParse(row).success;
+        if (!shown) hidden++;
+        return shown;
+      };
+      const runs = await manager.list({ ...input, deadlineAt: at, shows });
+      if (hidden) log(`runs_list left out ${hidden} runs this version cannot show`);
+      return { runs };
+    },
     (_input, reason) => ({ runs: [], reason }));
 
   tool("config_preview", "Preview a JSON merge patch or ask for guided configuration.",

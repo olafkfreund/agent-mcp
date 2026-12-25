@@ -1039,11 +1039,13 @@ test("replies drop the keys a newer server wrote, and runs_list leaves out recor
     worktree: { path: "/w", branch: "b", ...extra },
     review: { state: "skipped", ...extra },
   });
-  await seed("odd-state", { state: "zz_state" });
-  await seed("no-model", { model: undefined });
+  await seed("odd-state", { state: "zz_state", created_at: Date.now() + 1000 });
+  await seed("no-model", { model: undefined, created_at: Date.now() + 1000 });
 
   const listed = await call("runs_list");
   assert.deepEqual(listed.runs.map((run: Output) => run.run_id), ["newer"]);
+  // The two hidden records are newer, and must not use up the limit.
+  assert.deepEqual((await call("runs_list", { limit: 1 })).runs.map((run: Output) => run.run_id), ["newer"]);
   const status = await call("run_status", { run_id: "newer", wait_s: 0, until: "terminal" });
   const result = await call("run_result", { run_id: "newer" });
   assert.deepEqual([status.result.usage, result.usage], [{ total_tokens: 1 }, { total_tokens: 1 }]);
@@ -1053,7 +1055,7 @@ test("replies drop the keys a newer server wrote, and runs_list leaves out recor
   assert.doesNotMatch(server.stderr(), /zz_/);
   // One line per tool and server process.
   assert.equal(server.stderr().match(/run_result: dropped reply fields/g)?.length, 1);
-  assert.match(server.stderr(), /runs_list left out 2 /);
+  assert.equal(server.stderr().match(/runs_list left out 2 /g)?.length, 2);
 });
 
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 60_000 }, async (t) => {
@@ -2091,6 +2093,23 @@ test("a tool failure on a run is an error reply, not a failed run", { timeout: 2
     await writeFile(join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json"), "{ damaged");
     assert.equal((await server.call(name, { run_id }, undefined, true)).reason, "internal_error", name);
   }
+});
+
+test("a tool failure on a finished run still delivers its finish notice", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t);
+  const { run_id } = await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  // Read as a resource, which takes no notices.
+  while ((await server.read(`agent-mcp://runs/${run_id}`)).state !== "succeeded") await sleep(25);
+  await writeFile(join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json"), "{ damaged");
+  let finished: Output[] = [];
+  // The notice follows the final record by a moment.
+  for (let i = 0; i < 40 && !finished.length; i++) {
+    const failed = await server.call("run_status", { run_id, wait_s: 0 }, undefined, true);
+    assert.equal(failed.reason, "internal_error");
+    finished = failed.finished ?? [];
+    if (!finished.length) await sleep(25);
+  }
+  assert.deepEqual(finished.map((run) => [run.run_id, run.state]), [[run_id, "succeeded"]]);
 });
 
 test("invalid_request names the refused input, never its value", { timeout: 20_000 }, async (t) => {

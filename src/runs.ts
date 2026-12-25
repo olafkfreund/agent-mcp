@@ -2100,6 +2100,8 @@ export class RunManager {
 
   async list(options: Partial<Deadline> & {
     state?: RunState | "active"; limit?: number; cwd?: string; backend?: string; kind?: string;
+    /** Whether the caller can show this row; one it cannot show does not count towards the limit. */
+    shows?: (row: ReturnType<typeof summary<Meta>>) => boolean;
   } = {}) {
     const read = async () => {
       await this.ready;
@@ -2110,15 +2112,15 @@ export class RunManager {
         && (!backend || meta.request?.backend === backend) && (!kind || meta.request?.kind === kind))
         .sort((a, b) => b.created_at - a.created_at);
       const limit = Math.max(0, options.limit ?? 50);
-      if (!options.cwd) return matching.slice(0, limit).map(summary);
-      // The directory check reads files, so it runs from the newest on and stops at the limit.
-      const belongs = await inProject(this.stateDir, options.cwd);
-      const found: typeof matching = [];
+      const belongs = options.cwd ? await inProject(this.stateDir, options.cwd) : () => true;
+      const rows: ReturnType<typeof summary<Meta>>[] = [];
       for (const meta of matching) {
-        if (found.length >= limit) break;
-        if (meta.request && await belongs(meta)) found.push(meta);
+        if (rows.length >= limit) break;
+        if (!belongs(meta)) continue;
+        const row = summary(meta);
+        if (options.shows?.(row) ?? true) rows.push(row);
       }
-      return found.map(summary);
+      return rows;
     };
     return this.bounded(read(), options);
   }

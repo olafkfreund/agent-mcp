@@ -303,6 +303,12 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
 - 5: the `setup()` check also fails a test on the `runs_list left out` line, so a row hidden by a schema gap is caught too.
 - 7: `test/runs.test.ts` "terminal status waits a second through a queued run's start and first event" reads events on a
   `terminal` poll without a cursor, which the trap did not list: it now passes `after_event: 0`.
+- 5: `runs_list` checks each row before the limit is reached, not after: a record it cannot show no longer uses up `limit`.
+  `list()` takes the check as `shows`; the log line counts the records skipped on the way to the limit.
+- 6: a reply that says the tool failed no longer drops the run's own finish notice: it carries it in `finished`.
+- 10: `inProject()` matches by worktree path instead of by the run's own id, so chained reviews and runs resumed in a worktree
+  that agent-mcp created are listed too. It reads the worktree records once per call. A record without a string `cwd` never
+  matches; before, it failed the whole call.
 
 ## Evidence
 
@@ -348,9 +354,19 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
 - 12: `node --test test/server.test.ts test/package.test.ts` 99 pass, 0 fail (exit 0); lint and both tsc runs clean. The new test
   failed first with `0 characters`: the server sent no instructions. The instructions are 521 characters. `tools/list` is 42656 B
   over stdio (before: about 40.4 KB; the limit is 43 KB), and this step does not change it. The skill stays at 149 lines.
+- Review fixes (5, 6, 10): with the fixes taken out in a scratch copy, the three changed or new tests fail; with them they pass.
 
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
 
 None yet.
+- claude-diff r1: 6 findings
+- claude-diff r1 F1 The new config_preview text says an unreadable or invalid config file returns `invalid_config` "before any settings form is shown". That holds only for the base file. The new `baseConfig()` guard in src/server.ts reads only config.json. With a broken AGENT_MCP => fixed (review fixes commit)
+- claude-diff r1 F2 A tool-error reply still swallows the run's queued finish notice. Step 6 defines such a reply as describing the call and not the run (`toolFailed`), but the notice code still treats it as a report on the run: `own` contains its run_id, so `notices.take()` remo => fixed (review fixes commit)
+- claude-diff r1 F3 `runs_list` leaves out records it cannot show only after `manager.list()` has applied `limit`, so hidden records use up the limit. With a newer server sharing the state directory, `runs_list {limit: 1}` answers an empty list while a showable run exists, and la => fixed (review fixes commit)
+- claude-diff r1 F4 The `until: "any"` text says that when another run finishes, `finished` names that run, and gives two simultaneous `any` waits as the only exception. In fact any tool reply delivered at the same moment can take the notice, including the `run_start` that is wai => fixed (review fixes commit)
+- claude-diff r1 F5 `runs_list` with `cwd` set to a repository misses most runs that work in that repository's worktrees. Only the run that created a worktree has a `worktrees/<run_id>.json` record. These runs are left out: the chained review of that run (`review_by`), a follow-u => fixed (review fixes commit)
+- claude-diff r1 F6 One stored record whose `request` has no string `cwd` makes every `runs_list` call with `cwd` fail, unless `limit` is reached before that record. `inside(root, undefined)` throws in `path.relative`, and `list()` only guards against a missing `request`. This go => fixed (review fixes commit)
+- claude-diff r2: 0 findings
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)

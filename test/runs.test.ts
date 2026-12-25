@@ -6649,7 +6649,7 @@ test("runs_list filters by directory, backend, kind and active before the limit"
   await symlink(repo, join(root, "link"));
   await mkdir(join(stateDir, "worktrees"), { recursive: true });
   let at = 0;
-  const write = async (id: string, cwd: string, fields: { state?: string; backend?: string; kind?: string } = {}) => {
+  const write = async (id: string, cwd: string | undefined, fields: { state?: string; backend?: string; kind?: string } = {}) => {
     await mkdir(join(stateDir, "runs", id), { recursive: true });
     await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
       run_id: id, state: fields.state ?? "succeeded", model: "m", created_at: ++at,
@@ -6658,22 +6658,32 @@ test("runs_list filters by directory, backend, kind and active before the limit"
   };
   await write("top", repo, { state: "running", backend: "codex" });
   await write("sub", join(repo, "sub"), { kind: "review" });
-  // A run started in a linked worktree elsewhere; only its worktree record ties it to the repository.
+  // Runs in a linked worktree elsewhere; only the worktree record of the run that made it ties them to the repository.
   await write("tree", join(root, "elsewhere"), { state: "queued", kind: "implement" });
-  await writeFile(join(stateDir, "worktrees", "tree.json"), JSON.stringify({ common_dir: join(repo, ".git") }));
-  await write("damaged", join(root, "elsewhere"));
+  await writeFile(join(stateDir, "worktrees", "tree.json"), JSON.stringify({
+    path: join(root, "elsewhere"), common_dir: join(repo, ".git"),
+  }));
+  await write("tree-review", join(root, "elsewhere"), { kind: "review" });
+  await write("tree-resumed", join(root, "elsewhere", "sub"));
+  await write("other-tree", join(root, "elsewhere-2"));
+  await writeFile(join(stateDir, "worktrees", "other-tree.json"), JSON.stringify({
+    path: join(root, "elsewhere-2"), common_dir: join(`${repo}-other`, ".git"),
+  }));
+  await write("damaged", join(root, "elsewhere-3"));
   await writeFile(join(stateDir, "worktrees", "damaged.json"), "{");
   await write("sibling", `${repo}-other`);
+  await write("no-cwd", undefined);
 
   const ids = async (options: Parameters<RunManager["list"]>[0]) =>
     (await manager.list(options)).map((run) => run.run_id);
-  assert.deepEqual(await ids({ cwd: repo }), ["tree", "sub", "top"]);
-  assert.deepEqual(await ids({ cwd: join(root, "link") }), ["tree", "sub", "top"]);
+  const all = ["tree-resumed", "tree-review", "tree", "sub", "top"];
+  assert.deepEqual(await ids({ cwd: repo }), all);
+  assert.deepEqual(await ids({ cwd: join(root, "link") }), all);
   assert.deepEqual(await ids({ cwd: join(repo, "sub") }), ["sub"]);
-  assert.deepEqual(await ids({ cwd: `${repo}-other` }), ["sibling"], "a directory that is gone still matches");
+  assert.deepEqual(await ids({ cwd: `${repo}-other` }), ["sibling", "other-tree"], "a directory that is gone still matches");
   assert.deepEqual(await ids({ backend: "codex", limit: 1 }), ["top"]);
-  assert.deepEqual(await ids({ kind: "review", limit: 1 }), ["sub"]);
+  assert.deepEqual(await ids({ kind: "review", limit: 1 }), ["tree-review"]);
   assert.deepEqual(await ids({ state: "active" }), ["tree", "top"]);
-  assert.deepEqual(await ids({ cwd: repo, limit: 2 }), ["tree", "sub"]);
+  assert.deepEqual(await ids({ cwd: repo, limit: 4 }), all.slice(0, 4));
   assert.deepEqual(await ids({ cwd: join(repo, "sub"), limit: 1 }), ["sub"]);
 });

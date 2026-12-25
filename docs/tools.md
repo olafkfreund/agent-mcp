@@ -353,8 +353,9 @@ from the start.
 finishes or its notice is already waiting: `finished` names that run
 ([Finished runs in replies](#finished-runs-in-replies)) and the rest describes
 the run you asked for, which may still be running. It covers runs of this
-server only. Of two such waits at once, one may answer without `finished`,
-because the other took the notice.
+server only. Any other reply sent at the same moment may take the notice, for
+example a `run_start` waiting for the run that finished. The wait then answers
+early without `finished`: call again, or use `runs_list`.
 
 - `waiting_on` (#66), on a `queued` run only, names the limit it waits on,
   the first that applies in this order: `global` (the server is at
@@ -454,7 +455,10 @@ Input: `state?`, `limit?` (at most 200, default 50), `cwd?`, `backend?`,
 `kind?`. `state` is one run state, or `active` for every run that is not
 final (`queued`, `running`, `reviewing`, `cancelling`). `cwd` is an absolute
 path: it lists the runs started in that directory or below it, and, when it is
-a repository's top folder, the runs started in that repository's worktrees.
+a repository's top folder, every run in a worktree agent-mcp created from it,
+chained reviews and resumed runs included. Runs in worktrees you made
+yourself, or whose worktree record is gone, are found by the worktree's own
+path only.
 The filters apply before `limit`. Output: `runs`, newest
 first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 (`backend`, `kind`, `cwd`, `role`, `timeout_s`, `review_by?`), the times,
@@ -465,8 +469,8 @@ first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 backend retry. A refusal is listed with `refused: true`. A read that runs past
 the tool deadline replies `runs: []` with `reason: "deadline_exceeded"`
 rather than an empty list that looks like no runs. Records this version cannot
-show (a state it does not know, a missing field) are left out, and the server
-log gives their number.
+show (a state it does not know, a missing field) are left out and do not
+count towards `limit`; the server log gives the number skipped.
 
 ### config_preview
 
@@ -478,8 +482,8 @@ A successful preview returns `preview_id`, `target`, `managed`, the
 redacted effective `config`, a redacted base `diff`, the `loosening` list
 and `next`. `overlay_overrides` lists any paths where the overlay overrides
 the merged base. An invalid patch returns `invalid_patch`. An unreadable or
-invalid config file returns `invalid_config` with the file as `target`,
-before any settings form is shown. An unanswered, declined or cancelled
+invalid config file returns `invalid_config` with the file as `target`; for
+the base file, before any settings form is shown. An unanswered, declined or cancelled
 settings form may return `declined`.
 
 ### config_apply
