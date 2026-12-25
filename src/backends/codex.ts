@@ -1173,7 +1173,10 @@ export function codexAdapter(config: Config, options: {
       timeout.abort();
       rpc.shutdown();
       await rpc.closed;
+      // stopGroup() waits on unref'd timers: without a ref'd handle `agent-mcp doctor` exits mid-await (#7).
+      const keepAlive = setInterval(() => {}, 60_000);
       await stopGroup(rpc.pid, startTime, INSPECT_KILL_MS).catch(() => false);
+      clearInterval(keepAlive);
     }
   }
 

@@ -23,6 +23,8 @@ files:
   - src/server.ts
   - test/codex.test.ts
   - test/runs.test.ts
+  - test/server.test.ts
+  - test/fake-adapter.ts
   - docs/adapters.md
   - docs/security.md
   - docs/tools.md
@@ -256,6 +258,16 @@ Revert the merge. No stored format changes: older versions read the new records,
 
 - Step 2: the start time is read as the first statement inside the `try`, not directly after `await connect()`. It is the same turn, with no
   `await` between; a read of `/proc` that throws now still shuts the app-server down instead of leaving it running.
+- Step 2, after review: `inspect()` holds a ref'd timer while it stops the group. Without it a leftover process made `agent-mcp doctor`
+  exit with 13 and no report, because `stopGroup()` waits on unref'd timers.
+- Step 7, after review: `docs/security.md` says that sub-agent events exist on the app-server transport only.
+- Step 8, after review: a test in `test/server.test.ts` covers that `agents_list` uses the kept listing. It needs the new option
+  `numberListings` in `test/fake-adapter.ts`, which numbers each listing. Both files were added to `files:`.
+- Step 9, after review: the docs name Codex 0.172, not 0.178 as the step says: the one recording of a native review is from 0.172.0. They
+  also say that a follow-up on a native review has usage, and that nobody checked whether a parent's total includes its sub-agents.
+- Step 4, open for the owner, code as planned: an exec run that is cancelled or times out while Codex reconnects no longer logs Codex's
+  message, only `backend_error_reported`; before, `runs why` showed it. Writing the kept message whenever the run did not succeed
+  would restore it, but O5 and the spec allow an `error` event only for a failed run.
 
 ## Evidence
 
@@ -288,9 +300,23 @@ Revert the merge. No stored format changes: older versions read the new records,
 - 9: `grep -n 'no usage' docs/adapters.md docs/tools.md` → exit 0, one match in each file (docs/adapters.md:63, docs/tools.md:830). `npm run lint`
   → exit 0; `npx tsc --noEmit` and `npx tsc --noEmit -p tsconfig.test.json` → exit 0. No source file changed, so no test file was run.
 - 9 red: the same grep on the old text → exit 1, no lines.
+- After review: `node --test test/codex.test.ts` → 127 tests, 126 pass, 1 skipped; `test/server.test.ts` 73 pass, `test/doctor.test.ts` 3 pass, 0 fail
+  each. `npm run lint` and both type checks → exit 0. Red: the top-level inspection on the code before the fix → exit code 13; the
+  `agents_list` test with `adapter.describe()` in `src/server.ts` → `listing-2`, expected `listing-1`.
 
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
 
 None yet.
+- claude-diff r1: 7 findings
+- claude-diff r1 F1 Step 2 breaks `agent-mcp doctor` when a Codex probe or listing leaves a process behind: the command exits with code 13 and prints no report. `stopGroup()` waits on unref'd timers, and plain doctor holds no ref'd handle while it awaits `adapter.probe()` and `ad => fixed (review fixes commit)
+- claude-diff r1 F2 Step 4 drops the backend's message for an exec run that is cancelled or timed out while Codex reconnects. The `error` event is now written only when the status is `failed`, and a cancelled run has no `error` in its outcome, so the log holds only `backend_error => open: The behaviour is real, but it is what the approved spec and plan prescribe: one error event when the run has ended as failed (plan decision 'Retries', O5). Reversing that is the owner's decision, so the code is unchanged. The plan's Deviations names the loss a
+- claude-diff r1 F3 The new sentence says that with `allow_delegate` Codex's sub-agents show as `subagent` events. That holds only on the app-server transport. In exec mode (`profile_mode: "exec"` or a role with a profile) the adapter reports nothing for sub-agents, although the  => fixed (review fixes commit)
+- claude-diff r1 F4 No test covers that `agents_list` goes through `manager.info(adapter)`. Outcome O9 ("one listing a minute") is proven only for `RunManager.info()` called directly and for the Codex probe; the one-line wiring in `describeBackend()` can be reverted without any t => fixed (review fixes commit)
+- claude-diff r1 F5 The new text attributes the observation to the wrong Codex version. Both docs say "Codex 0.178 sends no token usage for a native review ... from one recording" (docs/adapters.md:62-63, docs/tools.md:830). The only recording that shows this was made with Codex  => fixed (review fixes commit)
+- claude-diff r1 F6 "A native Codex review records no usage ... so it is not counted here" (and docs/adapters.md:63 "Such a run records no usage") is not true for a native review run that takes a follow-up. The follow-up runs as an ordinary turn, so the run records that turn's us => fixed (review fixes commit)
+- claude-diff r1 F7 "The tokens of Codex sub-agents are not counted either" (also docs/tools.md:831, and docs/security.md:376-377 from step 7) is written as a fact, but only half of it was checked. What is shown: the adapter drops `thread/tokenUsage/updated` for any thread other  => fixed (review fixes commit)
+- claude-diff r2: 1 findings
+- claude-diff r2 F1 The fixes for the review findings changed two files that the approved plan does not cover: test/server.test.ts and test/fake-adapter.ts. The plan's `files:` list was not extended. The Deviations section mentions 'a server test' but never the new `numberListing => fixed (review fixes commit)
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)

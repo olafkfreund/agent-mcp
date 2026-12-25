@@ -918,6 +918,13 @@ test("agents_list reports delegation and drops listings that are not names", { t
   assert.equal((await deep.call("agents_list")).backends[0].delegation_allowed, false);
 });
 
+test("deep dive listing: a second agents_list within the minute asks the backend for no new listing", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude", { numberListings: true })] });
+  for (let call = 0; call < 2; call++) {
+    assert.deepEqual((await server.call("agents_list")).backends[0].models, ["listing-1"]);
+  }
+});
+
 test("agents_list reports per-model efforts and tiers and filters unsafe names", { timeout: 20_000 }, async (t) => {
   const fakes = [
     fake("claude", {

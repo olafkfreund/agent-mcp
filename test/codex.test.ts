@@ -7,6 +7,7 @@ import { join, relative } from "node:path";
 import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import { codexAdapter, codexTestedVersion, launch, readLines } from "../src/backends/codex.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
@@ -961,6 +962,19 @@ test("deep dive inspection: a process the app-server left in its group is stoppe
   const pid = Number(readFileSync(pidFile, "utf8"));
   assert.ok(pid > 1);
   assert.equal(alive(pid), false, "the grandchild outlived the inspection");
+
+  // As `agent-mcp doctor` awaits it: at top level, with nothing else holding the event loop (Node exits with 13 otherwise).
+  await rm(pidFile);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { codexAdapter } from ${url("../src/backends/codex.ts")};
+    import { configSchema } from ${url("../src/config.ts")};
+    const config = configSchema.parse({ backends: { codex: { binary: process.argv[1], profile_mode: "app-server" } } });
+    console.log((await codexAdapter(config).describe()).models.join());`, join(fake.cwd, "codex")]);
+  assert.match(stdout, /gpt-6-luna/);
+  const second = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(second > 1);
+  assert.equal(alive(second), false, "the grandchild outlived the top-level inspection");
 });
 
 test("Codex quota reads ordinary windows in the probe and launch contexts without exposing account data", async (t) => {
