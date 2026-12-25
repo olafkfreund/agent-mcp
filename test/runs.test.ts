@@ -15,6 +15,8 @@ import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { readAll } from "../src/route-memory.ts";
 import { aggregate } from "../src/report.ts";
+import { diffSize } from "../src/diff.ts";
+import { progress } from "../src/report.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
@@ -975,7 +977,7 @@ test("terminal status waits a second through a queued run's start and first even
   assert.equal(queued.state, "queued");
 
   const started = performance.now();
-  const poll = manager.status(idOf(queued), { ...deadline(), wait_s: 1, until: "terminal" });
+  const poll = manager.status(idOf(queued), { ...deadline(), after_event: 0, wait_s: 1, until: "terminal" });
   await sleep(50);
   manager.useConfig(config, adapters);
   const status = await poll;
@@ -1247,12 +1249,12 @@ test("an inline result persists privately without leaking the prompt to metadata
   assert.deepEqual({ tier: listed.tier, escalated_from: listed.escalated_from }, labels);
   assert.equal(listed.model, "fake-model");
   assert.equal(listed.retried, undefined);
-  assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
   for (const invalid of [{ tier: "" }, { tier: "pro/fast" }, { tier: "x".repeat(65) },
     { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) },
     { resume_session: "--dangerously-bypass-approvals-and-sandbox" }, { resume_session: "a b" },
     { resume_session: "x\ny" }, { resume_session: "a".repeat(129) }]) {
-    assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request" });
+    assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request", field: Object.keys(invalid)[0] });
   }
   assert.equal(start.mock.calls.length, 1);
   assert.equal((await manager.list(deadline())).length, 1);
@@ -1549,7 +1551,7 @@ test("an output schema that doesn't compile is refused as invalid_request (#64)"
   const start = t.mock.method(adapter, "start");
   const { manager, request } = await setup(t, adapter);
   const refused = await manager.start({ ...request, output_schema: { $ref: "#/nope" } }, deadline());
-  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field: "output_schema" });
   assert.equal(start.mock.callCount(), 0);
   assert.equal((await manager.list(deadline())).length, 0);
 });
@@ -1576,7 +1578,7 @@ async function pruneStore(t: TestContext) {
 }
 
 async function waitStore(t: TestContext) {
-  const { runs, plant, manage } = await pruneStore(t);
+  const { runs, plant, manage, at } = await pruneStore(t);
   await plant("wait", { state: "running", created_at: 0 });
   const dir = join(runs, "wait");
   const finish = async () => {
@@ -1584,10 +1586,48 @@ async function waitStore(t: TestContext) {
     await rename(join(dir, "terminal.tmp"), join(dir, "meta.json"));
   };
   const manager = manage();
-  const wait = (after_event: number, wait_s = 0, until: "event" | "terminal" = "event") =>
-    manager.status("wait", { after_event, wait_s, until, deadlineAt: Infinity });
-  return { wait, finish, log: join(dir, "events.ndjson") };
+  const wait = (after_event?: number, wait_s = 0, until: "event" | "terminal" = "event", deadlineAt = Infinity) =>
+    manager.status("wait", { after_event, wait_s, until, deadlineAt });
+  return { wait, finish, manager, log: join(dir, "events.ndjson"), now: at(0) };
 }
+
+test("until terminal without a cursor returns the line count and no events", async (t) => {
+  const { log, wait } = await waitStore(t);
+  await writeFile(log, (JSON.stringify({ t: 1, type: "text" }) + "\n").repeat(250));
+  const bare = await wait(undefined, 0, "terminal");
+  assert.deepEqual([bare?.events, bare?.after_event], [[], 250]);
+  const first = await wait(0, 0, "terminal");
+  assert.deepEqual([first?.events.length, first?.after_event], [100, 100]);
+});
+
+test("a tick reads only the log lines it has not read", async (t) => {
+  const { log, manager } = await waitStore(t);
+  const call = JSON.stringify({ t: 1, type: "tool_call", name: "read" }) + "\n";
+  await writeFile(log, call + call);
+  const tail = { cursor: { offset: 0, partial: Buffer.alloc(0) }, activity: progress() };
+  assert.equal(await manager.describe("wait", tail), "running, 2 tool calls, last read");
+  await writeFile(log, "x".repeat(2 * call.length - 1) + "\n" + call);
+  assert.equal(await manager.describe("wait", tail), "running, 3 tool calls, last read");
+  // A page counts a damaged line and leaves out a partial last one.
+  await writeFile(log, call + "{torn\n" + call + '{"t":2');
+  const page = await manager.events("wait", 1, 10);
+  assert.deepEqual([page?.events.length, page?.total, page?.next], [1, 3, undefined]);
+});
+
+test("consecutive message deltas are one counted entry", async (t) => {
+  const { log, wait } = await waitStore(t);
+  const types = ["message_delta", "message_delta", "message_delta", "tool_call", "message_delta"];
+  await writeFile(log, types.map((type, t) => JSON.stringify({ t, type }) + "\n").join(""));
+  const status = await wait(0);
+  assert.deepEqual(status?.events, [{ t: 0, type: "message_delta", n: 3 }, { t: 3, type: "tool_call" }, { t: 4, type: "message_delta" }]);
+  assert.equal(status?.after_event, 5);
+});
+
+test("a poll ends before the tool deadline and keeps progress", async (t) => {
+  const { wait, now } = await waitStore(t);
+  const status = await wait(undefined, 3, "terminal", now + 2000);
+  assert.deepEqual(status?.progress, { tool_calls: 0 });
+});
 
 test("incremental wait reads an idle log less than twice", { skip: !linux }, async (t) => {
   const { log, wait } = await waitStore(t);
@@ -2082,6 +2122,63 @@ test("an implement run that changes files stores its diff; one that changes noth
   assert.equal((await manager.result(quiet, deadline()))?.diff, undefined);
   assert.equal(await manager.diffText(quiet), undefined);
   assert.equal(await manager.diffText("bad.id"), undefined);
+});
+
+test("an implement result gives the size of its change (features-caller:7)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let change: (cwd: string) => Promise<unknown> = async () => {};
+  adapter.start = async (spec, sink) => {
+    await change(spec.cwd);
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request, stateDir } = await setup(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await writeFile(join(cwd, "a.txt"), "1\n2\n3\n");
+  await writeFile(join(cwd, "moved"), "same content\n");
+  await writeFile(join(cwd, "blob"), Buffer.from([0, 1, 2]));
+  await git(cwd, "add", ".");
+  await git(cwd, "commit", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const run = async (next: typeof change, state: RunState = "succeeded") => {
+    change = next;
+    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+    await statusIs(manager, id, state);
+    const result = await manager.result(id, deadline());
+    const file = join(stateDir, "runs", id, "diff.patch");
+    const bytes = result?.diff ? (await stat(file)).size : 0;
+    await git(linked, "add", ".");
+    await git(linked, "commit", "--allow-empty", "-m", "keep");
+    return { id, file, bytes, size: result?.diff_size };
+  };
+
+  const edit = await run((at) => writeFile(join(at, "a.txt"), "1\n3\n4\n5\n6\n"));
+  assert.deepEqual(edit.size, { added: 3, deleted: 1, bytes: edit.bytes });
+  const binary = await run(async (at) => {
+    await rename(join(at, "moved"), join(at, "renamed"));
+    await writeFile(join(at, "blob"), Buffer.from([0, 9, 9, 9]));
+  });
+  assert.deepEqual(binary.size, { added: 0, deleted: 0, bytes: binary.bytes });
+  const big = await run((at) => writeFile(join(at, "big"), `${"x".repeat(60)}\n`.repeat(20_000)));
+  assert.deepEqual(big.size, { added: 20_000, deleted: 0, bytes: big.bytes, cut: true });
+  assert.equal((await run(async () => {}, "failed")).size, undefined);
+
+  // A file of exactly 1 MiB is whole; a failed read or git call gives no size.
+  const tree = await git(linked, "rev-parse", "HEAD^{tree}");
+  const same = { workspace_unverified: false as const, branch: null, head: null, tree, indexTree: tree, indexEmpty: true };
+  const exact = join(root, "exact.patch");
+  await writeFile(exact, "x".repeat(1_048_576));
+  assert.deepEqual(await diffSize(linked, same, same, exact), { added: 0, deleted: 0, bytes: 1_048_576 });
+  assert.equal(await diffSize(linked, same, same, join(root, "missing")), undefined);
+  assert.equal(await diffSize(root, same, same, exact), undefined);
+
+  const metaFile = join(stateDir, "runs", edit.id, "meta.json");
+  const { diff_size, ...older } = JSON.parse(await readFile(metaFile, "utf8"));
+  assert.deepEqual(diff_size, edit.size);
+  await writeFile(metaFile, JSON.stringify(older));
+  const read = await manager.result(edit.id, deadline());
+  assert.ok(read?.diff && !("diff_size" in read));
 });
 
 test("captureDiff keeps exactly 1 MiB whole, cuts more with a marker, and leaves nothing on failure", async (t) => {
@@ -3546,7 +3643,7 @@ test("timeout_s above 2 147 483 s is refused in single and batch input (#59)", a
     ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, policy: { ...config.policy, max_timeout_s: 2_147_483 },
     roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
   }), adapters);
-  assert.deepEqual(await manager.start({ ...request, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start({ ...request, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request", field: "timeout_s" });
   assert.equal((await manager.start({ ...request, timeout_s: 2_147_483, wait_s: 3 }, deadline())).state, "succeeded");
   const batch = { kind: "ask", prompt: "batch timeout", cwd, backends: ["agy", "codex"], wait_s: 3 };
   assert.deepEqual(await manager.startBatch({ ...batch, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
@@ -3928,8 +4025,8 @@ test("the late rechecks stop a dry admission (#65)", { skip: !linux }, async (t)
 test("a prompt is required unless dry_run (#65)", async (t) => {
   const { manager, request } = await setup(t, fakeAdapter());
   const { prompt: _prompt, ...noPrompt } = request;
-  assert.deepEqual(await manager.start(noPrompt, deadline()), { state: "failed", reason: "invalid_request" });
-  assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start(noPrompt, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
+  assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
   const { backend: _backend, ...shared } = noPrompt;
   assert.deepEqual(await manager.startBatch({ ...shared, backends: ["agy", "codex"] }, deadline()), { state: "failed", reason: "invalid_request" });
 });
@@ -6795,4 +6892,63 @@ test("deep dive listing: a listing is kept for a minute, a failed or empty one i
   now += 1;
   assert.deepEqual((await manager.info(adapter)).models, ["b"]);
   assert.equal(asked, 4);
+});
+
+test("a refusing rule names its own field", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  for (const [extra, field] of [
+    [{ images: ["gone.png"], read_dirs: ["relative"] }, "read_dirs"],
+    [{ images: ["gone.png"], read_dirs: [request.cwd] }, "images"],
+    [{ kind: "implement", read_dirs: [request.cwd] }, "read_dirs"],
+  ] as const) {
+    const reply = wire(await manager.start({ ...request, ...extra }, deadline()));
+    assert.deepEqual(reply, { state: "failed", reason: "invalid_request", field });
+  }
+});
+
+test("runs_list filters by directory, backend, kind and active before the limit", async (t) => {
+  const { root, stateDir, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  await manager.list(); // startup recovery first, so the records below stay as written
+  const repo = join(await realpath(root), "repo");
+  await mkdir(join(repo, "sub"), { recursive: true });
+  await symlink(repo, join(root, "link"));
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  let at = 0;
+  const write = async (id: string, cwd: string | undefined, fields: { state?: string; backend?: string; kind?: string } = {}) => {
+    await mkdir(join(stateDir, "runs", id), { recursive: true });
+    await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
+      run_id: id, state: fields.state ?? "succeeded", model: "m", created_at: ++at,
+      request: { ...request, cwd, backend: fields.backend ?? "agy", kind: fields.kind ?? "ask" },
+    }));
+  };
+  await write("top", repo, { state: "running", backend: "codex" });
+  await write("sub", join(repo, "sub"), { kind: "review" });
+  // Runs in a linked worktree elsewhere; only the worktree record of the run that made it ties them to the repository.
+  await write("tree", join(root, "elsewhere"), { state: "queued", kind: "implement" });
+  await writeFile(join(stateDir, "worktrees", "tree.json"), JSON.stringify({
+    path: join(root, "elsewhere"), common_dir: join(repo, ".git"),
+  }));
+  await write("tree-review", join(root, "elsewhere"), { kind: "review" });
+  await write("tree-resumed", join(root, "elsewhere", "sub"));
+  await write("other-tree", join(root, "elsewhere-2"));
+  await writeFile(join(stateDir, "worktrees", "other-tree.json"), JSON.stringify({
+    path: join(root, "elsewhere-2"), common_dir: join(`${repo}-other`, ".git"),
+  }));
+  await write("damaged", join(root, "elsewhere-3"));
+  await writeFile(join(stateDir, "worktrees", "damaged.json"), "{");
+  await write("sibling", `${repo}-other`);
+  await write("no-cwd", undefined);
+
+  const ids = async (options: Parameters<RunManager["list"]>[0]) =>
+    (await manager.list(options)).map((run) => run.run_id);
+  const all = ["tree-resumed", "tree-review", "tree", "sub", "top"];
+  assert.deepEqual(await ids({ cwd: repo }), all);
+  assert.deepEqual(await ids({ cwd: join(root, "link") }), all);
+  assert.deepEqual(await ids({ cwd: join(repo, "sub") }), ["sub"]);
+  assert.deepEqual(await ids({ cwd: `${repo}-other` }), ["sibling", "other-tree"], "a directory that is gone still matches");
+  assert.deepEqual(await ids({ backend: "codex", limit: 1 }), ["top"]);
+  assert.deepEqual(await ids({ kind: "review", limit: 1 }), ["tree-review"]);
+  assert.deepEqual(await ids({ state: "active" }), ["tree", "top"]);
+  assert.deepEqual(await ids({ cwd: repo, limit: 4 }), all.slice(0, 4));
+  assert.deepEqual(await ids({ cwd: join(repo, "sub"), limit: 1 }), ["sub"]);
 });

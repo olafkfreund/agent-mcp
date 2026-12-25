@@ -15,8 +15,10 @@ The server reloads the config when the files change. The reload happens on the
 next call that starts or continues a run (`run_start`, `run_batch`, `run_send`),
 and on `agents_list`, `config_preview` or `config_apply`, for these checked at
 most every 2 s. Runs already started keep their settings. An invalid file is
-ignored: the previous config stays in force, and `agents_list` reports
-`server.config_error: "invalid_config"` until the files load again. See
+ignored: the previous config stays in force, `agents_list` reports
+`server.config_error: "invalid_config"`, and `run_start` and `run_batch` answers
+carry `config_error: "invalid_config"`, until the files load again. A failed
+load is tried again on the next check, even when the files did not change. See
 [guided setup](guided-setup.md) for configuration through the MCP client or
 CLI.
 

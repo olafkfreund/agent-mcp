@@ -126,8 +126,8 @@ is missing.
   to review an implement run's change.
 - `changed_files` lists what changed in the working directory.
 - `session_id` resumes the session: pass it as `resume_session` in a new
-  `run_start`. The new run gets the permissions of its own kind and role, not
-  those of the first run.
+  `run_start`. After a created worktree, set `cwd` to `result.worktree.path`
+  and leave out `worktree`. Permissions come from its own kind and role.
 
 ## Image work
 

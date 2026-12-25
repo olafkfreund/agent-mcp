@@ -1,24 +1,25 @@
 // The MCP surface over the run manager. stdout carries protocol traffic only.
 import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   acceptedContent, type CallToolResult, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
   McpServer, ResourceNotFoundError, ResourceTemplate, type ClientCapabilities, type InputRequiredResult, type ServerContext,
 } from "@modelcontextprotocol/server";
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { agyAdapter } from "./backends/agy.ts";
 import { claudeAdapter } from "./backends/claude.ts";
 import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
-import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
-import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
+import { configDir, configFiles, loadConfig, stateDir, type Config } from "./config.ts";
+import { baseConfig, isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { ACP_PROBE_KEY, gateState, guardFor, probeFor, readProbes, type BackendProbe, type Probes } from "./probes.ts";
 import type { Fields } from "./notify.ts";
-import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
+import { dropUnknownKeys } from "./reply-fit.ts";
+import { RunManager, batchRequestSchema, newTail, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
 import { progressFiles, serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
@@ -71,6 +72,9 @@ const runResult = {
   truncated: z.literal(true).optional(),
   final: maybe,
   diff: maybe,
+  diff_size: z.strictObject({
+    added: z.int().nonnegative(), deleted: z.int().nonnegative(), bytes: z.int().nonnegative(), cut: z.literal(true).optional(),
+  }).optional(),
   worktree: z.strictObject({ path: text, branch: text }).optional(),
   review,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
@@ -85,6 +89,7 @@ const runResult = {
   skills: z.array(z.strictObject({ name: text, path: text, bytes: z.int().nonnegative(), sha256: text })).optional(),
 };
 const names = z.array(text);
+const configError = z.literal("invalid_config").optional();
 const capability = z.boolean();
 
 /**
@@ -98,7 +103,7 @@ const ignoredInput = {
 
 const fullResult = { run_id: text, state, reason: maybe, refused, gate, ...runResult };
 const batchOutput = z.strictObject({
-  ...ignoredInput, batch_id: maybe, state: z.enum(["running", "done", "failed"]), reason: maybe,
+  ...ignoredInput, batch_id: maybe, state: z.enum(["running", "done", "failed"]), reason: maybe, config_error: configError,
   members: z.array(z.strictObject({
     backend: text, run_id: maybe, state: z.union([state, z.literal("pending")]), reason: maybe,
     project_policy: projectPolicy, result: z.strictObject(fullResult).optional(),
@@ -112,9 +117,9 @@ const batchOutput = z.strictObject({
  * run_start's three reply shapes (#65), each with the keys it may carry: a real start or ordinary failure, and a dry
  * run admitted or refused. A field added to run_start's output must be placed in a list here.
  */
-const SHARED_KEYS = ["stale_server", "ignored_input", "finished"];
+const SHARED_KEYS = ["stale_server", "ignored_input", "finished", "config_error"];
 const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "refused", "gate", "worktree", "review", "project_policy",
-  "waiting_on", "floor"];
+  "waiting_on", "floor", "field"];
 /** Why a queued run waits (#66). */
 const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
 const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "service_tier", "timeout_s", "caps",
@@ -148,7 +153,7 @@ export const outputSchemas = {
     max_depth: z.number(),
     reason: maybe,
     server: z.strictObject({
-      version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional(), notice: maybe,
+      version: text, stale: z.boolean(), config_error: configError, notice: maybe,
       waiting_on: z.strictObject({
         calls: z.int().nonnegative(), held: z.int().nonnegative(), runs: z.int().nonnegative(), preparing: z.int().nonnegative(),
       }),
@@ -156,6 +161,7 @@ export const outputSchemas = {
   }),
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state: state.optional(), reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
+    field: maybe, config_error: configError,
     refused, gate, worktree: z.union([runResult.worktree.unwrap(), z.literal("new")]).optional(), review, project_policy: projectPolicy,
     waiting_on: waitingOn,
     // A dry run (#65).
@@ -183,7 +189,7 @@ export const outputSchemas = {
   ] }),
   run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count, service_tier: serviceTier.optional(),
-    events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
+    events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe, n: count })).optional(), elapsed_s: count,
     review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy, waiting_on: waitingOn,
     // What a running run is doing, from its events log (#66).
     progress: z.strictObject({
@@ -343,11 +349,12 @@ type Context = {
   waitingOn: () => { calls: number; held: number; runs: number; preparing: number };
   /**
    * Runs finished since the last final reply, oldest first; taking them empties the queue. `reported` marks a run
-   * a reply already showed as final, so a notice that arrives after it is not shown again (#40).
+   * a reply already showed as final, so a notice that arrives after it is not shown again (#40). `next` resolves
+   * when the next notice is queued.
    */
-  notices: { take(): Fields[]; reported(run_id: string): void };
-  /** Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). */
-  calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
+  notices: { take(): Fields[]; reported(run_id: string): void; waiting(): boolean; next(): Promise<undefined> };
+  /** Counts a tool call from entry until a final reply; `key` parks an input-required reply until released (#28). */
+  calls: { enter(id: unknown): void; leave(id: unknown, key?: unknown): void; release(key: unknown): void };
 };
 
 async function describeBackend(manager: RunManager, id: string, adapter: Adapter, enabled: boolean, at: number) {
@@ -391,11 +398,17 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
+    instructions: "agent-mcp runs other coding agents (Codex, Claude, agy) for you. Call agents_list first to see which are "
+      + "available. Start work with run_start: kind (implement, review or ask), role and an absolute cwd. Then run_status with "
+      + "until: \"terminal\" until the run is final, and read its answer with run_result. The answer is advice: check the verdict "
+      + "and the changed files yourself. Use run_batch for several opinions at once, and runs_list to find a run whose id you lost. "
+      + "Fix the cause of a refusal; do not repeat the same call.",
     inputRequired: { roundTimeoutMs: Math.max(1, deadlineMs) },
     requestState: { verify: (token) => {
       // A one-use nonce maps to the exact preview and overlay shown to the owner.
       const pending = confirmations.get(token);
       confirmations.delete(token);
+      calls.release(token);
       return pending ?? null;
     } },
   });
@@ -415,9 +428,13 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   });
   const supportsForm = (ctx: ServerContext) => {
     const envelope = ctx.mcpReq.envelope as { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined;
-    return (envelope?.[CLIENT_CAPABILITIES_META_KEY] ?? server.server.getClientCapabilities())?.elicitation?.form;
+    const elicitation = (envelope?.[CLIENT_CAPABILITIES_META_KEY] ?? server.server.getClientCapabilities())?.elicitation;
+    // A bare `elicitation: {}` means form support.
+    return Boolean(elicitation && (elicitation.form || !elicitation.url));
   };
   let configWrite = Promise.resolve();
+  /** The tools whose dropped reply fields have been logged (once each per server process). */
+  const fitted = new Set<string>();
 
   /** Registers a tool whose every answer, failures included, matches its output schema. */
   function tool<Name extends keyof typeof outputSchemas, Input extends z.ZodObject>(
@@ -436,13 +453,17 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     const known = Object.keys(inputSchema.shape);
     server.registerTool(name, config, async (raw: Record<string, unknown>, ctx: ServerContext) => {
       calls.enter(ctx.mcpReq.id);
-      let waiting = false;
+      let key: unknown;
       try {
         const reply = await answer(raw, ctx);
-        waiting = isInputRequiredResult(reply);
+        // A modern client re-enters with a new id, so only the requestState it sends back names the parked call.
+        if (isInputRequiredResult(reply)) {
+          const envelope = ctx.mcpReq.envelope as { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined;
+          key = envelope?.[CLIENT_CAPABILITIES_META_KEY] ? reply.requestState : ctx.mcpReq.id;
+        }
         return reply;
       } finally {
-        calls.leave(ctx.mcpReq.id, waiting);
+        calls.leave(ctx.mcpReq.id, key);
       }
     });
 
@@ -458,11 +479,14 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       if (name === "run_start" || name === "run_batch" || name === "run_send") source.refresh(true);
       else if (name === "agents_list" || name === "config_preview" || name === "config_apply") source.refresh();
       const snapshot = source.current();
+      // The tool itself failed, so the reply describes the call, not the run.
+      let toolFailed = stopping();
       try {
-        output = stopping() ? failure(input as z.output<Input>, "server_exiting", snapshot)
+        output = toolFailed ? failure(input as z.output<Input>, "server_exiting", snapshot)
           : batchTarget ? failure(input as z.output<Input>, "review_target_unsupported", snapshot)
           : await handle(input as z.output<Input>, at, ctx, snapshot);
       } catch (error) {
+        toolFailed = true;
         const reason = error instanceof PolicyError ? error.reason : "internal_error";
         if (reason === "internal_error") {
           log(name === "config_preview" || name === "config_apply" ? `${name} failed` : error);
@@ -474,28 +498,36 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       if (isInputRequiredResult(output)) return output;
       // Drops undefined fields, so the wire form is what the schema describes.
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
+      // No key names in the log: they are stored data.
+      if (dropUnknownKeys(outputSchema, structuredContent) && !fitted.has(name)) {
+        fitted.add(name);
+        log(`${name}: dropped reply fields this version does not declare`);
+      }
       if (ignored) structuredContent.ignored_input = true;
       const isBatch = name === "run_batch" || name === "batch_status";
       // A dry run_start (#65) has neither `refused` nor `state`: its answer, admitted or refused, is not an error.
       const isError = isBatch ? structuredContent.state === "failed" : name === "run_start"
         ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
-          && structuredContent.reason === "not_found";
+          && (toolFailed || structuredContent.reason === "not_found");
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
+      // The SDK drops a cancelled call's reply, so that one takes and reports nothing.
+      const dropped = ctx.mcpReq.signal.aborted;
       // The runs this reply reports: its own run, or a batch's members (#36).
       const reports = [structuredContent, ...(Array.isArray(structuredContent.members) ? structuredContent.members : [])]
         .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && typeof entry.run_id === "string");
-      const own = new Set(reports.map((entry) => entry.run_id as string));
+      // A tool failure reports no run, so the run's own notice still goes out.
+      const own = new Set(toolFailed ? [] : reports.map((entry) => entry.run_id as string));
       for (const entry of reports) {
         // A real final report carries the verdict or result; a tool error that names the run (a read past its
         // deadline) does not, and must not hide the run's own notice later.
         const final = entry.verdict !== undefined || entry.result !== undefined || entry.refused === true;
-        if (final && FINAL_STATES.has(String(entry.state))) {
+        if (!dropped && final && FINAL_STATES.has(String(entry.state))) {
           notices.reported(entry.run_id as string);
         }
       }
-      const finished = notices.take().filter((run) => !own.has(run.run_id));
+      const finished = (dropped ? [] : notices.take()).filter((run) => !own.has(run.run_id));
       if (finished.length) structuredContent.finished = finished;
       const text = fallbackText(name, structuredContent, backend)
         + finished.map((run) => `\nagent-mcp: run ${run.run_id} ${run.state} (${run.backend} ${run.kind})`).join("")
@@ -520,12 +552,13 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     let ticks = 0;
     let said: string | undefined;
     let asking = false;
+    const tail = newTail();
     // A tick sends the latest answer, so one that arrives after done() is never sent.
     const timer = setInterval(() => {
       ticks++;
       if (live.run_id && !asking) {
         asking = true;
-        manager.describe(live.run_id).then((text) => { said = text; }, () => {
+        manager.describe(live.run_id, tail).then((text) => { said = text; }, () => {
           said = undefined;
           log("progress: a run could not be described");
         })
@@ -604,32 +637,40 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     }));
 
   tool("run_start", "Start a subagent run.", startInput,
-    async (input, at, ctx) => ({
+    async (input, at, ctx, { error }) => ({
       ...await manager.start(input, { deadlineAt: at, onAdmitted: (run_id) => watch(ctx, run_id) }),
       ...stale() && { stale_server: true as const },
+      config_error: error,
     }),
-    (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
+    (_input, reason, { error }) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const }, config_error: error }));
 
   const failedBatch = (_input: unknown, reason: string) => ({ state: "failed" as const, reason });
   tool("run_batch", "Ask several providers to review or answer the same prompt.",
     z.object({ ...batchRequestSchema.shape, backends: z.array(text), kind: text, skills: z.array(z.string()).optional() }),
-    async (input, at) => manager.startBatch(input, { deadlineAt: at }), failedBatch);
+    async (input, at, _ctx, { error }) => ({ ...await manager.startBatch(input, { deadlineAt: at }), config_error: error }),
+    (input, reason, { error }) => ({ ...failedBatch(input, reason), config_error: error }));
   tool("batch_status", "Wait for batch members and read their results.",
     z.object({ batch_id: runId, wait_s: waitSeconds.default(20) }),
     async ({ batch_id, wait_s }, at) => manager.batchStatus(batch_id, wait_s, { deadlineAt: at }), failedBatch);
 
   /** The run_result wire shape, shared by run_result and a terminal run_status. */
   tool("run_status",
-    "Poll a run. Waits up to wait_s for new events or a state change; until \"terminal\" waits for the end and a finished run carries its result.",
+    "Poll a run. Waits up to wait_s for new events or a state change; until \"terminal\" waits for the end, \"any\" also for another run's end; a finished run carries its result.",
     z.object({
       run_id: runId, after_event: z.int().nonnegative().optional(), wait_s: waitSeconds.default(20),
-      until: z.enum(["event", "terminal"]).optional(),
+      until: z.enum(["event", "terminal", "any"]).optional(),
     }),
     async ({ run_id, after_event, wait_s, until }, at, ctx) => {
       const run = await manager.get(run_id, { deadlineAt: at });
       if (!run) return unknown(run_id);
       watch(ctx, run_id);
-      const status = await manager.status(run_id, { after_event, wait_s, until, deadlineAt: at })
+      const any = until === "any";
+      const read = (seconds: number) =>
+        manager.status(run_id, { after_event, wait_s: seconds, until: any ? "terminal" : until, deadlineAt: at });
+      // A notice only ends the wait; the reply takes it into `finished`. The poll that lost the race runs on to its
+      // own end, which is harmless: it only reads.
+      const polled = read(any && notices.waiting() ? 0 : wait_s);
+      const status = (any ? await Promise.race([polled, notices.next()]) ?? await read(0) : await polled)
         ?? { run_id, state: run.state, reason: "deadline_exceeded" };
       if ((UNFINISHED as readonly string[]).includes(status.state)) return status;
       const result = await manager.result(run_id, { deadlineAt: at });
@@ -665,8 +706,26 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     failedRun);
 
   tool("runs_list", "List recent runs, newest first.",
-    z.object({ state: state.optional(), limit: z.int().min(1).max(200).optional() }),
-    async ({ state, limit }, at) => ({ runs: await manager.list({ state, limit, deadlineAt: at }) }),
+    z.object({
+      state: z.enum([...RUN_STATES, "active"]).optional(), limit: z.int().min(1).max(200).optional(),
+      cwd: z.string().refine(isAbsolute, "must be an absolute path").optional(),
+      backend: runRequestSchema.shape.backend.optional(), kind: runRequestSchema.shape.kind.optional(),
+    }),
+    async (input, at) => {
+      const schema = outputSchemas.runs_list.shape.runs.element;
+      let hidden = 0;
+      // A record this version cannot show (an unknown state, a missing field) must not fail the whole list.
+      const shows = (run: unknown) => {
+        const row: unknown = JSON.parse(JSON.stringify(run));
+        dropUnknownKeys(schema, row);
+        const shown = schema.safeParse(row).success;
+        if (!shown) hidden++;
+        return shown;
+      };
+      const runs = await manager.list({ ...input, deadlineAt: at, shows });
+      if (hidden) log(`runs_list left out ${hidden} runs this version cannot show`);
+      return { runs };
+    },
     (_input, reason) => ({ runs: [], reason }));
 
   tool("config_preview", "Preview a JSON merge patch or ask for guided configuration.",
@@ -682,16 +741,19 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         }
       } else if (!supportsForm(ctx)) {
         return { target, questions: configQuestions, next: "Ask these questions in chat, then preview a JSON merge patch." };
-      } else if (!ctx.mcpReq.inputResponses && !ctx.mcpReq.droppedInputResponseKeys?.length) {
-        return inputRequired({ inputRequests: { settings: inputRequired.elicit({
-          message: "Choose agent-mcp settings. Leave fields blank to keep the current settings. "
-            + "Set worker permissions or sandbox only for a worker with that backend configured.",
-          requestedSchema: configForm,
-        }) } });
       } else {
+        const base = baseConfig();
+        if (!base) return { reason: "invalid_config", target };
+        if (!ctx.mcpReq.inputResponses && !ctx.mcpReq.droppedInputResponseKeys?.length) {
+          return inputRequired({ inputRequests: { settings: inputRequired.elicit({
+            message: "Choose agent-mcp settings. Leave fields blank to keep the current settings. "
+              + "Set worker permissions or sandbox only for a worker with that backend configured.",
+            requestedSchema: configForm,
+          }) } });
+        }
         const answers = acceptedContent(ctx.mcpReq.inputResponses, "settings", configForm);
         if (!answers) return { reason: "declined" };
-        value = formPatch(answers, configSchema.parse(loadRawBase().raw));
+        value = formPatch(answers, base);
       }
       return previewConfig(value);
     },
@@ -745,7 +807,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       try {
         return await read(uri, variables, ctx);
       } finally {
-        calls.leave(id, false);
+        calls.leave(id);
       }
     };
   const json = (uri: URL, value: unknown) =>
@@ -832,6 +894,7 @@ function classifiedHint(result: Record<string, any> | undefined): string | undef
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
 export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
+  const configHint = output.config_error ? "\nhint: the config file does not load; the previous policy is in force" : "";
   if ((name === "run_batch" || name === "batch_status") && output.members) {
     const members: Record<string, any>[] = output.members;
     // A classified failure adds its code and fixed hint (#89).
@@ -842,7 +905,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       return answer ? ["## " + m.backend + "\n" + answer] : [];
     });
     return [output.batch_id, ...states, ...answers].join("\n")
-      + (members.some(m => m.reason === "project_policy_invalid") ? PROJECT_HINT : "");
+      + (members.some(m => m.reason === "project_policy_invalid") ? PROJECT_HINT : "") + configHint;
   }
   if (name === "config_preview") {
     return [
@@ -873,7 +936,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     const hint = output.reason === "project_policy_invalid" ? PROJECT_HINT : !["backend_unverified", "acp_probe_failed"].includes(output.reason ?? "") ? ""
       : backend && safeName.test(backend) ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
       : "\nhint: run `agent-mcp doctor --probe` for this backend";
-    return `${head}${hint}${reconnect}`;
+    return `${head}${hint}${configHint}${reconnect}`;
   }
   const { state, reason, run_id } = output;
   // The nested result's code shows only for the two classified failures, as before for every other code (#89).
@@ -887,7 +950,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const doing = Number.isInteger(progress?.tool_calls) && `${progress.tool_calls} tool calls`
     + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "")
     + (Number.isInteger(progress.files_changed) ? `, files changed: ${progress.files_changed}` : "");
-  const head = [state, waiting, doing, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
+  const head = [state, waiting, doing, reason && `reason: ${reason}`, output.field && `field: ${output.field}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   // A classified failure's hint is fixed text from failureHint (#89).
   const fixedHint = classifiedHint(output) ?? classifiedHint(output.result);
@@ -901,7 +964,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const reviewed = chained && [`review ${chained.state}${chained.reason ? `: ${chained.reason}` : ""}`
     + (classifiedHint(chained) ? `, error: ${chained.error}\nhint: ${classifiedHint(chained)}` : ""), chained.final_text]
     .filter(Boolean).join("\n");
-  return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${reconnect}`;
+  return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${configHint}${reconnect}`;
 }
 
 export const backendAdapters = (config: Config) => new Map<string, Adapter>([
@@ -930,8 +993,13 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const queued: Fields[] = [];
   // Runs a reply already showed as final, until their own notice arrives (milliseconds later) or 10 minutes pass.
   const shown = new Map<string, number>();
+  let wake: (value: undefined) => void;
+  const arrival = () => new Promise<undefined>((resolve) => { wake = resolve; });
+  let next = arrival();
   const notices: Context["notices"] = {
     take: () => queued.splice(0),
+    waiting: () => queued.length > 0,
+    next: () => next,
     reported: (run_id) => {
       const now = Date.now();
       for (const [id, at] of shown) if (now - at > 600_000) shown.delete(id);
@@ -944,6 +1012,8 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       if (shown.delete(fields.run_id)) return;
       queued.push(fields);
       if (queued.length > 20) queued.shift();
+      wake(undefined);
+      next = arrival();
     },
   });
   let snapshot: ConfigSnapshot = { config, adapters };
@@ -962,6 +1032,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
         const config = loadConfig();
         replacement = { config, adapters: options.adapters ?? backendAdapters(config) };
       } catch {
+        identities = []; // The cause can lie outside the file (EMFILE), so the next check loads again.
         if (!snapshot.error) log("invalid_config");
         snapshot = { ...snapshot, error: "invalid_config" };
         return;
@@ -992,26 +1063,31 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const deadlineMs = options.deadlineMs ?? TOOL_BUDGET_MS;
   let stopping = false;
   let inFlight = 0;
-  /** Calls waiting for the client's input, by request id, until they re-enter or are abandoned. */
+  /** Calls waiting for the client's input, by request id or requestState, until answered or abandoned. */
   const held = new Map<unknown, NodeJS.Timeout>();
   const waitingOn = () => ({ calls: inFlight, held: held.size, ...manager.load() });
+  const release = (key: unknown) => {
+    clearTimeout(held.get(key));
+    held.delete(key);
+  };
   const calls: Context["calls"] = {
+    release,
     enter(id) {
-      clearTimeout(held.get(id));
-      held.delete(id);
+      release(id);
       inFlight++;
     },
-    leave(id, waiting) {
+    leave(id, key) {
       inFlight--;
       // The legacy shim re-enters with the same id within its round timeout (deadlineMs); the margin covers that hop.
-      if (waiting) held.set(id, setTimeout(() => held.delete(id), deadlineMs + 1_000).unref());
+      if (key !== undefined) held.set(key, setTimeout(() => held.delete(key), deadlineMs + 1_000).unref());
     },
   };
   const context: Context = {
     source, manager, version, stale, stopping: () => stopping, calls, notices, waitingOn,
     deadlineMs, progressMs: options.progressMs ?? 8_000,
   };
-  serveStdio(() => createServer(context), { onerror: log });
+  const wire = new StdioServerTransport();
+  serveStdio(() => createServer(context), { transport: wire, onerror: log });
 
   // Child agents would otherwise outlive the client, unsupervised.
   const stop = () => {
@@ -1030,5 +1106,8 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     void manager.shutdown({ deadlineAt }).catch(log).then(settle).finally(() => process.exit(0));
   };
   process.stdin.once("end", stop).once("close", stop);
+  // The transport also closes on a broken stdout or an oversized request, with stdin still open.
+  const closed = wire.onclose;
+  wire.onclose = () => { closed?.(); stop(); };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
 }

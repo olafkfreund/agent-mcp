@@ -98,7 +98,9 @@ export type BatchRecord = {
 };
 export const batchFailure = (reason: string) => ({ state: "failed" as const, reason });
 export function batchReply(batch_id: string, members: BatchMember[]) {
-  return { batch_id, state: members.every(m => FINAL_STATES.has(m.state)) ? "done" as const : "running" as const, members };
+  if (members.every(m => FINAL_STATES.has(m.state))) return { batch_id, state: "done" as const, members };
+  // Answers come once, with "done": a poll before that would repeat them each time.
+  return { batch_id, state: "running" as const, members: members.map(({ result: _result, ...member }): BatchMember => member) };
 }
 
 export type RunRequest = z.input<typeof runRequestSchema>;
@@ -162,6 +164,8 @@ export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refu
   child_mcp: RunSpec["child_mcp"]; child_mcp_tools?: RunSpec["child_mcp_tools"];
   rung?: string; floor?: RouteLabels["floor"]; reasons?: string[];
 } | { admitted: false; reason: string; reasons?: string[]; gate?: Refusal["gate"]; floor?: RouteLabels["floor"] });
+/** Lines added and deleted by the whole change; bytes of the stored diff, `cut` when it was truncated. */
+export type DiffSize = { added: number; deleted: number; bytes: number; cut?: true };
 /** The review chained to an implement run (#35). */
 export type Review = {
   run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;
@@ -179,6 +183,7 @@ export type RunResult = ResultFields & RunLabels & Refusal & {
   truncated?: true;
   final?: string;
   diff?: string;
+  diff_size?: DiffSize;
   /** The skills the run was given (#110): never their text. */
   skills?: SkillRecord[];
   final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
@@ -189,7 +194,7 @@ export type Status = {
   state: RunState;
   reason?: string;
   after_event: number;
-  events: { t: number; type: string; name?: string }[];
+  events: { t: number; type: string; name?: string; n?: number }[];
   elapsed_s: number;
   review?: { run_id: string };
   project_policy?: "applied" | "invalid";
@@ -209,6 +214,7 @@ export type Meta = RunLabels & Refusal & {
   review_of?: string;
   /** diff.patch holds this run's change (#33). */
   has_diff?: true;
+  diff_size?: DiffSize;
   run_id: string;
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
   model: string;

@@ -26,9 +26,10 @@ import { ACP_PROBE_KEY, gateState, probeFor, readProbesOrEmpty, type BackendProb
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 import { within } from "./deadline.ts";
+import { inProject } from "./project-filter.ts";
 import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
 import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
-import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
+import { captureDiff, changedFiles, diffSize, WHOLE_TREE } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
 import { addUsage, loggedUsage } from "./usage.ts";
@@ -39,7 +40,7 @@ import {
 } from "./run-schemas.ts";
 import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./run-store.ts";
 import {
-  ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, validId, validWaiting,
+  ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
 } from "./states.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -76,6 +77,11 @@ export function nextDelay(previousMs: number, changed: boolean): number {
 
 function missingFile(error: NodeJS.ErrnoException): undefined {
   if (error.code !== "ENOENT") throw error;
+}
+
+/** Where one reader of a run's event log has got to, and what it has counted so far. */
+export function newTail() {
+  return { cursor: { offset: 0, partial: Buffer.alloc(0) }, activity: progress() };
 }
 
 async function resolveNearest(path: string): Promise<string> {
@@ -507,8 +513,13 @@ export class RunManager {
     const at = this.deadline(options);
     if (this.now() >= at) return { state: "failed" as const, reason: "deadline_exceeded" };
     const request = runRequestSchema.safeParse(input);
-    if (!request.success) return { state: "failed" as const, reason: "invalid_request" };
-    if (!request.data.dry_run && request.data.prompt === undefined) return { state: "failed" as const, reason: "invalid_request" };
+    if (!request.success) {
+      // Only a declared key is named: anything else in a path could be caller text.
+      const field = request.error.issues[0]?.path[0];
+      return { state: "failed" as const, reason: "invalid_request",
+        ...(typeof field === "string" && Object.hasOwn(runRequestSchema.shape, field) && { field }) };
+    }
+    if (!request.data.dry_run && request.data.prompt === undefined) return { state: "failed" as const, reason: "invalid_request", field: "prompt" };
     let expired = false;
     const prepared = await this.within(this.check(request.data, at, () => expired || this.now() >= at), at, () => {
       expired = true;
@@ -699,6 +710,7 @@ export class RunManager {
     let model: ReturnType<typeof resolveModel> = { model: "" };
     let gate: Refusal["gate"];
     let floor: RouteLabels["floor"];
+    let field: string | undefined;
     let routed: { root?: string; rung?: string; picked?: string; reasons?: string[] } = {};
     let claimed: string | undefined;
     let reason: string;
@@ -710,10 +722,10 @@ export class RunManager {
     let imageRoom = 0;
     try {
       if (this.closed) return { reason: "server_exiting" };
-      if (request.fork && request.resume_session === undefined) throw new PolicyError("invalid_request", "fork needs resume_session");
-      if (request.compact && request.resume_session === undefined) throw new PolicyError("invalid_request", "compact needs resume_session");
+      if (request.fork && request.resume_session === undefined) throw new PolicyError("invalid_request", "fork needs resume_session", { field: "fork" });
+      if (request.compact && request.resume_session === undefined) throw new PolicyError("invalid_request", "compact needs resume_session", { field: "compact" });
       if (kind === "implement" && request.read_dirs) {
-        throw new PolicyError("invalid_request", "implement runs cannot grant read_dirs");
+        throw new PolicyError("invalid_request", "implement runs cannot grant read_dirs", { field: "read_dirs" });
       }
       // The cwd resolves once, under the owner's policy; the project policy is read from it and checked against the
       // same resolved path, so a second resolution can never land in another checkout (#38).
@@ -994,6 +1006,7 @@ export class RunManager {
       }
       reason = error.reason;
       floor = error.detail?.floor;
+      field = error.detail?.field;
     } finally {
       if (claimed) this.retrying.delete(claimed);
       this.imageRoom -= imageRoom;
@@ -1007,7 +1020,7 @@ export class RunManager {
     }
     if (expired()) return;
     if (this.closed) return { reason: "server_exiting" };
-    if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason };
+    if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason, ...(field && { field }) };
     if (dry) {
       return { dry_run: true, admitted: false, reason, ...(routed.reasons && { reasons: routed.reasons }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) } satisfies DryReply as DryReply;
     }
@@ -1448,6 +1461,7 @@ export class RunManager {
     const changed = comparable && before.tree !== after.tree;
     const has_diff = changed && await captureDiff(["git", "-C", run.spec.cwd, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv",
       "--no-color", ...WHOLE_TREE, "-M", before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
+    const diff_size = has_diff ? await diffSize(run.spec.cwd, before, after, join(run.spec.runDir, "diff.patch")) : undefined;
     const warnings = [...(listed ? [] : ["changed_files_unavailable"]), ...(changed && !has_diff ? ["diff_unavailable"] : [])];
     if (warnings.length) {
       const text = warnings.map((text) => JSON.stringify({ t: this.now(), type: "warning", text } satisfies RunEvent) + "\n").join("");
@@ -1464,7 +1478,7 @@ export class RunManager {
       ...run.meta,
       state: chained ? "reviewing" : decision.status, reason: decision.reason, verdict: decision,
       ...(!chained && { finished_at: this.now() }),
-      session_id: session, result: this.resultFields(run, outcome, files), ...(has_diff && { has_diff: true as const }),
+      session_id: session, result: this.resultFields(run, outcome, files), ...(has_diff && { has_diff: true as const }), ...(diff_size && { diff_size }),
       ...(review_by !== undefined && !chained && {
         review: { state: "skipped" as const, reason: decision.status !== "succeeded" ? "implement_not_succeeded"
           : comparable && !changed ? "no_diff" : "diff_unavailable" },
@@ -1805,12 +1819,16 @@ export class RunManager {
   /** One page of a run's full event log, which holds transcript text. */
   async events(id: string, after: number, limit: number, options?: Partial<Deadline>) {
     if (!(await this.get(id, options))) return;
-    const lines = await this.bounded(this.log(id), options);
-    const page = lines.slice(after, after + limit);
+    let total = 0;
+    const page: string[] = [];
+    await this.bounded(readNewLines(join(this.dir(id), "events.ndjson"), newTail().cursor, (line) => {
+      if (total >= after && page.length < limit) page.push(line);
+      total++;
+    }).catch(missingFile), options);
     // A damaged line is skipped, but the cursor counts it (#222).
     const events = page.map(parsed).filter((event) => event !== undefined) as RunEvent[];
     const next = after + page.length;
-    return { events, total: lines.length, ...(next < lines.length && { next }) };
+    return { events, total, ...(next < total && { next }) };
   }
 
   /** Stops every run this server owns, because the stdio server is going away. */
@@ -1952,46 +1970,39 @@ export class RunManager {
     return found as T;
   }
 
-  private async log(id: string): Promise<string[]> {
-    const log = await readFile(join(this.dir(id), "events.ndjson"), "utf8").catch((error) => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return "";
-    });
-    const lines = log.split("\n");
-    lines.pop(); // A concurrent append may still be writing its last line.
-    return lines;
-  }
-
   async status(id: string, options: Deadline & { after_event?: number; wait_s?: number; until?: "event" | "terminal" }) {
     const at = this.deadline(options);
-    const duration = Math.min(at - this.now(), Math.min(50, Math.max(0, options.wait_s ?? 0)) * 1000);
-    const cursor = Math.max(0, Math.floor(options.after_event ?? 0));
+    // The poll ends 300 ms early, so that its last read, with progress, beats the deadline.
+    const duration = Math.max(0, Math.min(at - this.now() - 300, Math.min(50, Math.max(0, options.wait_s ?? 0)) * 1000));
+    const cursor = options.after_event === undefined ? undefined : Math.max(0, Math.floor(options.after_event));
     let latest: Status | undefined;
     const poll = this.poll(id, cursor, performance.now() + duration, options.until ?? "event", (status) => { latest = status; });
     return this.within(poll, at, () => latest);
   }
 
   /** One line for a progress notification (#66): fixed words, counts and checked names only. */
-  async describe(id: string): Promise<string | undefined> {
+  async describe(id: string, tail = newTail()): Promise<string | undefined> {
     const meta = await this.meta(id);
     if (!meta || !STATES.has(meta.state)) return;
     const waiting = meta.state === "queued" ? validWaiting(meta.waiting_on) : undefined;
     if (waiting) return `queued, waiting on ${waiting}`;
     if (!ACTIVE.has(meta.state)) return meta.state;
-    const activity = progress();
-    for (const line of await this.log(id)) activity.add(line);
-    const { tool_calls, last_tool, files_changed } = activity.value();
+    await readNewLines(join(this.dir(id), "events.ndjson"), tail.cursor, (line) => tail.activity.add(line)).catch(missingFile);
+    const { tool_calls, last_tool, files_changed } = tail.activity.value();
     const files = files_changed === undefined ? "" : `, ${files_changed} file${files_changed === 1 ? "" : "s"} changed`;
     return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}${files}`;
   }
 
-  private async poll(id: string, after: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
+  private async poll(id: string, after: number | undefined, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
     const dir = this.dir(id);
     const metaPath = join(dir, "meta.json");
     const logPath = join(dir, "events.ndjson");
     const cursor = { offset: 0, partial: Buffer.alloc(0) };
     const activity = progress();
     const lines: string[] = [];
+    // A wait for the end that passes no cursor gets the line count, not the events.
+    const countOnly = mode === "terminal" && after === undefined;
+    const from = after ?? 0;
     let count = 0;
     let meta: Meta | undefined;
     let previousMeta: Awaited<ReturnType<typeof stat>> | undefined;
@@ -2007,7 +2018,7 @@ export class RunManager {
       if (!meta || changed) meta = await this.meta(id);
       if (!meta) return;
       const status: Status = {
-        run_id: id, state: meta.state, reason: meta.reason, after_event: after, events: [],
+        run_id: id, state: meta.state, reason: meta.reason, after_event: from, events: [],
         ...(meta.service_tier && { service_tier: meta.service_tier }),
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
         ...(meta.review?.run_id && { review: { run_id: meta.review.run_id } }),
@@ -2021,7 +2032,7 @@ export class RunManager {
         if (snapshot && cursor.offset < snapshot.size) {
           await readNewLines(logPath, cursor, (line) => {
             activity.add(line);
-            if (count >= after && lines.length < 100) lines.push(line);
+            if (!countOnly && count >= from && lines.length < 100) lines.push(line);
             count++;
           }, undefined, snapshot.size).catch(missingFile);
         }
@@ -2029,21 +2040,28 @@ export class RunManager {
         previousLog = logStat;
       }
       if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
-        const events = lines.flatMap((line) => {
+        const events: Status["events"] = [];
+        for (const line of lines) {
           const event = parsed(line) as RunEvent | undefined;
-          if (!event) return [];
+          if (!event) continue;
           const { t } = event;
           // The type is shown only when it is a plain word, as in the follow view (#66).
           const type = typeof event.type === "string" && eventType.test(event.type) ? event.type : "?";
-          return {
+          const last = events.at(-1);
+          // Streamed text is one entry with a count; the cursor still counts lines.
+          if (type === "message_delta" && last?.type === type) {
+            last.n = (last.n ?? 1) + 1;
+            continue;
+          }
+          events.push({
             t, type,
             ...((event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_denied" || event.type === "tool_rules"
               || event.type === "permission_denied") &&
               typeof event.name === "string" && toolName.test(event.name) && { name: event.name }),
-          };
-        });
+          });
+        }
         status.events = events;
-        status.after_event += lines.length; // Damaged lines count too (#222).
+        status.after_event = countOnly ? count : from + lines.length; // Damaged lines count too (#222).
         if (ACTIVE.has(meta.state)) status.progress = activity.value();
         update(status);
         if (terminal(meta.state) || performance.now() >= stop ||
@@ -2054,17 +2072,17 @@ export class RunManager {
     }
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy, skills,
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, diff_size, result, worktree, review, project_policy, skills,
     work_class, domain, root, rung, picked, label, floor }:
     Pick<Meta, "run_id" | "verdict" | "reason" | "refused" | "gate" | "session_id" | "tier" | "escalated_from" |
-      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy" | "skills" | keyof RouteLabels>, full: string): RunResult {
+      "prompt_ignored" | "has_diff" | "diff_size" | "result" | "worktree" | "review" | "project_policy" | "skills" | keyof RouteLabels>, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
     return {
       final_text, verdict, session_id, changed_files: [],
       ...(cut && { truncated: true as const, final: `agent-mcp://runs/${run_id}/final` }),
-      ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }),
+      ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }), ...(diff_size && { diff_size }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(prompt_ignored && { prompt_ignored }),
       ...(worktree && { worktree }), ...(review && { review }), ...(skills && { skills }),
@@ -2128,14 +2146,29 @@ export class RunManager {
     };
   }
 
-  async list(options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
+  async list(options: Partial<Deadline> & {
+    state?: RunState | "active"; limit?: number; cwd?: string; backend?: string; kind?: string;
+    /** Whether the caller can show this row; one it cannot show does not count towards the limit. */
+    shows?: (row: ReturnType<typeof summary<Meta>>) => boolean;
+  } = {}) {
     const read = async () => {
       await this.ready;
       const { records } = await this.records();
-      return records.filter((meta) => !options.state || meta.state === options.state)
-        .sort((a, b) => b.created_at - a.created_at)
-        .slice(0, Math.max(0, options.limit ?? 50))
-        .map(summary);
+      const { state, backend, kind } = options;
+      const states: readonly (string | undefined)[] = state === "active" ? UNFINISHED : [state];
+      const matching = records.filter((meta) => (!state || states.includes(meta.state))
+        && (!backend || meta.request?.backend === backend) && (!kind || meta.request?.kind === kind))
+        .sort((a, b) => b.created_at - a.created_at);
+      const limit = Math.max(0, options.limit ?? 50);
+      const belongs = options.cwd ? await inProject(this.stateDir, options.cwd) : () => true;
+      const rows: ReturnType<typeof summary<Meta>>[] = [];
+      for (const meta of matching) {
+        if (rows.length >= limit) break;
+        if (!belongs(meta)) continue;
+        const row = summary(meta);
+        if (options.shows?.(row) ?? true) rows.push(row);
+      }
+      return rows;
     };
     return this.bounded(read(), options);
   }

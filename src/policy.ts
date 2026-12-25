@@ -178,8 +178,8 @@ export type Snapshot = Unverified | {
 
 export class PolicyError extends Error {
   readonly reason: string;
-  /** Structured context for the refusal, such as a routing floor (#118). */
-  readonly detail?: { floor?: { rung: string; reasons: string[] } };
+  /** Structured context for the refusal, such as a routing floor (#118), or the input a rule refused. */
+  readonly detail?: { floor?: { rung: string; reasons: string[] }; field?: "fork" | "compact" | "images" | "read_dirs" };
 
   constructor(reason: string, message: string, detail?: PolicyError["detail"]) {
     super(message);
@@ -280,7 +280,7 @@ function imageMime(data: Buffer): RunImage["mime"] | undefined {
  * the run sends them. The signature stops a mistake, not a crafted file.
  */
 export async function resolveImages(paths: string[], config: Config): Promise<RunImage[]> {
-  const bad = (text: string) => new PolicyError("invalid_request", `images entries must ${text}`);
+  const bad = (text: string) => new PolicyError("invalid_request", `images entries must ${text}`, { field: "images" });
   const locations = await credentialLocations(config);
   const images: RunImage[] = [];
   let total = 0;
@@ -320,27 +320,28 @@ export async function resolveReadDirs(dirs: string[], cwd: string, config: Confi
   const folders = new Set<string>();
   let locations: string[] | undefined;
   const home = homedir();
+  const bad = (text: string) => new PolicyError("invalid_request", `read_dirs ${text}`, { field: "read_dirs" });
   for (const dir of dirs) {
-    if (!isAbsolute(dir)) throw new PolicyError("invalid_request", "read_dirs entries must be absolute");
+    if (!isAbsolute(dir)) throw bad("entries must be absolute");
     const resolved = await realpath(dir).catch(() => {
-      throw new PolicyError("invalid_request", "read_dirs entries must resolve");
+      throw bad("entries must resolve");
     });
     if (!await stat(resolved).then(info => info.isDirectory(), () => false)) {
-      throw new PolicyError("invalid_request", "read_dirs entries must be directories");
+      throw bad("entries must be directories");
     }
     if ([dir, resolved].some(path => atOrUnder("/proc", path) || atOrUnder("/sys", path))
       || [0x9fa0, 0x62656572].includes((await filesystem(resolved)).type)) {
-      throw new PolicyError("invalid_request", "read_dirs must not grant procfs or sysfs directories");
+      throw bad("must not grant procfs or sysfs directories");
     }
     await checkProtected(resolved, config);
     locations ??= await credentialLocations(config);
     if (locations.some(path => [dir, resolved].some(folder => atOrUnder(folder, path) || atOrUnder(path, folder)))) {
-      throw new PolicyError("invalid_request", "read_dirs must not overlap credential paths");
+      throw bad("must not overlap credential paths");
     }
     const homeResolved = await credentialLocation(home);
     // The home folder or any parent of it (e.g. /home) would grant every user's home.
     if (dirname(resolved) === resolved || [home, homeResolved].some(path => atOrUnder(dir, path) || atOrUnder(resolved, path))) {
-      throw new PolicyError("invalid_request", "read_dirs must not grant the filesystem root or home directory");
+      throw bad("must not grant the filesystem root or home directory");
     }
     for (const entry of config.policy.protected_paths) {
       const target = await realpath(entry).catch(() => entry);

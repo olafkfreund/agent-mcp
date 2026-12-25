@@ -1,12 +1,12 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { rename, rm, writeFile } from "node:fs/promises";
+import { rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { ReviewTarget } from "./backends/types.ts";
 import { gitEnv } from "./git-env.ts";
 import { GIT_SAFE, type Snapshot } from "./policy.ts";
-import type { ResultFields } from "./run-schemas.ts";
+import type { DiffSize, ResultFields } from "./run-schemas.ts";
 
 const exec = promisify(execFile);
 
@@ -132,4 +132,20 @@ export async function changedFiles(cwd: string, before: Snapshot, after: Snapsho
     files.push(/^[RC]/.test(status) ? { status, from: path, path: fields[i++] } : { status, path });
   }
   return files;
+}
+
+/** The line counts of the whole change and the size of the stored diff; undefined on any failure (features-caller:7). */
+export async function diffSize(cwd: string, before: Snapshot, after: Snapshot, file: string): Promise<DiffSize | undefined> {
+  if (before.workspace_unverified || after.workspace_unverified) return;
+  try {
+    const { stdout } = await exec("git", [
+      "-C", cwd, ...GIT_SAFE, "diff", "--shortstat", "--no-ext-diff", ...WHOLE_TREE, "-M", before.tree, after.tree, "--",
+    ], { env: { ...gitEnv(), LC_ALL: "C" } });
+    const { size } = await stat(file);
+    // git leaves out a part that is zero.
+    const count = (word: string) => Number(new RegExp(`(\\d+) ${word}`).exec(stdout)?.[1] ?? 0);
+    return { added: count("insertion"), deleted: count("deletion"), bytes: size, ...(size > DIFF_CAP && { cut: true as const }) };
+  } catch {
+    return;
+  }
 }

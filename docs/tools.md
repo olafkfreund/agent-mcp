@@ -18,10 +18,12 @@ queued → running → succeeded | failed | cancelled | timed_out
   inline.
 - `run_status` is a long poll: it returns as soon as there are new events or
   the state changes, or after `wait_s`. With `until: "terminal"` it returns
-  only when the run is final, or after `wait_s`.
+  only when the run is final, or after `wait_s`; without `after_event` it
+  returns no events.
 - Every tool call has a budget of 45 s from the start of its handler, so it
   answers within 50 s of the request. A read that runs out of time reports
-  `deadline_exceeded`.
+  `deadline_exceeded`. A `run_status` poll ends 300 ms before that budget, so a
+  long `wait_s` still answers with the run's state and `progress`.
 - When the client sends a progress token, any tool that is still working sends
   a progress notification every 8 s. It carries no prompt or output. Most
   tools say `<tool>: waiting`. `run_status`, and `run_start` once the run is
@@ -31,9 +33,13 @@ queued → running → succeeded | failed | cancelled | timed_out
   Bash`. Each message reports what the previous tick read.
 - Runs are stored under `$XDG_STATE_HOME/agent-mcp/runs/<id>/`, so results
   survive a client restart. Runs themselves don't: when the client goes away,
-  the server cancels them and kills whatever hasn't stopped within 1.5 s. A
-  server that is killed outright leaves its runs to the next start, which
+  the server cancels them and kills whatever hasn't stopped within 1.5 s. That
+  includes a broken pipe and a request over 10 MiB: both close the connection.
+  A server that is killed outright leaves its runs to the next start, which
   marks them `failed: server_exited` and ends their processes (Linux).
+- Cancelling a tool call (not `run_cancel`) does not cancel its run: a
+  cancelled `run_start` keeps the run going, and its finish notice still
+  arrives ([Finished runs in replies](#finished-runs-in-replies)).
 
 ## Tools
 
@@ -46,7 +52,8 @@ older server with a newer option. Intermediate config-approval replies and
 MCP validation errors don't carry it, and a top-level `__proto__` key is
 removed before agent-mcp sees it.
 Other invalid input gives an MCP error result that names the field and the
-rule, not the value.
+rule, not the value, or a `run_start` refusal with `field`
+([Tool errors](#tool-errors)).
 
 | Tool | readOnly | destructive | idempotent | openWorld |
 | --- | --- | --- | --- | --- |
@@ -94,7 +101,8 @@ is `invalid_config` while the last change to the config files does not load.
 `waiting_on` says what the server is still busy with, which a reconnect would
 interrupt (#63): `calls` (tool calls and resource reads in progress, this
 `agents_list` included), `held` (calls waiting for the client to come back,
-such as a pending confirmation), `runs` (runs active) and `preparing` (runs
+such as a pending confirmation, until it is answered or times out; the newer
+protocol's guided setup form is not counted), `runs` (runs active) and `preparing` (runs
 being admitted).
 
 A stale server never exits by itself, under any client (#80). It keeps
@@ -246,8 +254,12 @@ error:
 - refused: `{dry_run: true, admitted: false, reason, gate?,
   project_policy?}`, with the reason a real run would be refused with.
 
-`deadline_exceeded`, `server_exiting`, `invalid_request` and
+`deadline_exceeded`, `server_exiting`, `invalid_request` (with `field`) and
 `preflight_failed` stay `{state: "failed", reason}`: the check didn't finish.
+
+While the config files don't load, every `run_start` answer carries
+`config_error: "invalid_config"` and the text adds a hint: the previous policy
+is in force.
 
 What the answer can't promise:
 
@@ -288,13 +300,16 @@ Call `run_batch` with two to five distinct IDs in `backends`, a shared
 `kind` (`review` or `ask`), `prompt` and absolute `cwd`. Optional fields
 are `role`, `skills`, `timeout_s`, `wait_s`, `findings`, `tier` and `route`. Batch members all get the same skills.
 A `route` is an automatic pick for every member; a `tier` alone keeps the role's pair and is checked against the
-tier floor. A member refused by a floor carries `floor` in its `result`. Name the diff or plan
+tier floor. A member refused by a floor carries `floor` in its `result`, once
+the batch is `done`. Name the diff or plan
 in the prompt. Each provider runs independently and uses its own quota.
 
 The reply includes a `batch_id`, a state of `running` or `done`, and
 `members` in input order. Each member has a backend, state, and, when
-available, a run ID and a reason. A finished run carries its full
-`run_result` in `result`. A refused member leaves its peers running.
+available, a run ID and a reason. Once the batch is `done`, each run carries
+its full `run_result` in `result`; while it is `running`, no member does (use
+`run_result` to read one answer earlier). A refused member leaves its peers
+running.
 An unknown backend appears as `?` with reason `backend_unavailable`.
 
 Poll `batch_status` with `batch_id` and optional `wait_s`. Both tools
@@ -307,6 +322,9 @@ Whole-batch refusals have `state: failed` and a `reason`. Invalid backend
 counts, empty names and duplicates give `batch_backends_invalid`. An
 unsupported kind gives `batch_kind_unsupported`. Supplying `review_target`
 gives `review_target_unsupported`.
+
+While the config files don't load, `run_batch` answers carry
+`config_error: "invalid_config"` and the same hint as `run_start`.
 
 With `findings: true`, each provider receives an output schema requiring a
 `findings` array and a `not_checked` field (a string recording gaps, or
@@ -321,14 +339,27 @@ contract, because Codex's native review takes no output schema (#59).
 ### run_status
 
 Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20),
-`until?` (`event`, the default, or `terminal`). A waiting call may see a state
-change up to 250 ms after it happens.
+`until?` (`event`, the default, `terminal` or `any`). A waiting call may see a
+state change up to 250 ms after it happens.
 
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
-`events` (time and type, at most 100 per call; tool events add a validated
-`name` of at most 64 characters), `elapsed_s`, `review?` (`run_id` of a
+`events` (time and type, from at most 100 log lines per call; tool events add a
+validated `name` of at most 64 characters, and consecutive `message_delta`
+entries are one entry with their number in `n`), `elapsed_s`, `review?` (`run_id` of a
 chained review, once it exists), `service_tier?` (the requested Codex tier),
 `waiting_on?`, `progress?` and `result?`.
+
+With `until: "terminal"` and no `after_event`, `events` is empty and
+`after_event` is the number of lines in the log. Pass `after_event: 0` to read
+from the start.
+
+`until: "any"` waits as `terminal` does, and also answers when another run
+finishes or its notice is already waiting: `finished` names that run
+([Finished runs in replies](#finished-runs-in-replies)) and the rest describes
+the run you asked for, which may still be running. It covers runs of this
+server only. Any other reply sent at the same moment may take the notice, for
+example a `run_start` waiting for the run that finished. The wait then answers
+early without `finished`: call again, or use `runs_list`.
 
 - `waiting_on` (#66), on a `queued` run only, names the limit it waits on,
   the first that applies in this order: `global` (the server is at
@@ -360,7 +391,10 @@ Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `session_id?`, `model_used?` (Claude only: the model that answered the last turn, which differs from the
 requested `model` after a fallback, #208), `tier?`, `escalated_from?`, `truncated?` and `final?` (the answer
 was cut at `policy.max_result_chars`; `final` is the resource with all of it),
-`diff?` (the resource with the run's diff), `worktree?` (`path` and `branch`
+`diff?` (the resource with the run's diff), `diff_size?` (`added` and `deleted`
+lines of the whole change, `bytes` of the stored diff, and `cut: true` when the
+stored diff was cut at 1 MiB; absent without a diff, on older runs and when the
+size could not be read), `worktree?` (`path` and `branch`
 of the worktree agent-mcp created), `review?` (the chained review), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`), `skills?` (`[{ name, path, bytes, sha256 }]`, never the skill text), `tool_calls?` (how many tool calls the backend reported; `0` means
@@ -423,7 +457,15 @@ is still cleaning up, answers the current `state` with
 
 ### runs_list
 
-Input: `state?`, `limit?` (at most 200, default 50). Output: `runs`, newest
+Input: `state?`, `limit?` (at most 200, default 50), `cwd?`, `backend?`,
+`kind?`. `state` is one run state, or `active` for every run that is not
+final (`queued`, `running`, `reviewing`, `cancelling`). `cwd` is an absolute
+path: it lists the runs started in that directory or below it, and, when it is
+a repository's top folder, every run in a worktree agent-mcp created from it,
+chained reviews and resumed runs included. Runs in worktrees you made
+yourself, or whose worktree record is gone, are found by the worktree's own
+path only.
+The filters apply before `limit`. Output: `runs`, newest
 first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 (`backend`, `kind`, `cwd`, `role`, `timeout_s`, `review_by?`), the times,
 `review_of?` (on a chained review: its `implement` run), `review_run?` (on an
@@ -432,7 +474,9 @@ first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 `escalated_from?` and `retried?`. The retry flag refers to an internal
 backend retry. A refusal is listed with `refused: true`. A read that runs past
 the tool deadline replies `runs: []` with `reason: "deadline_exceeded"`
-rather than an empty list that looks like no runs.
+rather than an empty list that looks like no runs. Records this version cannot
+show (a state it does not know, a missing field) are left out and do not
+count towards `limit`; the server log gives the number skipped.
 
 ### config_preview
 
@@ -443,8 +487,10 @@ or receive `questions` to ask in chat.
 A successful preview returns `preview_id`, `target`, `managed`, the
 redacted effective `config`, a redacted base `diff`, the `loosening` list
 and `next`. `overlay_overrides` lists any paths where the overlay overrides
-the merged base. An invalid patch returns `invalid_patch`. An unanswered,
-declined or cancelled settings form may return `declined`.
+the merged base. An invalid patch returns `invalid_patch`. An unreadable or
+invalid config file returns `invalid_config` with the file as `target`; for
+the base file, before any settings form is shown. An unanswered, declined or cancelled
+settings form may return `declined`.
 
 ### config_apply
 
@@ -457,7 +503,8 @@ with the terminal `command` for the owner to run.
 Success returns `backup` if an existing file was replaced. `managed`
 returns redacted base settings as JSON text in `config`. `delegated`
 refuses a child run, `preview_expired` means the preview is missing or older
-than one hour, `target_changed` requires a fresh preview, and
+than one hour, `target_changed` requires a fresh preview,
+`invalid_config` means the base or overlay file cannot be read or parsed, and
 `invalid_patch` means the resulting configuration failed validation.
 See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 
@@ -609,10 +656,18 @@ label such a run `env-fail`. A run that merely succeeded teaches nothing. Picked
 `isError: true` is set on:
 
 - `run_start` when it refuses, or fails before a run exists;
-- `run_status`, `run_result`, `run_send` and `run_cancel` on `not_found`.
+- `run_batch` and `batch_status` when `state` is `failed`;
+- `run_status`, `run_result`, `run_send` and `run_cancel` on `not_found`, and
+  when the tool itself fails (`internal_error`, `deadline_exceeded` before the
+  run could be read, `server_exiting`). `state: failed` then describes the
+  call, not the run.
 
 It is never set for a started run that failed. Read its `reason` and `state`
 instead.
+
+A `run_start` refused as `invalid_request` carries `field`, the input that was
+refused (never its value), and the text adds `field: <name>`. It is absent when
+the refusal isn't about one input.
 
 ## Resources
 
@@ -635,6 +690,9 @@ instead.
 - `second-opinion` (`target`): how to get a read-only review and verify it.
 - `configure` guides the owner through previewing and applying configuration.
 
+The server also sends instructions at connect time (at most 700 characters): what it does, the order of the main tools and
+the rule to check a run's verdict yourself. Clients that show server instructions to the model get them without a prompt.
+
 ## Finished runs in replies
 
 Every tool reply may carry `finished`: the runs this server finished since
@@ -643,7 +701,9 @@ anything else is `?`), with one text line per run:
 `agent-mcp: run <id> <state> (<backend> <kind>)`. A run appears once, never
 on the reply that already reports it as final, and at most 20 wait for the
 next reply. A reply that asks for input (`config_apply` waiting for the
-owner) leaves them for the next one (#40).
+owner) leaves them for the next one (#40). So does a call the client
+cancelled, whose reply is never delivered: its notices, including one for the
+run it was waiting on, go out with the next delivered reply.
 
 ## Text fallback
 
