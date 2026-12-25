@@ -372,6 +372,8 @@ file before the first import to undo one.
 - 4: the two new tests failed first (`-h`: unknown command, exit 2; `Unknown option '--worktree'`); after the change `--test-name-pattern="help|worktree and review" test/cli.test.ts` 3/3, `cli` 74/74, `package` 8/8, `follow` 14/14, `active` 13/13; lint and both `tsc` runs clean. The stdin hint was checked by hand under `script`.
 - 5: the new tests failed first (no `quota` line; SIGINT ended `doctor --probe` by signal instead of 130); after the change `test/doctor.test.ts`, `cli`, `agy-acp`, `server`, `package`, `offline-e2e` and `offline-pins` tests 327/327, `--test-name-pattern="doctor" test/cli.test.ts` 23/23; lint and both `tsc` runs clean. Fixtures got a role and the fake Codex a quota answer; no assertion changed.
 - 6: the orphan test and the `--limit` test failed first (`running` on the first `runs show`; `--limit` refused with exit 2); the line-1200 `runs why` test is a pin and passed before. After the change `--test-name-pattern="runs why|first runs show" test/cli.test.ts` 5/5, `--test-name-pattern="observe" test/active.test.ts` 4/4, `cli` 77/77, `active` 14/14, `follow` 14/14, `package` 8/8, `server` 72/72; lint and both `tsc` runs clean. One earlier `cli` run under load (about 28) timed out two `doctor` tests and hung; the whole file passed when repeated alone.
+- 7 red: `node --test test/follow.test.ts test/active.test.ts` before the change: 28 pass, 3 fail (two `message` lines where one was expected; `--replay` exit 2; no `idle_s`).
+- 7: after the change `follow` 16/16, `active` 15/15 (31/31 together), `cli` and `package` 85/85; lint and both `tsc` runs clean.
 
 ## Review triage
 

@@ -315,3 +315,45 @@ test("follow shows what a queued run waits on (#66)", { timeout: 2 * timeout }, 
   assert.equal(await view.done, 0);
   assert.ok(!view.lines.some((text) => text.includes("SENTINEL")), view.lines.join("\n"));
 });
+
+test("follow prints one message line per 10 s of event time, across ticks, and restarts after another event", { timeout: 2 * timeout }, async (t) => {
+  const { plant, events, meta, follow } = await store(t);
+  const id = "stream";
+  await plant(id, { state: "running", started_at });
+  const view = follow(id);
+  await view.until(tick + "stream running");
+  const deltas = (from: number, count: number, step: number) =>
+    Array.from({ length: count }, (_, i) => event("message_delta", {}, eventTime + from + i * step)).join("");
+  // The state line proves a tick has read what was appended before it.
+  const read = async (text: string, state: string) => {
+    await appendFile(events(id), text);
+    await meta(id, { state, started_at });
+    await view.until(tick + "stream " + state);
+  };
+  await read(deltas(0, 10, 100), "reviewing");
+  await read(deltas(1000, 10, 100), "cancelling");
+  assert.deepEqual(view.lines.filter((line) => line.endsWith(" message")), ["14:00:30 stream message"]);
+  await appendFile(events(id), deltas(2000, 24, 1000) + event("tool_call", { name: "Edit" }, eventTime + 26_000)
+    + deltas(27_000, 2, 100));
+  await meta(id, { state: "succeeded", started_at, finished_at });
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines.filter((line) => !line.startsWith(tick)), [
+    "14:00:30 stream message", "14:00:40 stream message", "14:00:50 stream message",
+    "14:00:56 stream tool_call Edit", "14:00:57 stream message",
+  ]);
+});
+
+test("--replay prints a finished run's events then its summary, with or without a log", { timeout }, async (t) => {
+  const { plant, events, follow, run } = await store(t);
+  const summary = tick + "logged succeeded in 1m58s";
+  await plant("logged", { state: "succeeded", started_at, finished_at }, { indexed: false });
+  await appendFile(events("logged"), event("tool_call", { name: "Edit" }));
+  const logged = follow("logged", "--replay");
+  assert.equal(await logged.done, 0);
+  assert.deepEqual(logged.lines, ["14:00:30 logged tool_call Edit", summary]);
+  await plant("bare", { state: "succeeded", started_at, finished_at }, { indexed: false, log: false });
+  const bare = follow("bare", "--replay");
+  assert.equal(await bare.done, 0);
+  assert.deepEqual(bare.lines, [tick + "bare succeeded in 1m58s"]);
+  await assert.rejects(run(["--follow", "--replay"]), (error: { code: number }) => error.code === 2);
+});

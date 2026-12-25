@@ -106,7 +106,9 @@ owner-only directory. Treat each answer as advice that needs verification.
   review's backend and state. Anything else prints `?`. It never prints
   reasons, prompts, answers or paths.
 - The index of active runs holds one empty file per run id. The status line
-  reads it and the run records it names, nothing else.
+  reads it and the run records it names, nothing else. `runs --active` without
+  `--short` also reads the time each run's event log last changed (`lstat`, so
+  a link is not followed), not its contents.
 - `/agent-mcp:status` and `/agent-mcp:result` put `$ARGUMENTS` into a shell
   command line before the shell runs it. That is the text you typed, run by
   your own shell, the same as typing `agent-mcp runs result <id>` yourself.

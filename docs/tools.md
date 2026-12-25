@@ -646,7 +646,7 @@ agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
 agent-mcp runs prune
 agent-mcp runs prune --confirm <token>
 agent-mcp runs --active --short
-agent-mcp runs --follow [<id>]
+agent-mcp runs --follow [<id> [--replay]]
 agent-mcp runs observe [--limit N | <id> [--after-event N]]
 agent-mcp runs result <run id>
 agent-mcp runs news --project "$PWD"
@@ -655,17 +655,21 @@ agent-mcp worktree clean --confirm <token>
 ```
 
 - `agent-mcp runs --active` prints the active runs (queued, running,
-  reviewing, cancelling) as `runs list` does; `--short` prints one line for a
+  reviewing, cancelling) as `runs list` does, plus `idle_s`, the whole seconds
+  since the run's event log last changed (not for a queued run, or without a
+  regular log file); `--short` prints one line for a
   status line, such as `agent-mcp: 2 running, 1 reviewing`, or nothing. It
   reads only the index of active runs (`$XDG_STATE_HOME/agent-mcp/active/`),
   skips runs whose server is gone, and never loads the configuration,
   reconciles or writes.
-- `agent-mcp runs --follow [<id>]` shows live state changes and event types,
+- `agent-mcp runs --follow [<id> [--replay]]` shows live state changes and event types,
   with valid tool names and a final summary of elapsed time, recorded tokens
   and any chained review. A queued run's line ends with `, waiting on
   <limit>`, and a new line is printed when the limit changes (#66). It never
   shows prompts, event text, tool inputs or outputs, or answers. Give an ID to follow a single run or see its summary
-  if it has finished. Omit the ID to follow all live runs, including new
+  if it has finished; add `--replay` to print a finished run's events before
+  that summary (`--replay` needs an ID). A stream of message deltas prints one
+  `message` line per 10 s of event time. Omit the ID to follow all live runs, including new
   runs that appear while the command is running. It exits when no runs are
   left, or on Ctrl-C. The read-only view works well in a herdr pane.
 - `agent-mcp runs observe` prints every run in the store, newest first, as one
