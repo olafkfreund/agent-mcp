@@ -88,6 +88,8 @@ export interface RunSpec {
   timeout_s: number;
   /** The complete child environment; nothing else is inherited. */
   env: Record<string, string>;
+  /** Only for launch(), which tags the child with it: a helper that stays in the server's session must not carry it. */
+  run_id?: string;
   /** MCP servers the child may use (A1). */
   child_mcp: string[] | "inherit";
   /** Per-tool rules for those servers, after delegation filtering (#114); absent when there are none. */

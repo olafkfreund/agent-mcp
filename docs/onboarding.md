@@ -302,7 +302,7 @@ Read it as: **both** found the iterator and empty-list bugs, they
 **disagree** on how much those matter, and only Codex found the overflow.
 Each also said what it **couldn't check**: the repository has no tests or
 callers that define the intended behaviour. See
-[`run_batch`](tools.md#run_batch-and-batch_status).
+[`run_batch`](tools.md#run_batch-batch_status-and-batch_cancel).
 
 **If it goes wrong:** each member is an ordinary run with its own verdict.
 One failing, for example on quota, doesn't stop the others; read each

@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
 import { configSchema, type Config } from "../src/config.ts";
 import { checkWorktreeBase, cleanConfirmed, cleanWorktrees, createWorktree, type CleanEntry, type WorktreeRecord } from "../src/worktrees.ts";
-import { acquireLock, processIdentity, snapshot } from "../src/policy.ts";
+import { acquireLock, processIdentity, selfOwner, snapshot } from "../src/policy.ts";
 import { scanTrees } from "../src/process-scan.ts";
 import { capture, writeRestoreMd } from "../src/worktree-patches.ts";
 
@@ -1857,6 +1857,17 @@ test("#182 concurrent recoverers finish a journal once", { skip: !linux }, async
   const results = await Promise.all([recover(), recover()]);
   assert.deepEqual(results.map(result => result.recovered!.length).sort((a, b) => a - b), [0, 1]);
   assert.deepEqual(results.map(result => result.failures.length).sort((a, b) => a - b), [0, 1]);
+});
+
+test("a journal of an owner in another PID namespace is not recovered", { skip: !linux }, async t => {
+  const { stateDir, config } = await cleaning(t);
+  const folder = join(stateDir, "worktree-patches", "confirm-00000000-0000-4000-8000-000000000001");
+  await mkdir(folder, { recursive: true });
+  const owner = { ...selfOwner(), start_time: "0", ns: "pid:[1]" };
+  await writeFile(join(folder, "journal.json"), JSON.stringify({ owner, items: [] }));
+  const { items: token } = await cleanWorktrees({ stateDir, config });
+  const result = await cleanConfirmed({ stateDir, config, token });
+  assert.deepEqual([result.recovered, result.failures.map(({ reason }) => reason)], [[], ["journal owner is live or unknown"]]);
 });
 
 // #182 diff review: a tree that can't move back keeps its claim and the journal open, until recovery returns it.

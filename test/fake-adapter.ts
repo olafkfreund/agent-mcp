@@ -14,6 +14,8 @@ export interface FakeOptions {
   /** fake-backend.ts flags; fixture and capture paths must be absolute. */
   args?: string[];
   startDelayMs?: number;
+  /** Spawns the child, then never returns its handle: the server cannot record the run's process group. */
+  holdAfterSpawn?: boolean;
   cancelDelayMs?: number;
   sendDelayMs?: number;
   describeDelayMs?: number;
@@ -73,7 +75,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
       if (options.toolCall) sink({ t: Date.now(), type: "tool_call", name: options.toolCall });
       const child = spawn(process.execPath, [fakeBackend, ...(options.args ?? [])], {
         cwd: spec.cwd,
-        env: spec.env,
+        env: { ...spec.env, ...(spec.run_id && { AGENT_MCP_RUN_ID: spec.run_id }) },
         detached: true,
         stdio: ["pipe", "pipe", "ignore"],
       });
@@ -97,6 +99,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
         }
       });
       await once(child, "spawn");
+      if (options.holdAfterSpawn) await new Promise(() => {});
       const done = once(child, "close").then(([code, signal]) => ({
         status: cancelled
           ? ("cancelled" as const)

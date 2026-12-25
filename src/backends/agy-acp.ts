@@ -582,7 +582,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   const imageStarts = new Set<string>();
   let imageCompleted = false;
 
-  const child = await launch<Message>(binary, argv, { cwd: spec.cwd, env, herdr: { config, label: "agy" } }, sink, receive, (text) => {
+  const child = await launch<Message>(binary, argv, { cwd: spec.cwd, env, run_id: spec.run_id, herdr: { config, label: "agy" } }, sink, receive, (text) => {
     // Only the configured pattern is kept: stderr may name accounts or paths.
     stderr = (stderr + text).slice(-4096);
     transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));

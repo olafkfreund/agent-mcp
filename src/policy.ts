@@ -1,8 +1,8 @@
 import type { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
+import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -21,7 +21,8 @@ type ModelRequest = Partial<Pick<RunSpec, "model" | "effort">>;
 type Env = NodeJS.ProcessEnv;
 type Unverified = { workspace_unverified: true };
 type Workspace = Unverified | { workspace_unverified: false; lock?: string; release?: () => Promise<void> };
-export type ProcessOwner = { pid: number; start_time: string | null };
+/** The three optional values say where the pid means something; records of 0.2.0 and unreadable values lack them. */
+export type ProcessOwner = { pid: number; start_time: string | null; boot?: string; ns?: string; machine?: string };
 type LockOwner = ProcessOwner & { run_id: string };
 
 export function processIdentity(pid: number) {
@@ -35,13 +36,47 @@ export function processIdentity(pid: number) {
   }
 }
 
+function readable(read: () => string | undefined): string | undefined {
+  try {
+    return read()?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+let ownRecord: ProcessOwner | undefined;
+
+/** This process as the owner of a run or a lock, read once. */
+export function selfOwner(): ProcessOwner {
+  if (ownRecord) return ownRecord;
+  const boot = readable(() => readFileSync("/proc/sys/kernel/random/boot_id", "utf8"));
+  const ns = readable(() => readlinkSync("/proc/self/ns/pid"));
+  // Hashed: the raw machine id must not leave the machine.
+  const machine = readable(() => readFileSync("/etc/machine-id", "utf8"));
+  return ownRecord = {
+    pid: process.pid, start_time: readable(() => processIdentity(process.pid)?.start_time) ?? null,
+    ...(boot && { boot }), ...(ns && { ns }),
+    ...(machine && { machine: createHash("sha256").update(`agent-mcp:${machine}`).digest("hex").slice(0, 32) }),
+  };
+}
+
 export function ownerGone(owner: ProcessOwner): boolean {
   return ownerState(owner) === "gone";
 }
 
-export function ownerState(owner: ProcessOwner): "alive" | "gone" | "unknown" {
+export function ownerState(owner: ProcessOwner, self: ProcessOwner = selfOwner()): "alive" | "gone" | "unknown" {
   if (process.platform !== "linux" || !owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
     || typeof owner.start_time !== "string" || !/^\d+$/.test(owner.start_time)) return "unknown";
+  // A pid means something only in its own PID namespace of one running kernel.
+  if (owner.boot !== undefined || owner.ns !== undefined) {
+    if (owner.boot === self.boot) {
+      if (owner.ns !== self.ns) return "unknown";
+    } else if (owner.boot === undefined || self.boot === undefined || owner.machine !== self.machine) {
+      return "unknown";
+    } else if (owner.machine !== undefined) {
+      return "gone"; // This machine has restarted since.
+    }
+  }
   try {
     const identity = processIdentity(owner.pid);
     if (!identity) {
@@ -61,7 +96,15 @@ export function ownerState(owner: ProcessOwner): "alive" | "gone" | "unknown" {
   }
 }
 
-const REAP_OWNER = /^(\d+)-(\d+)-[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/;
+const REAP_OWNER = /^(\d+)-(\d+)-[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}(?:\.([\da-f-]+)\.(\d+|-)\.([\da-f]+|-))?$/;
+
+/** The marker's owner, from its name: `<pid>-<start>-<uuid>`, after 0.2.0 with `.<boot>.<ns digits>.<machine>`. */
+function markerOwner(name: string): ProcessOwner | undefined {
+  const found = REAP_OWNER.exec(name);
+  if (!found) return;
+  const [boot, ns, machine] = found.slice(3).map((value) => value === "-" ? undefined : value);
+  return { pid: Number(found[1]), start_time: found[2]!, boot, ns: ns && `pid:[${ns}]`, machine };
+}
 
 /** null when absent, the marker to take over when its owner is gone, undefined when held. */
 function reapOwner(recovery: string): string | null | undefined {
@@ -73,10 +116,10 @@ function reapOwner(recovery: string): string | null | undefined {
     // An older server may still be reaping under an empty directory, regardless of its age.
     if (names.length !== 1) return;
     const name = names[0]!;
-    const owner = REAP_OWNER.exec(name);
+    const owner = markerOwner(name);
     if (!owner) return;
     const marker = lstatSync(join(recovery, name));
-    if (marker.isFile() && marker.size === 0 && ownerGone({ pid: Number(owner[1]), start_time: owner[2]! })) return name;
+    if (marker.isFile() && marker.size === 0 && ownerGone(owner)) return name;
   } catch {
     return;
   }
@@ -86,8 +129,8 @@ export function withReapLock(lock: string, task: () => boolean): boolean {
   const recovery = `${lock}.reap`;
   const id = randomUUID();
   try {
-    const start = processIdentity(process.pid)?.start_time ?? "unknown";
-    const marker = join(recovery, `${process.pid}-${start}-${id}`);
+    const { pid, start_time, boot = "-", ns, machine = "-" } = selfOwner();
+    const marker = join(recovery, `${pid}-${start_time ?? "unknown"}-${id}.${boot}.${ns?.replace(/\D/g, "") || "-"}.${machine}`);
     let previous: string | null | undefined;
     try {
       mkdirSync(recovery, { mode: 0o700 });
@@ -139,7 +182,16 @@ function readLockOwner(lock: string): { data: Buffer; owner: LockOwner } | undef
   }
 }
 
-/** Runs whose lock counts as held although their owner is gone: their review could not be read (#224). */
+/**
+ * The inode of a lock file of zero bytes. Locks are linked in with their content, so only a power loss empties one, and
+ * its owner died with it. Any other damage counts as held.
+ */
+function emptyLock(lock: string): bigint | undefined {
+  const found = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+  return found?.isFile() && found.size === 0n ? found.ino : undefined;
+}
+
+/** Runs whose lock counts as held although their owner is gone: their processes or review may still be at work (#224). */
 type KeptRuns = ReadonlySet<string | null>;
 
 /** Whether acquireLock would refuse this worktree's lock now, read-only (#65). */
@@ -154,11 +206,20 @@ export function lockHeld(gitDir: string, kept?: KeptRuns): boolean {
     throw error;
   }
   const found = readLockOwner(lock);
-  return !found || !ownerGone(found.owner) || !!kept?.has(found.owner.run_id) || reapOwner(`${lock}.reap`) === undefined;
+  const held = found ? !ownerGone(found.owner) || !!kept?.has(found.owner.run_id) : emptyLock(lock) === undefined;
+  return held || reapOwner(`${lock}.reap`) === undefined;
 }
 
 export function removeStaleLock(lock: string, runId?: string): boolean {
   const found = readLockOwner(lock);
+  const empty = found || runId !== undefined ? undefined : emptyLock(lock);
+  if (empty !== undefined) {
+    return withReapLock(lock, () => {
+      if (emptyLock(lock) !== empty) return false;
+      unlinkSync(lock);
+      return true;
+    });
+  }
   if (!found || (runId !== undefined && found.owner.run_id !== runId) || !ownerGone(found.owner)) return false;
   return withReapLock(lock, () => {
     const current = readLockOwner(lock);
@@ -438,10 +499,15 @@ export async function checkWorkspace(
     await checkBranchAndIndex(cwd, config, OFFLINE);
     return { workspace_unverified: false };
   }
-  const lock = await acquireLock(gitDir, owner, options?.kept);
+  const holder = owner ?? { ...selfOwner(), run_id: null };
+  const lock = await acquireLock(gitDir, holder, options?.kept);
   let release: Promise<void> | undefined;
   // The lock goes away with a created worktree that was rolled back first.
-  const releaseLock = () => release ??= unlink(lock).catch((error) => {
+  const releaseLock = () => release ??= (async () => {
+    // Removed by hand and taken again, the lock belongs to another run. No blocking on a pipe in its place.
+    const found = await readFile(lock, { flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK });
+    if (found.equals(Buffer.from(JSON.stringify(holder)))) await unlink(lock);
+  })().catch((error) => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   });
   try {
@@ -461,9 +527,7 @@ export async function acquireLock(
   const temp = await mkdtemp(join(gitDir, "agent-mcp-lock-"));
   try {
     const prepared = join(temp, "lock");
-    await writeFile(prepared, JSON.stringify(owner ?? {
-      pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null, run_id: null,
-    }), { mode: 0o600 });
+    await writeFile(prepared, JSON.stringify(owner ?? { ...selfOwner(), run_id: null }), { mode: 0o600, flush: true });
     while (true) {
       try {
         await link(prepared, lock);
@@ -893,7 +957,8 @@ export function schemaMatch(schema: Record<string, unknown>, value: unknown, lim
 
 /** Errors of agent-mcp's own checks before a launch: each is also the run's reason. */
 export const LAUNCH_REFUSALS: readonly (string | undefined)[] =
-  ["backend_unverified", "detached_head", "preflight_failed", "protected_branch", "staged_changes"];
+  ["backend_unavailable", "backend_unverified", "detached_head", "preflight_failed", "protected_branch", "protected_path",
+    "protected_path_unresolved", "staged_changes"];
 
 export function verdict(
   before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: SchemaMatch,

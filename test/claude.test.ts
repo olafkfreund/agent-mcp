@@ -1173,3 +1173,10 @@ test("Claude quota is 100 only when the account and the window are both rejected
       [{ name: "five_hour", used_percent: expected, resets_at: resetsAt * 1000 }], status);
   }
 });
+
+test("Claude: a denial list that is not a list is a record that cannot be handled", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [init(), answer("done", { permission_denials: "Bash" })]);
+  const outcome = await (await fake.start()).done;
+  assert.deepEqual([outcome.status, outcome.error, outcome.denied_actions], ["failed", "backend_event_unhandled", []]);
+  assert.ok(!fake.events.some((event) => event.type === "permission_denied"));
+});

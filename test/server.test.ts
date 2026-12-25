@@ -136,6 +136,15 @@ async function setup(
     closeStderr: () => (transport as unknown as { _process: { stderr: { destroy(): void } } })._process.stderr.destroy() };
 }
 
+test("one recovery pass at start", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { serve: { logRecovery: true } });
+  const passes = () => server.stderr().split("recovery pass\n").length - 1;
+  while (!passes()) await sleep(25);
+  await server.call("agents_list");
+  await sleep(200);
+  assert.equal(passes(), 1);
+});
+
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
   const server = await setup(t, { serve: { pruneIntervalMs: 100 } });
   const runs = join(server.root, "state", "agent-mcp", "runs");
@@ -304,6 +313,7 @@ test("the tools carry exact annotations, output schemas and small input schemas"
     agents_list: hints(true, false, true, true),
     run_batch: hints(false, false, false, true),
     batch_status: hints(true, false, true, false),
+    batch_cancel: hints(false, true, true, false),
     run_start: hints(false, true, false, true),
     run_status: hints(true, false, true, false),
     run_result: hints(true, false, true, false),

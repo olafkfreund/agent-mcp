@@ -516,3 +516,10 @@ test("agy quota never rounds a small rest up to used up", { timeout: 20_000 }, a
   const adapter = agyAdapter(configSchema.parse({ backends: { agy: { binary } } }));
   assert.equal((await adapter.quota!())[0].used_percent, 99.99);
 });
+
+test("agy print: a denial list that is not a list is a record that cannot be handled", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [{ event: "init", conversation_id: "print-session" }, answer("done", { denied_actions: "rm" })]);
+  const outcome = await (await fake.start()).done;
+  assert.deepEqual([outcome.status, outcome.error, outcome.denied_actions], ["failed", "backend_event_unhandled", []]);
+  assert.ok(!fake.events.some((event) => event.type === "permission_denied"));
+});

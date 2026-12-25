@@ -14,7 +14,10 @@ completion and shows the mistake.
 The server reloads the config when the files change. The reload happens on the
 next call that starts or continues a run (`run_start`, `run_batch`, `run_send`),
 and on `agents_list`, `config_preview` or `config_apply`, for these checked at
-most every 2 s. Runs already started keep their settings. An invalid file is
+most every 2 s. Runs already started keep their settings. So do queued runs,
+except that right before each launch the newest loaded config decides whether
+the backend is disabled, the folder is protected and an implement run's branch
+is protected (see [reasons](tools.md#reasons-and-error-codes)). An invalid file is
 ignored: the previous config stays in force, `agents_list` reports
 `server.config_error: "invalid_config"`, and `run_start` and `run_batch` answers
 carry `config_error: "invalid_config"`, until the files load again. A failed
@@ -419,6 +422,23 @@ numeric value is **safe**. Other changes are **loosening**.
 Number of active runs before further runs queue. Defaults to `4`.
 Changes are **loosening**.
 
+### `max_queued_runs`
+
+Number of runs that may wait in one server's queue. A further `run_start`, or a
+dry run of it, is refused with `queue_full`, also when the new run could start
+at once under its own caps. Runs admitted at the same moment can pass the limit
+by their own number. Defaults to `100`. Changes are **loosening**.
+
+### `queue_timeout_s`
+
+Longest time in seconds a run may wait in the queue, set when it is admitted
+and at most `2147483`. A run that waits longer ends `timed_out` without a
+`started_at`. Unset by default: a run waits as long as it takes. Changes are
+**loosening**.
+
+A chained review (`review_by`) is exempt from `max_queued_runs` and
+`queue_timeout_s`.
+
 ### `max_concurrent_per_backend` and `max_concurrent_per_role`
 
 Extra caps under `max_concurrent_runs`: a map from a configured backend id,
@@ -748,11 +768,16 @@ Under `$XDG_STATE_HOME/agent-mcp/` (`~/.local/state/agent-mcp/` by default):
 - `config-previews/<id>.json`: saved merge patches and their base hashes.
   Preview files are private (mode 0600) and expire after one hour.
 
+To keep the state on another disk, make the whole `agent-mcp` folder a symlink or
+set `XDG_STATE_HOME`. Do not link `runs/` alone: a symlinked `runs/` is never
+pruned, so its old runs stay.
+
 ## Environment variables
 
 | Variable | Use |
 | --- | --- |
 | `AGENT_MCP_CONFIG` | overlay file |
 | `AGENT_MCP_DEPTH` | delegation depth; set by agent-mcp on children |
+| `AGENT_MCP_RUN_ID` | the run's id; set by agent-mcp on the backends it starts, so that the next server finds them after a crash |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | locations; relative values are ignored |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | passed to that backend's children |

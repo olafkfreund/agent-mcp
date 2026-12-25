@@ -200,6 +200,7 @@ export const outputSchemas = {
   run_result: z.strictObject({ ...ignoredInput, ...fullResult }),
   run_batch: batchOutput,
   batch_status: batchOutput,
+  batch_cancel: batchOutput,
   run_send: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe, error: maybe }),
   run_cancel: z.strictObject({ ...ignoredInput, run_id: text, state, reason: maybe }),
   runs_list: z.strictObject({ ...ignoredInput,
@@ -256,6 +257,7 @@ const annotations = {
   run_start: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   run_batch: { ...local(false), openWorldHint: true },
   batch_status: local(true),
+  batch_cancel: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   run_status: local(true),
   run_result: local(true),
   run_send: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -503,7 +505,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         log(`${name}: dropped reply fields this version does not declare`);
       }
       if (ignored) structuredContent.ignored_input = true;
-      const isBatch = name === "run_batch" || name === "batch_status";
+      const isBatch = name === "run_batch" || name === "batch_status" || name === "batch_cancel";
       // A dry run_start (#65) has neither `refused` nor `state`: its answer, admitted or refused, is not an error.
       const isError = isBatch ? structuredContent.state === "failed" : name === "run_start"
         ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
@@ -651,6 +653,10 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   tool("batch_status", "Wait for batch members and read their results.",
     z.object({ batch_id: runId, wait_s: waitSeconds.default(20) }),
     async ({ batch_id, wait_s }, at) => manager.batchStatus(batch_id, wait_s, { deadlineAt: at }), failedBatch);
+
+  tool("batch_cancel", "Cancel every run of a batch.",
+    z.object({ batch_id: runId }),
+    async ({ batch_id }, at) => manager.cancelBatch(batch_id, { deadlineAt: at }), failedBatch);
 
   /** The run_result wire shape, shared by run_result and a terminal run_status. */
   tool("run_status",
@@ -894,7 +900,7 @@ function classifiedHint(result: Record<string, any> | undefined): string | undef
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
 export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
   const configHint = output.config_error ? "\nhint: the config file does not load; the previous policy is in force" : "";
-  if ((name === "run_batch" || name === "batch_status") && output.members) {
+  if ((name === "run_batch" || name === "batch_status" || name === "batch_cancel") && output.members) {
     const members: Record<string, any>[] = output.members;
     // A classified failure adds its code and fixed hint (#89).
     const states = members.map(m => m.backend + " " + m.state + (m.reason ? " (" + m.reason + ")" : "")
@@ -1005,6 +1011,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   };
   const manager = new RunManager({
     config, adapters, stateDir: stateDir(),
+    reconcileOnStart: false, // serve() reconciles below, before its first prune
     onFinished: (fields) => {
       if (shown.delete(fields.run_id)) return;
       queued.push(fields);

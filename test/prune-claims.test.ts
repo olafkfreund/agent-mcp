@@ -4,7 +4,7 @@ import { chmod, link, lstat, mkdir, mkdtemp, readdir, rm, symlink, utimes, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity, selfOwner } from "../src/policy.ts";
 import { PRUNE_CLAIM_STORES, publishOwner, readOwner, sweepClaims } from "../src/prune-claims.ts";
 
 async function makeStateDir() {
@@ -63,6 +63,7 @@ test("publishOwner and readOwner lifecycle", async (t) => {
   assert.notEqual(initial, "unreadable");
   if (typeof initial === "object") {
     assert.equal(initial.owner.pid, process.pid);
+    assert.deepEqual(initial.owner, { ...selfOwner(), created_at: initial.owner.created_at });
     assert.equal(initial.committed, false);
     assert.equal(initial.abandoned, false);
   }

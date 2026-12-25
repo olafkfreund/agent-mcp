@@ -21,6 +21,9 @@ export const validTier = /^[A-Za-z0-9._-]{1,64}$/;
 export const validSessionId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** A ref that starts with a dash could be read as an option by git or a backend. */
 export const validReviewTarget = /^(uncommitted|(?:base|commit):[^\s\0-][^\s\0]*)$/;
+
+/** A session id a backend reported, or nothing when it is not one. */
+export const sessionIdOf = (id: unknown) => typeof id === "string" && validSessionId.test(id) ? id : undefined;
 /** "<work_class>" or "<work_class>/<domain>" (#118); each part follows the tier rule. */
 export const parseRoute = (route: string): { work_class: string; domain?: string } => {
   const [work_class, domain] = route.split("/");

@@ -61,6 +61,7 @@ rule, not the value, or a `run_start` refusal with `field`
 | `run_start` | no | yes | no | yes |
 | `run_batch` | no | no | no | yes |
 | `batch_status` | yes | no | yes | no |
+| `batch_cancel` | no | yes | yes | no |
 | `run_status` | yes | no | yes | no |
 | `run_result` | yes | no | yes | no |
 | `run_send` | no | yes | no | yes |
@@ -132,7 +133,7 @@ Listing entries that aren't plain names are dropped.
 | `mode` | no | can only lower the role's permissions. On agy ACP, `plan` works for `implement` too and is read-only there: a shell command or a delegation is denied, and a denied request fails the run. agent-mcp does not block workspace edits in that mode, and an `implement` run that changes nothing still ends `failed` with `empty_diff`, with its text in `final_text`; use `ask` for a read-only answer |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output`; Claude takes at most 128 KiB of it as JSON and refuses a larger one before the run starts |
-| `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). |
+| `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). One run at a time: while an unfinished run of the same backend uses the session, another gets `session_busy`; use `run_send` for that run, or `fork` |
 | `fork` | no | with `resume_session`: work in a copy of that session. The source stays as it was, and the result has a new `session_id`. Works from another worktree. An agy CLI that cannot fork fails the run before any prompt; a dry run cannot see that. Start reviewers fresh instead, so they do not share the implementer's view (#202) |
 | `compact` | no | with `resume_session`: compact the session before the prompt runs, so this and later follow-ups send less history. Worth it on a long session with much tool output (measured: about half the tokens on Codex and agy); a short one, or one that is mostly your own text, hardly shrinks, and the next turn loses most of its prompt cache. It drops detail for good; with `fork`, only in the copy. If compaction fails, the run fails before the prompt, and such a run is never retried. An agent that cannot gives `compact_unsupported` (Claude, Codex `exec`, agy `print`) (#209) |
 | `images` | no | 1–8 absolute paths of PNG, JPEG, GIF or WebP files to show with the prompt (CLI `--image`, repeatable), at most 5 MB each and 10 MB together. They go to the provider, so a file at a protected path or credential location, or with a second hard link, is refused. An agent that cannot take them gives `images_unsupported`: Claude (it can open image files itself), Codex `exec`, a Codex review without `output_schema`, and agy `print`. Follow-ups and a chained review do not get them. `images_busy`: unfinished runs hold 40 MB of images; try again when one ends (#207) |
@@ -295,7 +296,7 @@ task data and other private details out of labels. Both labels are optional
 for older callers and records. They leave model selection, permissions and
 verdicts as before.
 
-### run_batch and batch_status
+### run_batch, batch_status and batch_cancel
 
 Call `run_batch` with two to five distinct IDs in `backends`, a shared
 `kind` (`review` or `ask`), `prompt` and absolute `cwd`. Optional fields
@@ -318,6 +319,15 @@ wait for all members, for up to 20 seconds by default (maximum 50),
 within the tool deadline. A member still awaiting admission is `pending`.
 Members left unadmitted at the deadline fail with `deadline_exceeded`.
 An unknown batch ID returns `not_found`.
+
+`batch_cancel` with `batch_id` cancels every unfinished member at once and
+answers like `batch_status`. Finished members keep their results. A member
+owned by another server keeps running and carries the reason `run_not_owned`.
+A member may still be `cancelling`; poll `batch_status` for the end state.
+
+If the batch's record cannot be written, the server that started the batch
+answers both tools from memory and tries the write again, as for
+[`run_store_failed`](#reasons-and-error-codes). Other servers see the old record until then.
 
 Whole-batch refusals have `state: failed` and a `reason`. Invalid backend
 counts, empty names and duplicates give `batch_backends_invalid`. An
@@ -456,6 +466,9 @@ answers `run_finished`.
 A cancel that arrives after the backend has ended on its own, while the run
 is still cleaning up, answers the current `state` with
 `reason: "run_finished"` and the run keeps its outcome (#63).
+A run ends even when its processes could not be stopped. Its event log then
+says `cleanup_unverified`: a process may still be alive, and the worktree is
+free for the next run again.
 
 ### runs_list
 
@@ -520,7 +533,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
 `review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`, `fork_unsupported`, `images_unsupported`, `images_busy`, `compact_unsupported`,
 `output_schema_unsupported`, `resume_unsupported` (a Codex exec review without `output_schema` cannot resume),
-`project_policy_invalid`,
+`session_busy`, `queue_full` (see [`max_queued_runs`](config.md#max_queued_runs)), `project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
 [`quota_check`](config.md#quota_check)), `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
@@ -531,28 +544,85 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
 repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
 
+`session_busy` covers queued runs too, but only runs of the same server: a run of another server on the same session is
+not seen. A dry run does not check it. A run whose backend has ended no longer counts, so a follow-up can start at
+once. If another run takes the session before the ended run is retried, that run keeps its failure and is not retried.
+
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
 as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or with `preflight_failed` if the check
 itself failed.
 
+Every run, a chained review too, is checked again at the same moment for a disabled backend and a protected folder, by
+the newest config the server has loaded. It then ends as `failed` with `backend_unavailable`, `protected_path` or
+`protected_path_unresolved`. For a run in a worktree that agent-mcp created for it, the folder the worktree was made
+from is checked as well. A backend that already runs is not stopped.
+
 `worktree_locked` is also the answer when agent-mcp cannot tell that the old holder is gone: `/proc` hides other
-processes (`hidepid`), or the record of the run that held the lock, or of its review, cannot be read. `agent-mcp doctor`
+processes (`hidepid`), the processes of a dead server's run cannot be stopped, or the record of the run that held the
+lock, or of its review, cannot be read. `agent-mcp doctor`
 warns about unreadable records and names their folder. Repair or remove the record once no agent works there.
 
-For `worktree_locked` caused by an abandoned empty recovery directory, first
-confirm that no agent-mcp server is using it. Run this from the affected
-worktree.
+It is the answer too when the lock was taken in another container (PID namespace) or on another machine, because a
+process id means nothing there. A server that died in a container therefore keeps its lock after the container restarts.
+Once no server and no agent uses the worktree, run this from the worktree. It prints the lock, whose `run_id` names the
+run, and removes it.
 
 ```sh
-git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock.reap"
+git_dir=$(git rev-parse --absolute-git-dir) && cat -- "$git_dir/agent-mcp.lock" && rm -- "$git_dir/agent-mcp.lock"
 ```
+
+Then remove that run's folder, `runs/<run_id>` in the state directory, with its log and answer: its record would stay
+`running` otherwise. The next recovery pass removes its marker in `active/`.
+
+**Leftovers of a crash.** The next run replaces a lock file that a power loss left empty. The files below name no owner,
+so agent-mcp never removes them itself. First confirm that no agent-mcp server and no agent is running.
+
+- A damaged `agent-mcp.lock` keeps the answer `worktree_locked`. From the affected worktree, print and remove it:
+
+  ```sh
+  git_dir=$(git rev-parse --absolute-git-dir) && cat -- "$git_dir/agent-mcp.lock" && rm -- "$git_dir/agent-mcp.lock"
+  ```
+
+- An empty `agent-mcp.lock.reap` folder does too. From the affected worktree:
+
+  ```sh
+  git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock.reap"
+  ```
+
+- An unreadable `meta.json` can keep a reviewed run's worktree locked, and its run is never pruned. `agent-mcp doctor`
+  counts these records and writes their run ids to the debug log. This prints the entries; then repair the record or
+  remove `runs/<run_id>`, which also removes the run's answer:
+
+  ```sh
+  grep -h '"meta_read"' "${XDG_STATE_HOME:-$HOME/.local/state}"/agent-mcp/debug.log
+  ```
+
+- A run folder without a `meta.json` belongs to a run that never started, or whose record a power loss took. It is not
+  listed or pruned. This lists them; add `-exec rm -r -- {} +` to remove them:
+
+  ```sh
+  find "${XDG_STATE_HOME:-$HOME/.local/state}/agent-mcp/runs" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -exec test -e '{}/meta.json' \; -print
+  ```
+
+- `.tmp` files in `batches/` are records that were never finished:
+
+  ```sh
+  find "${XDG_STATE_HOME:-$HOME/.local/state}/agent-mcp/batches" -maxdepth 1 -type f -name '*.tmp' -print -delete
+  ```
 
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
 `modified_workspace`, `branch_changed`, `head_moved`, `staged_changes`,
 `empty_diff`, `schema_mismatch`, `schema_timeout`, `cancelled`, `timed_out`, `server_exited`,
 `run_store_failed`, `agy_settings_changed`.
+
+`run_store_failed` means that the server could not write the run's record or
+its answer. If it cannot write this verdict either, it answers `run_status`,
+`run_result` and `run_cancel` from memory and tries the write again every 30
+seconds and once when it stops. Until a write succeeds, `runs_list`, the
+`final` and `diff` resources and other servers still see the run as not
+finished.
 
 **Tool calls**: `not_found`, `not_finished`, `deadline_exceeded`,
 `internal_error`.
