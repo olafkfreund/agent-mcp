@@ -134,7 +134,7 @@ async function checkThreadTools(
  * Sign-in and quota failures, from Codex's structured error code only (#89). A signed-out app-server reports a 401 as
  * an object member, `{ httpConnectionFailed: { httpStatusCode: 401 } }` (live check, #89).
  */
-export function failureOf(info: CodexErrorInfo | null | undefined): Failure | undefined {
+function failureOf(info: CodexErrorInfo | null | undefined): Failure | undefined {
   if (info === "unauthorized") return "auth_required";
   if (info && typeof info === "object"
     && Object.values(info).some((value) => (value as { httpStatusCode?: unknown } | null)?.httpStatusCode === 401)) {
@@ -147,7 +147,7 @@ export function failureOf(info: CodexErrorInfo | null | undefined): Failure | un
 }
 
 /** The final `turn.failed` message of `codex exec --json` when the login is missing or rejected (#89). */
-export const execUnauthorized = /^unexpected status 401 Unauthorized\b/;
+const execUnauthorized = /^unexpected status 401 Unauthorized\b/;
 
 type RpcId = string | number;
 type RpcMessage = {

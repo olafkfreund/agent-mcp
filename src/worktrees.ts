@@ -43,8 +43,8 @@ export const inside = (parent: string, child: string) => {
 
 const recordsDir = (stateDir: string) => join(stateDir, "worktrees");
 /** Patches and confirm journals for dirty removals (#182). `runs prune` never touches it. */
-export const patchesDir = (stateDir: string) => join(stateDir, "worktree-patches");
-export const journalName = /^confirm-[0-9a-f-]{36}$/;
+const patchesDir = (stateDir: string) => join(stateDir, "worktree-patches");
+const journalName = /^confirm-[0-9a-f-]{36}$/;
 
 async function exists(path: string): Promise<boolean> {
   try {
@@ -307,7 +307,7 @@ const recoverItemSchema = z.strictObject({
   unregisterRunIds: z.array(z.string().regex(validId)),
 });
 
-export const worktreeCleanItemSchema = z.discriminatedUnion("kind", [
+const worktreeCleanItemSchema = z.discriminatedUnion("kind", [
   removeItemSchema, dropItemSchema, removeDirtyItemSchema, recoverItemSchema,
 ]);
 export type WorktreeCleanItem = z.infer<typeof worktreeCleanItemSchema>;

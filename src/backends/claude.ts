@@ -20,7 +20,7 @@ export const claudeTestedVersion = "2.1.357";
 const PLAN_HAIKU = "claude-haiku-5-5";
 
 export const WRITE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
-export const READ_TOOLS = "Bash,Read,Glob,Grep,ToolSearch";
+const READ_TOOLS = "Bash,Read,Glob,Grep,ToolSearch";
 
 // In-process subagents would bypass agent-mcp's depth, concurrency, model and run-log controls (#106).
 const SUBAGENT_TOOLS = ["Task", "Agent"];
@@ -124,7 +124,7 @@ type ClaudeEvent = Partial<Result> & {
 };
 
 /** Sign-in and quota failures, from the assistant message's structured `error` only (#89). */
-export function claudeFailure(error: unknown): Failure | undefined {
+function claudeFailure(error: unknown): Failure | undefined {
   if (error === "authentication_failed") return "auth_required";
   if (error === "rate_limit" || error === "billing_error") return "quota_exhausted";
   return undefined;

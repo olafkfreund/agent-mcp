@@ -455,7 +455,7 @@ export function resolveModel(
   return { model: request.model ?? entry.model, effort: request.effort ?? entry.effort };
 }
 
-export const SKILL_TEXT_LIMIT = 65_536;
+const SKILL_TEXT_LIMIT = 65_536;
 export type SkillRecord = { name: string; path: string; bytes: number; sha256: string };
 const SKILL_INTRO = "The lead assigned these skills for this run. Follow the parts that apply to your task. Skip steps that need an\n"
   + "interactive user, a manager gate or tools you do not have; your role contract above wins over a skill.";

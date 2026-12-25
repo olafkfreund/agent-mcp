@@ -18,8 +18,8 @@ import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, 
 
 /** The handshake agent-mcp was tested with; the gate compares this, not the CLI version (#87). */
 export const acpTestedHandshake = "acp-1";
-export const ACP_PROTOCOL = 1;
-export const ACP_AGENT_NAME = "Antigravity ACP Server";
+const ACP_PROTOCOL = 1;
+const ACP_AGENT_NAME = "Antigravity ACP Server";
 /** agy's `thought_level` config option values (probe 1c). */
 export const ACP_EFFORTS = ["low", "medium", "high", "xhigh"];
 /** Implement modes in which agy still asks before commands and MCP calls; `auto` may not ask, so it is refused. */
@@ -162,7 +162,7 @@ function credentialWords(line: string, cwd: string, directory: string, home: str
   }
 }
 
-export function agySettingsPaths(home: string): string[] {
+function agySettingsPaths(home: string): string[] {
   const config = join(home, ".gemini/config");
   return [join(home, ".gemini/antigravity-cli/settings.json"), join(config, "config.json"), join(config, "hooks.json"),
     join(config, "mcp_config.json"), join(config, "hooks"), join(config, "plugins")];

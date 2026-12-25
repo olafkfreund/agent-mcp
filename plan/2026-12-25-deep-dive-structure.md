@@ -283,6 +283,7 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
   (new helper `patchFs()`, the way the `/proc` test already does it); their assertions are the same.
 - Step 8: one test added, "automatic prune releases its owner after a delete, a lost claim and a put-back, and stops without an owner" in `test/runs.test.ts`. The existing tests did not notice a dropped `owner.release()` or a loop
   that went on without an owner. It also passes on the code from before the step.
+- Step 10: the plan says this step has no failing test, but the work order asks for one. Added `values nobody imports are not exported` to `test/small-rules.test.ts`, which asserts the eleven names are absent from their modules. Worktree export lines are at `:46,47,310` (the plan says `:44,45,308`, which predate step 5); found by name.
 
 ## Evidence
 
@@ -300,6 +301,9 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
 - 8 red: no test of this step can fail first. In a copy, the new helper was broken in 14 ways, one at a time: put-back skipped, recheck ignored, commit skipped, `release()` in place of `abandon()` (failed put-back, failed delete), a failed delete or a lost claim counted, each `release()` dropped (three), no inode check, no stop without an owner, `afterClaim` after the recheck, commit before `afterCheck`. Ten failed the existing prune tests; the other four (the dropped releases and the missing stop) fail the new test.
 - 8: the helper and both old copies were compared by eye: same order and same messages. The step's pattern: 50/50. One file at a time, 0 failures: `prune-claims` 15, `package` 9, `cleanup` 13, `cli` 89, `runs` 381. Lint and both `tsc` clean.
 - 9: no behaviour change, so no red. One gap pinned first and passing before the change: a run left out by `--backend`, `--kind`, `--state` or `--since` is not named on stderr. After it the step's three patterns passed (12, 13, 3), `runs` 381/381, `cli` 89/89, `active` 16/16; lint and both `tsc` clean.
+
+- 10 red: `node --test --test-name-pattern="not exported" test/small-rules.test.ts` before the change failed: `../src/backends/agy-acp.ts still exports ACP_PROTOCOL` (0 pass, 1 fail)
+- 10: `npm run lint`, `npx tsc --noEmit` and `npx tsc --noEmit -p tsconfig.test.json` exit 0; one file at a time: agy-acp 156 pass, claude 57, codex 135, policy 36, worktrees 144, small-rules 4; 0 fail in all
 
 ## Review triage
 

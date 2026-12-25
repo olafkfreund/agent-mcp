@@ -23,3 +23,17 @@ test("parseFenced reads bare and fenced JSON and throws on anything else", () =>
   for (const text of ['{"a":1}', '```json\n{"a":1}\n```', ' ```\n{"a":1}\n  ``` \n']) assert.deepEqual(parseFenced(text), { a: 1 });
   assert.throws(() => parseFenced("no"), SyntaxError);
 });
+
+test("values nobody imports are not exported", async () => {
+  const unused = {
+    "../src/backends/agy-acp.ts": ["ACP_PROTOCOL", "ACP_AGENT_NAME", "agySettingsPaths"],
+    "../src/backends/claude.ts": ["READ_TOOLS", "claudeFailure"],
+    "../src/backends/codex.ts": ["failureOf", "execUnauthorized"],
+    "../src/policy.ts": ["SKILL_TEXT_LIMIT"],
+    "../src/worktrees.ts": ["patchesDir", "journalName", "worktreeCleanItemSchema"],
+  };
+  for (const [path, names] of Object.entries(unused)) {
+    const mod: Record<string, unknown> = await import(path);
+    for (const name of names) assert.equal(name in mod, false, `${path} still exports ${name}`);
+  }
+});
