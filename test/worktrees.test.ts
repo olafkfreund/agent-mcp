@@ -2035,3 +2035,97 @@ test("cleanup confirm: a placed link that can't be put back is named", { skip: !
   assert.deepEqual(result.removed, []);
   assert.match(result.failures[0].reason, /^git worktree remove failed: .*; links not put back: web\/linked$/);
 });
+
+/** One worktree with an untouched ignored copy and link, and one untracked file. */
+async function dirtyPlacedTree(t: TestContext) {
+  const context = await cleaning(t, { copy: [".env"], symlink: ["node_modules"] });
+  const { source, stateDir, config, create } = context;
+  await writeFile(join(source, ".env"), "SECRET=1\n");
+  await mkdir(join(source, "node_modules"));
+  await writeFile(join(source, "node_modules", "pkg.js"), "source\n");
+  const { path } = await create("HEAD", "dirtyplaced-1");
+  await writeFile(join(path, "work"), "saved\n");
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const preview = () => cleanWorktrees({ ...args, includeDirty: true });
+  const movedTo = async () => join(dirname(path), (await readdir(dirname(path))).find((name) => name.startsWith(".agent-mcp-removing-"))!);
+  return { ...context, path, args, preview, movedTo };
+}
+
+test("--include-dirty leaves out untouched placed files, and the patches hold only the work", { skip: !linux }, async (t) => {
+  const { source, path, args, preview, records } = await dirtyPlacedTree(t);
+  const { entries, items } = await preview();
+  assert.deepEqual(entries, [{ path, outcome: "would remove (dirty)", why: "0 staged, 0 unstaged, 1 untracked" }]);
+  const result = await cleanConfirmed({ ...args, token: items });
+  assert.deepEqual([result.refused, result.failures], [undefined, []]);
+  assert.ok(!existsSync(path));
+  assert.deepEqual(await records(), []);
+  const { patches } = result.removed[0];
+  assert.equal(await readFile(join(patches!, "staged.patch"), "utf8"), "");
+  assert.deepEqual((await readFile(join(patches!, "worktree.patch"), "utf8")).match(/^diff --git .*$/gm), ["diff --git a/work b/work"]);
+  assert.equal(await readFile(join(source, "node_modules", "pkg.js"), "utf8"), "source\n");
+});
+
+test("--include-dirty keeps a worktree whose placed files changed", { skip: !linux }, async (t) => {
+  const { source, path, preview } = await dirtyPlacedTree(t);
+  const kept = async (what: string) => assert.deepEqual(await preview(),
+    { entries: [{ path, outcome: "kept", why: "ignored files" }], items: [] }, what);
+  await writeFile(join(path, ".env"), "SECRET=edited\n");
+  await kept("an edited copy");
+  await writeFile(join(path, ".env"), "SECRET=1\n");
+  assert.equal((await preview()).entries[0].outcome, "would remove (dirty)", "as placed again");
+  const link = join(path, "node_modules");
+  await rm(link);
+  await symlink(join(source, ".git"), link);
+  await kept("a link with another target");
+  await rm(link);
+  await mkdir(link);
+  await writeFile(join(link, "pkg.js"), "source\n");
+  await kept("a folder in place of the link");
+});
+
+test("--include-dirty saves a placed link that git does not ignore in the patch", { skip: !linux }, async (t) => {
+  const { path, args } = await linkedTree(t);
+  await writeFile(join(path, "work"), "saved\n");
+  const { entries, items } = await cleanWorktrees({ ...args, includeDirty: true });
+  assert.deepEqual(entries, [{ path, outcome: "would remove (dirty)", why: "0 staged, 0 unstaged, 3 untracked" }]);
+  const result = await cleanConfirmed({ ...args, token: items });
+  assert.deepEqual([result.refused, result.failures], [undefined, []]);
+  assert.deepEqual((await readFile(join(result.removed[0].patches!, "worktree.patch"), "utf8")).match(/(?<=^diff --git a\/)\S+/gm),
+    ["linked", "web/linked", "work"]);
+});
+
+test("a placed copy edited after the move sends the dirty worktree back", { skip: !linux }, async (t) => {
+  const { path, args, preview, movedTo, records } = await dirtyPlacedTree(t);
+  const { items } = await preview();
+  const result = await cleanConfirmed({ ...args, token: items, hooks: {
+    afterMove: async () => writeFile(join(await movedTo(), ".env"), "SECRET=edited\n"),
+  } });
+  assert.equal(result.refused, "ignored files");
+  assert.deepEqual([result.removed, result.leftClaims, await records()], [[], [], ["dirtyplaced-1.json"]]);
+  assert.equal(await readFile(join(path, ".env"), "utf8"), "SECRET=edited\n");
+  assert.equal(await readFile(join(path, "work"), "utf8"), "saved\n");
+});
+
+for (const change of ["nothing", "an edited copy", "an old journal"]) {
+  test(`recovery of a dirty removal with placed files, after ${change}`, { skip: !linux, timeout: 120_000 }, async (t) => {
+    const { stateDir, path, args, preview, movedTo, records } = await dirtyPlacedTree(t);
+    await killConfirm({ ...args, token: (await preview()).items }, "afterRemoving");
+    if (change === "an edited copy") await writeFile(join(await movedTo(), ".env"), "SECRET=edited\n");
+    if (change === "an old journal") {
+      const file = join(stateDir, "worktree-patches", (await journals(stateDir))[0], "journal.json");
+      const journal = JSON.parse(await readFile(file, "utf8"));
+      assert.equal(journal.items[0].placed.length, 2);
+      delete journal.items[0].placed;
+      await writeFile(file, JSON.stringify(journal));
+    }
+    const { entries, items } = await cleanWorktrees(args);
+    const removes = change === "nothing";
+    assert.match(entries[0].why!, removes ? /remove worktree with saved patches$/ : /restore worktree and record$/);
+    const result = await cleanConfirmed({ ...args, token: items });
+    assert.deepEqual([result.refused, result.failures, result.recovered?.length], [undefined, [], 1]);
+    assert.equal(await movedTo().then(existsSync, () => false), false);
+    assert.equal(existsSync(path), !removes);
+    assert.deepEqual(await records(), removes ? [] : ["dirtyplaced-1.json"]);
+    if (!removes) assert.equal(await readFile(join(path, ".env"), "utf8"), change === "an old journal" ? "SECRET=1\n" : "SECRET=edited\n");
+  });
+}

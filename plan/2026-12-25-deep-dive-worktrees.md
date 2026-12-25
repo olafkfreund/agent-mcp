@@ -346,6 +346,8 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 4: `node --test test/worktrees.test.ts` → pass 123, fail 0; `test/worktree-patches.test.ts` → pass 14; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 5 red: `node --test --test-name-pattern='placed link|listing too long' test/worktrees.test.ts` (before step 5) → fail 3: the untouched links were `kept (uncommitted changes)` and the preview gave no item; the 1 MiB test passed, and fails with `git error` when the buffer rule is taken out
 - 5: `node --test test/worktrees.test.ts` → pass 128, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 6 red: `node --test --test-name-pattern='include-dirty (leaves|keeps|saves)|edited after the move|recovery of a dirty|placed: only' test/worktrees.test.ts test/worktree-patches.test.ts` (before step 6) → fail 7: the untouched copy and link gave `kept (ignored files)`, so no item, no move and no kill at `afterRemoving`; the test of a link that git does not ignore passed before and after
+- 6: `node --test test/worktrees.test.ts` → pass 135, fail 0; `test/worktree-patches.test.ts` → pass 15; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

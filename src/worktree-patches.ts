@@ -106,7 +106,15 @@ export function populatedSubmodules(tree: string, gitDir: string, commonDir: str
   });
 }
 
-export async function refusals(tree: string, gitDir: string, commonDir: string) {
+/** The names git ignores, as latin1 to keep their raw bytes: the untouched `placed` entries, and all others. */
+async function ignoredNames(tree: string, gitDir: string, commonDir: string, placed: Placed[]) {
+  const listed = run(tree, { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir }, ["ls-files", "-z", "-o", "-i", "--exclude-standard"]);
+  const names = listed.toString("latin1").split("\0").filter(Boolean);
+  const same = new Set((await untouched(tree, placed)).map(path => Buffer.from(path).toString("latin1")));
+  return { ours: names.filter(name => same.has(name)), others: names.filter(name => !same.has(name)) };
+}
+
+export async function refusals(tree: string, gitDir: string, commonDir: string, placed: Placed[] = []) {
   const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
   if (run(tree, env, ["ls-files", "-u", "-z"]).length) return "unmerged entries";
   if (hiddenIndexEdits(tree, gitDir, commonDir)) return "index flags";
@@ -118,7 +126,7 @@ export async function refusals(tree: string, gitDir: string, commonDir: string) 
     if (entry.kind === "special") special = true;
   }
   if (special) return "special file";
-  if (run(tree, env, ["ls-files", "-z", "-o", "-i", "--exclude-standard"]).length) return "ignored files";
+  if ((await ignoredNames(tree, gitDir, commonDir, placed)).others.length) return "ignored files";
 }
 
 export async function resolvedParent(path: string): Promise<string> {
@@ -186,7 +194,7 @@ async function inventory(tree: string, includeDirectories: boolean) {
   return files;
 }
 
-export async function compare(tree: string, gitDir: string, commonDir: string, patchDir: string, recoveryHead?: string): Promise<{ok: true} | {ok: false, reason: string}> {
+export async function compare(tree: string, gitDir: string, commonDir: string, patchDir: string, recoveryHead?: string, placed: Placed[] = []): Promise<{ok: true} | {ok: false, reason: string}> {
   const allowMissing = recoveryHead !== undefined;
   try {
     return await scratch(tree, gitDir, commonDir, patchDir, async (dir, env) => {
@@ -205,6 +213,12 @@ export async function compare(tree: string, gitDir: string, commonDir: string, p
       if (!expected.equals(run(dest, env, entries))) throw new Error(inexact);
       const real = await inventory(tree, allowMissing);
       const restored = await inventory(dest, allowMissing);
+      // Asked after the inventory, so that a copy edited in between still counts as work.
+      for (const name of placed.length ? (await ignoredNames(tree, gitDir, commonDir, placed)).ours : []) {
+        const key = Buffer.from(name, "latin1").toString("hex");
+        real.delete(key);
+        restored.delete(key);
+      }
       if ((!allowMissing && real.size !== restored.size) || [...real].some(([k, v]) => restored.get(k) !== v)) throw new Error(inexact);
       if (recoveryHead && run(tree, env, ["rev-parse", "--verify", "HEAD"]).toString().trim() !== recoveryHead) {
         return { ok: false as const, reason: "HEAD changed" };

@@ -475,7 +475,7 @@ async function recheck(
     const scan = await scanTree(path);
     if ("refuse" in scan) return scan.refuse;
     if (compareContent) {
-      const reason = await refusals(path, identity.gitDir, common_dir);
+      const reason = await refusals(path, identity.gitDir, common_dir, record.placed);
       if (reason) return reason;
       const compared = await compareContent(identity.gitDir);
       if (!compared.ok) return compared.reason;
@@ -578,16 +578,16 @@ async function openJournals(stateDir: string) {
 
 /** Refusals, the process scan, then a capture and comparison in a scratch folder that is deleted afterwards (#182). */
 async function previewDirty(
-  path: string, gitDir: string, commonDir: string, stateDir: string,
+  path: string, gitDir: string, commonDir: string, stateDir: string, placed?: Placed[],
 ): Promise<{ kept: string } | { counts: { staged: number; unstaged: number; untracked: number }; staged: string; worktree: string }> {
-  const refused = await refusals(path, gitDir, commonDir);
+  const refused = await refusals(path, gitDir, commonDir, placed);
   if (refused) return { kept: refused };
   const scan = await scanTree(path);
   if ("refuse" in scan) return { kept: scan.refuse };
   const out = join(patchesDir(stateDir), `.preview-${randomUUID()}`);
   try {
     const saved = await capture(path, gitDir, commonDir, out);
-    const compared = await compare(path, gitDir, commonDir, out);
+    const compared = await compare(path, gitDir, commonDir, out, undefined, placed);
     if (!compared.ok) return { kept: compared.reason };
     return { counts: saved.counts, staged: saved.stagedSha256, worktree: saved.worktreeSha256 };
   } catch (error) {
@@ -682,7 +682,7 @@ async function previewOne(
       if (dirtyStateDir === false) return kept("state directory inside a worktree");
       // Submodules are previewDirty()'s own refusal.
       if (gitRefuses(path, gitDir, common_dir) === "locked") return kept("locked");
-      const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir);
+      const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir, record.placed);
       if ("kept" in dirty) return kept(dirty.kept);
       const { staged, unstaged, untracked } = dirty.counts;
       return {
@@ -724,6 +724,7 @@ const journalBase = z.object({
 const journalRemoval = journalBase.extend({
   common_dir: z.string().refine(isAbsolute), gitDir: z.string().refine(isAbsolute),
   branch: z.string().startsWith("agent/"), marker: z.string().regex(/^[0-9a-f-]{36}$/),
+  placed: z.custom<Placed[]>(validPlaced).optional(),
 });
 const journalItem = z.discriminatedUnion("kind", [
   journalBase.extend({ kind: z.literal("drop") }),
@@ -781,7 +782,7 @@ async function recoveryAction(folder: string, item: JournalItem): Promise<"done"
   const head = await readRestoreHead(patches).catch(() => undefined);
   if (!head) throw new Error(`saved HEAD unavailable; inspect ${join(patches, "restore.md")} and preserve the folder manually`);
   const reason = await recheck({ ...item, path: to }, { gitDir: item.gitDir, head },
-    gitDir => compare(to, gitDir, item.common_dir, patches, head));
+    gitDir => compare(to, gitDir, item.common_dir, patches, head, item.placed));
   if (!reason) return "remove";
   if (["HEAD changed", "index flags", "ignored files", "work can't be saved exactly", "unmerged entries", "submodules", "nested repository", "special file"].includes(reason)) return "move";
   throw new Error(`${reason}; resolve it and preview again`);
@@ -1024,8 +1025,8 @@ export async function cleanConfirmed(
   });
   let created = false;
   let phaseOne = true;
-  const checkDirty = async (path: string, gitDir: string, common: string) => {
-    const reason = await refusals(path, gitDir, common);
+  const checkDirty = async (path: string, gitDir: string, common: string, placed?: Placed[]) => {
+    const reason = await refusals(path, gitDir, common, placed);
     if (reason) throw new Error(reason);
     const scan = await scanTree(path);
     if ("refuse" in scan) throw new Error(scan.refuse);
@@ -1134,19 +1135,19 @@ export async function cleanConfirmed(
         const record = recordsByRunId.get(item.run_id)!;
         const gitDir = gitDirByRunId.get(item.run_id)!;
         const { patches } = paths(item);
-        await checkDirty(item.path, gitDir, record.common_dir);
+        await checkDirty(item.path, gitDir, record.common_dir, record.placed);
         const saved = await capture(item.path, gitDir, record.common_dir, patches);
         if (saved.stagedSha256 !== item.staged_sha256 || saved.worktreeSha256 !== item.worktree_sha256) {
           return await refuse(`${item.path}: patch digest changed`);
         }
-        const checked = await compare(item.path, gitDir, record.common_dir, patches);
+        const checked = await compare(item.path, gitDir, record.common_dir, patches, undefined, record.placed);
         if (!checked.ok) return await refuse(`${item.path}: ${checked.reason}`);
         await writeRestoreMd(patches, { ...record, head: item.head });
       }
       const entries = [...removals, ...drops].map(item => {
-        const { common_dir, branch, marker } = recordsByRunId.get(item.run_id)!;
+        const { common_dir, branch, marker, placed } = recordsByRunId.get(item.run_id)!;
         return { kind: item.kind, run_id: item.run_id, path: item.path, ...claimPaths(item.run_id),
-          ...(item.kind !== "drop" && { common_dir, gitDir: gitDirByRunId.get(item.run_id), branch, marker }),
+          ...(item.kind !== "drop" && { common_dir, gitDir: gitDirByRunId.get(item.run_id), branch, marker, placed }),
           ...(item.kind === "remove-dirty" && paths(item)) };
       });
       const owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
@@ -1187,7 +1188,7 @@ export async function cleanConfirmed(
       const record = recordsByRunId.get(item.run_id)!;
       const { to, patches } = paths(item);
       return recheck({ ...record, path: to }, { gitDir: gitDirByRunId.get(item.run_id)!, head: item.head },
-        gitDir => compare(to, gitDir, record.common_dir, patches));
+        gitDir => compare(to, gitDir, record.common_dir, patches, undefined, record.placed));
     };
     const moveBack = async (item: typeof dirty[number]) => {
       const { to } = paths(item);

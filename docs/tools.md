@@ -756,7 +756,10 @@ agent-mcp worktree clean --confirm <token>
   `submodules`, a `nested repository`, a `special file`, `ignored files`, is
   `too large to save` (64 MiB per patch), `work can't be saved exactly`, is
   `in use by a process`, `cannot check processes`, or has the
-  `state directory inside a worktree`.
+  `state directory inside a worktree`. The copies and links that agent-mcp placed
+  there do not count as `ignored files` while they are unchanged, if the
+  worktree's record lists them: they are not in the patches, and go with the
+  worktree. An edited copy or a replaced link keeps it.
   On `--confirm <token>`, it writes patches under
   `<stateDir>/worktree-patches/confirm-<uuid>/<run_id>/` (`staged.patch`,
   `worktree.patch`, and `restore.md`; 0600 files in 0700 folders, kept until
@@ -773,8 +776,10 @@ agent-mcp worktree clean --confirm <token>
   also the folder it was moved to and its original path; other worktrees are
   offered as usual, and one `--confirm` does both. Recovery puts back the
   record of each worktree that is still there. It removes a moved folder only when its
-  `HEAD` is the saved one and every file still in it matches the saved patches.
-  A changed one goes back to its original path. If that path is taken, or the
+  `HEAD` is the saved one and every file still in it matches the saved patches,
+  or is an unchanged copy or link that agent-mcp placed.
+  A changed one, or one where such a copy or link has a folder of its own, goes
+  back to its original path. If that path is taken, or the
   folder lost its `.git` file, it is `kept` and the line says what to do. Once
   you have dealt with such a folder and deleted it, the next preview offers to
   drop its registration, unless git's index there holds staged work that is not

@@ -219,3 +219,31 @@ test("untouched: a placed entry counts only below real folders, with the same ta
   execFileSync("mkfifo", [join(tree, "pipe")]);
   assert.deepEqual(await untouched(tree, [{ path: "pipe", sha256 }]), []);
 });
+
+test("placed: only an untouched entry that git ignores is left out, by its raw name", async t => {
+  const { tree, dirs, out } = fixture(t);
+  writeFileSync(join(tree, ".gitignore"), "copy\nodd*\n");
+  writeFileSync(join(tree, "copy"), "secret");
+  symlinkSync("/target", join(tree, "link"));
+  const placed = [{ path: "copy", sha256: await digest(join(tree, "copy")) }, { path: "link", link: "/target" }];
+  assert.equal(await refusals(...dirs), "ignored files");
+  assert.equal(await refusals(...dirs, placed), undefined);
+  await capture(...dirs, out);
+  assert.match(readFileSync(join(out, "worktree.patch"), "utf8"), /^diff --git a\/link b\/link$/m);
+  const inexact = { ok: false, reason: "work can't be saved exactly" };
+  assert.deepEqual(await compare(...dirs, out), inexact);
+  assert.deepEqual(await compare(...dirs, out, undefined, placed), { ok: true });
+  writeFileSync(join(tree, "copy"), "edited");
+  assert.equal(await refusals(...dirs, placed), "ignored files");
+  assert.deepEqual(await compare(...dirs, out, undefined, placed), inexact);
+  writeFileSync(join(tree, "copy"), "secret");
+
+  // A name that is not UTF-8 decodes to the placed one.
+  if (process.platform !== "linux") return;
+  writeFileSync(join(tree, "odd\uFFFD"), "secret");
+  placed.push({ path: "odd\uFFFD", sha256: placed[0].sha256! });
+  assert.equal(await refusals(...dirs, placed), undefined);
+  writeFileSync(Buffer.concat([Buffer.from(join(tree, "odd")), Buffer.from([0xff])]), "work");
+  assert.equal(await refusals(...dirs, placed), "ignored files");
+  assert.deepEqual(await compare(...dirs, out, undefined, placed), inexact);
+});

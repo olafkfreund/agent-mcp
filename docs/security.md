@@ -203,7 +203,11 @@ owner-only directory. Treat each answer as advice that needs verification.
   comparison use a temporary index and object directory, so nothing is added to
   the repository's object store and a partial clone never fetches. A dirty
   worktree with ignored files, submodules, nested repositories or special files
-  is refused, not saved. A worktree whose only extra files are ignored counts as
+  is refused, not saved. Copies and links that agent-mcp placed and git ignores
+  are the exception: one that still has the hash or target in the worktree's
+  record is left out of the patches and deleted with the worktree, and one that
+  does not is refused like any ignored file. The cleanup journal repeats that
+  list, so recovery applies the same rule. A worktree whose only extra files are ignored counts as
   clean and is removed with them, with or without `--include-dirty`
   ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)), unless another
   worktree of the same repository lies in it: then it is kept. An independent
