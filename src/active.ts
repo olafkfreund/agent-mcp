@@ -1,7 +1,7 @@
 // `agent-mcp runs --active [--short]` (#37): the active runs from the index, for a status line.
-// Lightweight imports only: no config, no zod, no reconcile, no writes.
+// Lightweight imports only: no config, no zod, no Ajv, no reconcile, no writes.
 import { constants } from "node:fs";
-import { open, readFile, readdir } from "node:fs/promises";
+import { lstat, open, readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -53,7 +53,13 @@ export async function activeCommand(args: string[]): Promise<number> {
     const line = activeLine(runs);
     if (line) process.stdout.write(`${line}\n`);
   } else {
-    for (const run of runs) process.stdout.write(`${JSON.stringify(summary(run))}\n`);
+    const dir = join(activeStateDir(), "runs");
+    for (const run of runs) {
+      // A queued run has not started, and a link is not followed: both print no idle_s.
+      const log = run.state === "queued" ? undefined : await lstat(join(dir, run.run_id, "events.ndjson")).catch(() => undefined);
+      const idle = log?.isFile() ? { idle_s: Math.max(0, Math.floor((Date.now() - log.mtimeMs) / 1000)) } : {};
+      process.stdout.write(`${JSON.stringify({ ...summary(run), ...idle })}\n`);
+    }
   }
   return 0;
 }
@@ -78,7 +84,8 @@ type FollowMeta = {
   result?: { usage?: { total_tokens?: number } };
   review?: { backend?: string; state?: string };
 };
-type Cursor = { offset: number; partial: Buffer; state?: string; waiting?: string };
+/** `delta` is the event time of the last printed `message` line. */
+type Cursor = { offset: number; partial: Buffer; delta?: number; state?: string; waiting?: string };
 type FollowOptions = { tickMs?: number; now?: () => number; out?: (line: string) => void; stateDir?: string };
 type FollowLine = (text: string, time?: number) => void;
 
@@ -110,7 +117,6 @@ function finalLine(meta: FollowMeta): string {
 }
 
 async function followEvents(path: string, cursor: Cursor, line: FollowLine, signal: AbortSignal): Promise<void> {
-  let previousDelta = false;
   await readNewLines(path, cursor, (raw) => {
     let event;
     try {
@@ -119,13 +125,20 @@ async function followEvents(path: string, cursor: Cursor, line: FollowLine, sign
       return; // A damaged line is skipped (#222).
     }
     const type = typeof event?.type === "string" && eventType.test(event.type) ? event.type : "?";
-    const delta = type === "message_delta";
-    if (!delta || !previousDelta) {
-      const name = (type === "tool_call" || type === "tool_result") &&
-        typeof event.name === "string" && toolName.test(event.name) ? ` ${event.name}` : "";
-      line(delta ? "message" : type + name, Number.isFinite(event?.t) ? event.t : NaN);
+    const time = Number.isFinite(event?.t) ? event.t : NaN;
+    if (type === "message_delta") {
+      // One line per 10 s of a stream, by event time. A damaged time prints only when it opens the stream.
+      const last = cursor.delta;
+      if (last === undefined || time - last >= 10_000 || (Number.isNaN(last) && !Number.isNaN(time))) {
+        line("message", time);
+        cursor.delta = time;
+      }
+      return;
     }
-    previousDelta = delta;
+    cursor.delta = undefined;
+    const name = (type === "tool_call" || type === "tool_result") &&
+      typeof event.name === "string" && toolName.test(event.name) ? ` ${event.name}` : "";
+    line(type + name, time);
   }, signal);
 }
 
@@ -133,13 +146,13 @@ async function followEvents(path: string, cursor: Cursor, line: FollowLine, sign
 export async function followCommand(args: string[], {
   tickMs = 500, now = Date.now, out = (line) => process.stdout.write(line), stateDir = activeStateDir(),
 }: FollowOptions = {}): Promise<number> {
-  const [flag, named] = args;
+  const [flag, named, replay] = args;
   const fail = (code: number) => {
     process.stderr.write("agent-mcp runs: follow failed\n");
     return code;
   };
   // An id never starts with "-": `runs --follow --short` is a usage error, not a missing run.
-  if (flag !== "--follow" || args.length > 2 || (named !== undefined && (!validId.test(named) || named.startsWith("-")))) {
+  if (flag !== "--follow" || args.length > 3 || (replay !== undefined && replay !== "--replay") || (named !== undefined && (!validId.test(named) || named.startsWith("-")))) {
     return fail(2);
   }
 
@@ -147,6 +160,7 @@ export async function followCommand(args: string[], {
   const { signal } = controller;
   const interrupt = () => controller.abort();
   process.on("SIGINT", interrupt);
+  process.stdout.on("error", interrupt); // Nobody reads any more (`| head`).
   try {
     const runs = new Map<string, Cursor>();
     const done = new Set<string>();
@@ -171,7 +185,11 @@ export async function followCommand(args: string[], {
           if (meta?.run_id !== id) throw new Error();
           const state = allowed(meta.state, states);
           if (FINAL_STATES.has(state)) {
-            if (!first) await followEvents(join(dir, "events.ndjson"), cursor, line, signal);
+            if (!first || replay) {
+              await followEvents(join(dir, "events.ndjson"), cursor, line, signal).catch((error) => {
+                if (!first || !missing(error)) throw error; // A replayed run may have no log.
+              });
+            }
             if (!signal.aborted && (named || !first)) line(finalLine(meta));
           } else if (ownerGone(meta.owner) || state === "?") {
             // Its server died in any active state, or the record holds a state this build doesn't know:
@@ -208,6 +226,58 @@ export async function followCommand(args: string[], {
     return signal.aborted ? 0 : fail(1);
   } finally {
     process.off("SIGINT", interrupt);
+    process.stdout.off("error", interrupt);
+  }
+}
+
+/**
+ * `agent-mcp runs wait <id>... [--any]`: one final line per run, then 0 when all succeeded, 1 when one ended otherwise,
+ * 3 when one is gone or unknown. Reads the published records only.
+ */
+export async function waitCommand(args: string[], {
+  tickMs = 500, out = (line) => process.stdout.write(line), stateDir = activeStateDir(),
+}: Omit<FollowOptions, "now"> = {}): Promise<number> {
+  let ids: string[] = [];
+  let any: boolean | undefined;
+  try {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { any: { type: "boolean" } } });
+    ids = positionals;
+    any = values.any;
+  } catch {
+    // An unknown option: the usage line below.
+  }
+  if (!ids.length || !ids.every((id) => validId.test(id))) {
+    process.stderr.write("agent-mcp runs wait: usage: runs wait <id>... [--any]\n");
+    return 2;
+  }
+
+  const gone = { body: "gone", code: 3 };
+  /** How the run ended, or undefined while it is still going. */
+  const read = async (id: string) => {
+    try {
+      const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as FollowMeta;
+      if (meta.run_id !== id) return gone;
+      if (FINAL_STATES.has(meta.state)) return { body: finalLine(meta), code: meta.state === "succeeded" ? 0 : 1 };
+      return states.has(meta.state) && !ownerGone(meta.owner) ? undefined : gone;
+    } catch {
+      return gone;
+    }
+  };
+
+  const waiting = new Set(ids);
+  let status = 0;
+  while (true) {
+    for (const id of waiting) {
+      let end = await read(id);
+      // Its server may write the end and exit between the read and the owner check.
+      if (end === gone) end = await read(id);
+      if (!end) continue;
+      out(`${clockTime(Date.now())} ${id.slice(0, 8)} ${end.body}\n`);
+      status = Math.max(status, end.code); // 3 wins over 1.
+      waiting.delete(id);
+    }
+    if (!waiting.size || (any && waiting.size < new Set(ids).size)) return status;
+    await sleep(tickMs);
   }
 }
 
@@ -242,41 +312,42 @@ const time = (value: unknown): value is number => Number.isFinite(value);
  * Every run, or one with a page of its events, as checked values only: a record that fails a check is passed over (#234).
  * A request refused before a backend was picked is stored with an empty name.
  */
-async function observe(stateDir: string, id: string | undefined, after: number) {
+async function observe(stateDir: string, id: string | undefined, after: number, limit?: number) {
   const runs = join(stateDir, "runs");
   const folders = await readdir(runs, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return [];
   });
-  const rows = [];
-  for (const folder of folders) {
-    const run_id = folder.name;
-    if (!folder.isDirectory() || !validId.test(run_id) || (id !== undefined && id !== run_id)) continue;
+  const read = async (run_id: string) => {
     const meta = fields(await storeFile(join(runs, run_id, "meta.json")));
     const { backend, kind, role } = Object(meta.request);
     if (meta.run_id !== run_id || !known(RUN_STATES, meta.state) || !time(meta.created_at)
       || !(meta.finished_at === undefined || time(meta.finished_at)) || !known([...BACKENDS, ""], backend) || !known(KINDS, kind)
-      || !(role === undefined || known(ROLES, role))) continue;
+      || !(role === undefined || known(ROLES, role))) return;
     const row = {
       run_id, backend, kind, role, state: meta.state, created_at: meta.created_at,
       elapsed_s: ((meta.finished_at ?? Date.now()) - meta.created_at) / 1000,
     };
-    if (id === undefined) {
-      rows.push(row);
-      continue;
-    }
+    if (id === undefined) return row;
     // The text after the last newline is still being written.
     const page = (await storeFile(join(runs, run_id, "events.ndjson")) ?? "").split("\n").slice(0, -1).slice(after, after + 100);
     const events = page.flatMap((line) => {
       const { t, type } = fields(line);
       return time(t) ? [{ t, type: typeof type === "string" && eventType.test(type) ? type : "?" }] : [];
     });
-    rows.push({ ...row, events, after_event: after + page.length }); // Damaged lines count too.
+    return { ...row, events, after_event: after + page.length }; // Damaged lines count too.
+    };
+  const ids = folders.filter((folder) => folder.isDirectory() && validId.test(folder.name) && (id === undefined || id === folder.name))
+    .map((folder) => folder.name);
+  const rows = [];
+  // In groups, so a large store does not hold every file open at once.
+  for (let at = 0; at < ids.length; at += 16) {
+    for (const row of await Promise.all(ids.slice(at, at + 16).map(read))) if (row) rows.push(row);
   }
-  return rows.sort((a, b) => b.created_at - a.created_at);
+  return rows.sort((a, b) => b.created_at - a.created_at).slice(0, limit);
 }
 
-/** `agent-mcp runs observe [<id> [--after-event N]]`: run and event metadata for a viewer (#234). */
+/** `agent-mcp runs observe [--limit N | <id> [--after-event N]]`: run and event metadata for a viewer (#234). */
 export async function observeCommand(args: string[]): Promise<number> {
   const fail = (code: number, text: string) => {
     process.stderr.write(`agent-mcp runs observe: ${text}\n`);
@@ -284,18 +355,25 @@ export async function observeCommand(args: string[]): Promise<number> {
   };
   let id: string | undefined;
   let after: number;
+  let limit: number | undefined;
   try {
-    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { "after-event": { type: "string" } } });
+    const { values, positionals } = parseArgs({
+      args, allowPositionals: true, options: { "after-event": { type: "string" }, limit: { type: "string" } },
+    });
     const cursor = values["after-event"];
     after = Number(cursor ?? 0);
     [id] = positionals;
     if (positionals.length > 1 || (id === undefined ? cursor !== undefined : !validId.test(id))
       || !/^\d+$/.test(cursor ?? "0") || !Number.isSafeInteger(after)) throw new Error("usage");
+    if (values.limit !== undefined) {
+      limit = Number(values.limit);
+      if (id !== undefined || !/^\d+$/.test(values.limit) || !Number.isSafeInteger(limit) || limit < 1) throw new Error("usage");
+    }
   } catch {
-    return fail(2, "usage: runs observe [<id> [--after-event N]]");
+    return fail(2, "usage: runs observe [--limit N | <id> [--after-event N]]");
   }
   try {
-    process.stdout.write(`${JSON.stringify(await observe(activeStateDir(), id, after))}\n`);
+    process.stdout.write(`${JSON.stringify(await observe(activeStateDir(), id, after, limit))}\n`);
     return 0;
   } catch {
     return fail(1, "could not read the run store");

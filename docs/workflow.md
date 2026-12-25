@@ -22,6 +22,10 @@ One task has one manager session. Everything else is a run the manager starts.
 4. A reviewer on another provider reviews the diff.
 5. The manager commits.
 
+A manager with a shell need not poll: `agent-mcp runs wait <id>...` in the
+background returns when the runs end, and its
+[exit status](tools.md) tells success from failure.
+
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
 flowchart LR

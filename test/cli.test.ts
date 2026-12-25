@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
@@ -15,7 +15,7 @@ import { configSchema } from "../src/config.ts";
 import { doctor, type Probed } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
-import { childEnv, PolicyError } from "../src/policy.ts";
+import { childEnv, PolicyError, processIdentity } from "../src/policy.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import { ACP_PROBE_KEY, guardFor, guardHash, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
@@ -42,6 +42,7 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   assert.match(usage, /^Usage: agent-mcp/);
   assert.match(usage, /config +show \| preview <patch\.json> \| apply <preview_id> \[--yes\]/);
   assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
+  assert.match(usage, /result <id> \[--full\] \| diff <id>/);
   assert.match(usage, /runs +why <id> \| --last \[n\]/);
   assert.match(usage, /runs +pick --backend B --work-class C \[--domain D\] \[--tier T\] \[--role R\] \[--kind K\] \| next <id>/);
   assert.match(usage, /\[--by route\]/);
@@ -138,7 +139,11 @@ case "$*" in
   --version) echo "codex-cli ${version}" ;;
   "login status") ${log}echo "${status} SENTINEL@example.invalid" >&2 ;;
   *) ${log}echo "SENTINEL@example.invalid" >&2; read line; echo '{"id":1,"result":{}}'; read line; read line;
-     echo '{"id":2,"result":{"data":[{"model":"m","supportedReasoningEfforts":[]}],"nextCursor":null}}'; cat >/dev/null ;;
+     case "$line" in
+       *rateLimits*) echo '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":3,"windowDurationMins":300,"resetsAt":0}}}}' ;;
+       *) echo '{"id":2,"result":{"data":[{"model":"m","supportedReasoningEfforts":[]}],"nextCursor":null}}' ;;
+     esac
+     cat >/dev/null ;;
 esac`;
 };
 
@@ -148,7 +153,7 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   await mkdir(join(root, ".codex", "skills"), { recursive: true });
   const guard = await script("guard", "exit 0");
   const run = async (config: object, extra: Record<string, string> = {}, codex = binary, probe = false) => {
-    const parsed = configSchema.parse({ backends: { codex: { binary: codex } }, ...config });
+    const parsed = configSchema.parse({ backends: { codex: { binary: codex } }, roles: { explorer: { codex: { model: "m" } } }, ...config });
     const checks = await doctor({
       config: parsed, adapters: backendAdapters(parsed), stateDir, backend: "codex", env: { ...env, ...extra }, probe,
     });
@@ -336,6 +341,40 @@ test("doctor's probe compares the whole reply and records nothing when the binar
   await assert.rejects(readFile(join(stateDir, "probes.json")), "nothing was recorded");
 });
 
+test("an interrupted doctor --probe stops its run, removes its folder and records nothing", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const hanging = join(root, "hanging.ndjson");
+  await writeFile(hanging, JSON.stringify({ note: "SIGINT" }));
+  const capture = join(root, "capture");
+  const temp = join(root, "tmp");
+  await mkdir(capture);
+  await mkdir(temp);
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", hanging, "--capture", capture]))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  const path = join(root, "config.json");
+  await writeFile(path, JSON.stringify({
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "fake-model", sandbox: false } } },
+  }));
+  const child = spawn(process.execPath, [cli, "doctor", "--probe", "--backend", "agy"],
+    { cwd: root, env: { ...env, AGENT_MCP_CONFIG: path, TMPDIR: temp }, stdio: "ignore" });
+  const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve(code ?? signal)));
+  t.after(() => child.kill("SIGKILL"));
+  // The prompt on stdin: the probe's turn is under way.
+  while (!existsSync(join(capture, "stdin.ndjson"))) {
+    assert.equal(child.exitCode, null, "doctor ended before its probe");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  child.kill("SIGINT");
+  assert.equal(await exited, 130);
+  assert.deepEqual((await readdir(temp)).filter((name) => name.startsWith("agent-mcp-doctor-")), []);
+  assert.deepEqual(await readdir(join(stateDir, "active")).catch(() => []), []);
+  assert.equal(readProbes(stateDir).agy, undefined);
+  const release = await tryProbeLock(stateDir, "agy");
+  assert.ok(release, "no probe lock is left");
+  await release();
+});
+
 test("doctor's probe stays within the owner's policy, and a policy refusal records nothing (#62)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const probing = () => {
@@ -426,7 +465,7 @@ test("doctor clears a version only when every other check passed, in a single at
     { event: "result", result: { status: "ERROR", response: "", error: "connecting to sandbox server" } }));
   const turns = join(root, "turns");
   const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
-case "$1" in models|agents) ;; *) echo turn >> ${quote(turns)} ;; esac
+case "$1" in models|agents|usage) ;; *) echo turn >> ${quote(turns)} ;; esac
 export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", failing]))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   const gate = async (policy: object) => {
@@ -567,7 +606,9 @@ test("doctor exits 0 with the claude terms warning and no failure, and agy terms
   auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
 esac`);
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
-  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ backends: { claude: { binary: claude } } }));
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { claude: { binary: claude } }, roles: { explorer: { claude: { model: "m" } } },
+  }));
   const result = await exec([cli, "doctor", "--backend", "claude", "--json"], env, root);
   const checks: { check: string; status: string }[] = JSON.parse(result.stdout).checks;
   assert.equal(checks.find(({ check }) => check === "terms")?.status, "warn");
@@ -760,6 +801,20 @@ test("config show prints the effective config and config commands redact secret 
   assert.equal(failed.code, 1);
   assert.deepEqual(JSON.parse(failed.stdout), { reason: "invalid_config", target: overlay });
   assert.doesNotMatch(failed.stdout + failed.stderr, /SECRET-SENTINEL/);
+});
+
+test("config show does not load the MCP SDK", async (t) => {
+  const { root, env } = await configHome(t);
+  const hook = join(root, "preload.mjs");
+  await writeFile(hook, [
+    'import { registerHooks } from "node:module";',
+    'registerHooks({ load(url, context, next) {',
+    '  if (url.includes("/node_modules/@modelcontextprotocol/")) throw new Error("unexpected import");',
+    '  return next(url, context);',
+    '} });',
+  ].join("\n"));
+  const shown = await exec(["--import", hook, cli, "config", "show"], env, root);
+  assert.equal(shown.code, 0, shown.stderr);
 });
 
 test("the herdr probe passes only when stdio passes through, and launch uses the recorded result",
@@ -1162,6 +1217,159 @@ test("runs list refuses a state or a limit it does not know (#223)", async (t) =
   assert.deepEqual([one.code, most.code], [0, 0], one.stderr + most.stderr);
 });
 
+/** Finished runs planted straight into the store, for the views that read it. */
+async function planted(t: TestContext) {
+  const made = await home(t);
+  const plant = async (id: string, meta: object = {}, files: Record<string, string> = {}) => {
+    const dir = join(made.stateDir, "runs", id);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "meta.json"), JSON.stringify({
+      run_id: id, request: { backend: "codex", kind: "ask", cwd: "/elsewhere" }, state: "succeeded", created_at: 1, finished_at: 2, ...meta,
+    }));
+    for (const [name, text] of Object.entries(files)) await writeFile(join(dir, name), text);
+  };
+  const runs = (...args: string[]) => exec([cli, "runs", ...args], made.env, made.root);
+  await mkdir(join(made.env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(made.env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ policy: { max_result_chars: 2 } }));
+  return { ...made, plant, runs };
+}
+
+test("runs result without --full stays byte for byte the same when it cuts the full answer", { timeout: 30_000 }, async (t) => {
+  const { plant, runs } = await planted(t);
+  await plant("long", {}, { "final.md": "LONG\n" });
+  assert.deepEqual(await runs("result", "long"), {
+    code: 0, stderr: "",
+    stdout: '{"run_id":"long","state":"succeeded","final_text":"LO","changed_files":[],"truncated":true,'
+      + '"final":"agent-mcp://runs/long/final","log":"agent-mcp://runs/long/events"}\n',
+  });
+});
+
+test("runs result --full prints the full answer and drops the cut marks", { timeout: 30_000 }, async (t) => {
+  const { plant, runs } = await planted(t);
+  await plant("long", {}, { "final.md": "LONG\n" });
+  await plant("short", {}, { "final.md": "OK" });
+  const full = await runs("result", "long", "--full");
+  assert.equal(full.code, 0, full.stderr);
+  assert.deepEqual(JSON.parse(full.stdout), {
+    run_id: "long", state: "succeeded", final_text: "LONG\n", changed_files: [], log: "agent-mcp://runs/long/events",
+  });
+  assert.equal((await runs("result", "short", "--full")).stdout, (await runs("result", "short")).stdout);
+  assert.equal((await runs("show", "long", "--full")).code, 2);
+});
+
+test("runs diff prints a stored diff that git apply takes, and says when there is none", { timeout: 30_000 }, async (t) => {
+  const { root, env, plant, runs } = await planted(t);
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  const git = async (args: string[], input?: string) => {
+    const result = await exec(["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], env, repo, input, "git");
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout;
+  };
+  await git(["init", "-q"]);
+  await writeFile(join(repo, "a.txt"), "one\n\ttwo\n");
+  await git(["add", "."]);
+  await git(["commit", "-qm", "x"]);
+  await writeFile(join(repo, "a.txt"), "one\n\ttwo \u00e6\u001b[31m\r\n");
+  const diff = await git(["diff"]);
+  await git(["checkout", "-q", "."]);
+  await plant("changed", {}, { "diff.patch": diff });
+  await plant("same");
+  const printed = await runs("diff", "changed");
+  assert.deepEqual(printed, { code: 0, stdout: diff, stderr: "" });
+  await git(["apply", "--check"], printed.stdout);
+  for (const id of ["same", "absent", "../changed"]) {
+    assert.deepEqual(await runs("diff", id), { code: 1, stdout: "", stderr: "agent-mcp runs: no stored diff\n" }, id);
+  }
+  assert.equal((await runs("diff")).code, 2);
+});
+
+test("a stored diff is escaped on a terminal and raw in a pipe", { timeout: 30_000 }, async (t) => {
+  const { root, env, plant, runs } = await planted(t);
+  const diff = "--- a/x\t\n+\u001b]0;title\u0007\tkept\u202e\u009b2J\u007f\r\n+\u00e6\n";
+  await plant("hostile", {}, { "diff.patch": diff });
+  assert.equal((await runs("diff", "hostile")).stdout, diff);
+  const terminal = await exec(["--import=data:text/javascript,process.stdout.isTTY=true", cli, "runs", "diff", "hostile"], env, root);
+  assert.deepEqual(terminal, {
+    code: 0, stderr: "",
+    stdout: "--- a/x\t\n+\\u001b]0;title\\u0007\tkept\\u202e\\u009b2J\\u007f\\u000d\n+\u00e6\n",
+  });
+});
+
+test("runs list filters by backend, kind, age, project and missing label before the limit", { timeout: 60_000 }, async (t) => {
+  const { root, stateDir, plant, runs } = await planted(t);
+  const now = Date.now();
+  const project = join(root, "project");
+  await mkdir(join(project, "sub"), { recursive: true });
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  const real = await realpath(project);
+  const routed = { rung: "r1", work_class: "bugfix", created_at: now - 3 * 3_600_000 };
+  const at = (cwd: string) => ({ request: { backend: "codex", kind: "ask", cwd } });
+  // Newer than every match below, and more than the largest --limit.
+  await Promise.all(Array.from({ length: 201 }, (_, i) => plant(`new-${i}`, { created_at: now - i })));
+  await plant("old", { ...routed, created_at: now - 10 * 86_400_000, request: { backend: "agy", kind: "review", cwd: "/elsewhere" } });
+  await plant("open", routed);
+  await plant("labelled", { ...routed, label: { outcome: "pass", at: now } });
+  await plant("refused", { ...routed, state: "failed", refused: true });
+  await plant("running", { ...routed, state: "running", finished_at: undefined, owner: { pid: process.pid, ...processIdentity(process.pid) } });
+  await plant("inside", { created_at: now - 5 * 86_400_000, ...at(join(real, "sub")) });
+  await plant("beside", { created_at: now - 5 * 86_400_000, ...at(`${real}-other`) });
+  await plant("made", { created_at: now - 6 * 86_400_000, worktree: { path: "/wt", branch: "b" }, ...at("/wt") });
+  await writeFile(join(stateDir, "worktrees", "made.json"), JSON.stringify({ common_dir: join(real, ".git") }));
+
+  const ids = async (...args: string[]) => {
+    const result = await runs("list", ...args);
+    assert.deepEqual([result.code, result.stderr], [0, ""], args.join(" "));
+    return result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line).run_id as string);
+  };
+  assert.deepEqual(await ids("--backend", "agy"), ["old"], "older than the newest 200");
+  assert.deepEqual(await ids("--kind", "review"), ["old"]);
+  assert.deepEqual(await ids("--project", project), ["inside", "made"]);
+  assert.deepEqual(await ids("--project", "project"), ["inside", "made"], "relative to the current folder");
+  assert.deepEqual(await ids("--unlabelled"), ["open", "old"]);
+  assert.deepEqual(await ids("--unlabelled", "--limit", "1"), ["open"]);
+  assert.deepEqual(await ids("--unlabelled", "--since", "24h"), ["open"]);
+  assert.deepEqual(await ids("--unlabelled", "--since", new Date(now - 11 * 86_400_000).toISOString()), ["open", "old"]);
+  assert.deepEqual(await ids("--since", "7d", "--state", "failed"), ["refused"]);
+  assert.equal((await ids("--since", "60m", "--limit", "200")).length, 200);
+
+  for (const [args, message] of [
+    [["--backend", "nope"], /--backend is not a backend/], [["--kind", "nope"], /--kind is not a run kind/],
+    [["--since", "24x"], /--since must be an ISO 8601 UTC timestamp ending in Z, or an age such as 24h/],
+    [["--project", join(root, "absent")], /--project must be an existing directory/],
+  ] as const) {
+    const refused = await runs("list", ...args);
+    assert.deepEqual([refused.code, refused.stdout], [2, ""], args.join(" "));
+    assert.match(refused.stderr, message);
+  }
+
+  // One damaged worktree record leaves out its own run only, and says so.
+  await writeFile(join(stateDir, "worktrees", "made.json"), "{SENTINEL");
+  const damaged = await runs("list", "--project", project);
+  assert.deepEqual([damaged.code, damaged.stderr], [0, "agent-mcp runs list: left out made: its worktree record is unreadable\n"]);
+  assert.deepEqual(damaged.stdout.trim().split("\n").map((line) => JSON.parse(line).run_id), ["inside"]);
+});
+
+test("runs report takes an age for --since and --until", { timeout: 30_000 }, async (t) => {
+  const { plant, runs } = await planted(t);
+  const now = Date.now();
+  await plant("recent", { model: "m", finished_at: now - 3_600_000 });
+  await plant("older", { model: "m", finished_at: now - 3 * 86_400_000 });
+  const count = async (...args: string[]) => {
+    const { code, stdout, stderr } = await runs("report", ...args);
+    assert.equal(code, 0, stderr);
+    return JSON.parse(stdout).groups.reduce((sum: number, group: { runs: number }) => sum + group.runs, 0);
+  };
+  assert.equal(await count("--since", "24h"), 1);
+  assert.equal(await count("--since", "7d"), 2);
+  assert.equal(await count("--since", "7d", "--until", "1d"), 1);
+  for (const bad of ["24x", "h", "-1h", "1.5h", "99999999999d"]) {
+    const refused = await runs("report", `--since=${bad}`);
+    assert.equal(refused.code, 2, bad);
+    assert.match(refused.stderr, /--since must be an ISO 8601 UTC timestamp ending in Z, or an age such as 24h/);
+  }
+});
+
 test("config preview blames an invalid configuration, not the patch (#223)", async (t) => {
   const { root, env, target, original } = await configHome(t);
   const patch = join(root, "patch.json");
@@ -1383,6 +1591,46 @@ test("runs why shows a record, paged diagnostics and matching entries from both 
   });
 });
 
+test("the first runs show and runs list see an orphan without an active marker as failed",
+  { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {
+    const id = "d8536527-9ff3-4b65-88ea-d3f398f8ab3b";
+    const orphaned = async () => {
+      const made = await home(t);
+      await mkdir(join(made.stateDir, "runs", id), { recursive: true });
+      await writeFile(join(made.stateDir, "runs", id, "meta.json"), JSON.stringify({
+        run_id: id, request: { backend: "agy", kind: "ask" }, state: "running", created_at: Date.now(),
+        owner: { pid: 2 ** 22 - 3, start_time: "1" },
+      }));
+      return made;
+    };
+    const shown = await orphaned();
+    const { code, stdout, stderr } = await exec([cli, "runs", "show", id], shown.env, shown.root);
+    assert.equal(code, 0, stderr);
+    const record = JSON.parse(stdout);
+    assert.deepEqual([record.state, record.reason], ["failed", "server_exited"]);
+    const listed = await orphaned();
+    assert.deepEqual(await exec([cli, "runs", "list", "--state", "running"], listed.env, listed.root),
+      { code: 0, stdout: "", stderr: "" });
+  });
+
+test("runs why prints an error event at line 1200 and skips a damaged line", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const id = "d8536527-9ff3-4b65-88ea-d3f398f8ab3b";
+  const dir = join(stateDir, "runs", id);
+  const at = Date.parse("2026-12-09T00:00:00Z");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: id, request: { backend: "agy", kind: "ask" }, state: "failed", reason: "backend_error", created_at: at, finished_at: at,
+  }));
+  const message = JSON.stringify({ t: at, type: "message", text: "SENTINEL-MESSAGE" });
+  await writeFile(join(dir, "events.ndjson"), [
+    "{damaged", ...Array<string>(1198).fill(message), JSON.stringify({ t: at, type: "error", text: "late" }), "",
+  ].join("\n"));
+  assert.deepEqual(await exec([cli, "runs", "why", id], env, root), {
+    code: 0, stdout: "state: failed  reason: backend_error\n2026-12-09T00:00:00.000Z error: late\n", stderr: "",
+  });
+});
+
 test("runs why reads debug-only refusals and the latest entries without creating a run store", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const why = (...args: string[]) => exec([cli, "runs", "why", ...args], env, root);
@@ -1566,6 +1814,77 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   child.kill("SIGINT");
   assert.equal(await closed, 1);
   assert.equal(JSON.parse(stdout).state, "cancelled");
+});
+
+test("runs --follow into a closed pipe exits 0 and says nothing", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const id = randomUUID();
+  const run = join(stateDir, "runs", id);
+  await mkdir(run, { recursive: true });
+  await mkdir(join(stateDir, "active"), { recursive: true });
+  await writeFile(join(stateDir, "active", id), "");
+  await writeFile(join(run, "meta.json"), JSON.stringify({
+    run_id: id, state: "running", created_at: Date.now(), request: { backend: "agy", kind: "ask" },
+    owner: { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null },
+  }));
+  const code = join(root, "code");
+  const done = exec(["-c", `{ timeout 10 ${quote(process.execPath)} ${quote(cli)} runs --follow; echo $? > ${quote(code)}; } | head -n 1`],
+    env, root, undefined, "sh");
+  // Only a later line meets the closed pipe.
+  const more = setInterval(() => void appendFile(join(run, "events.ndjson"), '{"t":1,"type":"tool_call"}\n'), 100);
+  t.after(() => clearInterval(more));
+  const result = await done;
+  assert.equal(result.stderr, "");
+  assert.equal(readFileSync(code, "utf8"), "0\n");
+});
+
+test("run ends with run_not_found when its record vanished", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const capture = join(root, "capture");
+  await mkdir(capture);
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 1.5.18; exit 0; }
+[ "$1" = usage ] && exit 1
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--capture", capture, "--sleep", "60000"]))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  const child = execFile(process.execPath, [cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "p", "--cwd", root, "--wait-s", "0"], { env });
+  t.after(() => { child.kill("SIGKILL"); });
+  let stdout = "";
+  child.stdout!.on("data", (chunk) => { stdout += chunk; });
+  const closed = new Promise<number | null>((resolve) => child.on("close", resolve));
+  while (!existsSync(join(capture, "spawns"))) await new Promise((resolve) => setTimeout(resolve, 25));
+  const [id] = await readdir(join(stateDir, "runs"));
+  await rm(join(stateDir, "runs", id), { recursive: true, force: true, maxRetries: 3 });
+  const slow = setTimeout(() => child.kill("SIGKILL"), 10_000);
+  const code = await closed;
+  clearTimeout(slow);
+  assert.equal(code, 1);
+  assert.deepEqual(JSON.parse(stdout), { run_id: id, state: "failed", reason: "run_not_found" });
+});
+
+test("install agy --allow-tools checks every target folder before the first write", async (t) => {
+  const { root, run } = await installing(t);
+  const servers = join(root, ".gemini", "config", "mcp_config.json");
+  await mkdir(dirname(servers), { recursive: true });
+  // The preview does not check folders.
+  assert.match(await run("agy", { allowTools: true }), /Nothing was written/);
+  await assert.rejects(run("agy", { allowTools: true, yes: true }), /antigravity-cli does not exist/);
+  assert.equal(existsSync(servers), false);
+});
+
+test("install reports a skill it may not link as skipped and still writes the config", async (t) => {
+  const protectedDir = await mkdtemp(join(tmpdir(), "agent-mcp-protected-"));
+  t.after(() => rm(protectedDir, { recursive: true, force: true }));
+  const { root, run } = await installing(t, { policy: { protected_paths: [protectedDir] } });
+  await mkdir(join(root, ".codex"));
+  await symlink(protectedDir, join(root, ".codex", "skills"));
+  const printed = await run("codex", { yes: true });
+  assert.match(printed, /agent-mcp-delegate: skipped \(protected or managed by Nix\)/);
+  assert.equal(await readFile(join(root, ".codex", "config.toml"), "utf8"), `${codexBlock}\n`);
+  assert.deepEqual(await readdir(protectedDir), []);
 });
 
 test("worktree clean previews with a token, drops a stale record only on --confirm, and refuses an unknown action (#178)", { timeout: 30_000 }, async (t) => {
@@ -2024,7 +2343,9 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
   await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok\n" } }));
   const turns = { n: 0 };
   const settings = (guard = options.guard) => configSchema.parse({
-    backends: { agy: { enabled: options.enabled ?? true } }, roles: { explorer: { agy: { model: "fake-model" } } },
+    // The Claude entry keeps a usable role while agy is disabled.
+    backends: { agy: { enabled: options.enabled ?? true } },
+    roles: { explorer: { agy: { model: "fake-model" }, claude: { model: "fake-model" } } },
     ...(guard && { policy: { guard_probe: { agy: guard } } }),
   });
   const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[] } = {}) => {
@@ -2181,4 +2502,65 @@ test("doctor --probe-if-changed releases the probe lock when a check throws, and
   const err = t.mock.method(process.stderr, "write", () => true);
   assert.equal(await main(["doctor", "--probe", "--probe-if-changed"]), 2);
   err.mock.restore();
+});
+
+test("every help form prints the usage and exits 0; run takes help only first", { timeout: 60_000 }, async (t) => {
+  const { root, env } = await home(t);
+  const forms = [["-h"], ["help"], ["run", "--help"], ["run", "-h"], ["serve", "--help"], ["doctor", "-h"], ["install", "--help"],
+    ["config", "-h"], ["runs", "--help"], ["runs", "show", "x", "-h"], ["runs", "--active", "--help"], ["worktree", "--help"], ["project", "check", "-h"]];
+  for (const form of forms) {
+    const answer = await exec([cli, ...form], env, root);
+    assert.equal(answer.code, 0, `${form.join(" ")}: ${answer.stderr}`);
+    assert.match(answer.stdout, /^Usage: agent-mcp/, form.join(" "));
+  }
+  assert.equal((await exec([cli, "nope", "--help"], env, root)).code, 2);
+  // `run` is for scripts: a later -h is a failure, so a prompt of -h can never look like success.
+  const late = await exec([cli, "run", "--kind", "ask", "--prompt", "-h"], env, root);
+  assert.equal(late.code, 1);
+  assert.equal(late.stdout, `{"state":"failed","reason":"invalid_input"}\n`);
+});
+
+test("run takes worktree and review options and prints where it worked", { timeout: 60_000 }, async (t) => {
+  const { root, env, script } = await dryHome(t);
+  // A reviewer that cannot start: the test must never reach a codex on PATH.
+  const codex = await script("codex", "exit 1");
+  const trace = join(root, "trace.ndjson");
+  await writeFile(trace, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok" } }));
+  const agy = await script("agy", `[ "$1" = --version ] && { echo ${agyTestedVersion}; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", trace]))}
+# Only the run itself writes: a quota probe in the worktree comes before the baseline snapshot.
+case "$1 $PWD" in --input-format*/worktrees/*) echo changed > new.txt ;; esac
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  const repo = join(root, "repo");
+  const git = (...args: string[]) => new Promise<void>((resolve, reject) => execFile("git",
+    ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false", ...args],
+    (error) => error ? reject(error) : resolve()));
+  await mkdir(repo);
+  await git("init", "-q", "-b", "main");
+  await git("commit", "-qm", "base", "--allow-empty");
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "print", binary: agy, enabled: true }, codex: { binary: codex, enabled: true } },
+    roles: { explorer: { agy: { model: "m" } }, worker: { agy: { model: "m" } } },
+  }));
+  const run = async (...args: string[]) => {
+    const answer = await exec([cli, "run", "--backend", "agy", "--cwd", repo, ...args], env, root);
+    return { ...answer, line: JSON.parse(answer.stdout) };
+  };
+  const dry = await run("--kind", "implement", "--dry-run", "--worktree", "HEAD", "--review-by", "codex");
+  assert.equal(dry.code, 0, dry.stdout + dry.stderr);
+  assert.deepEqual([dry.line.worktree, dry.line.review_by], ["new", "codex"]);
+  // A relative read dir is resolved against the current directory, not --cwd.
+  await mkdir(join(root, "extra"));
+  const read = await run("--kind", "ask", "--dry-run", "--read-dir", "extra", "--read-dir", "missing");
+  assert.equal(read.line.reason, "invalid_request", read.stdout);
+  assert.equal((await run("--kind", "ask", "--dry-run", "--read-dir", "extra")).line.admitted, true);
+  const plain = await run("--kind", "ask", "--prompt", "hi");
+  assert.deepEqual(Object.keys(plain.line).filter((key) => key === "worktree" || key === "review"), [], plain.stdout);
+  const made = await run("--kind", "implement", "--prompt", "hi", "--worktree", "HEAD", "--review-by", "codex");
+  assert.ok(made.line.worktree?.path, made.stdout + made.stderr);
+  assert.equal((await stat(made.line.worktree.path)).isDirectory(), true);
+  // The reviewer's run is named; its text is left out, and its failure does not change the exit status.
+  assert.equal(made.code, 0, made.stdout);
+  assert.ok(Object.keys(made.line.review).every((key) => ["run_id", "backend", "state", "reason", "error"].includes(key)), made.stdout);
+  assert.deepEqual([made.line.review.backend, made.line.review.state], ["codex", "failed"], made.stdout);
 });

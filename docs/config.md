@@ -636,8 +636,9 @@ use is on it, so no current role pair is `off_ladder`.
 Labels go to `route-memory.ndjson` in the state directory (mode 0600), one line
 per `agent-mcp runs label`, with the run's model and effort and no prompt, path
 or cause text. Changing a rung's pair retires its labels; a line from an earlier
-version names no model and always counts. Run pruning never touches it. See
-[routing](tools.md#routing).
+version names no model and always counts. Run pruning never touches it.
+`runs labels export` and `runs labels import` move labels between hosts with the
+same `ladder`. See [routing](tools.md#routing).
 
 ## Per-project policy (`.agent-mcp.json`)
 

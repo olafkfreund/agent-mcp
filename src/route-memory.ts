@@ -6,7 +6,7 @@ import type { RouteEntry, RouteOutcome } from "./routing.ts";
 export type RouteLine = RouteEntry & { tokens?: number };
 
 const OUTCOMES: readonly RouteOutcome[] = ["pass", "model-fail", "brief-fail", "env-fail"];
-const MAX_RECORD = 4096;
+export const MAX_RECORD = 4096;
 
 export const routeLog = (stateDir: string) => join(stateDir, "route-memory.ndjson");
 
@@ -28,7 +28,7 @@ export async function appendLabel(stateDir: string, line: RouteLine): Promise<vo
   }
 }
 
-const valid = (line: unknown): line is RouteLine => {
+export const valid = (line: unknown): line is RouteLine => {
   if (!line || typeof line !== "object") return false;
   const { date, run_id, root, attempt_at, backend, rung, work_class, domain, model, effort, outcome } = line as Record<string, unknown>;
   return [date, run_id, root, attempt_at, backend, rung, work_class].every((value) => typeof value === "string")

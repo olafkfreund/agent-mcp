@@ -106,12 +106,25 @@ owner-only directory. Treat each answer as advice that needs verification.
   review's backend and state. Anything else prints `?`. It never prints
   reasons, prompts, answers or paths.
 - The index of active runs holds one empty file per run id. The status line
-  reads it and the run records it names, nothing else.
+  reads it and the run records it names, nothing else. `runs --active` without
+  `--short` also reads the time each run's event log last changed (`lstat`, so
+  a link is not followed), not its contents.
 - `/agent-mcp:status` and `/agent-mcp:result` put `$ARGUMENTS` into a shell
   command line before the shell runs it. That is the text you typed, run by
   your own shell, the same as typing `agent-mcp runs result <id>` yourself.
 - `/agent-mcp:result` shows a run's answer and review text, which come from
   other agents: the command tells the model to treat them as advice.
+- The three read commands are allowed `runs list`, `runs show` and
+  `runs result` only, so none of them lets the model run `runs cancel`
+  without a prompt.
+- `agent-mcp runs cancel <id>` creates the empty file `runs/<id>/cancel`
+  (0600) in the state directory. The server that owns the run removes it and
+  cancels the run; other servers never look at it, and the `run_cancel` tool
+  still answers `run_not_owned` for another server's run. Any process of your
+  user that can write the store, an unsandboxed child included, can create
+  that file, as it can already edit the store or kill the server. The command
+  refuses when `AGENT_MCP_DEPTH` is set and not `0`. That stops mistakes; it
+  is not a security boundary.
 
 ### Chained reviews (#35)
 
@@ -320,6 +333,9 @@ enforce it is refused with `tool_rules_unenforced`.
   `allow_unverified` doesn't cover them: an unverified version is refused
   with `tool_rules_unverified`. Claude also needs 2.1.295 or later, which
   added the hook input and `onFailure: "block"` the gate relies on.
+- **Claude's gate checks its rules itself**, on every call, and blocks on
+  anything it doesn't know: an unknown key, an empty list or a pattern the
+  config would refuse.
 - **Codex's residual limit.** A reported server outside the allow-list now
   fails the run (#146). An environment registration that the thread-scoped
   `mcpServerStatus/list` doesn't report stays outside what agent-mcp can see.

@@ -77,7 +77,8 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `version?`, `problems`, `models`, `efforts`, `model_efforts` (each model's
 `supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `quota?` (one entry per quota window: `name`,
 `used_percent`, `resets_at?` in Unix milliseconds, and `models?`, the model name
-prefixes it covers; absent when the backend cannot tell) (#201), `modes`, `agents`,
+prefixes it covers; absent when the backend cannot tell) (#201; `agent-mcp doctor`
+shows the same windows), `modes`, `agents`,
 `capabilities` (`steer`, `follow_up`, `resume`, `fork`, `images`, `compact`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and
@@ -447,7 +448,8 @@ installed Claude Code does not echo input messages. agy and Claude queue a
 ### run_cancel
 
 Input: `run_id`. Output: `run_id`, `state` (final, `cancelling`, or
-`reviewing` while a chained review is still stopping), `reason?`. `run_not_owned` means another server process started the run.
+`reviewing` while a chained review is still stopping), `reason?`. `run_not_owned` means another server process started the run;
+`agent-mcp runs cancel <id>` in your own terminal stops it (see [Command line](#command-line)).
 On a `reviewing` run it cancels the review; the run then ends with its own
 verdict and `review.state: "cancelled"`. `run_send` on a `reviewing` run
 answers `run_finished`.
@@ -651,6 +653,22 @@ Route memory holds only the manager's labels: `agent-mcp runs label <id> --outco
 label such a run `env-fail`. A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
 `picked`, and a labelled run its `label`, on `run_result` and `runs_list`.
 
+To teach this host's pick what another host learned, move the labels over:
+
+```bash
+ssh other agent-mcp runs labels export | agent-mcp runs labels import -
+```
+
+Both hosts need the same `ladder` in their routing block, because the same rung id could otherwise mean another
+model. Any other ladder is refused with `ladder_mismatch`, input without the export's header with
+`not_a_label_export`, and a host without a routing block with `routing_unconfigured`: exit 1, and nothing is
+written. `import` also takes a file. It prints `{"imported":N,"skipped":N,"invalid":N}`. A label is `skipped` when
+this host already has one for that run with the same or a later date, so importing twice is harmless. A line is
+`invalid` when a field is not what `runs label` writes, or it is dated more than a day ahead; such lines are
+only counted. `runs report --by route` counts imported attempts, but `runs next` and `runs show` do not know the
+imported run ids: those runs are on the other host. Keep a copy of `route-memory.ndjson` before a first import
+if you may want to undo it.
+
 ## Tool errors
 
 `isError: true` is set on:
@@ -723,43 +741,103 @@ follow-up command when applicable.
 ```sh
 agent-mcp runs
 agent-mcp runs list --state failed --limit 5
+agent-mcp runs list --project . --since 24h --unlabelled
 agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
+agent-mcp runs report --since 7d
 agent-mcp runs prune
 agent-mcp runs prune --confirm <token>
 agent-mcp runs --active --short
-agent-mcp runs --follow [<id>]
-agent-mcp runs observe [<id> [--after-event N]]
-agent-mcp runs result <run id>
+agent-mcp runs --follow [<id> [--replay]]
+agent-mcp runs observe [--limit N | <id> [--after-event N]]
+agent-mcp runs cancel <run id>
+agent-mcp runs result <run id> [--full]
+agent-mcp runs diff <run id> | git apply --check
 agent-mcp runs news --project "$PWD"
+agent-mcp runs labels export
+agent-mcp runs labels import <file|->
 agent-mcp worktree clean [--include-dirty]
 agent-mcp worktree clean --confirm <token>
 ```
 
+- `agent-mcp runs list` prints one JSON line per run, newest first: 50 by
+  default, at most 200 with `--limit`. Filters look at every run in the store
+  before the limit applies, and combine: `--state`, `--backend`, `--kind`,
+  `--since` (created at or after a UTC timestamp, or an age such as `30m`,
+  `24h` or `7d`), `--project <dir>` (its `cwd` is in that folder, or it ran in
+  a worktree agent-mcp created from that repository) and `--unlabelled`
+  (finished, routed runs that `runs label` accepts and that have no label yet).
+  With `--project`, a run whose worktree record cannot be read is left out and
+  named on stderr.
 - `agent-mcp runs --active` prints the active runs (queued, running,
-  reviewing, cancelling) as `runs list` does; `--short` prints one line for a
+  reviewing, cancelling) as `runs list` does, plus `idle_s`, the whole seconds
+  since the run's event log last changed (not for a queued run, or without a
+  regular log file); `--short` prints one line for a
   status line, such as `agent-mcp: 2 running, 1 reviewing`, or nothing. It
   reads only the index of active runs (`$XDG_STATE_HOME/agent-mcp/active/`),
   skips runs whose server is gone, and never loads the configuration,
   reconciles or writes.
-- `agent-mcp runs --follow [<id>]` shows live state changes and event types,
+- `agent-mcp runs --follow [<id> [--replay]]` shows live state changes and event types,
   with valid tool names and a final summary of elapsed time, recorded tokens
   and any chained review. A queued run's line ends with `, waiting on
   <limit>`, and a new line is printed when the limit changes (#66). It never
   shows prompts, event text, tool inputs or outputs, or answers. Give an ID to follow a single run or see its summary
-  if it has finished. Omit the ID to follow all live runs, including new
+  if it has finished; add `--replay` to print a finished run's events before
+  that summary (`--replay` needs an ID). A stream of message deltas prints one
+  `message` line per 10 s of event time. Omit the ID to follow all live runs, including new
   runs that appear while the command is running. It exits when no runs are
   left, or on Ctrl-C. The read-only view works well in a herdr pane.
 - `agent-mcp runs observe` prints every run in the store, newest first, as one
   JSON array for a viewer (#234): `run_id`, `backend`, `kind`, `role`,
-  `state`, `created_at` and `elapsed_s`. With an ID it prints only that run,
+  `state`, `created_at` and `elapsed_s`. `--limit <n>` (1 or more, not with an
+  ID) keeps only the newest `n`. With an ID it prints only that run,
   with `events` (the time `t` and the `type` of each) and `after_event`. A
   page covers at most 100 lines of the log; pass `after_event` back as
   `--after-event` for the next one. An unknown ID prints `[]`. It never
   loads the configuration, reconciles or writes, and passes over damaged
   records. It never shows prompts, paths, event text or answers.
+- `agent-mcp runs wait <id>...` waits until every run named has ended and
+  prints one final line per run, in the follow view's format. With `--any` it
+  returns after the first run or runs that end. It only reads the store and
+  never loads the configuration or reconciles. Its exit status:
+
+  | Status | Meaning |
+  |---|---|
+  | 0 | every awaited run succeeded |
+  | 1 | a run ended otherwise (failed, cancelled or timed out) |
+  | 2 | usage error |
+  | 3 | a run has no record, an unknown state, or its server died; wins over 1 |
+
+- `agent-mcp runs cancel <id>` stops a run from any terminal, whichever server
+  started it. It leaves a request in the store; the server that owns the run
+  looks for one every second and cancels the run as `run_cancel` does. The
+  command waits for the end, prints `{"run_id", "state"}` and exits 0. The
+  state is the real one: a run whose backend had already ended keeps its
+  result. A finished run prints its state, and a run whose server died is
+  recovered first. Otherwise it exits 1:
+
+  | Answer | Meaning |
+  |---|---|
+  | `reason: "not_picked_up"` | after 10 s the server had not taken the request (an older version, or it hangs); the request is withdrawn |
+  | `reason: "still_stopping"` | the request was taken, but the run had not ended after 50 s |
+  | `reason: "request_failed"` | the request could not be written |
+  | `reason: "not_recovered"` | the run's server died and its record could not be finished, for example a run under review while another record in the store is unreadable |
+  | `no such run` on stderr | the store has no such run |
+  | `delegated` on stderr | `AGENT_MCP_DEPTH` is set and not `0`: a delegated agent may not ask |
+
 - `agent-mcp runs result <id>` prints a finished run's result as one JSON
   object, the same as the `run_result` tool, answer included. An unfinished
-  run prints `reason: not_finished`.
+  run prints `reason: not_finished`. When `policy.max_result_chars` cut the
+  answer, `--full` puts the whole of it in `final_text` and leaves out
+  `truncated` and `final`.
+- `agent-mcp runs diff <id>` prints the diff stored for a finished run, as it
+  is, so it can go to `git apply`. On a terminal, control and bidirectional
+  characters are escaped, because the text comes from the child; in a pipe or
+  a file it is raw. A stored diff is cut at 1 MiB, and then ends with a line
+  that says so. It names a changed binary file but does not hold its content,
+  and bytes that are not UTF-8 are replaced. Do not apply a cut diff, which is
+  incomplete; `git apply` refuses one with a binary change. Like the diff
+  resource, it can hold secrets. Without a stored diff it prints
+  `agent-mcp runs: no stored diff` on stderr and exits 1.
 - `agent-mcp runs why <id>` says why a run failed, for the owner only
   (#67). It prints the run's state, reason, error and hint, then every
   `error` and `warning` event with its time, then the run's entries from
@@ -875,7 +953,18 @@ agent-mcp worktree clean --confirm <token>
   `succeeded`; Ctrl-C cancels. It spends model turns. Other options:
   `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--tier`,
   `--escalated-from`, `--mode`, `--agent`, `--review-target`,
-  `--resume-session`, `--output-schema` (a file), `--skill` (repeatable), `--timeout-s` and `--wait-s`.
+  `--resume-session`, `--output-schema` (a file), `--skill` (repeatable), `--timeout-s` and `--wait-s`,
+  `--image` (repeatable), `--compact`, `--worktree <base>`, `--review-by <backend>`
+  and `--read-dir` (repeatable). A relative `--image` or `--read-dir` path is
+  resolved against the current directory, not `--cwd`.
+  With `--worktree` the line has `worktree` (`path` and `branch`). With
+  `--review-by` it has `review`: the reviewer's `run_id`, `backend`, `state`,
+  `reason` and `error`, never its text (read it with `runs result`). The exit
+  status follows the implement run's own state, not the review's.
+  `-h` or `--help` prints the usage only as the first argument after `run`;
+  anywhere else it is a failure like any other bad input.
+  If the run's record disappears while it waits, the backend is stopped and
+  the line is `{"run_id":"…","state":"failed","reason":"run_not_found"}`.
 - `agent-mcp run --dry-run --kind ask --backend codex` checks admission only
   (#65): no prompt needed, no model turn, nothing written. It prints the
   answer as one JSON line and exits 0 when admitted, 1 when refused and 2 on
@@ -885,7 +974,8 @@ agent-mcp worktree clean --confirm <token>
 
 `runs report` reads retained metadata, including runs outside the recent-list
 limit. Both bounds use ISO 8601 UTC timestamps ending in `Z`, with whole
-seconds or up to three fractional digits. `--since` must precede `--until`,
+seconds or up to three fractional digits, or an age counted back from now in
+minutes, hours or days, such as `30m`, `24h` or `7d`. `--since` must precede `--until`,
 which defaults to the time the command runs. The report includes succeeded,
 failed, cancelled and timed-out runs that finished at or after `--since`
 and before `--until`. Records that cannot be read

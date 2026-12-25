@@ -88,6 +88,12 @@ ok    -  project-policy  no .agent-mcp.json
 A `warn` for `api-key` is fine: it says the key is in your environment and
 is stripped before any child starts.
 
+A `fail` for `roles` means no role names a model for an enabled backend, so
+every run would be refused: start from
+[`examples/config.example.json`](../examples/config.example.json). A
+`role-models` warning names a configured model the CLI does not list, and
+`quota` shows how much of each window is used.
+
 **If it goes wrong:** a `version-gate` that isn't `ok` usually means the CLI
 updated itself to a version agent-mcp hasn't verified, or its last probe
 failed. Run one probe, which spends one model turn:
@@ -223,6 +229,12 @@ From a session, on the main checkout. `cwd` must be an absolute path:
 ```json
 {"kind":"implement","cwd":"/path/to/app","worktree":"HEAD","review_by":"codex","wait_s":0,
  "prompt":"In calc.py, make average() raise ValueError(\"average of an empty list\") on an empty input, and use statistics.fmean so large floats don't overflow. Keep the change minimal."}
+```
+
+The same from a shell, waiting for both runs:
+
+```bash
+agent-mcp run --kind implement --worktree HEAD --review-by codex --prompt "In calc.py, make average() raise ValueError on an empty input."
 ```
 
 `worktree: "HEAD"` makes agent-mcp create a new branch and a linked
@@ -472,6 +484,9 @@ agent-mcp runs --follow
 …
 09:00:08 9391e56c succeeded in 49s, 193601 tokens, review codex succeeded
 ```
+
+**Stop a run** from any terminal: `agent-mcp runs cancel <run-id>`, whichever
+session started it.
 
 **Usage:** `agent-mcp runs report --since 2026-12-06T00:00:00Z` groups
 runs by backend and model, with pass rates and token sums. See

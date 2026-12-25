@@ -1,6 +1,6 @@
 ---
 description: List recent agent-mcp runs
-allowed-tools: Bash(agent-mcp runs:*)
+allowed-tools: Bash(agent-mcp runs list:*)
 ---
 
 Recent agent-mcp runs, newest first, one JSON object per line:

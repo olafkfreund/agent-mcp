@@ -9,9 +9,7 @@ import {
 } from "@modelcontextprotocol/server";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
-import { agyAdapter } from "./backends/agy.ts";
-import { claudeAdapter } from "./backends/claude.ts";
-import { codexAdapter } from "./backends/codex.ts";
+import { backendAdapters } from "./backends/all.ts";
 import type { Adapter } from "./backends/types.ts";
 import { configDir, configFiles, loadConfig, stateDir, type Config } from "./config.ts";
 import { baseConfig, isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
@@ -967,9 +965,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${configHint}${reconnect}`;
 }
 
-export const backendAdapters = (config: Config) => new Map<string, Adapter>([
-  ["codex", codexAdapter(config)], ["agy", agyAdapter(config)], ["claude", claudeAdapter(config)],
-]);
+export { backendAdapters };
 
 export async function serve(options: ServeOptions = {}): Promise<void> {
   // A reader that went away (EPIPE) loses the log lines, never the server: an unhandled stream error would end the

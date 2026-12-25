@@ -1,7 +1,7 @@
 ---
 description: Show one agent-mcp run's state and verdict
 argument-hint: <run id>
-allowed-tools: Bash(agent-mcp runs:*)
+allowed-tools: Bash(agent-mcp runs show:*)
 ---
 
 !`agent-mcp runs show "$ARGUMENTS"`

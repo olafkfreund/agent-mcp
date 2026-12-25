@@ -262,7 +262,13 @@ export async function install(options: InstallOptions): Promise<void> {
   // Every target is checked before the first one is written.
   const targets = new Map<string, string>();
   for (const change of changes) {
-    if (change.before !== change.after) targets.set(change.path, await writable(change.path, config, env));
+    if (change.before === change.after) continue;
+    const target = await writable(change.path, config, env);
+    targets.set(change.path, target);
+    // Only with --yes: the preview also runs where no client has ever started.
+    if (yes) await stat(dirname(target)).catch(() => {
+      throw new Error(`${dirname(change.path)} does not exist; run the client once first`);
+    });
   }
   for (const change of changes) {
     out(`\n${change.path}:`);
@@ -275,9 +281,6 @@ export async function install(options: InstallOptions): Promise<void> {
     out("");
     out(mask(unifiedDiff(change.path, change.shown ?? change.before, change.after), change.snippet));
     if (!yes) continue;
-    await stat(dirname(target)).catch(() => {
-      throw new Error(`${dirname(change.path)} does not exist; run the client once first`);
-    });
     const backup = await apply(change, target, options.now?.() ?? new Date());
     out(backup ? `written; backup at ${backup}` : "written (new file)");
   }
@@ -314,7 +317,14 @@ async function linkSkills(
       continue;
     }
     // An existing link resolves into the store, so its directory is what must be writable.
-    await writable(outdated ? directory : link, config, env);
+    const allowed = await writable(outdated ? directory : link, config, env).then(() => true, (error: Error) => {
+      if (!error.message.startsWith("refusing to write ")) throw error;
+      return false;
+    });
+    if (!allowed) {
+      out(`  ${name}: skipped (protected or managed by Nix)`);
+      continue;
+    }
     if (yes) {
       const temp = `${link}.${randomUUID()}.tmp`;
       await symlink(target, temp);

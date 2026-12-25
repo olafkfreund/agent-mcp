@@ -296,6 +296,20 @@ test("runs observe lists every run and pages through the events of one (#234)", 
   assert.deepEqual(await observe("unknown"), []);
 });
 
+test("runs observe --limit 2 keeps the newest two of five runs", async (t) => {
+  const { plant, run } = await store(t);
+  for (const at of [3, 1, 5, 2, 4]) {
+    await plant(`run-${at}`, { state: "succeeded", created_at: at, finished_at: at, request: { backend: "codex", kind: "ask" } }, false);
+  }
+  const ids = async (...args: string[]) =>
+    (JSON.parse((await run(["runs", "observe", ...args])).stdout) as { run_id: string }[]).map((row) => row.run_id);
+  assert.deepEqual(await ids("--limit", "2"), ["run-5", "run-4"]);
+  assert.deepEqual(await ids(), ["run-5", "run-4", "run-3", "run-2", "run-1"]);
+  for (const args of [["--limit", "0"], ["--limit", "1.5"], ["--limit"], ["run-1", "--limit", "1"]]) {
+    await assert.rejects(run(["runs", "observe", ...args]), { code: 2 }, args.join(" "));
+  }
+});
+
 test("runs observe reads nothing but valid values and changes nothing (#234)", async (t) => {
   const { root, stateDir, plant, run } = await store(t);
   const config = { XDG_CONFIG_HOME: join(root, "config") };
@@ -354,12 +368,30 @@ test("runs observe reads nothing but valid values and changes nothing (#234)", a
 test("runs observe refuses bad arguments and reports a store it can't read (#234)", async (t) => {
   const { stateDir, run } = await store(t);
   for (const args of [["../x"], ["a", "b"], ["--after-event", "1"], ["a", "--after-event", "-1"], ["a", "--after-event", "1.5"],
-    ["a", "--after-event", "9007199254740993"], ["a", "--after-event"], ["a", "--SENTINEL"]]) {
+    ["a", "--after-event", "9007199254740993"], ["a", "--after-event"], ["a", "--SENTINEL"], ["--limit", "0"], ["a", "--limit", "5"]]) {
     const { code, stdout, stderr } = await failed(run(["runs", "observe", ...args]));
-    assert.deepEqual([code, stdout, stderr], [2, "", "agent-mcp runs observe: usage: runs observe [<id> [--after-event N]]\n"], args.join(" "));
+    assert.deepEqual([code, stdout, stderr], [2, "", "agent-mcp runs observe: usage: runs observe [--limit N | <id> [--after-event N]]\n"], args.join(" "));
   }
   await mkdir(stateDir, { recursive: true });
   await writeFile(join(stateDir, "runs"), "");
   const { code, stdout, stderr } = await failed(run(["runs", "observe"]));
   assert.deepEqual([code, stdout, stderr], [1, "", "agent-mcp runs observe: could not read the run store\n"]);
+});
+
+test("--active adds idle_s from a regular event log, never for a queued run", { skip: !linux }, async (t) => {
+  const { root, stateDir, plant, run } = await store(t);
+  const log = (id: string) => join(stateDir, "runs", id, "events.ndjson");
+  const old = new Date(Date.now() - 100_000);
+  for (const [id, state, created_at] of [["busy", "running", 3], ["waiting", "queued", 2], ["linked", "running", 1]] as const) {
+    await plant(id, { state, created_at });
+  }
+  await writeFile(log("busy"), "");
+  await writeFile(log("waiting"), "");
+  await writeFile(join(root, "elsewhere"), "");
+  await symlink(join(root, "elsewhere"), log("linked"));
+  for (const path of [log("busy"), log("waiting"), join(root, "elsewhere")]) await utimes(path, old, old);
+  const [busy, waiting, linked] = (await run(["runs", "--active"])).stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(Number.isInteger(busy.idle_s) && busy.idle_s >= 100 && busy.idle_s < 160, `idle_s ${busy.idle_s}`);
+  assert.equal("idle_s" in waiting, false);
+  assert.equal("idle_s" in linked, false);
 });

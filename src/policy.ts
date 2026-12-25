@@ -1,4 +1,4 @@
-import { Ajv2020 } from "ajv/dist/2020.js";
+import type { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -794,9 +794,11 @@ export function schemaCheck(schema: Record<string, unknown>): ((value: unknown) 
   // ajv can't enforce a `__proto__` property (it accepts any value for it), so such a schema is refused.
   if (JSON.stringify(schema).includes('"__proto__"')) return undefined;
   let validate: ((value: unknown) => unknown) & { $async?: true };
+  // Loaded on first use (most commands check no schema), outside the try: a broken install is no "schema refused".
+  const ajv = createRequire(import.meta.url)(ajvPath) as { Ajv2020: typeof Ajv2020 };
   try {
     // ownProperties: an inherited name such as `constructor` must not satisfy `required`.
-    validate = new Ajv2020({ strict: false, validateFormats: false, ownProperties: true }).compile(schema);
+    validate = new ajv.Ajv2020({ strict: false, validateFormats: false, ownProperties: true }).compile(schema);
   } catch {
     return undefined;
   }

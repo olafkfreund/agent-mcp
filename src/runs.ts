@@ -19,6 +19,7 @@ import {
 import { fileIdentity } from "./binary.ts";
 import { appendLabel, readAll, readLabels } from "./route-memory.ts";
 import { floorOf, next, pick, rungOf, type RouteAttempt, type RouteOutcome, type RoutingBackend } from "./routing.ts";
+import { takeCancel } from "./cancel.ts";
 import { skillFolders } from "./config.ts";
 import { debugLog } from "./debuglog.ts";
 import { gitEnv } from "./git-env.ts";
@@ -420,6 +421,7 @@ export class RunManager {
   private reaping?: Promise<void>;
   private queuedReap?: { scope: ReconcileScope; promise: Promise<void> };
   private closed = false;
+  private cancelWatch?: NodeJS.Timeout;
   /** Bytes held back for image sets being read (#207). */
   private imageRoom = 0;
   /** prepare() calls in progress, including a chained review's (#28). */
@@ -992,6 +994,7 @@ export class RunManager {
         writes: Promise.resolve(), pending: [], pendingDenials: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
+      this.watchCancels();
       this.queue.push(run);
       accepted = true;
       this.drain();
@@ -1678,6 +1681,26 @@ export class RunManager {
     return { run_id: id, state };
   }
 
+  /** Looks once a second for `runs cancel` requests, only for this server's own runs and only while it has some (cli:7). */
+  private watchCancels(): void {
+    if (this.cancelWatch) return;
+    let busy = false;
+    const tick = async () => {
+      if (busy) return;
+      busy = true;
+      await Promise.all([...this.active.keys()].map(async (id) => {
+        // Not awaited: a run that stops slowly must not hold up the next request.
+        if (await takeCancel(this.stateDir, id)) void this.cancel(id, { deadlineAt: this.now() + 50_000 }).catch(() => {});
+      }));
+      busy = false;
+    };
+    this.cancelWatch = setInterval(() => {
+      if (this.active.size) return void tick();
+      clearInterval(this.cancelWatch);
+      this.cancelWatch = undefined;
+    }, 1_000).unref();
+  }
+
   async send(id: string, message: string, how: "steer" | "follow_up", options: Deadline) {
     const at = this.deadline(options);
     const run = this.active.get(id);
@@ -2169,6 +2192,19 @@ export class RunManager {
         if (options.shows?.(row) ?? true) rows.push(row);
       }
       return rows;
+    };
+    return this.bounded(read(), options);
+  }
+
+  /** As list(), for the records `where` keeps: it sees every record, before the sort and the limit. */
+  async select(where: (meta: Meta) => boolean | Promise<boolean>, options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
+    const read = async () => {
+      await this.ready;
+      const kept: Meta[] = [];
+      for (const meta of (await this.records()).records) {
+        if ((!options.state || meta.state === options.state) && await where(meta)) kept.push(meta);
+      }
+      return kept.sort((a, b) => b.created_at - a.created_at).slice(0, Math.max(0, options.limit ?? 50)).map(summary);
     };
     return this.bounded(read(), options);
   }

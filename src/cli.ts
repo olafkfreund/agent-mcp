@@ -23,17 +23,24 @@ Commands:
           [--service-tier default|priority] [--tier T] [--route C[/D]] [--escalated-from ID] [--skill NAME]...
           [--review-target T] [--resume-session S [--fork]] [--output-schema F]
           [--timeout-s N] [--wait-s N]
+          [--worktree <base>] [--review-by <backend>] [--read-dir <dir>]...
+          [--image F]... [--compact]
   run     --dry-run [--backend X] --kind K [the run options above]: admission
           only, no prompt needed; exit 0 admitted, 1 refused, 2 usage
-  runs    [list [--state S] [--limit N]] | show <id>
-  runs    --active [--short] | result <id> | news --project <dir>
-  runs    --follow [<id>]
-  runs    observe [<id> [--after-event N]]: run and event metadata as JSON
+  runs    [list [--state S] [--limit N] [--backend B] [--kind K] [--project <dir>]
+          [--since T] [--unlabelled]] | show <id>
+  runs    --active [--short] | result <id> [--full] | diff <id> | news --project <dir>
+  runs    --follow [<id> [--replay]]
+  runs    wait <id>... [--any]: exit 0 succeeded, 1 ended otherwise, 2 usage, 3 gone or unknown
+  runs    cancel <id>: ask the server that owns the run to stop it; exit 0 once it has ended
+  runs    observe [--limit N | <id> [--after-event N]]: run and event metadata as JSON
   runs    report --since <UTC timestamp> [--until <UTC timestamp>] [--by route]
+          --since and --until also take an age: 30m, 24h or 7d
   runs    prune [--dry-run] | prune --confirm <token>: a preview prints a token,
           valid 10 minutes; only --confirm removes what it listed
   runs    why <id> | --last [n]
   runs    label <id> --outcome pass|model-fail|brief-fail|env-fail [--cause <text>]
+  runs    labels export | labels import <file|->: move labels between hosts with the same ladder
   runs    pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K] | next <id>
   worktree clean [--dry-run] [--include-dirty] | clean --confirm <token>: the same preview and token
   project check [dir]
@@ -43,17 +50,26 @@ Options:
   --version   Show the version
 `;
 
+/** The commands that take help anywhere among their arguments. Not `tool-gate`, and `run` has its own rule. */
+const HELPABLE = { serve: 1, doctor: 1, install: 1, config: 1, runs: 1, worktree: 1, project: 1 };
+
 /** A parse error's own message can quote the file; such errors carry a fixed one to print instead. */
 const printable = (error: Error & { publicMessage?: string }) => error.publicMessage ?? error.message;
 const terminalSafe = (text: string) =>
   text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 
 export function main(argv: string[]): number | Promise<number> {
-  const [command = "serve"] = argv;
+  const [command = "serve", ...rest] = argv;
+  const isHelp = (arg: string | undefined) => arg === "--help" || arg === "-h";
+  // `run` is for scripts: help only as its first argument, so a prompt of -h can never look like success.
+  const help = isHelp(command) || command === "help"
+    || (command === "run" ? isHelp(rest[0]) : Object.hasOwn(HELPABLE, command) && rest.some(isHelp));
+  if (help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (argv.length === 0 && process.stdin.isTTY) process.stderr.write("agent-mcp: serving MCP on stdin; see agent-mcp --help\n");
   switch (command) {
-    case "--help":
-      process.stdout.write(USAGE);
-      return 0;
     case "--version": {
       const pkg = readFileSync(new URL("../package.json", import.meta.url), "utf8");
       process.stdout.write(`${JSON.parse(pkg).version}\n`);
@@ -74,6 +90,7 @@ export function main(argv: string[]): number | Promise<number> {
     case "runs":
       // Read-only views skip configuration and the run manager.
       if (argv[1] === "observe") return import("./active.ts").then(({ observeCommand }) => observeCommand(argv.slice(2)));
+      if (argv[1] === "wait") return import("./active.ts").then(({ waitCommand }) => waitCommand(argv.slice(2)));
       if (argv[1] !== "why") {
         if (argv.includes("--follow")) return import("./active.ts").then(({ followCommand }) => followCommand(argv.slice(1)));
         if (argv.includes("--active")) return import("./active.ts").then(({ activeCommand }) => activeCommand(argv.slice(1)));
@@ -102,5 +119,10 @@ export function main(argv: string[]): number | Promise<number> {
 
 // realpath: npm and nix invoke the bin through a symlink.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = await main(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  // A reader that closes early (`| head`) is not a failure. The server's stdout is its protocol, so it keeps the default.
+  if (args[0] !== undefined && args[0] !== "serve") {
+    process.stdout.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") throw error; });
+  }
+  process.exitCode = await main(args);
 }
