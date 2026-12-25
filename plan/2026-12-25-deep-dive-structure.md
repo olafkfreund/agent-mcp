@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: none (owner-approved deep dive 2026-12-25)
 spec: spec/2026-12-25-deep-dive-structure.md
 tiers:
@@ -58,7 +58,7 @@ dependencies: []
 
 # Plan: one place for each rule, and tests that do not depend on the clock
 
-Line numbers are at 9eeb71e; each step moves the ones after it, so search for the name. Runs on Node 24 directly from TypeScript. The
+Line numbers are at 9eeb71e (17b1d5d, the clash fixes, came after); each step moves the ones after it, so search for the name. Runs on Node 24 directly from TypeScript. The
 owner approved all stages of this deep dive in advance.
 
 ## Decisions carried from the spec
@@ -90,7 +90,7 @@ owner approved all stages of this deep dive in advance.
 | O5 Small rules written once | step 5: existing tests and its `grep` | pre-merge |
 | O6 One meaning of "missing" | new test in `test/runs.test.ts` (step 6) | pre-merge |
 | O7 Prune is a module with one claim sequence | line comparison of step 7; prune tests of steps 7 and 8 | pre-merge |
-| O8 One project rule | new cases in `test/cli.test.ts` and `test/active.test.ts` (step 9) | pre-merge |
+| O8 One project rule | the cases already on the base branch in `test/cli.test.ts` and `test/active.test.ts` still pass after step 9 | pre-merge |
 | O9 Skill and documentation match the code | new assertion in `test/package.test.ts` (step 11) | pre-merge |
 
 ## Steps
@@ -212,19 +212,15 @@ which it was. Before each commit also run `npm run lint`, `npx tsc --noEmit` and
    `could not recheck or commit file prune claim`, and so on). Tests pin only the recheck lines (step 1) and `failed to put back claim` (`test/runs.test.ts:2066`), so compare the others with the old text by eye. ENOENT on the rename is silent. `pruneConfirmed()` is not changed.
    Docs: none
    Skills: none
-9. **One project rule, one list** (handed over by the server and cli packages). `src/project-filter.ts`; `src/commands.ts:266-279,316-325,398-425,488-495`; `src/runs.ts:2341-2379`.
-   - `inProject(stateDir, dir)`: read `worktrees/*.json` once, by run id. The answer for a record is `true` when its `cwd` is in the project or in the `path` of a worktree made of it, or when the run has a `worktree` and the record of its own id has this `common_dir`; `undefined` when
-     that own record cannot be read or is `null` and nothing matched; else `false`. A `worktrees` folder that exists but cannot be listed counts as unreadable for every run with a `worktree`.
-   - `commands.ts`: delete the local `inProject`. `news()` throws on `undefined`, so it prints nothing and keeps its marker, as now. `runs list` leaves such a run out with today's stderr line.
-   - `runs.ts`: delete `select()`; `list()` takes `where?: (meta: Meta) => boolean`, applied with the state, backend and kind filters, so before the sort. `listFilter()` gives `--backend` and `--kind` to `list()` after checking them, and builds `where` from `--since`, `--unlabelled` and
-     `--project`, in the order of today, so that a run another filter leaves out is not named on stderr.
-   Tests first: in `test/cli.test.ts:1309` add a second worktree record that has a `path`, and a run of another id whose `cwd` is inside that `path`: `--project` lists it; in `test/active.test.ts:148` the same for `runs news`. Both fail today. In the damaged-record case at `test/cli.test.ts:1356` the stderr line stays the same and the new run is still listed, so add it to the expected ids. Add a case for
-   `runs news`: a damaged own record prints nothing and leaves the marker's content alone (this passes today).
+9. **One list function** (handed over by the cli package). `src/runs.ts` (`list()`, `select()`), `src/commands.ts` (`listFilter()`).
+   The project rule itself (`inProject()` in `src/project-filter.ts`, used by `runs list`, `runs news` and `runs_list`) is already on the base branch, with its tests and docs: do not change it.
+   - `runs.ts`: delete `select()`; `list()` takes `where?: (meta: Meta) => boolean`, applied with the state, backend and kind filters, so before the sort. `listFilter()` gives `--backend` and `--kind` to `list()` after checking them, and builds `where` from `--since`, `--unlabelled` and `--project`, in the order of today, so that a run another filter leaves out is not named on stderr.
+   No behaviour changes, so there is no failing test to write first: the existing tests are the check. If one gap in them shows (a filter order nobody tests), pin it before the change.
    → verify by `node --test --test-name-pattern="runs list|runs news|JSON lines" test/cli.test.ts test/active.test.ts`, `node --test --test-name-pattern="list|filter" test/runs.test.ts` and `node --test --test-name-pattern="runs_list" test/server.test.ts`
-   Items: none (leftover of server step 10 and cli step 9)
+   Items: none (leftover of cli step 9)
    Deps: 6
-   Traps: a run whose own record does not exist is `false`, not `undefined`, also when the file goes away between the listing and the read (`readJson()` gives `undefined` for it). `newsRecords()` leaves out chained reviews; keep that, or each review would be announced. The fixtures' worktree records have no `path`, so the rule by own id is needed. `cwd` can be anything in a damaged record. The reads of `runs_list` stay inside `bounded()`.
-   Docs: `docs/tools.md:840-843`: a worktree agent-mcp created from that repository, "for this run or another"; the same half sentence at `:923` for `runs news`.
+   Traps: the reads of `runs_list` stay inside `bounded()`. `runs list` names an unreadable worktree record on stderr only when no other filter already left the run out.
+   Docs: none
    Skills: none
 10. **Exports nobody uses** (design:17). Remove `export` from the eleven values: `ACP_PROTOCOL`, `ACP_AGENT_NAME`, `agySettingsPaths` (`agy-acp.ts:20,21,180`), `READ_TOOLS`, `claudeFailure` (`claude.ts:23,127`), `failureOf`, `execUnauthorized` (`codex.ts:139,152`), `SKILL_TEXT_LIMIT`
     (`policy.ts:662`), `patchesDir`, `journalName`, `worktreeCleanItemSchema` (`worktrees.ts:44,45,308`).
