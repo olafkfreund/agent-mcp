@@ -684,7 +684,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     if ([inputTokens, cacheRead, cacheWrite, outputTokens, thoughts].some(value => value !== undefined)) {
       const input = (usage?.input_tokens ?? 0) + (inputTokens ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
       const output = (usage?.output_tokens ?? 0) + (outputTokens ?? 0) + (thoughts ?? 0);
-      usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
+      const cached = cacheRead === undefined ? usage?.cached_input_tokens : (usage?.cached_input_tokens ?? 0) + cacheRead;
+      usage = { input_tokens: input, output_tokens: output, total_tokens: input + output,
+        ...(cached !== undefined && { cached_input_tokens: cached }) };
       sink({ t: Date.now(), type: "usage", usage });
     }
     finalText = turnText;

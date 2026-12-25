@@ -126,19 +126,24 @@ export function claudeFailure(error: unknown): Failure | undefined {
 }
 
 /** One turn's tokens, cached input counted in the input. An interrupted turn has zeros in `usage`, not in the per-model sum. */
-function turnUsage(result: Result): { input: number; output: number } | undefined {
+function turnUsage(result: Result): { input: number; output: number; cached?: number } | undefined {
   const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
   const { usage } = result;
   let input = count(usage?.input_tokens) + count(usage?.cache_creation_input_tokens) + count(usage?.cache_read_input_tokens);
   let output = count(usage?.output_tokens);
+  let reads: unknown[] = [usage?.cache_read_input_tokens];
   if (!input && !output) {
-    for (const model of Object.values(result.model_usage_since_last_result ?? {})) {
+    const models = Object.values(result.model_usage_since_last_result ?? {});
+    if (models.length) reads = models.map((model) => model?.cacheReadInputTokens);
+    for (const model of models) {
       input += count(model?.inputTokens) + count(model?.cacheCreationInputTokens) + count(model?.cacheReadInputTokens);
       output += count(model?.outputTokens);
     }
   }
   // A success with zeros is a real zero; an error with zeros is a turn without figures.
-  return input || output || (usage && !result.is_error) ? { input, output } : undefined;
+  // Part of `input`; absent when the turn gave no cache-read figure.
+  const cached = reads.some(Number.isFinite) ? reads.reduce<number>((sum, read) => sum + count(read), 0) : undefined;
+  return input || output || (usage && !result.is_error) ? { input, output, cached } : undefined;
 }
 
 /** `-p` silently ignores an invalid file, so each one is read back before it is used. */
@@ -411,7 +416,10 @@ export function claudeAdapter(config: Config): Adapter {
           // Claude reports each turn on its own, so the turns are added.
           const input = (usage?.input_tokens ?? 0) + turn.input;
           const output = (usage?.output_tokens ?? 0) + turn.output;
-          usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
+          const cached = turn.cached === undefined ? usage?.cached_input_tokens
+            : (usage?.cached_input_tokens ?? 0) + turn.cached;
+          usage = { input_tokens: input, output_tokens: output, total_tokens: input + output,
+            ...(cached !== undefined && { cached_input_tokens: cached }) };
           sink({ t, type: "usage", usage });
         }
         clearTimeout(interruptTimer);

@@ -816,10 +816,12 @@ group, `runs` counts all included outcomes, `passed` counts successes and
 `escalations` counts runs with an `escalated_from` link. `pass_rate` and
 `escalation_rate` are fractions of `runs`.
 
-Under `tokens`, each of `input_tokens`, `output_tokens` and `total_tokens`
-has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
-integers separately, including recorded zeroes. A field with no observations
-has a `null` sum. An empty window returns `groups: []`. A scan error or
+Under `tokens`, each of `input_tokens`, `output_tokens`, `total_tokens` and
+`cached_input_tokens` has a `sum` and an `observed_runs` count.
+`cached_input_tokens` is the part of `input_tokens` read from the provider's
+cache, not an addition to it, and is absent from a run that gave no figure.
+Each field counts finite nonnegative integers separately, including recorded
+zeroes. A field with no observations has a `null` sum. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
 
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`

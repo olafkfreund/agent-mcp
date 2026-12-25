@@ -76,6 +76,7 @@ export function aggregate(metas: Meta[], since: number, until: number) {
           input_tokens: { sum: null, observed_runs: 0 },
           output_tokens: { sum: null, observed_runs: 0 },
           total_tokens: { sum: null, observed_runs: 0 },
+          cached_input_tokens: { sum: null, observed_runs: 0 },
         },
       };
       groups.set(key, group);

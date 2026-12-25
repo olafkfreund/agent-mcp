@@ -1329,6 +1329,7 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
       input_tokens: { sum: 28696, observed_runs: 1 },
       output_tokens: { sum: 77, observed_runs: 1 },
       total_tokens: { sum: 28773, observed_runs: 1 },
+      cached_input_tokens: { sum: null, observed_runs: 0 },
     });
     assert.ok(!reported.stdout.includes("SENTINEL-PROMPT"));
   });

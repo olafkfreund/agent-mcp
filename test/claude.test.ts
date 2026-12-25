@@ -147,7 +147,7 @@ test("Claude ask maps argv and stdin, writes private files and closes stdin", { 
   assert.match(result.final_text, /^None\./);
   assert.equal(result.session_id, "145e1e13-24b4-4c40-b143-70865e9f8f0b");
   assert.equal(handle.sessionId(), result.session_id);
-  assert.deepEqual(result.usage, { input_tokens: 38010, output_tokens: 288, total_tokens: 38298 });
+  assert.deepEqual(result.usage, { input_tokens: 38010, output_tokens: 288, total_tokens: 38298, cached_input_tokens: 11848 });
   assert.equal(await fake.read("eof"), "stdin closed\n");
   const [{ uuid, ...prompt }, ...rest] = await fake.input();
   assert.deepEqual([prompt, ...rest], [{ type: "user", message: { role: "user", content: "Test prompt" } }]);
@@ -587,7 +587,7 @@ test("Claude interrupts through the protocol and reports cancelled", { timeout: 
   assert.equal(result.exit_code, 1);
   assert.equal(result.error, undefined);
   // The interrupted turn's `usage` is all zeros; its figures are in `model_usage_since_last_result`.
-  assert.deepEqual(result.usage, { input_tokens: 76376, output_tokens: 476, total_tokens: 76852 });
+  assert.deepEqual(result.usage, { input_tokens: 76376, output_tokens: 476, total_tokens: 76852, cached_input_tokens: 49856 });
   const { type, request } = (await fake.input()).at(-1);
   assert.deepEqual({ type, request }, { type: "control_request", request: { subtype: "interrupt" } });
 });

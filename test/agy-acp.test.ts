@@ -604,7 +604,7 @@ test("agy acp includes cache reads and writes in input and thoughts in output (#
     inputTokens: 100, outputTokens: 10, cachedReadTokens: 20, cachedWriteTokens: 5, thoughtTokens: 3, totalTokens: 135,
   } }] });
   const out = await (await fake.start()).done;
-  assert.deepEqual(out.usage, { input_tokens: 125, output_tokens: 13, total_tokens: 138 });
+  assert.deepEqual(out.usage, { input_tokens: 125, output_tokens: 13, total_tokens: 138, cached_input_tokens: 20 });
 });
 
 test("agy acp records only the first completed update for a tool call (#142)", async (t) => {

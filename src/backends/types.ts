@@ -169,6 +169,8 @@ export interface Usage {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  /** A part of `input_tokens`, not an addition to it. */
+  cached_input_tokens?: number;
 }
 /** A backend event in common form; `t` is Unix time in milliseconds. */
 export type RunEvent = { t: number } & (

@@ -416,11 +416,12 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 
 ## Deviations
 
-None yet.
+- Step 2: the check's name pattern skips the agy ACP cache test and the server schema test, so both files were run whole.
 
 ## Evidence
 
 - 1: `node --test --test-name-pattern="Claude" test/claude.test.ts` and `node --test test/claude.test.ts` pass
+- 2: `node --test test/claude.test.ts test/agy-acp.test.ts test/runs.test.ts test/cli.test.ts test/server.test.ts test/codex.test.ts test/agy.test.ts` (796 tests, 795 pass, 1 skipped), `npm run lint` and both `tsc` runs pass
 
 ## Review triage
 
