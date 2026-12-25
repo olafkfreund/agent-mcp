@@ -244,41 +244,42 @@ const time = (value: unknown): value is number => Number.isFinite(value);
  * Every run, or one with a page of its events, as checked values only: a record that fails a check is passed over (#234).
  * A request refused before a backend was picked is stored with an empty name.
  */
-async function observe(stateDir: string, id: string | undefined, after: number) {
+async function observe(stateDir: string, id: string | undefined, after: number, limit?: number) {
   const runs = join(stateDir, "runs");
   const folders = await readdir(runs, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return [];
   });
-  const rows = [];
-  for (const folder of folders) {
-    const run_id = folder.name;
-    if (!folder.isDirectory() || !validId.test(run_id) || (id !== undefined && id !== run_id)) continue;
+  const read = async (run_id: string) => {
     const meta = fields(await storeFile(join(runs, run_id, "meta.json")));
     const { backend, kind, role } = Object(meta.request);
     if (meta.run_id !== run_id || !known(RUN_STATES, meta.state) || !time(meta.created_at)
       || !(meta.finished_at === undefined || time(meta.finished_at)) || !known([...BACKENDS, ""], backend) || !known(KINDS, kind)
-      || !(role === undefined || known(ROLES, role))) continue;
+      || !(role === undefined || known(ROLES, role))) return;
     const row = {
       run_id, backend, kind, role, state: meta.state, created_at: meta.created_at,
       elapsed_s: ((meta.finished_at ?? Date.now()) - meta.created_at) / 1000,
     };
-    if (id === undefined) {
-      rows.push(row);
-      continue;
-    }
+    if (id === undefined) return row;
     // The text after the last newline is still being written.
     const page = (await storeFile(join(runs, run_id, "events.ndjson")) ?? "").split("\n").slice(0, -1).slice(after, after + 100);
     const events = page.flatMap((line) => {
       const { t, type } = fields(line);
       return time(t) ? [{ t, type: typeof type === "string" && eventType.test(type) ? type : "?" }] : [];
     });
-    rows.push({ ...row, events, after_event: after + page.length }); // Damaged lines count too.
+    return { ...row, events, after_event: after + page.length }; // Damaged lines count too.
+    };
+  const ids = folders.filter((folder) => folder.isDirectory() && validId.test(folder.name) && (id === undefined || id === folder.name))
+    .map((folder) => folder.name);
+  const rows = [];
+  // In groups, so a large store does not hold every file open at once.
+  for (let at = 0; at < ids.length; at += 16) {
+    for (const row of await Promise.all(ids.slice(at, at + 16).map(read))) if (row) rows.push(row);
   }
-  return rows.sort((a, b) => b.created_at - a.created_at);
+  return rows.sort((a, b) => b.created_at - a.created_at).slice(0, limit);
 }
 
-/** `agent-mcp runs observe [<id> [--after-event N]]`: run and event metadata for a viewer (#234). */
+/** `agent-mcp runs observe [--limit N | <id> [--after-event N]]`: run and event metadata for a viewer (#234). */
 export async function observeCommand(args: string[]): Promise<number> {
   const fail = (code: number, text: string) => {
     process.stderr.write(`agent-mcp runs observe: ${text}\n`);
@@ -286,18 +287,25 @@ export async function observeCommand(args: string[]): Promise<number> {
   };
   let id: string | undefined;
   let after: number;
+  let limit: number | undefined;
   try {
-    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { "after-event": { type: "string" } } });
+    const { values, positionals } = parseArgs({
+      args, allowPositionals: true, options: { "after-event": { type: "string" }, limit: { type: "string" } },
+    });
     const cursor = values["after-event"];
     after = Number(cursor ?? 0);
     [id] = positionals;
     if (positionals.length > 1 || (id === undefined ? cursor !== undefined : !validId.test(id))
       || !/^\d+$/.test(cursor ?? "0") || !Number.isSafeInteger(after)) throw new Error("usage");
+    if (values.limit !== undefined) {
+      limit = Number(values.limit);
+      if (id !== undefined || !/^\d+$/.test(values.limit) || !Number.isSafeInteger(limit) || limit < 1) throw new Error("usage");
+    }
   } catch {
     return fail(2, "usage: runs observe [<id> [--after-event N]]");
   }
   try {
-    process.stdout.write(`${JSON.stringify(await observe(activeStateDir(), id, after))}\n`);
+    process.stdout.write(`${JSON.stringify(await observe(activeStateDir(), id, after, limit))}\n`);
     return 0;
   } catch {
     return fail(1, "could not read the run store");

@@ -30,7 +30,7 @@ Commands:
   runs    [list [--state S] [--limit N]] | show <id>
   runs    --active [--short] | result <id> | news --project <dir>
   runs    --follow [<id>]
-  runs    observe [<id> [--after-event N]]: run and event metadata as JSON
+  runs    observe [--limit N | <id> [--after-event N]]: run and event metadata as JSON
   runs    report --since <UTC timestamp> [--until <UTC timestamp>] [--by route]
   runs    prune [--dry-run] | prune --confirm <token>: a preview prints a token,
           valid 10 minutes; only --confirm removes what it listed

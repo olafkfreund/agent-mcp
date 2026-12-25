@@ -1437,6 +1437,46 @@ test("runs why shows a record, paged diagnostics and matching entries from both 
   });
 });
 
+test("the first runs show and runs list see an orphan without an active marker as failed",
+  { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {
+    const id = "d8536527-9ff3-4b65-88ea-d3f398f8ab3b";
+    const orphaned = async () => {
+      const made = await home(t);
+      await mkdir(join(made.stateDir, "runs", id), { recursive: true });
+      await writeFile(join(made.stateDir, "runs", id, "meta.json"), JSON.stringify({
+        run_id: id, request: { backend: "agy", kind: "ask" }, state: "running", created_at: Date.now(),
+        owner: { pid: 2 ** 22 - 3, start_time: "1" },
+      }));
+      return made;
+    };
+    const shown = await orphaned();
+    const { code, stdout, stderr } = await exec([cli, "runs", "show", id], shown.env, shown.root);
+    assert.equal(code, 0, stderr);
+    const record = JSON.parse(stdout);
+    assert.deepEqual([record.state, record.reason], ["failed", "server_exited"]);
+    const listed = await orphaned();
+    assert.deepEqual(await exec([cli, "runs", "list", "--state", "running"], listed.env, listed.root),
+      { code: 0, stdout: "", stderr: "" });
+  });
+
+test("runs why prints an error event at line 1200 and skips a damaged line", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const id = "d8536527-9ff3-4b65-88ea-d3f398f8ab3b";
+  const dir = join(stateDir, "runs", id);
+  const at = Date.parse("2026-12-09T00:00:00Z");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "meta.json"), JSON.stringify({
+    run_id: id, request: { backend: "agy", kind: "ask" }, state: "failed", reason: "backend_error", created_at: at, finished_at: at,
+  }));
+  const message = JSON.stringify({ t: at, type: "message", text: "SENTINEL-MESSAGE" });
+  await writeFile(join(dir, "events.ndjson"), [
+    "{damaged", ...Array<string>(1198).fill(message), JSON.stringify({ t: at, type: "error", text: "late" }), "",
+  ].join("\n"));
+  assert.deepEqual(await exec([cli, "runs", "why", id], env, root), {
+    code: 0, stdout: "state: failed  reason: backend_error\n2026-12-09T00:00:00.000Z error: late\n", stderr: "",
+  });
+});
+
 test("runs why reads debug-only refusals and the latest entries without creating a run store", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const why = (...args: string[]) => exec([cli, "runs", "why", ...args], env, root);

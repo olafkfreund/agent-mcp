@@ -296,6 +296,20 @@ test("runs observe lists every run and pages through the events of one (#234)", 
   assert.deepEqual(await observe("unknown"), []);
 });
 
+test("runs observe --limit 2 keeps the newest two of five runs", async (t) => {
+  const { plant, run } = await store(t);
+  for (const at of [3, 1, 5, 2, 4]) {
+    await plant(`run-${at}`, { state: "succeeded", created_at: at, finished_at: at, request: { backend: "codex", kind: "ask" } }, false);
+  }
+  const ids = async (...args: string[]) =>
+    (JSON.parse((await run(["runs", "observe", ...args])).stdout) as { run_id: string }[]).map((row) => row.run_id);
+  assert.deepEqual(await ids("--limit", "2"), ["run-5", "run-4"]);
+  assert.deepEqual(await ids(), ["run-5", "run-4", "run-3", "run-2", "run-1"]);
+  for (const args of [["--limit", "0"], ["--limit", "1.5"], ["--limit"], ["run-1", "--limit", "1"]]) {
+    await assert.rejects(run(["runs", "observe", ...args]), { code: 2 }, args.join(" "));
+  }
+});
+
 test("runs observe reads nothing but valid values and changes nothing (#234)", async (t) => {
   const { root, stateDir, plant, run } = await store(t);
   const config = { XDG_CONFIG_HOME: join(root, "config") };

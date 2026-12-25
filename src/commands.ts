@@ -13,6 +13,9 @@ import { clients, install, type Client } from "./install.ts";
 import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
+import type { RunEvent } from "./backends/types.ts";
+import { parsed } from "./report.ts";
+import { readNewLines } from "./run-store.ts";
 import { backendAdapters } from "./backends/all.ts";
 import { BACKENDS, FINAL_STATES, KINDS, RUN_STATES, UNFINISHED, validId } from "./states.ts";
 import { cleanConfirmed, cleanWorktrees } from "./worktrees.ts";
@@ -358,20 +361,18 @@ async function runsWhy(args: string[]): Promise<number> {
     const fields = Object.entries({ state: record.state, reason: record.reason, error: result?.error, hint: result?.hint });
     process.stdout.write(fields.flatMap(([key, value]) => value === undefined ? [] : `${key}: ${displayText(value)}`)
       .join("  ") + "\n");
-    for (let after: number | undefined = 0; after !== undefined;) {
-      // An unreadable event log is itself a diagnosis: the debug entries below may explain it (#67 review).
-      const page: Awaited<ReturnType<typeof manager.events>> = await manager.events(id, after, 500).catch(() => {
-        process.stdout.write("events: unavailable\n");
-        return undefined;
-      });
-      if (!page) break;
-      for (const event of page.events) {
-        if (event.type === "error" || event.type === "warning") {
-          process.stdout.write(`${new Date(event.t).toISOString()} ${event.type}: ${displayText(event.text)}\n`);
-        }
+    // One pass: events() reads the whole log again for every page.
+    const diagnose = (line: string) => {
+      const event = parsed(line) as RunEvent | undefined;
+      if (event?.type === "error" || event?.type === "warning") {
+        process.stdout.write(`${new Date(event.t).toISOString()} ${event.type}: ${displayText(event.text)}\n`);
       }
-      after = page.next;
-    }
+    };
+    // An unreadable event log is itself a diagnosis: the debug entries below may explain it (#67 review).
+    await readNewLines(join(stateDir(), "runs", id, "events.ndjson"), { offset: 0, partial: Buffer.alloc(0) }, diagnose)
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") process.stdout.write("events: unavailable\n");
+      });
   }
   for (const entry of entries) printDebug(entry);
   return 0;
@@ -388,7 +389,10 @@ async function runsCommand(args: string[]): Promise<number> {
     }
     let runs;
     try {
-      runs = await manage().manager.list({ state: values.state as RunState | undefined, limit });
+      const { manager } = manage({ reconcileOnStart: false });
+      // Awaited, so this first read already shows orphans as ended.
+      await manager.reconcile().catch(() => {});
+      runs = await manager.list({ state: values.state as RunState | undefined, limit });
     } catch (error) {
       if (!(error instanceof PolicyError)) throw error;
       process.stderr.write(`agent-mcp runs list: ${error.reason}\n`);
@@ -532,7 +536,8 @@ async function runsCommand(args: string[]): Promise<number> {
     print({ run_id: id, state: run.state, reason: unfinished ? "not_finished" : "deadline_exceeded" });
     return unfinished ? 0 : 1;
   }
-  const { manager } = manage();
+  const { manager } = manage({ reconcileOnStart: false });
+  await manager.reconcile().catch(() => {});
   const run = await manager.get(id);
   if (!run) {
     process.stderr.write("agent-mcp runs: no such run\n");

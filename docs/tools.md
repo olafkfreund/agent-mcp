@@ -647,7 +647,7 @@ agent-mcp runs prune
 agent-mcp runs prune --confirm <token>
 agent-mcp runs --active --short
 agent-mcp runs --follow [<id>]
-agent-mcp runs observe [<id> [--after-event N]]
+agent-mcp runs observe [--limit N | <id> [--after-event N]]
 agent-mcp runs result <run id>
 agent-mcp runs news --project "$PWD"
 agent-mcp worktree clean [--include-dirty]
@@ -670,7 +670,8 @@ agent-mcp worktree clean --confirm <token>
   left, or on Ctrl-C. The read-only view works well in a herdr pane.
 - `agent-mcp runs observe` prints every run in the store, newest first, as one
   JSON array for a viewer (#234): `run_id`, `backend`, `kind`, `role`,
-  `state`, `created_at` and `elapsed_s`. With an ID it prints only that run,
+  `state`, `created_at` and `elapsed_s`. `--limit <n>` (1 or more, not with an
+  ID) keeps only the newest `n`. With an ID it prints only that run,
   with `events` (the time `t` and the `type` of each) and `after_event`. A
   page covers at most 100 lines of the log; pass `after_event` back as
   `--after-event` for the next one. An unknown ID prints `[]`. It never
