@@ -338,6 +338,8 @@ None yet.
 - 1 red: `node --test --test-name-pattern='fails part-way' test/cli.test.ts` (with the old `src/commands.ts`) → fail 1: `could not read the worktree records`
 - 1: `node --test test/worktrees.test.ts` → pass 113, fail 0
 - 1: `node --test test/cli.test.ts` → pass 68, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 2 red: `node --test --test-name-pattern='cleanup preview: |shows git' test/worktrees.test.ts` (before step 2) → fail 4: ENOTDIR from `lstat` for the unreadable path, no `locked` or `submodules` reason in the preview, and `git worktree remove failed` without git's line
+- 2: `node --test test/worktrees.test.ts` → pass 117, fail 0; `test/cli.test.ts` → pass 68; `test/worktree-patches.test.ts` → pass 13; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

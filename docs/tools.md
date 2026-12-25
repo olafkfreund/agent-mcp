@@ -721,7 +721,9 @@ agent-mcp worktree clean --confirm <token>
   (`state directory inside a worktree`), and any worktree with uncommitted or untracked work,
   edits hidden by index flags (`assume-unchanged`, or `skip-worktree` on a file
   that exists), a live lock, or no longer matching its record. A stale lock (its process is
-  gone) does not keep it. With `--confirm <token>`, it:
+  gone) does not keep it. It also keeps a worktree whose path cannot be read
+  (`path unreadable`), and one git would refuse to remove: locked with
+  `git worktree lock` (`locked`) or holding a populated submodule (`submodules`). With `--confirm <token>`, it:
   - takes the listed worktrees' locks;
   - checks each one's identity, `HEAD` and clean state again, and moves its
     record aside;
@@ -730,7 +732,9 @@ agent-mcp worktree clean --confirm <token>
   - runs `git worktree remove` and `git branch -d`, never with force.
 
   It prints `removed`, `dropped` and a total. If one removal fails, the others
-  still run, and it exits 1 with `removed <n> of <total>` and each failure.
+  still run, and it exits 1 with `removed <n> of <total>` and each failure. When
+  `git worktree remove` refuses, the failure ends with the first line of git's
+  message.
   agent-mcp's lock does not stop other programs: a file saved, or a worktree
   moved with plain `git`, in the moment between the last check and the removal
   is not caught. Close your editors first.

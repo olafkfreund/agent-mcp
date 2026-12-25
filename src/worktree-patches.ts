@@ -77,6 +77,18 @@ export function hiddenIndexEdits(tree: string, gitDir: string, commonDir: string
   });
 }
 
+/** True when an index submodule holds a `.git`, as git's own test before `worktree remove`. */
+export function populatedSubmodules(tree: string, gitDir: string, commonDir: string): boolean {
+  const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
+  const entries = run(tree, env, ["ls-files", "-s", "-z"]).toString("latin1").split("\0");
+  return entries.some(entry => {
+    if (!entry.startsWith("160000 ")) return false;
+    const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
+    const dotGit = Buffer.concat([Buffer.from(tree + sep), path, Buffer.from(`${sep}.git`)]);
+    return lstatSync(dotGit, { throwIfNoEntry: false }) !== undefined;
+  });
+}
+
 export async function refusals(tree: string, gitDir: string, commonDir: string) {
   const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
   if (run(tree, env, ["ls-files", "-u", "-z"]).length) return "unmerged entries";

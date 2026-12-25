@@ -8,7 +8,7 @@ import { putBackFile } from "./cleanup.ts";
 import { worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
 import { scanTree } from "./process-scan.ts";
-import { capture, compare, fsyncDir, fsyncPublish, hiddenIndexEdits, readRestoreHead, refusals, resolvedParent, savedIndexMatches, writeRestoreMd } from "./worktree-patches.ts";
+import { capture, compare, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, readRestoreHead, refusals, resolvedParent, savedIndexMatches, writeRestoreMd } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
@@ -448,6 +448,12 @@ async function removalReason(
   return { reason: merged ? "merged" : "abandoned" };
 }
 
+/** What makes `git worktree remove` refuse a worktree that otherwise qualifies. */
+function gitRefuses(path: string, gitDir: string, commonDir: string): "locked" | "submodules" | undefined {
+  if (existsSync(join(gitDir, "locked"))) return "locked";
+  if (existsSync(join(gitDir, "modules")) || populatedSubmodules(path, gitDir, commonDir)) return "submodules";
+}
+
 async function dropEligible(path: string, commonDir: string): Promise<boolean> {
   if (await exists(path)) return false;
   const listed = await probe(commonDir, ["worktree", "list", "--porcelain", "-z"])
@@ -578,9 +584,17 @@ async function previewOne(
 ): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
   const { path, common_dir } = record;
   const kept = (why: string): { entry: CleanEntry } => ({ entry: { path, outcome: "kept", why } });
-  if (!(await exists(path))) {
+  let gone: boolean;
+  let drop = false;
+  try {
+    gone = !(await exists(path));
+    if (gone) drop = await dropEligible(path, common_dir);
+  } catch {
+    return kept("path unreadable");
+  }
+  if (gone) {
     // Gone: drop the record once git no longer lists the worktree, or the repository itself is gone. The branch stays.
-    if (!(await dropEligible(path, common_dir))) return kept("missing, still known to git");
+    if (!drop) return kept("missing, still known to git");
     return {
       entry: { path, outcome: "would drop" },
       item: { kind: "drop", run_id: record.run_id, path, sha256: hash },
@@ -609,6 +623,8 @@ async function previewOne(
       const reason = await removalReason(record, config, now);
       if ("kept" in reason) return kept(reason.kept);
       if (dirtyStateDir === false) return kept("state directory inside a worktree");
+      // Submodules are previewDirty()'s own refusal.
+      if (gitRefuses(path, gitDir, common_dir) === "locked") return kept("locked");
       const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir);
       if ("kept" in dirty) return kept(dirty.kept);
       const { staged, unstaged, untracked } = dirty.counts;
@@ -623,6 +639,8 @@ async function previewOne(
     const reason = await removalReason(record, config, now);
     if ("kept" in reason) return kept(reason.kept);
     if (holdsState) return kept("state directory inside a worktree");
+    const refused = gitRefuses(path, gitDir, common_dir);
+    if (refused) return kept(refused);
     const why = await ignoredWhy(path, [...config.worktrees.copy, ...config.worktrees.symlink]);
     return {
       entry: { path, outcome: "would remove", ...(why && { why }) },
@@ -1198,9 +1216,12 @@ export async function cleanConfirmed(
       try {
         // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
         await git(record.common_dir, [...showUntracked, "worktree", "remove", "--", claim.item.path]);
-      } catch {
+      } catch (error) {
         await restoreClaim(claim);
-        failures.push({ path: claim.item.path, reason: "git worktree remove failed" });
+        // The first line only, made safe: git can quote a lock reason, which the child chooses.
+        const [line = ""] = ((error as { stderr?: string }).stderr ?? "").split("\n");
+        const why = terminalSafe(line).slice(0, 200);
+        failures.push({ path: claim.item.path, reason: `git worktree remove failed${why && `: ${why}`}` });
         continue;
       }
       heldLocks.delete(claim.item.run_id); // removed with the worktree's git dir

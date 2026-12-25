@@ -1770,3 +1770,59 @@ test("#182 a state directory resolving inside another tree of the batch keeps di
   assert.ok(!items.some((item) => item.kind === "remove-dirty"));
   assert.deepEqual(await readdir(other.path), [".git", ".gitignore", "tracked.txt"].sort());
 });
+
+test("cleanup preview: an unreadable path is kept, beside a removable worktree", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create } = await cleaning(t);
+  const wt = await create();
+  const broken = await create();
+  const records = await Promise.all((await readdir(join(stateDir, "worktrees"))).map(async (name) => {
+    const file = join(stateDir, "worktrees", name);
+    return { file, record: JSON.parse(await readFile(file, "utf8")) };
+  }));
+  const { file, record } = records.find((item) => item.record.path === broken.path)!;
+  const path = join(source, "tracked.txt", "below");
+  await writeFile(file, JSON.stringify({ ...record, path }));
+  const { entries, items } = await cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY });
+  assert.equal(entries.find((entry) => entry.path === path)?.why, "path unreadable");
+  assert.deepEqual(items.map((item) => item.kind !== "recover" && item.path), [wt.path]);
+});
+
+test("cleanup preview: a git-locked worktree is kept", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create } = await cleaning(t);
+  const wt = await create();
+  await git(source, "worktree", "lock", "--reason", "mine", wt.path);
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const clean = await cleanWorktrees(args);
+  assert.deepEqual([clean.entries[0].why, clean.items], ["locked", []]);
+  await writeFile(join(wt.path, "new.txt"), "work\n");
+  const dirty = await cleanWorktrees({ ...args, includeDirty: true });
+  assert.deepEqual([dirty.entries[0].why, dirty.items], ["locked", []]);
+});
+
+test("cleanup preview: a populated submodule is kept", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create } = await cleaning(t);
+  const other = (await repo(t)).source;
+  const allow = ["-c", "protocol.file.allow=always"];
+  await git(source, ...allow, "submodule", "add", other, "sub");
+  await git(source, "commit", "-qm", "sub");
+  const initialised = await create();
+  await git(initialised.path, ...allow, "submodule", "update", "--init", "-q");
+  // Cloned by hand: no modules folder in the git dir, only the index entry and its .git.
+  const cloned = await create();
+  await git(cloned.path, "clone", "-q", other, "sub");
+  const { entries, items } = await cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY });
+  assert.deepEqual(entries.map((entry) => entry.why), ["submodules", "submodules"]);
+  assert.deepEqual(items, []);
+});
+
+test("cleanup confirm: a failed removal shows git's reason", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create } = await cleaning(t);
+  const wt = await create();
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const { items } = await cleanWorktrees(args);
+  const result = await cleanConfirmed({ ...args, token: items, hooks: {
+    afterCheck: async () => { await git(source, "worktree", "lock", wt.path); },
+  } });
+  assert.deepEqual(result.removed, []);
+  assert.match(result.failures[0].reason, /^git worktree remove failed: .*locked/);
+});
