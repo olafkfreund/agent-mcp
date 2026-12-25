@@ -7,7 +7,7 @@ import {
   acceptedContent, type CallToolResult, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
   McpServer, ResourceNotFoundError, ResourceTemplate, type ClientCapabilities, type InputRequiredResult, type ServerContext,
 } from "@modelcontextprotocol/server";
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { agyAdapter } from "./backends/agy.ts";
 import { claudeAdapter } from "./backends/claude.ts";
@@ -1013,7 +1013,8 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     source, manager, version, stale, stopping: () => stopping, calls, notices, waitingOn,
     deadlineMs, progressMs: options.progressMs ?? 8_000,
   };
-  serveStdio(() => createServer(context), { onerror: log });
+  const wire = new StdioServerTransport();
+  serveStdio(() => createServer(context), { transport: wire, onerror: log });
 
   // Child agents would otherwise outlive the client, unsupervised.
   const stop = () => {
@@ -1032,5 +1033,8 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
     void manager.shutdown({ deadlineAt }).catch(log).then(settle).finally(() => process.exit(0));
   };
   process.stdin.once("end", stop).once("close", stop);
+  // The transport also closes on a broken stdout or an oversized request, with stdin still open.
+  const closed = wire.onclose;
+  wire.onclose = () => { closed?.(); stop(); };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
 }

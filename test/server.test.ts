@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -701,6 +701,60 @@ test("closing the client stops the server's runs", { timeout: 15_000 }, async (t
   }
   assert.equal(state, "cancelled");
 });
+
+// Both leave stdin open, so only the transport's own close can stop the server.
+for (const [cause, breakWire] of [
+  ["a broken stdout", (child) => {
+    child.stdout.destroy();
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })}\n`);
+  }],
+  ["a request over 10 MiB", (child) => { child.stdin.write(`${"x".repeat(11 * 1024 * 1024)}\n`); }],
+] as [string, (child: ChildProcessWithoutNullStreams) => void][]) {
+  test(`${cause} stops the server and its runs while stdin stays open`, { timeout: 30_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "agent-mcp-wire-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, "config", "agent-mcp"), { recursive: true });
+    await writeFile(join(root, "config", "agent-mcp", "config.json"), JSON.stringify({ roles: { explorer: { claude: { model: "m" } } } }));
+    const child = spawn(process.execPath, [
+      file("fake-server.ts"), JSON.stringify({ fakes: [fake("claude", { args: ["--sleep", "60000"] })] }),
+    ], { env: { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state") } });
+    t.after(() => { child.kill("SIGKILL"); });
+    // The server may be gone before it has read everything.
+    child.stdin.on("error", () => {});
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    const send = (message: object) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    send({ id: 1, method: "initialize", params: {
+      protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" },
+    } });
+    send({ method: "notifications/initialized" });
+    send({ id: 2, method: "tools/call", params: { name: "run_start", arguments: {
+      backend: "claude", kind: "ask", prompt: "p", cwd: root, wait_s: 0,
+    } } });
+    const until = async <T>(read: () => T | Promise<T>): Promise<NonNullable<T>> => {
+      for (let i = 0; i < 400; i++, await sleep(25)) {
+        const value = await read();
+        if (value) return value;
+      }
+      assert.fail(`timed out: ${stdout}${stderr}`);
+    };
+    const reply = await until(() => stdout.split("\n").slice(0, -1).map((line) => JSON.parse(line)).find(({ id }) => id === 2));
+    const { run_id } = reply.result.structuredContent;
+    const record = async () => JSON.parse(await readFile(join(root, "state", "agent-mcp", "runs", run_id, "meta.json"), "utf8"));
+    const pgid: number = await until(async () => (await record()).pgid);
+    t.after(() => { try { process.kill(-pgid, "SIGKILL"); } catch { /* already gone */ } });
+
+    const exit = once(child, "exit");
+    breakWire(child);
+    const code = await Promise.race([exit.then(([code]) => code), sleep(8_000, "still running", { ref: false })]);
+    assert.equal(code, 0, stderr);
+    assert.throws(() => process.kill(pgid, 0), { code: "ESRCH" });
+    assert.equal((await record()).state, "cancelled");
+    assert.doesNotMatch(stderr, /Unhandled|\n\s+at /);
+  });
+}
 
 test("backend errors reach a caller as fixed codes; the raw text stays in the event log", { timeout: 20_000 }, async (t) => {
   const agy = await recording(t, "agy-error", [{ event: "result",

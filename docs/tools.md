@@ -31,8 +31,9 @@ queued → running → succeeded | failed | cancelled | timed_out
   Bash`. Each message reports what the previous tick read.
 - Runs are stored under `$XDG_STATE_HOME/agent-mcp/runs/<id>/`, so results
   survive a client restart. Runs themselves don't: when the client goes away,
-  the server cancels them and kills whatever hasn't stopped within 1.5 s. A
-  server that is killed outright leaves its runs to the next start, which
+  the server cancels them and kills whatever hasn't stopped within 1.5 s. That
+  includes a broken pipe and a request over 10 MiB: both close the connection.
+  A server that is killed outright leaves its runs to the next start, which
   marks them `failed: server_exited` and ends their processes (Linux).
 - Cancelling a tool call (not `run_cancel`) does not cancel its run: a
   cancelled `run_start` keeps the run going, and its finish notice still

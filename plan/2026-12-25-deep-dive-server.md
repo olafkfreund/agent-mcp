@@ -305,6 +305,10 @@ None yet.
 ## Evidence
 
 - 1: `node --test test/server.test.ts` 73 pass, 0 fail; lint and both tsc runs clean. The new test failed first (0 !== 1 notices).
+- 2: `node --test test/server.test.ts` 75 pass, 0 fail; lint and both tsc runs clean. In both cases the server exits with code 0,
+  the backend's process is gone, the record is `cancelled` and stderr has no unhandled stream error.
+- 2 red: `node --test --test-name-pattern="while stdin stays open" test/server.test.ts` before the change: 2 fail, both
+  `'still running' !== 0` 8 s after `write EPIPE` and after `ReadBuffer exceeded maximum size of 10485760 bytes`.
 
 ## Review triage
 
