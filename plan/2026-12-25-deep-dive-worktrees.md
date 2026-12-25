@@ -331,10 +331,14 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 ## Deviations
 
 - Step 3: `holdsWorktree()` also resolves the outer path, so a root that became a symlink does not hide a nested worktree, and a registered name that is not UTF-8 counts as existing.
+- Step 1: recovery puts back the record of a claimed `drop` instead of deleting the claim, which the approved #182 spec had chosen. Drop-only confirms made that path common, and a worktree that was back by then (a disk mounted again) lost its record. The next preview offers the drop again if it still applies.
+- Step 3: only an error from git, or an outer worktree that cannot be resolved, keeps every worktree of the repository. Another registered worktree that cannot be read is placed by its nearest readable folder: it keeps the worktree it lies in, not the others.
 - Step 7: `run()` now ignores git's standard error for every call. Node counts it towards `maxBuffer`, so a line-ending warning would have refused a patch of exactly the cap; nothing read it.
 - Step 8: the test of an invalid `placed` list now expects the `no record` line, since such a record names nothing. Only worktree names that start with a dot are skipped; a repository folder may start with one, as `createWorktree()` allows it.
+- Step 8: paths are compared as real paths, so a root that became a symlink does not list a recorded worktree twice, and an unreadable worktree that has a record gets no second line.
 - Step 9: the listing also prints `%(symref)`, so `origin/HEAD` does not count when it points at an `agent/` branch, and only git's exit code 1 means that the base is gone; any other failure is `kept (git error)`.
 - Step 10: the `worktree clean` usage line in `src/cli.ts` and in the synopsis of `docs/tools.md` also names `--json`; `src/cli.ts` was not in `files`.
+- Step 12: `docs/tools.md` limits the sentence to agy over ACP: the print transport gets the target's name and no diff.
 - Step 13: the step does not edit `CHANGELOG.md`; it hands the ten entries to the manager, who adds them for all packages at the merge. The check ran on a scratch copy.
 
 ## Evidence
@@ -363,8 +367,21 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 11: `node --test test/policy.test.ts test/diff.test.ts test/runs.test.ts` → pass 357, fail 0; `test/worktrees.test.ts` → pass 138, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 12: `node --test test/diff.test.ts` → pass 10, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 13 red: `git diff --numstat -- CHANGELOG.md` before the edit → empty output; none of O1 to O10 has an entry in `## Unreleased`
-- 13: `git diff --no-index --numstat CHANGELOG.md <scratch copy with the entries>` → 20 added, 0 removed; ten entries, one per outcome O1 to O10 in that order, each read against the code and docs of its step; `npm run lint` and both `tsc --noEmit` checks → exit 0. `CHANGELOG.md` itself is unchanged: the manager adds the entries and repeats the check there
+- 13: `git diff --no-index --numstat CHANGELOG.md <scratch copy with the entries>` → 22 added, 0 removed; ten entries, one per outcome O1 to O10 in that order, each read against the code and docs of its step; `npm run lint` and both `tsc --noEmit` checks → exit 0. `CHANGELOG.md` itself is unchanged: the manager adds the entries and repeats the check there
+- Review fixes, red: `node --test --test-name-pattern='killed drop|drop-only|row 5|unreadable worktree elsewhere|failed worktree listing|listed once|root became a symlink' test/worktrees.test.ts` (new tests, source before the fixes) → fail 6, pass 1. The one that passed covers a failed `git worktree list`; it fails when that error is swallowed, and the unreadable-worktree test fails when the path error is
+- Review fixes: `node --test test/worktrees.test.ts` → pass 142, fail 0; `test/cli.test.ts` → pass 69, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
+- claude-diff r1: 8 findings
+- claude-diff r1 F1 Step 3: one unreadable sibling worktree stops cleanup of every clean worktree in the repository. `holdsWorktree()` calls `realpath()` on every registered worktree and rethrows any error except ENOENT/ENOTDIR. If any worktree of the repository, including the us => fixed (review fixes commit)
+- claude-diff r1 F2 Step 3: no test covers the rule that an error keeps the worktree in `holdsWorktree()`. The plan names it as the trap of this step ("an error from git must keep the worktree, never count as 'none'"). It is the branch that prevents deleting a nested worktree wit => fixed (review fixes commit)
+- claude-diff r1 F3 Step 1: recovery of an interrupted drop deletes the record without checking the drop rule again. `recoveryAction()` returns `discard` for every claimed `drop` item. The normal confirm checks `dropEligible()` before the claim and again after it. Drop-only confi => fixed (review fixes commit)
+- claude-diff r1 F4 Step 8's `unrecorded()` compares paths as plain strings: walked paths start at `realpath(root)`, while records keep the path as it resolved at creation. If the worktree root, or a parent of it, is later moved and replaced by a symlink, every recorded worktree  => fixed (review fixes commit)
+- claude-diff r1 F5 In `unrecorded()`, a read error on `<path>/.git` pushes a `path unreadable` line at once, before the known paths are looked at. A worktree that has a record but cannot be read is therefore listed twice, with two different reasons. The plan says to skip a path  => fixed (review fixes commit)
+- claude-diff r1 F6 The new sentence says that for agy, untracked files are named for `uncommitted` and `base:`. That is true only on the ACP transport. A review on agy's print transport gets the target name and no diff, so no untracked names. => fixed (review fixes commit)
+- claude-diff r1 F7 The O1 entry says one `--confirm` "puts back the record of each that is still there". That is false for a dirty worktree whose cleanup was interrupted after it was moved and verified. The worktree is still on disk, but the recovery confirm force-removes it and => fixed (review fixes commit)
+- claude-diff r1 F8 The O3 entry says a worktree that cannot be "read or removed no longer stops the cleanup of the others". Only the unreadable path did that before. A worktree git refused to remove (locked, submodules) never stopped the others. What changed for it is that the p => fixed (review fixes commit)
+- claude-diff r2: 0 findings
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)

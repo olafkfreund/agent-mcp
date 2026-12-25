@@ -124,7 +124,7 @@ Listing entries that aren't plain names are dropped.
 | `compact` | no | with `resume_session`: compact the session before the prompt runs, so this and later follow-ups send less history. Worth it on a long session with much tool output (measured: about half the tokens on Codex and agy); a short one, or one that is mostly your own text, hardly shrinks, and the next turn loses most of its prompt cache. It drops detail for good; with `fork`, only in the copy. If compaction fails, the run fails before the prompt, and such a run is never retried. An agent that cannot gives `compact_unsupported` (Claude, Codex `exec`, agy `print`) (#209) |
 | `images` | no | 1–8 absolute paths of PNG, JPEG, GIF or WebP files to show with the prompt (CLI `--image`, repeatable), at most 5 MB each and 10 MB together. They go to the provider, so a file at a protected path or credential location, or with a second hard link, is refused. An agent that cannot take them gives `images_unsupported`: Claude (it can open image files itself), Codex `exec`, a Codex review without `output_schema`, and agy `print`. Follow-ups and a chained review do not get them. `images_busy`: unfinished runs hold 40 MB of images; try again when one ends (#207) |
 | `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
-| `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>`. For agy, untracked files are named, without content, for `uncommitted` and `base:` |
+| `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>`. For agy over ACP, untracked files are named, without content, for `uncommitted` and `base:` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default `defaults.wait_s` (20) |
 | `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
@@ -792,7 +792,8 @@ agent-mcp worktree clean --confirm <token>
   its worktrees as `would recover` with what will happen, and for a dirty one
   also the folder it was moved to and its original path; other worktrees are
   offered as usual, and one `--confirm` does both. Recovery puts back the
-  record of each worktree that is still there. It removes a moved folder only when its
+  record of each worktree that is still there, and of each record that was to be
+  dropped, which the next preview offers again. It removes a moved folder only when its
   `HEAD` is the saved one and every file still in it matches the saved patches,
   or is an unchanged copy or link that agent-mcp placed.
   A changed one, or one where such a copy or link has a folder of its own, goes

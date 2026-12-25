@@ -1479,9 +1479,18 @@ test("a drop-only confirm killed after its claim is recovered, and a finished on
   };
   const killed = await gone("dropkill-x");
   await killConfirm({ ...args, token: killed.token }, "afterClaim");
-  const { entries, items } = await cleanWorktrees(args);
-  assert.deepEqual(entries, [{ path: killed.path, outcome: "would recover", why: "drop claim" }]);
-  assert.deepEqual((await cleanConfirmed({ ...args, token: items })).failures, []);
+  const recover = async (why: string) => {
+    const { entries, items } = await cleanWorktrees(args);
+    assert.deepEqual(entries, [{ path: killed.path, outcome: "would recover", why }]);
+    assert.deepEqual((await cleanConfirmed({ ...args, token: items })).failures, []);
+  };
+  await recover("restore record");
+  assert.deepEqual(await cleanWorktrees(args), { entries: [{ path: killed.path, outcome: "would drop" }], items: killed.token });
+
+  // Killed after the claim was deleted, before the journal was: nothing is left to restore.
+  await killConfirm({ ...args, token: killed.token }, "afterClaim");
+  await rm(join(stateDir, "worktrees", (await readdir(join(stateDir, "worktrees")))[0]));
+  await recover("finish journal");
   assert.deepEqual(await readdir(join(stateDir, "worktrees")), []);
 
   const before = await journals(stateDir);
@@ -1489,6 +1498,25 @@ test("a drop-only confirm killed after its claim is recovered, and a finished on
   assert.deepEqual((await cleanConfirmed({ ...args, token: dropped.token })).dropped, [dropped.path]);
   assert.deepEqual(await records(), []);
   assert.deepEqual(await journals(stateDir), before);
+});
+
+test("recovery of a killed drop keeps the record of a worktree that is back", { skip: !linux, timeout: 120_000 }, async t => {
+  const { root, source, trees, stateDir, config, create } = await cleaning(t);
+  const made = await create("HEAD", "dropback-x");
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const before = await cleanWorktrees(args);
+  // The repository and the root are gone together, as on a disk that is not mounted.
+  await rename(source, join(root, "away"));
+  await rename(trees, join(root, "away-trees"));
+  const { items: token } = await cleanWorktrees(args);
+  assert.deepEqual(token.map((item) => item.kind), ["drop"]);
+  await killConfirm({ ...args, token }, "afterClaim");
+  await rename(join(root, "away"), source);
+  await rename(join(root, "away-trees"), trees);
+  const { items } = await cleanWorktrees(args);
+  assert.deepEqual((await cleanConfirmed({ ...args, token: items })).failures, []);
+  assert.deepEqual(await cleanWorktrees(args), before);
+  assert.ok(existsSync(made.path));
 });
 
 test("a clean-only confirm writes a journal before its first claim and removes it at the end", { skip: !linux }, async t => {
@@ -1787,7 +1815,7 @@ for (const row of ["1", "2a", "2b", "2c", "2d", "3a", "3b", "3c", "4-present", "
     assert.equal(result.failures.length, Number(open));
     assert.equal(existsSync(join(journal, "done")), !open);
     assert.equal(existsSync(claimPath), open);
-    assert.equal(existsSync(recordPath), ["1", "3a", "3b", "4-present", "left"].includes(row));
+    assert.equal(existsSync(recordPath), ["1", "3a", "3b", "4-present", "5", "left"].includes(row));
     if (row === "2b") assert.ok(existsSync(to));
     if (row === "3c") assert.equal(await readFile(path, "utf8"), "replacement");
     if (row === "left") assert.equal(await readFile(recordPath, "utf8"), "replacement");
@@ -2010,7 +2038,52 @@ test("cleanup preview: a nested worktree is found when the root became a symlink
   await symlink(`${trees}-moved`, trees);
   await nest();
   const { entries, items } = await cleanWorktrees(args);
-  assert.deepEqual([entries[0].why, items], ["nested repository", []]);
+  assert.deepEqual([entries.map((entry) => entry.why), items], [["nested repository"], []]);
+});
+
+test("cleanup preview: an unreadable worktree elsewhere does not keep the others, one inside does", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const { root, source, wt, sub, nest, args } = await nesting(t);
+  const closed = async (dir: string) => {
+    await chmod(dir, 0o000);
+    try { return await cleanWorktrees(args); } finally { await chmod(dir, 0o700); }
+  };
+  await git(source, "worktree", "add", "-q", "--detach", join(root, "mine", "own"));
+  assert.deepEqual((await closed(join(root, "mine"))).entries, [{ path: wt.path, outcome: "would remove" }]);
+  await nest();
+  const { entries, items } = await closed(dirname(sub));
+  assert.deepEqual([entries, items], [[{ path: wt.path, outcome: "kept", why: "nested repository" }], []]);
+});
+
+test("cleanup preview: a failed worktree listing keeps the worktree", { skip: !linux }, async (t) => {
+  const { root, wt, nest, args } = await nesting(t);
+  await nest();
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  await writeFile(join(bin, "git"), `#!/bin/sh\ncase " $* " in *" worktree list "*) exit 1;; esac\nexec '${real}' "$@"\n`, { mode: 0o700 });
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; });
+  process.env.PATH = `${bin}:${path}`;
+  const { entries, items } = await cleanWorktrees(args);
+  assert.deepEqual([entries, items], [[{ path: wt.path, outcome: "kept", why: "git error" }], []]);
+});
+
+test("cleanup preview: a worktree with a record is listed once, by symlink or unreadable", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const { trees, stateDir, create, clean } = await cleaning(t);
+  const wt = await create("HEAD", "listed00-x");
+  const why = async () => (await clean({ dryRun: true })).map((entry) => [entry.path, entry.why]);
+  await chmod(wt.path, 0o000);
+  assert.deepEqual(await why(), [[wt.path, "no longer matches its record"]]);
+  await chmod(wt.path, 0o700);
+  await rename(trees, `${trees}-moved`);
+  await symlink(`${trees}-moved`, trees);
+  assert.deepEqual(await why(), [[wt.path, "recent"]]);
+  // A claim without its confirm folder is matched the same way.
+  const dir = join(stateDir, "worktrees");
+  await rename(join(dir, "listed00-x.json"), join(dir, ".pruning-listed00-x-00000000-0000-4000-8000-000000000001.json"));
+  const [[path, text], ...rest] = await why();
+  assert.deepEqual([path, rest], [wt.path.replace(trees, `${trees}-moved`), []]);
+  assert.match(text!, /^cleanup was interrupted/);
 });
 
 test("cleanup confirm: a worktree added inside after the check is kept with its record", { skip: !linux }, async (t) => {

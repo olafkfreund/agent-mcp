@@ -446,22 +446,26 @@ async function placedLinks(path: string, placed: Placed[] = []): Promise<Placed[
   return lines.every((line) => links.some((entry) => line === `?? ${entry.path}`)) ? links : undefined;
 }
 
+/** The real path, or for one that cannot be looked up, its name below the nearest folder that can. */
+async function nearestReal(path: string): Promise<string> {
+  return realpath(path).catch(async () =>
+    dirname(path) === path ? path : join(await nearestReal(dirname(path)), basename(path)));
+}
+
 /**
  * Whether another worktree of the repository lies in this one: in an ignored folder git does not count it as
- * work, and would delete it with the tree. Any error is thrown, so that the caller keeps the worktree.
+ * work, and would delete it with the tree. An error from git is thrown, so that the caller keeps the worktree.
  */
 async function holdsWorktree(path: string, commonDir: string): Promise<boolean> {
   const root = await realpath(path);
   for (const line of (await probe(commonDir, ["worktree", "list", "--porcelain", "-z"])).split("\0")) {
     if (!line.startsWith("worktree ")) continue;
     const other = line.slice("worktree ".length);
-    const real = await realpath(other).catch((error) => {
-      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code!)) return undefined;
-      throw error;
-    });
+    const gone = await realpath(other).then(() => false, (error) => ["ENOENT", "ENOTDIR"].includes(error.code));
     // Gone, unless git could not give the name as UTF-8: then it can't be looked up, and counts as there.
-    if (real === undefined && !other.includes("\uFFFD")) continue;
-    if (inside(path, other) || inside(root, real ?? other)) return true;
+    if (gone && !other.includes("\uFFFD")) continue;
+    // One that can't be read counts as there too, but only for the worktree it lies in.
+    if (inside(path, other) || inside(root, await nearestReal(other))) return true;
   }
   return false;
 }
@@ -548,7 +552,7 @@ async function unrecorded(stateDir: string, config: Config, entries: CleanEntry[
     .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
   const configured = config.worktrees.root ?? worktreeRoot();
   const root = await realpath(configured).catch(failed(configured));
-  const found: string[] = [];
+  const found = new Map<string, string>();
   for (const repo of root === undefined ? [] : await folders(root)) {
     if (!(await folders(join(root!, repo))).includes("agent")) continue;
     const agent = join(root!, repo, "agent");
@@ -556,29 +560,34 @@ async function unrecorded(stateDir: string, config: Config, entries: CleanEntry[
       if (name.startsWith(".")) continue;
       const path = join(agent, name);
       // A linked worktree has a `.git` file; a folder there is somebody's own repository.
-      if ((await lstat(join(path, ".git")).catch(failed(path)))?.isFile()) found.push(path);
+      const why = await lstat(join(path, ".git")).then(
+        (info) => info.isFile() ? "no record; check it and remove it by hand" : undefined,
+        (error) => error.code !== "ENOENT" ? "path unreadable" : undefined);
+      if (why) found.set(path, why);
     }
   }
   // Read after the walk, so that a record written in the meantime counts.
   const dir = recordsDir(stateDir);
-  const known = new Set(entries.map((entry) => entry.path));
+  // The found paths are real; a record's is not once the root became a symlink.
+  const known = new Set(await Promise.all(entries.map((entry) => nearestReal(entry.path))));
   const stranded = new Map<string, string>();
-  for (const name of found.length ? await readdir(dir).catch(() => [] as string[]) : []) {
+  for (const name of found.size ? await readdir(dir).catch(() => [] as string[]) : []) {
     const [, id, uuid] = /^\.pruning-(.+)-([0-9a-f-]{36})\.json$/.exec(name) ?? [];
     if (id === undefined) {
       const loaded = await readRecord(dir, name);
-      if (loaded) known.add(loaded.record.path);
+      if (loaded) known.add(await nearestReal(loaded.record.path));
       continue;
     }
     const claim = join(dir, name);
     const loaded = validId.test(id) ? await readRecordFile(claim, id) : undefined;
     if (!loaded) continue;
-    if (await exists(join(patchesDir(stateDir), `confirm-${uuid}`))) known.add(loaded.record.path);
-    else stranded.set(loaded.record.path, terminalSafe(
+    const path = await nearestReal(loaded.record.path);
+    if (await exists(join(patchesDir(stateDir), `confirm-${uuid}`))) known.add(path);
+    else stranded.set(path, terminalSafe(
       `cleanup was interrupted; if none is running, move ${claim} back to ${id}.json and preview again`));
   }
-  for (const path of found) {
-    if (!known.has(path)) listed.push({ path, outcome: "kept", why: stranded.get(path) ?? "no record; check it and remove it by hand" });
+  for (const [path, why] of found) {
+    if (!known.has(path)) listed.push({ path, outcome: "kept", why: stranded.get(path) ?? why });
   }
   return listed;
 }
@@ -826,7 +835,8 @@ async function recoveryAction(folder: string, item: JournalItem): Promise<"done"
     if (item.kind !== "remove-dirty" || !await exists(item.to)) return "done";
     throw new Error("record already present; inspect the journal manually");
   }
-  if (item.kind === "drop") return "discard";
+  // Never discarded: the worktree may be back, and the next preview offers the drop again if it still applies.
+  if (item.kind === "drop") return await exists(claimPath) ? "restore" : "done";
   const valid = async (at: string) => (await lstat(join(at, ".git")).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }))?.isFile() && (await checkWorktreeIdentity({ ...item, path: at }, { gitDir: item.gitDir })).ok;
@@ -961,7 +971,6 @@ async function recoverItem(folder: string, item: JournalItem, result: CleanConfi
     if (item.kind === "remove-dirty") result.recoveryNotes?.push(`worktree gone; saved patches at ${join(folder, item.run_id)}`);
     return;
   }
-  if (item.kind === "drop" || lockedDir !== item.gitDir) throw new Error("worktree registration not locked; inspect it manually");
   const restore = async () => {
     const put = await putBackFile(claimPath, recordPath);
     if ("left" in put) {
@@ -970,6 +979,8 @@ async function recoverItem(folder: string, item: JournalItem, result: CleanConfi
     }
     if (!await exists(recordPath)) throw new Error("record and claim missing");
   };
+  if (item.kind === "drop") return restore();
+  if (lockedDir !== item.gitDir) throw new Error("worktree registration not locked; inspect it manually");
   if (action === "restore") return restore();
   if (item.kind !== "remove-dirty") throw new Error("invalid recovery action");
   if (action === "remove" || action === "unregister") {
