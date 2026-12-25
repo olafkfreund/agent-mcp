@@ -99,6 +99,16 @@ for (const [label, name, childMcp, reason] of [
   });
 }
 
+test("agy acp warns once when MCP discovery fails and the run may use a server", async (t) => {
+  for (const [child_mcp, mcpListFails, warnings] of [[["allowed"], true, 1], ["inherit", true, 1], [[], true, 0], [["allowed"], false, 0]] as const) {
+    const fake = await harness(t, { mcpListFails });
+    const out = await (await fake.start({ child_mcp: child_mcp === "inherit" ? child_mcp : [...child_mcp] })).done;
+    assert.equal(out.status, "succeeded", out.error);
+    assert.deepEqual(fake.events.flatMap(e => e.type === "warning" ? [e.text] : []), Array(warnings).fill("mcp_discovery_failed"),
+      JSON.stringify([child_mcp, mcpListFails]));
+  }
+});
+
 test("eager MCP permission (#144) allows a server listed both globally and in the workspace", async (t) => {
   const name = "mcp_foo_get_info";
   const fake = await harness(t, { mcpList: ["foo"],
@@ -419,6 +429,26 @@ test("agy acp implement allows commands, refuses auto mode and unknown effort be
   assert.equal(lines.find((line) => line.method === "session/set_mode").params.modeId, "accept-edits");
   await assert.rejects(fake.start({ kind: "implement", mode: "auto" }), /mode auto is not supported/);
   await assert.rejects(fake.start({ effort: "max" }), /effort max is not supported/);
+});
+
+test("agy acp implement in plan mode is read-only: no shell and no delegation, MCP by the allowlist", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, { sessionModes: ["default", "accept-edits", "plan"],
+    turns: [{ permissions: [command("touch x"), mcp("allowed"), mcp("other")], chunks: ["done"] }] });
+  const out = await (await fake.start({ kind: "implement", mode: "plan" })).done;
+  assert.equal(out.status, "succeeded", out.error);
+  const lines = await fake.transcript();
+  assert.equal(lines.find(line => line.method === "session/set_mode").params.modeId, "plan");
+  assert.ok(lines.find(line => line.method === "session/prompt").params.prompt[0].text.startsWith(noShellNote + "\n\n"));
+  assert.deepEqual(lines.filter(line => line.permission).map(line => line.reply.result.outcome.optionId), ["deny", "allow", "deny"]);
+  assert.deepEqual(out.denied_actions, ["run_command", "call_mcp_tool"]);
+  assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => [e.name, e.reason]),
+    [["run_command", "read_only"], ["call_mcp_tool", "server_not_allowed"]]);
+
+  // Not even a role that may delegate does so in plan mode.
+  const delegating = await harness(t, { turns: [{ permissions: [{ name: "invoke_subagent", kind: "other" }] }] });
+  const delegated = await (await delegating.start({ kind: "implement", mode: "plan", allow_delegate: true })).done;
+  assert.deepEqual(delegated.denied_actions, ["invoke_subagent"]);
+  assert.deepEqual(delegating.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["read_only"]);
 });
 
 for (const [kind, sessionModes, resume_session] of [
@@ -874,6 +904,29 @@ test("image copy accepts JPEG and PNG and warns on refused files", async (t) => 
     await readFile(join(h.fake.cwd, ".gemini/antigravity-cli/brain", out.session_id!, name)));
   assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes("bad.jpg")));
   assert.deepEqual(h.denied(), []);
+});
+
+const refusedImages = (events: RunEvent[]) =>
+  events.flatMap(e => e.type === "warning" && e.text.startsWith("refused image") ? [e.text] : []).sort();
+
+test("image copy is silent about an image an earlier turn delivered", { skip: !procFd }, async (t) => {
+  const h = await imageManager(t, { turns: [{ ...turn, files: [{ name: "first.jpg" }] }, { ...turn, files: [{ name: "second.jpg" }] }] },
+    { launched: handle => handle.send("again", "follow_up") });
+  const out = await h.run();
+  assert.equal(out.verdict?.status, "succeeded", JSON.stringify(out));
+  assert.deepEqual(out.changed_files.map(f => f.path).sort(), ["agy-images/first.jpg", "agy-images/second.jpg"]);
+  assert.deepEqual(refusedImages(h.fake.events), []);
+});
+
+test("image copy still warns about an old image that was not delivered, or a fresh one whose name is taken", { skip: !procFd }, async (t) => {
+  const h = await imageManager(t, { turns: [{ ...turn, files: [{ name: "old.jpg", mtime: "old" }, { name: "link.jpg", mtime: "old" }, image] }] },
+    { seed: async repo => {
+      await mkdir(join(repo, "agy-images"));
+      await writeFile(join(repo, "agy-images/x.jpg"), "earlier");
+      await symlink("x.jpg", join(repo, "agy-images/link.jpg"));
+    } });
+  await h.run();
+  assert.deepEqual(refusedImages(h.fake.events), ["refused image link.jpg", "refused image old.jpg", "refused image x.jpg"]);
 });
 
 for (const [name, frames] of Object.entries({

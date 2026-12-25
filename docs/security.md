@@ -270,12 +270,13 @@ ask role in through `lean.tools` (see the example in
 [config.md](config.md#lean)), which brings untrusted web text into that run.
 On ACP, agy asks before each shell command and MCP tool call, and agent-mcp
 answers: a `review` or `ask` run has every command denied, and an `implement`
-run has them allowed. agy does not ask before workspace edits on ACP, so those
+run has them allowed, unless its mode is `plan`: then they are denied as for an
+`ask`. agy does not ask before workspace edits on ACP, so those
 still rely on plan mode and the workspace checks. Because commands are denied,
 an agy reviewer can't run `git diff`; for a `review` with `review_target`,
 agent-mcp runs git itself (hooks, fsmonitor, external diff and textconv off)
 and puts up to 200,000 characters of the diff in the first prompt (#139).
-A `review` or `ask` run's first prompt also tells agy it has no shell and to
+A `review`, `ask` or `plan` mode run's first prompt also tells agy it has no shell and to
 work from file reads, except doctor's probe run, which must still try a
 command (#136).
 On the print transport, agy skips permission prompts on every `review` and
@@ -304,6 +305,12 @@ A Claude run with a list `child_mcp` and lean connectors off warns
 server the list does not. The run is not refused. Find where that server is
 configured (for example a plugin or managed settings) and remove it, or add it
 to `child_mcp` if the role should have it.
+
+An agy ACP run whose `child_mcp` is not empty warns `mcp_discovery_failed`
+when `agy mcp list` or a workspace `.agents/mcp_config.json` can't be read at
+start. The run goes on, but every eager tool (`mcp_<server>_<tool>`) is denied,
+and a denied request fails the run. Run `agy mcp list` in the run's folder to
+see the cause.
 
 #### Per-tool rules (`child_mcp_tools`, #114)
 
@@ -532,7 +539,8 @@ and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugin
     on mismatch). If `git check-ignore -q -- agy-images/<file>` is true, a
     warning notes it will not appear in `changed_files`.
   - **Warnings only:** any refusal or copy error emits a `warning` event and
-    never adds to `denied_actions`.
+    never adds to `denied_actions`. An older image that is already in
+    `agy-images/` was delivered by an earlier turn and gives no warning.
 
 ## Amendments from review
 
