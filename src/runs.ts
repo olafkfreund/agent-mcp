@@ -1693,7 +1693,7 @@ export class RunManager {
 
   /** `hidden`: an unreadable record without a log line, which may be an attempt of any task (#224). */
   private async routeAttempts(): Promise<{ attempts: RouteAttempt[]; hidden: boolean }> {
-    const lines: RouteAttempt[] = await readAll(this.stateDir);
+    const lines: (RouteAttempt & { tokens?: number })[] = await readAll(this.stateDir);
     const logged = new Set(lines.map(({ run_id }) => run_id));
     await this.ready;
     // A dry run never creates the store, so it may not exist yet.
@@ -1704,6 +1704,7 @@ export class RunManager {
         run_id: meta.run_id, root: meta.root ?? meta.run_id, attempt_at: new Date(meta.created_at).toISOString(),
         backend: meta.request.backend as RoutingBackend, rung: meta.rung, work_class: meta.work_class,
         ...(meta.domain && { domain: meta.domain }),
+        ...(typeof meta.result?.usage?.total_tokens === "number" && { tokens: meta.result.usage.total_tokens }),
       });
     }
     return { attempts: lines, hidden: unreadable.some((id) => !logged.has(id)) };

@@ -141,6 +141,8 @@ export type UsageGroup = {
   passed: number;
   escalations: number;
   tokens: Record<(typeof tokenFields)[number], TokenTotal>;
+  /** Runs per answering model, where the backend reported one. */
+  models_used?: Record<string, number>;
 };
 export type Refusal = {
   refused?: true;

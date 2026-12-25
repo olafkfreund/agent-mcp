@@ -836,12 +836,17 @@ has a `null` sum. A run's figures include the attempt before a transient
 retry, and a run stopped without an answer from the backend counts with what it
 last reported, also when its server closed or died before it ended. For Claude
 and agy that is their last finished turn. After a transient retry, a dead
-server's run has only the figures of the last attempt that reported any. An empty window returns `groups: []`. A scan error or
+server's run has only the figures of the last attempt that reported any.
+
+A group's `model` is the requested one. `models_used` counts its runs by the
+model that answered, for runs that recorded one; a group with none has no such
+field. A group's tokens are not split by answering model. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
 
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`
 (#118). A task is one `root` and is in the window when its newest attempt is. Its start rung is the root
 attempt's own, or `unknown` once that attempt is neither retained nor labelled. Columns: `tasks`, `passes`,
 `model_failures`, `escalations`, `unlabelled` (attempts with no label) and `tokens` (`sum`, `observed_attempts`).
+`tokens` covers unlabelled attempts too, chained reviews included, while their run is retained.
 `runs pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K]` prints the pick with its
 floor and reasons; `runs next <id>` prints the rung a retry of that run's task would get, or why it stops.

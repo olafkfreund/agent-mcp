@@ -299,7 +299,7 @@ stay valid.
 - 7: `node --test test/usage.test.ts` → 1 pass; `--test-name-pattern "usage|transient|retry|#224" test/runs.test.ts` → 37 pass, 0 fail; `test/runs.test.ts` → 328 pass and `test/cli.test.ts` whole, 0 fail; `npm run lint` and both `tsc` clean
 - 8 red: before the change `node --test test/usage.test.ts` → 0 pass, 1 fail (`does not provide an export named 'loggedUsage'`); `node --test --test-name-pattern "reaped orphan keeps|abandoned run keeps its last" test/runs.test.ts` → 0 pass, 2 fail (`undefined` where `{ total_tokens: 900 }` was)
 - 8: `node --test test/usage.test.ts` → 2 pass; `--test-name-pattern "abandon|reap|orphan|shutdown|#123|#224" test/runs.test.ts` → 45 pass, 0 fail; `test/runs.test.ts` → 330 pass, `test/cli.test.ts` → 67 pass, 0 fail; `npm run lint` and both `tsc` clean
-
+- 9: `--test-name-pattern "usage report" test/runs.test.ts` → 3 pass, 0 fail (before the change 2 pass, 1 fail: no `models_used`); `--test-name-pattern "report --by route" test/cli.test.ts` → 1 pass (before: `sum: null` for the unlabelled rows); `test/runs.test.ts` → 331 pass, `test/cli.test.ts` → 67 pass, 0 fail; `npm run lint` and both `tsc` clean
 
 ## Review triage
 

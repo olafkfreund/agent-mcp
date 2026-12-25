@@ -14,6 +14,7 @@ import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, ty
 import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
 import { readAll } from "../src/route-memory.ts";
+import { aggregate } from "../src/report.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
@@ -981,6 +982,18 @@ test("terminal status waits a second through a queued run's start and first even
   assert.equal(status?.state, "running");
   assert.ok(performance.now() - started >= 950);
   assert.deepEqual(status.events, [{ t: 1, type: "message_delta" }]);
+});
+
+test("usage report counts the models that answered, and only names that pass the stored test", () => {
+  const record = (model_used?: string) => ({
+    state: "succeeded", finished_at: 1, model: "opus", request: { backend: "claude" }, result: { model_used },
+  }) as unknown as Meta;
+  const [group, ...rest] = aggregate(
+    [record("claude-opus-a"), record("claude-opus-b"), record("not a name")], 0, 2,
+  ).groups;
+  assert.deepEqual([rest.length, group?.model, group?.runs, group?.models_used],
+    [0, "opus", 3, { "claude-opus-a": 1, "claude-opus-b": 1 }]);
+  assert.ok(!("models_used" in aggregate([record()], 0, 2).groups[0]!));
 });
 
 test("usage report aggregates the whole retained window by backend, model and tier", async (t) => {
