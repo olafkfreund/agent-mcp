@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: none (owner-approved deep dive 2026-12-25)
 intent: intent/2026-12-25-deep-dive-lifecycle.md
 ---
