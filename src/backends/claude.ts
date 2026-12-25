@@ -109,6 +109,8 @@ type ClaudeEvent = Partial<Result> & {
   session_id?: string;
   permissionMode?: string;
   agents?: string[];
+  /** On the init event: the servers the CLI loaded. */
+  mcp_servers?: unknown;
   /** On an assistant message: the CLI's API error class (`api_error:<value>` in the CLI, #89). */
   error?: unknown;
   message?: { content?: Block[] | string; model?: unknown };
@@ -219,6 +221,11 @@ export function claudeAdapter(config: Config): Adapter {
   }
 
   async function start(spec: RunSpec, sink: EventSink) {
+    const schema = spec.output_schema && JSON.stringify(spec.output_schema);
+    // Linux caps one argument at 128 KiB including its NUL; a longer one fails the spawn with E2BIG.
+    if (schema && Buffer.byteLength(schema) > 131_071) {
+      throw new UnsupportedError("output_schema is too large for Claude Code (limit 128 KiB)");
+    }
     const servers = spec.child_mcp === "inherit" ? undefined : await mcpServers(spec, spec.child_mcp);
     const mcpPath = join(spec.runDir, "mcp.json");
     const removeMcp = () => rm(mcpPath, { force: true });
@@ -245,7 +252,7 @@ export function claudeAdapter(config: Config): Adapter {
     // The snapshot is off so a resumed session gets the current contract, not its first one.
     if (spec.instructions) argv.push("--append-system-prompt", spec.instructions, "--system-prompt-snapshot", "off");
     if (spec.agent) argv.push("--agent", spec.agent);
-    if (spec.output_schema) argv.push("--json-schema", JSON.stringify(spec.output_schema));
+    if (schema) argv.push("--json-schema", schema);
     argv.push(...parts.flags);
     if (spec.resume_session) argv.push("--resume", spec.resume_session);
     if (spec.fork) argv.push("--fork-session");
@@ -264,6 +271,7 @@ export function claudeAdapter(config: Config): Adapter {
     let apiError: Failure | undefined;
     /** The main thread's last API error class: a fixed word of the CLI, never free text. */
     let apiClass: string | undefined;
+    let inventoryWarned = false;
     let interruptTimer: NodeJS.Timeout | undefined;
     let echoTimer: NodeJS.Timeout | undefined;
     // A steer is accepted only once the CLI has echoed the first prompt: an echo is how a late steer is noticed (#205).
@@ -353,6 +361,19 @@ export function claudeAdapter(config: Config): Adapter {
         if (mode === "bypassPermissions" && event.permissionMode !== mode) return abort(ownerAction);
         if (spec.agent && !Array.isArray(event.agents)) return abort("agent selection could not be verified");
         if (spec.agent && !event.agents!.includes(spec.agent)) return abort(`unknown claude agent: ${spec.agent}`);
+        // The CLI may load a server the run did not list. Each turn repeats the init; one warning is enough.
+        if (servers && spec.lean?.connectors !== true && !inventoryWarned && Array.isArray(event.mcp_servers)) {
+          const extra = event.mcp_servers.flatMap((entry) => {
+            const { name, status } = (typeof entry === "string" ? { name: entry } : entry ?? {}) as
+              { name?: unknown; status?: unknown };
+            if (typeof name !== "string" || status === "disabled" || (spec.child_mcp as string[]).includes(name)) return [];
+            return [toolName.test(name) ? name : "?"];
+          });
+          if (extra.length) {
+            inventoryWarned = true;
+            sink({ t, type: "warning", text: `mcp_inventory_unexpected: ${extra.join(", ")}` });
+          }
+        }
         sink({ t, type: "status", status: "init" });
       } else if (event.type === "assistant") {
         // The last assistant message decides: a later one without a recognised class clears it (#89).

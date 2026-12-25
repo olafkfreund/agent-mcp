@@ -971,3 +971,31 @@ test("Claude web tools follow the role's setting: allowed, denied by name, or un
     assert.equal(argv!.includes("--disallowedTools"), setting === false);
   }
 });
+
+test("an output_schema over Linux's argument limit is refused before anything starts", async (t) => {
+  const fake = await harness(t, [init(), answer("done")]);
+  const sized = (bytes: number) => ({ type: "object", title: "x".repeat(bytes - '{"type":"object","title":""}'.length) });
+  assert.equal(Buffer.byteLength(JSON.stringify(sized(131_072))), 131_072);
+  await assert.rejects(fake.start({ output_schema: sized(131_072) }), UnsupportedError);
+  assert.ok(!fake.exists("spawns") && !fake.exists("mcp.json"));
+  await (await fake.start({ output_schema: sized(131_071) })).done;
+  assert.ok(fake.exists("spawns"));
+});
+
+test("an unexpected MCP server in the init event is warned about once, and the run succeeds", async (t) => {
+  const mcp_servers = [
+    { name: "allowed", status: "connected" }, { name: "extra" }, "other", { name: "off", status: "disabled" },
+    { name: "a b\nc" }, 7,
+  ];
+  const warned = async (overrides: Partial<RunSpec>, extra: object = { mcp_servers }) => {
+    const fake = await harness(t, [init(extra), init(extra), answer("done")]);
+    await claudeJson(fake.cwd, fake.cwd, { mcpServers: { allowed: { command: "x" } } });
+    const outcome = await (await fake.start({ child_mcp: ["allowed"], ...overrides })).done;
+    assert.equal(outcome.status, "succeeded");
+    return fake.events.flatMap((event) => event.type === "warning" ? [event.text] : []);
+  };
+  assert.deepEqual(await warned({}), ["mcp_inventory_unexpected: extra, other, ?"]);
+  assert.deepEqual(await warned({ child_mcp: "inherit" }), []);
+  assert.deepEqual(await warned({ lean: { connectors: true } }), []);
+  assert.deepEqual(await warned({}, {}), []);
+});

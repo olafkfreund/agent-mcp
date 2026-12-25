@@ -299,6 +299,12 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 | agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
 | Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
 
+A Claude run with a list `child_mcp` and lean connectors off warns
+`mcp_inventory_unexpected: <names>` when Claude Code's init event names a
+server the list does not. The run is not refused. Find where that server is
+configured (for example a plugin or managed settings) and remove it, or add it
+to `child_mcp` if the role should have it.
+
 #### Per-tool rules (`child_mcp_tools`, #114)
 
 A role's `child_mcp_tools` narrows a listed server to some of its tools. A

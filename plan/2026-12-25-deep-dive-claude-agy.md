@@ -425,6 +425,8 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 - 3: `node --test test/codex.test.ts` (114 tests, 113 pass, 1 skipped; first run red: the two resumed-usage tests lacked `cached_input_tokens`), `npm run lint` and both `tsc` runs pass
 - 4 red: `node --test --test-name-pattern="cancelled run too|class and status only|turn limit wins|wait for a steer" test/claude.test.ts` before the change: 4 of 4 fail (`final_text` held the `SENTINEL_ACCOUNT` reply; `claude result: success` instead of `claude api error: server_error 529`; `socket hang up` instead of `claude result: error_max_turns`; the cancel took 7 s)
 - 4: `node --test test/claude.test.ts` (46 tests, 46 pass), `npm run lint` and both `tsc` runs pass
+- 5: `node --test test/claude.test.ts` (48 tests, 48 pass), `npm run lint` and both `tsc` runs pass
+- 5 red: `node --test --test-name-pattern="argument limit|unexpected MCP" test/claude.test.ts` before the change: 2 of 2 fail (`spawn E2BIG` instead of `UnsupportedError`; no warning event)
 
 ## Review triage
 
