@@ -10,12 +10,14 @@ const inexact = "work can't be saved exactly";
 const diff = ["--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
 const nulCount = (bytes: Buffer) => bytes.reduce((count, byte) => count + Number(byte === 0), 0);
 
-function run(cwd: string, env: NodeJS.ProcessEnv, args: string[], fd?: number, input?: Buffer): Buffer {
+function run(cwd: string, env: NodeJS.ProcessEnv, args: string[], input?: Buffer, limit?: number): Buffer {
   const result = spawnSync("git", ["-C", cwd, ...GIT_SAFE, "-c", "core.quotePath=false", "-c", "diff.noprefix=false",
     "-c", "diff.mnemonicPrefix=false", "-c", "color.ui=false", "-c", "diff.external=", ...args], {
     env: { ...gitEnv(), LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", ...OFFLINE, ...env },
-    stdio: ["pipe", fd ?? "pipe", "pipe"], input, maxBuffer: 64 * 1024 ** 2,
+    // Node counts stderr towards maxBuffer too, and nothing reads it.
+    stdio: ["pipe", "pipe", "ignore"], input, maxBuffer: limit ?? 64 * 1024 ** 2,
   });
+  if (limit !== undefined && (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") throw new Error("too large to save");
   if (result.status !== 0 || result.error) throw new Error(inexact);
   return result.stdout;
 }
@@ -25,24 +27,37 @@ export async function fsyncDir(path: string) {
   try { await dir.sync(); } finally { await dir.close(); }
 }
 
-async function publish(path: string, write: (file: Awaited<ReturnType<typeof open>>) => Promise<void>) {
+export async function fsyncPublish(path: string, bytes: string | Uint8Array) {
   const tmp = join(dirname(path), `.tmp-${randomUUID()}`);
   const file = await open(tmp, "wx", 0o600);
   try {
-    try { await write(file); await file.sync(); } finally { await file.close(); }
+    try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
     await rename(tmp, path);
     await fsyncDir(dirname(path));
   } finally { await rm(tmp, { force: true }); }
 }
 
-export function fsyncPublish(path: string, bytes: string | Uint8Array) {
-  return publish(path, file => file.writeFile(bytes));
-}
-
-async function digest(path: string | Buffer) {
+export async function digest(path: string | Buffer) {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return hash.digest("hex");
+}
+
+/** An entry agent-mcp put into a worktree: a link with its target, or a copy with its hash, never both. */
+export type Placed = { path: string; link?: string; sha256?: string };
+
+/** The paths of the entries that are still as agent-mcp placed them. Any error means an entry is not. */
+export async function untouched(tree: string, placed: Placed[]): Promise<string[]> {
+  const same = async ({ path, link, sha256 }: Placed) => {
+    const at = join(tree, path);
+    // A parent swapped for a link would show a file outside the worktree.
+    if (await realpath(dirname(at)) !== join(await realpath(tree), dirname(path))) return false;
+    if (link !== undefined) return await readlink(at) === link;
+    return (await lstat(at)).isFile() && await digest(at) === sha256;
+  };
+  const paths: string[] = [];
+  for (const entry of placed) if (await same(entry).catch(() => false)) paths.push(entry.path);
+  return paths;
 }
 
 // Keep raw pathname bytes, including names that do not decode as UTF-8.
@@ -77,7 +92,27 @@ export function hiddenIndexEdits(tree: string, gitDir: string, commonDir: string
   });
 }
 
-export async function refusals(tree: string, gitDir: string, commonDir: string) {
+/** True when an index submodule holds a `.git`, as git's own test before `worktree remove`. */
+export function populatedSubmodules(tree: string, gitDir: string, commonDir: string): boolean {
+  const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
+  const entries = run(tree, env, ["ls-files", "-s", "-z"]).toString("latin1").split("\0");
+  return entries.some(entry => {
+    if (!entry.startsWith("160000 ")) return false;
+    const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
+    const dotGit = Buffer.concat([Buffer.from(tree + sep), path, Buffer.from(`${sep}.git`)]);
+    return lstatSync(dotGit, { throwIfNoEntry: false }) !== undefined;
+  });
+}
+
+/** The names git ignores, as latin1 to keep their raw bytes: the untouched `placed` entries, and all others. */
+async function ignoredNames(tree: string, gitDir: string, commonDir: string, placed: Placed[]) {
+  const listed = run(tree, { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir }, ["ls-files", "-z", "-o", "-i", "--exclude-standard"]);
+  const names = listed.toString("latin1").split("\0").filter(Boolean);
+  const same = new Set((await untouched(tree, placed)).map(path => Buffer.from(path).toString("latin1")));
+  return { ours: names.filter(name => same.has(name)), others: names.filter(name => !same.has(name)) };
+}
+
+export async function refusals(tree: string, gitDir: string, commonDir: string, placed: Placed[] = []) {
   const env = { GIT_DIR: gitDir, GIT_COMMON_DIR: commonDir };
   if (run(tree, env, ["ls-files", "-u", "-z"]).length) return "unmerged entries";
   if (hiddenIndexEdits(tree, gitDir, commonDir)) return "index flags";
@@ -89,7 +124,7 @@ export async function refusals(tree: string, gitDir: string, commonDir: string) 
     if (entry.kind === "special") special = true;
   }
   if (special) return "special file";
-  if (run(tree, env, ["ls-files", "-z", "-o", "-i", "--exclude-standard"]).length) return "ignored files";
+  if ((await ignoredNames(tree, gitDir, commonDir, placed)).others.length) return "ignored files";
 }
 
 export async function resolvedParent(path: string): Promise<string> {
@@ -129,15 +164,12 @@ export async function capture(tree: string, gitDir: string, commonDir: string, o
   return scratch(tree, gitDir, commonDir, outDir, async (_dir, env) => {
     const staged = join(outDir, "staged.patch");
     const worktree = join(outDir, "worktree.patch");
-    const save = (path: string, args: string[]) => publish(path, async file => {
-      run(tree, env, args, file.fd);
-      if ((await file.stat()).size > cap) throw new Error("too large to save");
-    });
+    const save = (path: string, args: string[]) => fsyncPublish(path, run(tree, env, args, undefined, cap));
     const names = (args: string[]) => nulCount(run(tree, env, ["diff", "--no-renames", "--name-only", "-z", ...args]));
     const untracked = run(tree, env, ["ls-files", "-z", "-o", "--exclude-standard"]);
     const counts = { staged: names(["--cached", "HEAD"]), unstaged: names([]), untracked: nulCount(untracked) };
     await save(staged, ["diff", "--cached", ...diff, "HEAD", "--"]);
-    if (untracked.length) run(tree, env, ["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], undefined, untracked);
+    if (untracked.length) run(tree, env, ["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], untracked);
     await save(worktree, ["diff", ...diff, "--"]);
     return { staged, worktree, stagedSha256: await digest(staged), worktreeSha256: await digest(worktree), counts };
   });
@@ -157,7 +189,7 @@ async function inventory(tree: string, includeDirectories: boolean) {
   return files;
 }
 
-export async function compare(tree: string, gitDir: string, commonDir: string, patchDir: string, recoveryHead?: string): Promise<{ok: true} | {ok: false, reason: string}> {
+export async function compare(tree: string, gitDir: string, commonDir: string, patchDir: string, recoveryHead?: string, placed: Placed[] = []): Promise<{ok: true} | {ok: false, reason: string}> {
   const allowMissing = recoveryHead !== undefined;
   try {
     return await scratch(tree, gitDir, commonDir, patchDir, async (dir, env) => {
@@ -176,6 +208,12 @@ export async function compare(tree: string, gitDir: string, commonDir: string, p
       if (!expected.equals(run(dest, env, entries))) throw new Error(inexact);
       const real = await inventory(tree, allowMissing);
       const restored = await inventory(dest, allowMissing);
+      // Asked after the inventory, so that a copy edited in between still counts as work.
+      for (const name of placed.length ? (await ignoredNames(tree, gitDir, commonDir, placed)).ours : []) {
+        const key = Buffer.from(name, "latin1").toString("hex");
+        real.delete(key);
+        restored.delete(key);
+      }
       if ((!allowMissing && real.size !== restored.size) || [...real].some(([k, v]) => restored.get(k) !== v)) throw new Error(inexact);
       if (recoveryHead && run(tree, env, ["rev-parse", "--verify", "HEAD"]).toString().trim() !== recoveryHead) {
         return { ok: false as const, reason: "HEAD changed" };

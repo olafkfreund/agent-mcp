@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { scanTree } from "../src/process-scan.ts";
+import { scanTree, scanTrees } from "../src/process-scan.ts";
 
 const linux = process.platform === "linux";
 
@@ -264,4 +264,36 @@ test("#182 scanTree decodes a newline written as \\012 in a writable mapping's p
   await symlink("/", join(pid, "root"));
   await writeFile(join(pid, "maps"), `7f0000-7f1000 rw-s 00000000 00:00 1   ${join(parent, "work\\012tree", "m.bin")}\n`, "utf8");
   assert.deepEqual(await scanTree(tree, { procRoot }), { refuse: "in use by a process" });
+});
+
+test("scanTrees gives each path its own answer from one walk", { skip: !linux }, async (t) => {
+  const [free, used] = [await makeTempDir(t), await makeTempDir(t)];
+  const missing = join(free, "missing");
+  const answers = [[free, { ok: true }], [used, { refuse: "in use by a process" }], [missing, { refuse: "cannot check processes" }]];
+  const child = spawn(process.execPath, ["-e", 'console.log("ready"); setInterval(() => {}, 60_000);'], {
+    cwd: used, stdio: ["ignore", "pipe", "pipe"],
+  });
+  registerKill(t, child);
+  await waitForReady(child, "cwd child");
+  assert.deepEqual([...await scanTrees([free, used, missing])], answers);
+
+  // A process the kernel hides is not seen; any other error leaves every path not yet found in use undecided.
+  const procRoot = await makeFakeProc(t, {});
+  for (const [pid, cwd] of [["1001", used], ["1002", free]]) {
+    await mkdir(join(procRoot, pid, "fd"), { recursive: true });
+    await symlink(cwd, join(procRoot, pid, "cwd"));
+    await symlink("/", join(procRoot, pid, "root"));
+    await writeFile(join(procRoot, pid, "maps"), "");
+  }
+  const hidden = join(procRoot, "1002");
+  await chmod(hidden, 0o000);
+  try {
+    if (process.getuid!() !== 0) assert.deepEqual([...await scanTrees([free, used, missing], { procRoot })], answers);
+  } finally {
+    await chmod(hidden, 0o700);
+  }
+  await rm(join(hidden, "cwd"));
+  await writeFile(join(hidden, "cwd"), "not a link");
+  assert.deepEqual([...await scanTrees([free, used, missing], { procRoot })],
+    [[free, { refuse: "cannot check processes" }], answers[1], answers[2]]);
 });

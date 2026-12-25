@@ -62,40 +62,52 @@ function checkMountinfo(content: string, procRoot: string): boolean {
 }
 
 /**
- * Scan the other same-uid processes we may inspect in procfs for any holder of `path`
- * (cwd, root, open fd, or writable memory mapping).
+ * Scan the other same-uid processes we may inspect in procfs, once, for any holder of each path
+ * (cwd, root, open fd, or writable memory mapping). An error in the walk leaves every path not yet found
+ * in use as "cannot check processes".
  */
-export async function scanTree(
-  path: string,
+export async function scanTrees(
+  paths: string[],
   opts?: { procRoot?: string; uid?: number },
-): Promise<ScanTreeResult> {
-  if (process.platform !== "linux") return CANNOT_CHECK;
+): Promise<Map<string, ScanTreeResult>> {
+  const results = new Map<string, ScanTreeResult>(paths.map((path) => [path, CANNOT_CHECK]));
+  if (process.platform !== "linux") return results;
   const currentUid = process.getuid?.();
-  if (currentUid === undefined) return CANNOT_CHECK;
+  if (currentUid === undefined) return results;
   const uid = opts?.uid ?? currentUid;
   const procRoot = opts?.procRoot ?? "/proc";
 
-  let treePath: string;
-  try {
-    treePath = realpathSync(path);
-  } catch {
-    return CANNOT_CHECK;
+  const undecided = new Map<string, { treePath: string; treePrefix: string }>();
+  for (const path of results.keys()) {
+    try {
+      const treePath = realpathSync(path);
+      undecided.set(path, { treePath, treePrefix: treePath === "/" ? "/" : `${treePath}/` });
+    } catch { /* This path alone cannot be checked. */ }
   }
-  const treePrefix = treePath === "/" ? "/" : `${treePath}/`;
+  if (!undecided.size) return results;
+  /** Marks the paths that `target` lies in as in use; true once every path is decided. */
+  const allDecided = (target: string): boolean => {
+    for (const [path, { treePath, treePrefix }] of undecided) {
+      if (!pathInTree(target, treePath, treePrefix)) continue;
+      results.set(path, IN_USE);
+      undecided.delete(path);
+    }
+    return !undecided.size;
+  };
 
   let mountinfo: string;
   try {
     mountinfo = readFileSync(join(procRoot, "self", "mountinfo"), "utf8");
   } catch {
-    return CANNOT_CHECK;
+    return results;
   }
-  if (!checkMountinfo(mountinfo, procRoot)) return CANNOT_CHECK;
+  if (!checkMountinfo(mountinfo, procRoot)) return results;
 
   let entries: string[];
   try {
     entries = readdirSync(procRoot);
   } catch {
-    return CANNOT_CHECK;
+    return results;
   }
 
   pids: for (const entry of entries) {
@@ -107,7 +119,7 @@ export async function scanTree(
       st = lstatSync(pidDir);
     } catch (error) {
       if (isVanished(error)) continue;
-      return CANNOT_CHECK;
+      return results;
     }
     if (!st.isDirectory() || st.uid !== uid) continue;
 
@@ -118,9 +130,9 @@ export async function scanTree(
       } catch (error) {
         if (isVanished(error)) continue;
         if (isHidden(error)) continue pids;
-        return CANNOT_CHECK;
+        return results;
       }
-      if (pathInTree(target, treePath, treePrefix)) return IN_USE;
+      if (allDecided(target)) return results;
     }
 
     let fds: string[] | undefined;
@@ -128,7 +140,7 @@ export async function scanTree(
       fds = readdirSync(join(pidDir, "fd"));
     } catch (error) {
       if (isHidden(error)) continue;
-      if (!isVanished(error)) return CANNOT_CHECK;
+      if (!isVanished(error)) return results;
     }
     if (fds) {
       for (const fd of fds) {
@@ -138,9 +150,9 @@ export async function scanTree(
         } catch (error) {
           if (isVanished(error)) continue;
           if (isHidden(error)) continue pids;
-          return CANNOT_CHECK;
+          return results;
         }
-        if (pathInTree(target, treePath, treePrefix)) return IN_USE;
+        if (allDecided(target)) return results;
       }
     }
 
@@ -149,19 +161,25 @@ export async function scanTree(
       maps = readFileSync(join(pidDir, "maps"), "utf8");
     } catch (error) {
       if (isHidden(error)) continue;
-      if (!isVanished(error)) return CANNOT_CHECK;
+      if (!isVanished(error)) return results;
     }
     if (maps) {
       for (const line of maps.split("\n")) {
         const match = /^\S+\s+(\S+)\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line);
         // The kernel writes a newline in a mapped path as "\012": check the decoded form too (#182 diff review).
-        if (match && match[1].includes("w") && (pathInTree(match[2], treePath, treePrefix)
-          || pathInTree(match[2].replaceAll("\\012", "\n"), treePath, treePrefix))) {
-          return IN_USE;
+        if (match && match[1].includes("w") && (allDecided(match[2])
+          || allDecided(match[2].replaceAll("\\012", "\n")))) {
+          return results;
         }
       }
     }
   }
 
-  return { ok: true };
+  for (const path of undecided.keys()) results.set(path, { ok: true });
+  return results;
+}
+
+/** `scanTrees()` for one path. */
+export async function scanTree(path: string, opts?: { procRoot?: string; uid?: number }): Promise<ScanTreeResult> {
+  return (await scanTrees([path], opts)).get(path)!;
 }

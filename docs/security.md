@@ -53,7 +53,13 @@ owner-only directory. Treat each answer as advice that needs verification.
   `implement` run at a time.
 - Right before the backend starts, agent-mcp records the branch, HEAD, the staged tree and a
   content tree of tracked and untracked non-ignored files, built in a temporary
-  index. Your index is never written.
+  index. Your index is never written, and neither is the repository's object
+  store: the objects of this record and of the one taken at the end go to
+  `runs/<id>/objects` (0700) in the state directory. They can hold the content
+  of untracked files. The folder is deleted once the run's diff is written; a
+  server that dies first leaves it there until the run is pruned. Only in a
+  repository whose path holds a control character do they still go to its
+  object store.
 
 ### Per-project policy (#38)
 
@@ -141,8 +147,8 @@ owner-only directory. Treat each answer as advice that needs verification.
   backend (see "What is not protected"). A review that changes files fails,
   and its edits stay for you to inspect.
 - Both of the review's snapshots leave out the files a created worktree
-  copied or linked (#34), so a reviewer in that worktree can't put a copied
-  secret into git's object store either.
+  copied or linked (#34), so a copied secret gets into neither the review's
+  temporary objects nor git's object store.
 - An unknown `review_by` value is refused and never stored. The review
   checks run after the backend check, so an unknown `backend` is refused as
   `backend_unavailable`, as before.
@@ -171,8 +177,8 @@ owner-only directory. Treat each answer as advice that needs verification.
   symlinks and checked again after opening; it is written with `O_EXCL`
   under parents that are real directories, and must be git-ignored. Both
   snapshots leave copied and linked paths out even if the child edits
-  `.gitignore`, so they never reach the shared object store or the run's
-  diff. Copying a secret such as `.env` hands it to the child. A symlink
+  `.gitignore`, so they never reach the snapshots' temporary objects or the
+  run's diff. Copying a secret such as `.env` hands it to the child. A symlink
   gives the child the live source. Not covered: another process of your user
   swapping a parent directory for a symlink between the check and the write;
   such a process can read the source file anyway.
@@ -181,22 +187,33 @@ owner-only directory. Treat each answer as advice that needs verification.
   A failed `git worktree add` removes nothing.
 - The worktree's git directory holds a random marker that the record repeats,
   so `clean` never removes a worktree re-added at a recorded path.
+- A worktree under `worktrees.root` that no record names is only listed by
+  `clean`, never offered for removal.
 - The record of a created worktree is in
   `$XDG_STATE_HOME/agent-mcp/worktrees/`, outside the worktree and the run
-  store. Like the run store, any process of your user can edit it.
+  store. Like the run store, any process of your user can edit it. It lists
+  what agent-mcp placed in the worktree: the target of each link, and a
+  SHA-256 hash of each copied file, never its content. The hash of a short or
+  guessable secret can be guessed from the record, which is a 0600 file. A
+  record with an invalid list is ignored, and its worktree stays.
 - `agent-mcp worktree clean` and `agent-mcp runs prune` only preview. They
   remove nothing without `--confirm <token>` (#178). A token is a random UUID
   in a 0600 file under `$XDG_STATE_HOME/agent-mcp/cleanup-previews/` (0700).
   Only one confirm can use it, and only within 10 minutes. It removes nothing
   but the items its preview listed, after checking each one again.
 - `worktree clean --confirm` holds the worktree's implement lock while it
-  checks and removes. It never removes a worktree with uncommitted or untracked
+  checks and removes. Before it moves any record aside it writes a journal
+  (0600, in a 0700 folder under the state directory), so the next
+  `worktree clean` can put the records of an interrupted cleanup back. It never removes a worktree with uncommitted or untracked
   work, a live lock, unmerged commits, or a branch, `HEAD` or repository that
   no longer matches the record. It uses `git worktree remove` and
   `git branch -d` without force, so git refuses anything dirty or unmerged too.
   Ignored files are deleted with the tree; the preview names them (#190), but
-  leaves out the configured `copy` and `symlink` entries, which come from the
-  source checkout. The lock is agent-mcp's own, so a
+  leaves out the copies and links that agent-mcp placed there, which come from
+  the source checkout, while they are unchanged. A copy the child edited, or a
+  link it replaced, is named like any other ignored file, and is deleted too.
+  For a worktree created before the record had that list, the preview leaves
+  out the configured `copy` and `symlink` entries, changed or not. The lock is agent-mcp's own, so a
   file saved, or a worktree moved with plain `git`, between the last check and
   the removal is not caught.
 - `worktree clean` scans `/proc` for processes holding a worktree before
@@ -207,9 +224,16 @@ owner-only directory. Treat each answer as advice that needs verification.
   comparison use a temporary index and object directory, so nothing is added to
   the repository's object store and a partial clone never fetches. A dirty
   worktree with ignored files, submodules, nested repositories or special files
-  is refused, not saved. A worktree whose only extra files are ignored counts as
+  is refused, not saved. Copies and links that agent-mcp placed and git ignores
+  are the exception: one that still has the hash or target in the worktree's
+  record is left out of the patches and deleted with the worktree, and one that
+  does not is refused like any ignored file. The cleanup journal repeats that
+  list, so recovery applies the same rule. A worktree whose only extra files are ignored counts as
   clean and is removed with them, with or without `--include-dirty`
-  ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)). The patches
+  ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)), unless another
+  worktree of the same repository lies in it: then it is kept. An independent
+  clone, or a worktree of another repository, in an ignored folder is not
+  detected and is deleted with it. The patches
   restore file contents, git modes and the index, but not ownership,
   timestamps, empty directories or permission bits beyond the executable bit.
 - `runs prune --confirm` and the server's own prune move an item aside, check

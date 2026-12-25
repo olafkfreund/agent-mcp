@@ -60,7 +60,7 @@ export async function reviewDiff(cwd: string, target: ReviewTarget): Promise<str
   let { text, length } = target.startsWith("commit:")
     ? await reviewGit(cwd, "show", ["--format=medium", "--no-notes", "--no-show-signature", ...flags, sha, "--", "."])
     : await reviewGit(cwd, "diff", [...flags, sha, "--", "."]);
-  if (target === "uncommitted") {
+  if (!target.startsWith("commit:")) {
     const heading = "Untracked files (content not included):\n";
     const remaining = REVIEW_DIFF_CAP - text.length;
     const names = await reviewGit(cwd, "ls-files", ["--others", "--exclude-standard", "-z", "--", "."],
@@ -118,9 +118,12 @@ export async function captureDiff(argv: string[], file: string, env: NodeJS.Proc
   }
 }
 
-export async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Promise<ResultFields["changed_files"]> {
+/** `objects`: the environment both snapshots were taken with (scratchObjects). */
+export async function changedFiles(
+  cwd: string, before: Snapshot, after: Snapshot, objects?: Record<string, string>,
+): Promise<ResultFields["changed_files"]> {
   if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
-  const env = gitEnv();
+  const env = { ...gitEnv(), ...objects };
   const { stdout } = await exec("git", [
     "-C", cwd, ...GIT_SAFE, "diff", "--name-status", "-z", "--no-ext-diff", ...WHOLE_TREE, "-M", before.tree, after.tree, "--",
   ], { env, maxBuffer: 64 * 1024 ** 2 });
@@ -135,12 +138,14 @@ export async function changedFiles(cwd: string, before: Snapshot, after: Snapsho
 }
 
 /** The line counts of the whole change and the size of the stored diff; undefined on any failure (features-caller:7). */
-export async function diffSize(cwd: string, before: Snapshot, after: Snapshot, file: string): Promise<DiffSize | undefined> {
+export async function diffSize(
+  cwd: string, before: Snapshot, after: Snapshot, file: string, objects?: Record<string, string>,
+): Promise<DiffSize | undefined> {
   if (before.workspace_unverified || after.workspace_unverified) return;
   try {
     const { stdout } = await exec("git", [
       "-C", cwd, ...GIT_SAFE, "diff", "--shortstat", "--no-ext-diff", ...WHOLE_TREE, "-M", before.tree, after.tree, "--",
-    ], { env: { ...gitEnv(), LC_ALL: "C" } });
+    ], { env: { ...gitEnv(), ...objects, LC_ALL: "C" } });
     const { size } = await stat(file);
     // git leaves out a part that is zero.
     const count = (word: string) => Number(new RegExp(`(\\d+) ${word}`).exec(stdout)?.[1] ?? 0);

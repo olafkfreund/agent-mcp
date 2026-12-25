@@ -1941,6 +1941,34 @@ test("worktree clean: --include-dirty is preview-only, and an empty journal is f
   assert.equal(confirmed.stdout, "recovered confirm-00000000-0000-4000-8000-000000000001\n");
 });
 
+test("worktree clean says how to recover when the confirm itself fails part-way", {
+  timeout: 30_000, skip: process.platform !== "linux" || process.getuid?.() === 0,
+}, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const patches = join(stateDir, "worktree-patches");
+  const gone = join(root, "gone-worktree");
+  const id = randomUUID();
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  await writeFile(join(stateDir, "worktrees", `${id}.json`), JSON.stringify({
+    run_id: id, path: gone, branch: "agent/gone", common_dir: root,
+    base_commit: "0".repeat(40), marker: randomUUID(), created_at: Date.now(),
+  }));
+  // Once the journal exists, git lists the worktree again, so the confirm refuses, but it can't remove the journal folder.
+  await mkdir(join(root, "bin"));
+  await script("bin/git", `for f in ${quote(patches)}/confirm-*/journal.json; do
+  [ -e "$f" ] && chmod 500 ${quote(patches)} && printf 'worktree %s\\0' ${quote(gone)}
+done
+exit 0`);
+  const clean = (...args: string[]) => exec([cli, "worktree", "clean", ...args], { ...env, PATH: `${join(root, "bin")}:${env.PATH}` }, root);
+  const token = /--confirm (\S+)$/m.exec((await clean()).stdout)?.[1];
+  assert.ok(token);
+  const confirmed = await clean("--confirm", token);
+  await chmod(patches, 0o700);
+  assert.deepEqual([confirmed.code, confirmed.stdout, confirmed.stderr],
+    [1, "", 'cleanup stopped part-way; run "agent-mcp worktree clean" again to recover\n']);
+  assert.ok(existsSync(join(stateDir, "worktrees", `${id}.json`)));
+});
+
 test("worktree clean names ignored files on the preview line, escaped onto one line (#190)", { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const git = (cwd: string, ...args: string[]) => new Promise<void>((resolve, reject) => execFile("git",
@@ -1969,6 +1997,44 @@ test("worktree clean names ignored files on the preview line, escaped onto one l
   assert.equal(preview.stdout.split("\n")[0], `would remove ${made.path} (1 ignored: evil\\u001b[31m\\u000ax.log)`);
   assert.match(preview.stdout, /^would remove 1 worktrees$/m);
   assert.ok(!preview.stdout.includes("\x1b"), "no raw escape reaches the terminal");
+});
+
+test("worktree clean --json prints escaped entries and a token that confirms", { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const git = (cwd: string, ...args: string[]) => new Promise<void>((resolve, reject) => execFile("git",
+    ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false", ...args],
+    (error) => error ? reject(error) : resolve()));
+  const source = join(root, "repo");
+  await mkdir(source);
+  await git(source, "init", "-q", "-b", "main");
+  await writeFile(join(source, "a.txt"), "a\n");
+  await git(source, "add", ".");
+  await git(source, "commit", "-qm", "base");
+  await writeFile(join(source, ".git", "info", "exclude"), "*.log\n");
+  const trees = join(root, "trees\u202e\u{e0001}");
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ worktrees: { root: trees } }));
+  const clean = (...args: string[]) => exec([cli, "worktree", "clean", ...args], env, root);
+  assert.equal((await clean("--json")).stdout, '{"entries":[],"token":null}\n');
+  assert.equal((await clean("--json", "--confirm", "x")).code, 2);
+  const before = Date.now();
+  const made = await createWorktree({ source, runId: "json0000-x", kind: "implement", base: "HEAD",
+    config: configSchema.parse({ worktrees: { root: trees } }), stateDir });
+  await writeFile(join(made.path, "b.txt"), "b\n");
+  await git(made.path, "add", "b.txt");
+  await git(made.path, "commit", "-qm", "work");
+  await git(source, "merge", "-q", "--no-ff", "-m", "merge", made.branch);
+  await writeFile(join(made.path, "evil\x1b.log"), "x");
+  const preview = await clean("--json");
+  assert.equal(preview.code, 0, preview.stderr);
+  for (const raw of ["\x1b", "\u202e", "\u{e0001}"]) assert.ok(!preview.stdout.includes(raw), "no raw character");
+  assert.match(preview.stdout, /^[^\n]*\n$/);
+  const { entries: [entry], token } = JSON.parse(preview.stdout);
+  assert.deepEqual([entry.path, entry.outcome, entry.run_id, entry.branch], [made.path, "would remove", "json0000-x", made.branch]);
+  assert.ok(entry.created_at >= before && entry.created_at <= Date.now());
+  const confirmed = await clean("--confirm", token);
+  assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.ok(!existsSync(made.path));
 });
 
 test("run without --backend uses the configured default, and its probe hint names that backend (#38)", { timeout: 30_000 }, async (t) => {

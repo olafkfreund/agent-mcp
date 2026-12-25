@@ -512,7 +512,8 @@ exactly what was listed. `worktree clean` never removes a worktree with
 uncommitted changes. Git-ignored files (build output, a local `.env`) go with
 the tree: the preview line names them, as in
 `would remove <path> (2 ignored: dist/, notes.db)`, without the files that
-`worktrees.copy` and `worktrees.symlink` put there.
+`worktrees.copy` and `worktrees.symlink` put there. A copy that the run
+changed is named, because it goes with the tree as well.
 
 **Upgrades.** After `agent-mcp` is upgraded, a running server reports
 `"stale": true` in `agents_list`. Reconnect your client to load the new

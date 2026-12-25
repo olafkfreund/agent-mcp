@@ -1,14 +1,14 @@
 import { constants, existsSync } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
-import { worktreeRoot, type Config } from "./config.ts";
+import { safeRelative, worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
-import { scanTree } from "./process-scan.ts";
-import { capture, compare, fsyncDir, fsyncPublish, hiddenIndexEdits, readRestoreHead, refusals, resolvedParent, savedIndexMatches, writeRestoreMd } from "./worktree-patches.ts";
+import { scanTree, scanTrees, type ScanTreeResult } from "./process-scan.ts";
+import { capture, compare, digest, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, readRestoreHead, refusals, resolvedParent, savedIndexMatches, untouched, writeRestoreMd, type Placed } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
@@ -22,6 +22,8 @@ export type WorktreeRecord = {
   /** Written to the worktree's git dir at creation: a worktree re-added at the same path lacks it. */
   marker: string;
   created_at: number;
+  /** What agent-mcp copied or linked in, as it was then. Older records lack it. */
+  placed?: Placed[];
 };
 
 /** `placed`: the entries agent-mcp copied or linked in. */
@@ -136,7 +138,7 @@ async function copyInto(
   } finally {
     await input.close();
   }
-  // An unignored copy would be staged by the run's snapshot, writing the secret into the shared object store.
+  // An unignored copy would be staged by the run's snapshot, so the secret would still reach the run's diff.
   if ((await git(worktree, ["check-ignore", "-q", "--", entry]).then(() => true, () => false)) !== true) throw failed();
 }
 
@@ -243,11 +245,20 @@ export async function createWorktree(
     const marker = randomUUID();
     const gitDir = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     await writeFile(join(gitDir, MARKER), marker, { mode: 0o600, flag: "wx" });
-    record = await writeRecord(stateDir, {
-      run_id: runId, path, branch, common_dir: common, base_commit, ...(base_ref && { base_ref }), marker, created_at: Date.now(),
-    });
+    // The list stays empty until everything is there: after a crash in between, the files count as foreign.
+    const made: WorktreeRecord = {
+      run_id: runId, path, branch, common_dir: common, base_commit, ...(base_ref && { base_ref }), marker, created_at: Date.now(), placed: [],
+    };
+    record = await writeRecord(stateDir, made);
     for (const entry of config.worktrees.copy) await copyInto(top, common, path, entry, "copy", config, placed);
     for (const entry of config.worktrees.symlink) await copyInto(top, common, path, entry, "symlink", config, placed);
+    if (placed.length) {
+      const recorded = await Promise.all(placed.map(async (entry): Promise<Placed> => {
+        const at = join(path, entry);
+        return (await lstat(at)).isSymbolicLink() ? { path: entry, link: await readlink(at) } : { path: entry, sha256: await digest(at) };
+      }));
+      await writeRecord(stateDir, { ...made, placed: recorded });
+    }
   } catch (error) {
     await rollback();
     throw error instanceof PolicyError ? error : failed();
@@ -259,6 +270,9 @@ export type CleanEntry = {
   path: string;
   outcome: "removed" | "would remove" | "would remove (dirty)" | "would recover" | "kept" | "dropped" | "would drop";
   why?: string;
+  run_id?: string;
+  branch?: string;
+  created_at?: number;
 };
 
 const removeItemSchema = z.strictObject({
@@ -329,6 +343,14 @@ export type CleanConfirmResult = {
 
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
+function validPlaced(placed: unknown): boolean {
+  return Array.isArray(placed) && placed.every((entry: Placed | null) => typeof entry?.path === "string"
+    && safeRelative(entry.path) && !entry.path.includes("\0")
+    && (entry.link === undefined
+      ? typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/.test(entry.sha256)
+      : entry.sha256 === undefined && typeof entry.link === "string" && isAbsolute(entry.link) && !entry.link.includes("\0")));
+}
+
 function parseRecordBytes(id: string, bytes: Buffer): WorktreeRecord | undefined {
   try {
     const record = JSON.parse(bytes.toString("utf8")) as WorktreeRecord;
@@ -337,7 +359,8 @@ function parseRecordBytes(id: string, bytes: Buffer): WorktreeRecord | undefined
       || !text(record.branch) || !record.branch.startsWith("agent/") || !/^[0-9a-f]{40,64}$/.test(record.base_commit)
       || (record.base_ref !== undefined && !/^refs\/(heads|remotes)\//.test(record.base_ref))
       || typeof record.marker !== "string" || !/^[0-9a-f-]{36}$/.test(record.marker)
-      || typeof record.created_at !== "number" || !Number.isFinite(record.created_at)) return;
+      || typeof record.created_at !== "number" || !Number.isFinite(record.created_at)
+      || (record.placed !== undefined && !validPlaced(record.placed))) return;
     return record;
   } catch {
     return;
@@ -403,12 +426,52 @@ async function checkWorktreeIdentity(
 
 const showUntracked = ["-c", "status.showUntrackedFiles=normal"];
 
-async function isWorktreeClean(path: string): Promise<boolean> {
-  return (await probe(path, [...showUntracked, "status", "--porcelain"])) === "";
+/**
+ * Undefined for a worktree with uncommitted work. Otherwise the untouched links from `placed` that git shows as
+ * untracked, because no ignore pattern matches a link: they are not work, but must go before git removes the tree.
+ */
+async function placedLinks(path: string, placed: Placed[] = []): Promise<Placed[] | undefined> {
+  const recorded = placed.filter((entry) => entry.link !== undefined);
+  if (!recorded.length) return (await probe(path, [...showUntracked, "status", "--porcelain"])) === "" ? [] : undefined;
+  let lines: string[];
+  try {
+    lines = (await probe(path, ["status", "--porcelain", "-z", "--untracked-files=all"])).split("\0").filter(Boolean);
+  } catch (error) {
+    // More names than the buffer holds: far more than the links.
+    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return undefined;
+    throw error;
+  }
+  const same = await untouched(path, recorded);
+  const links = recorded.filter((entry) => same.includes(entry.path) && lines.includes(`?? ${entry.path}`));
+  return lines.every((line) => links.some((entry) => line === `?? ${entry.path}`)) ? links : undefined;
+}
+
+/** The real path, or for one that cannot be looked up, its name below the nearest folder that can. */
+async function nearestReal(path: string): Promise<string> {
+  return realpath(path).catch(async () =>
+    dirname(path) === path ? path : join(await nearestReal(dirname(path)), basename(path)));
+}
+
+/**
+ * Whether another worktree of the repository lies in this one: in an ignored folder git does not count it as
+ * work, and would delete it with the tree. An error from git is thrown, so that the caller keeps the worktree.
+ */
+async function holdsWorktree(path: string, commonDir: string): Promise<boolean> {
+  const root = await realpath(path);
+  for (const line of (await probe(commonDir, ["worktree", "list", "--porcelain", "-z"])).split("\0")) {
+    if (!line.startsWith("worktree ")) continue;
+    const other = line.slice("worktree ".length);
+    const gone = await realpath(other).then(() => false, (error) => ["ENOENT", "ENOTDIR"].includes(error.code));
+    // Gone, unless git could not give the name as UTF-8: then it can't be looked up, and counts as there.
+    if (gone && !other.includes("\uFFFD")) continue;
+    // One that can't be read counts as there too, but only for the worktree it lies in.
+    if (inside(path, other) || inside(root, await nearestReal(other))) return true;
+  }
+  return false;
 }
 
 async function recheck(
-  record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker">,
+  record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker" | "placed">,
   expected: { gitDir: string; head: string },
   compareContent?: (gitDir: string) => ReturnType<typeof compare>,
 ): Promise<string | undefined> {
@@ -419,17 +482,24 @@ async function recheck(
     const scan = await scanTree(path);
     if ("refuse" in scan) return scan.refuse;
     if (compareContent) {
-      const reason = await refusals(path, identity.gitDir, common_dir);
+      const reason = await refusals(path, identity.gitDir, common_dir, record.placed);
       if (reason) return reason;
       const compared = await compareContent(identity.gitDir);
       if (!compared.ok) return compared.reason;
     } else {
       if (hiddenIndexEdits(path, identity.gitDir, common_dir)) return "index flags";
-      if (!await isWorktreeClean(path)) return "uncommitted changes";
+      if (!await placedLinks(path, record.placed)) return "uncommitted changes";
+      if (await holdsWorktree(path, common_dir)) return "nested repository";
     }
   } catch {
     return "could not recheck worktree";
   }
+}
+
+/** Whether a branch that no agent made holds `head`. A symbolic ref counts by its target too, say `origin/HEAD`. */
+async function mergedElsewhere(path: string, head: string): Promise<boolean> {
+  const refs = await probe(path, ["for-each-ref", "--format=%(refname) %(symref)", "--contains", head, "refs/heads", "refs/remotes"]);
+  return refs.split("\n").some((line) => line !== "" && !/(^| )refs\/(heads|remotes.*)\/agent\//.test(line));
 }
 
 async function removalReason(
@@ -437,15 +507,27 @@ async function removalReason(
 ): Promise<{ reason: "merged" | "abandoned" } | { kept: string }> {
   const head = `refs/heads/${record.branch}`;
   const commits = Number(await probe(record.path, ["rev-list", "--count", `${record.base_commit}..${head}`]));
-  const merged = commits > 0 && record.base_ref !== undefined
-    && await probeSucceeds(record.path, ["rev-parse", "--verify", "--quiet", record.base_ref])
-    && await probeSucceeds(record.path, ["merge-base", "--is-ancestor", head, record.base_ref]);
+  const base = record.base_ref !== undefined
+    && await probe(record.path, ["rev-parse", "--verify", "--quiet", record.base_ref]).catch((error) => {
+      // 1: no such ref. Any other failure does not prove that the base is gone.
+      if ((error as { code?: unknown }).code !== 1) throw error;
+      return "";
+    });
+  const merged = commits > 0 && (base
+    ? await probeSucceeds(record.path, ["merge-base", "--is-ancestor", head, base])
+    : await mergedElsewhere(record.path, head));
   const days = config.worktrees.retain_days;
   const abandoned = commits === 0 && days > 0 && now - record.created_at > days * 86_400_000;
   if (!merged && !abandoned) {
     return { kept: commits > 0 ? "unmerged commits" : "recent" };
   }
   return { reason: merged ? "merged" : "abandoned" };
+}
+
+/** What makes `git worktree remove` refuse a worktree that otherwise qualifies. */
+function gitRefuses(path: string, gitDir: string, commonDir: string): "locked" | "submodules" | undefined {
+  if (existsSync(join(gitDir, "locked"))) return "locked";
+  if (existsSync(join(gitDir, "modules")) || populatedSubmodules(path, gitDir, commonDir)) return "submodules";
 }
 
 async function dropEligible(path: string, commonDir: string): Promise<boolean> {
@@ -456,12 +538,67 @@ async function dropEligible(path: string, commonDir: string): Promise<boolean> {
 }
 
 /**
+ * Worktrees at `<root>/<repo>/agent/<name>` that no record names, say after a run was killed before writing one.
+ * They are listed only, never made an item.
+ */
+async function unrecorded(stateDir: string, config: Config, entries: CleanEntry[]): Promise<CleanEntry[]> {
+  const listed: CleanEntry[] = [];
+  const failed = (path: string) => (error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") listed.push({ path, outcome: "kept", why: "path unreadable" });
+    return undefined;
+  };
+  // Real folders only: a symlink is not a directory to readdir.
+  const folders = async (dir: string) => ((await readdir(dir, { withFileTypes: true }).catch(failed(dir))) ?? [])
+    .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+  const configured = config.worktrees.root ?? worktreeRoot();
+  const root = await realpath(configured).catch(failed(configured));
+  const found = new Map<string, string>();
+  for (const repo of root === undefined ? [] : await folders(root)) {
+    if (!(await folders(join(root!, repo))).includes("agent")) continue;
+    const agent = join(root!, repo, "agent");
+    for (const name of await folders(agent)) {
+      if (name.startsWith(".")) continue;
+      const path = join(agent, name);
+      // A linked worktree has a `.git` file; a folder there is somebody's own repository.
+      const why = await lstat(join(path, ".git")).then(
+        (info) => info.isFile() ? "no record; check it and remove it by hand" : undefined,
+        (error) => error.code !== "ENOENT" ? "path unreadable" : undefined);
+      if (why) found.set(path, why);
+    }
+  }
+  // Read after the walk, so that a record written in the meantime counts.
+  const dir = recordsDir(stateDir);
+  // The found paths are real; a record's is not once the root became a symlink.
+  const known = new Set(await Promise.all(entries.map((entry) => nearestReal(entry.path))));
+  const stranded = new Map<string, string>();
+  for (const name of found.size ? await readdir(dir).catch(() => [] as string[]) : []) {
+    const [, id, uuid] = /^\.pruning-(.+)-([0-9a-f-]{36})\.json$/.exec(name) ?? [];
+    if (id === undefined) {
+      const loaded = await readRecord(dir, name);
+      if (loaded) known.add(await nearestReal(loaded.record.path));
+      continue;
+    }
+    const claim = join(dir, name);
+    const loaded = validId.test(id) ? await readRecordFile(claim, id) : undefined;
+    if (!loaded) continue;
+    const path = await nearestReal(loaded.record.path);
+    if (await exists(join(patchesDir(stateDir), `confirm-${uuid}`))) known.add(path);
+    else stranded.set(path, terminalSafe(
+      `cleanup was interrupted; if none is running, move ${claim} back to ${id}.json and preview again`));
+  }
+  for (const [path, why] of found) {
+    if (!known.has(path)) listed.push({ path, outcome: "kept", why: stranded.get(path) ?? why });
+  }
+  return listed;
+}
+
+/**
  * Previews worktree cleanup without modifying worktrees or records (#34, #178).
  * Returns display entries and bound items for `--confirm`.
  */
 export async function cleanWorktrees(
-  { stateDir, config, now = Date.now(), includeDirty = false }:
-  { stateDir: string; config: Config; now?: number; includeDirty?: boolean },
+  { stateDir, config, now = Date.now(), includeDirty = false, detail = false, scan = scanTrees }:
+  { stateDir: string; config: Config; now?: number; includeDirty?: boolean; detail?: boolean; scan?: typeof scanTrees },
 ): Promise<CleanPreviewResult> {
   const { entries, items, journalRuns } = await previewRecoveries(stateDir, await openJournals(stateDir));
   const dir = recordsDir(stateDir);
@@ -473,20 +610,24 @@ export async function cleanWorktrees(
     .filter((item): item is { record: WorktreeRecord; sha256: string } => item !== undefined && !journalRuns.has(item.record.run_id))
     .sort((a, b) => a.record.created_at - b.record.created_at);
   // The patch and scratch folders must resolve outside every tree in the batch, not only the one captured (#182).
-  let stateInside = false;
-  if (includeDirty) {
-    const target = await resolvedParent(patchesDir(stateDir));
-    for (const { record } of loaded) {
-      const real = await realpath(record.path).catch(() => undefined);
-      if (real !== undefined && (target === real || target.startsWith(real + sep))) stateInside = true;
-    }
+  // The journal needs the same of a clean tree, which is kept only when it holds the folder itself.
+  const holdsState = new Set<string>();
+  const target = await resolvedParent(patchesDir(stateDir));
+  for (const { record } of loaded) {
+    const real = await realpath(record.path).catch(() => undefined);
+    if (real !== undefined && (target === real || target.startsWith(real + sep))) holdsState.add(record.run_id);
   }
+  // One walk of /proc answers for every tree; the confirm scans again before each removal.
+  let scanned: ReturnType<typeof scanTrees> | undefined;
+  const scanOnce = async (path: string) => (await (scanned ??= scan(loaded.map(({ record }) => record.path)))).get(path)!;
   for (const { record, sha256: hash } of loaded) {
-    const dirtyState = !includeDirty ? undefined : stateInside ? false : stateDir;
-    const preview = await previewOne(record, hash, config, now, dirtyState);
-    entries.push(preview.entry);
+    const dirtyState = !includeDirty ? undefined : holdsState.size ? false : stateDir;
+    const preview = await previewOne(record, hash, config, now, holdsState.has(record.run_id), scanOnce, dirtyState);
+    const { run_id, branch, created_at } = record;
+    entries.push({ ...preview.entry, ...(detail && { run_id, branch, created_at }) });
     if (preview.item) items.push(preview.item);
   }
+  entries.push(...await unrecorded(stateDir, config, entries));
   return { entries, items };
 }
 
@@ -517,15 +658,16 @@ async function openJournals(stateDir: string) {
 /** Refusals, the process scan, then a capture and comparison in a scratch folder that is deleted afterwards (#182). */
 async function previewDirty(
   path: string, gitDir: string, commonDir: string, stateDir: string,
+  scanOnce: (path: string) => Promise<ScanTreeResult>, placed?: Placed[],
 ): Promise<{ kept: string } | { counts: { staged: number; unstaged: number; untracked: number }; staged: string; worktree: string }> {
-  const refused = await refusals(path, gitDir, commonDir);
+  const refused = await refusals(path, gitDir, commonDir, placed);
   if (refused) return { kept: refused };
-  const scan = await scanTree(path);
+  const scan = await scanOnce(path);
   if ("refuse" in scan) return { kept: scan.refuse };
   const out = join(patchesDir(stateDir), `.preview-${randomUUID()}`);
   try {
     const saved = await capture(path, gitDir, commonDir, out);
-    const compared = await compare(path, gitDir, commonDir, out);
+    const compared = await compare(path, gitDir, commonDir, out, undefined, placed);
     if (!compared.ok) return { kept: compared.reason };
     return { counts: saved.counts, staged: saved.stagedSha256, worktree: saved.worktreeSha256 };
   } catch (error) {
@@ -544,15 +686,15 @@ const terminalSafe = (text: string) =>
   });
 
 /**
- * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the configured copies
+ * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the `placed` copies
  * and links, which come from the source checkout. Removal never depends on it: a failed listing says so instead.
  */
-async function ignoredWhy(path: string, configured: string[]): Promise<string | undefined> {
-  const wanted = configured.map((entry) => entry.replace(/\/+$/, ""));
+async function ignoredWhy(path: string, placed: string[]): Promise<string | undefined> {
+  const wanted = placed.map((entry) => entry.replace(/\/+$/, ""));
   // git collapses a folder only when nothing in it is tracked, so everything below such a folder is ignored.
   const keep = async (name: string): Promise<string[]> => {
     const bare = name.replace(/\/$/, "");
-    // A name git could not give as UTF-8 never matches a configured path, so it is shown, not hidden.
+    // A name git could not give as UTF-8 never matches a placed path, so it is shown, not hidden.
     if (wanted.includes(bare) && !bare.includes("\uFFFD")) return [];
     if (!name.endsWith("/") || !wanted.some((entry) => entry.startsWith(name))) return [name];
     // Read only a real folder of the tree, the same one before and after: a swap for a link fails the listing.
@@ -575,13 +717,22 @@ async function ignoredWhy(path: string, configured: string[]): Promise<string | 
 }
 
 async function previewOne(
-  record: WorktreeRecord, hash: string, config: Config, now: number, dirtyStateDir?: string | false,
+  record: WorktreeRecord, hash: string, config: Config, now: number, holdsState: boolean,
+  scanOnce: (path: string) => Promise<ScanTreeResult>, dirtyStateDir?: string | false,
 ): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
   const { path, common_dir } = record;
   const kept = (why: string): { entry: CleanEntry } => ({ entry: { path, outcome: "kept", why } });
-  if (!(await exists(path))) {
+  let gone: boolean;
+  let drop = false;
+  try {
+    gone = !(await exists(path));
+    if (gone) drop = await dropEligible(path, common_dir);
+  } catch {
+    return kept("path unreadable");
+  }
+  if (gone) {
     // Gone: drop the record once git no longer lists the worktree, or the repository itself is gone. The branch stays.
-    if (!(await dropEligible(path, common_dir))) return kept("missing, still known to git");
+    if (!drop) return kept("missing, still known to git");
     return {
       entry: { path, outcome: "would drop" },
       item: { kind: "drop", run_id: record.run_id, path, sha256: hash },
@@ -604,13 +755,15 @@ async function previewOne(
     const idCheck = await checkWorktreeIdentity(record, { gitDir });
     if (!idCheck.ok) return kept(idCheck.reason);
     if (hiddenIndexEdits(path, gitDir, common_dir)) return kept("index flags");
-    if (!(await isWorktreeClean(path))) {
+    if (!await placedLinks(path, record.placed)) {
       // The default path never captures (#182 O1).
       if (dirtyStateDir === undefined) return kept("uncommitted changes");
       const reason = await removalReason(record, config, now);
       if ("kept" in reason) return kept(reason.kept);
       if (dirtyStateDir === false) return kept("state directory inside a worktree");
-      const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir);
+      // Submodules are previewDirty()'s own refusal.
+      if (gitRefuses(path, gitDir, common_dir) === "locked") return kept("locked");
+      const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir, scanOnce, record.placed);
       if ("kept" in dirty) return kept(dirty.kept);
       const { staged, unstaged, untracked } = dirty.counts;
       return {
@@ -623,7 +776,12 @@ async function previewOne(
     }
     const reason = await removalReason(record, config, now);
     if ("kept" in reason) return kept(reason.kept);
-    const why = await ignoredWhy(path, [...config.worktrees.copy, ...config.worktrees.symlink]);
+    if (holdsState) return kept("state directory inside a worktree");
+    const refused = gitRefuses(path, gitDir, common_dir);
+    if (refused) return kept(refused);
+    if (await holdsWorktree(path, common_dir)) return kept("nested repository");
+    const why = await ignoredWhy(path, record.placed
+      ? await untouched(path, record.placed) : [...config.worktrees.copy, ...config.worktrees.symlink]);
     return {
       entry: { path, outcome: "would remove", ...(why && { why }) },
       item: {
@@ -647,6 +805,7 @@ const journalBase = z.object({
 const journalRemoval = journalBase.extend({
   common_dir: z.string().refine(isAbsolute), gitDir: z.string().refine(isAbsolute),
   branch: z.string().startsWith("agent/"), marker: z.string().regex(/^[0-9a-f-]{36}$/),
+  placed: z.custom<Placed[]>(validPlaced).optional(),
 });
 const journalItem = z.discriminatedUnion("kind", [
   journalBase.extend({ kind: z.literal("drop") }),
@@ -676,7 +835,8 @@ async function recoveryAction(folder: string, item: JournalItem): Promise<"done"
     if (item.kind !== "remove-dirty" || !await exists(item.to)) return "done";
     throw new Error("record already present; inspect the journal manually");
   }
-  if (item.kind === "drop") return "discard";
+  // Never discarded: the worktree may be back, and the next preview offers the drop again if it still applies.
+  if (item.kind === "drop") return await exists(claimPath) ? "restore" : "done";
   const valid = async (at: string) => (await lstat(join(at, ".git")).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }))?.isFile() && (await checkWorktreeIdentity({ ...item, path: at }, { gitDir: item.gitDir })).ok;
@@ -704,7 +864,7 @@ async function recoveryAction(folder: string, item: JournalItem): Promise<"done"
   const head = await readRestoreHead(patches).catch(() => undefined);
   if (!head) throw new Error(`saved HEAD unavailable; inspect ${join(patches, "restore.md")} and preserve the folder manually`);
   const reason = await recheck({ ...item, path: to }, { gitDir: item.gitDir, head },
-    gitDir => compare(to, gitDir, item.common_dir, patches, head));
+    gitDir => compare(to, gitDir, item.common_dir, patches, head, item.placed));
   if (!reason) return "remove";
   if (["HEAD changed", "index flags", "ignored files", "work can't be saved exactly", "unmerged entries", "submodules", "nested repository", "special file"].includes(reason)) return "move";
   throw new Error(`${reason}; resolve it and preview again`);
@@ -811,7 +971,6 @@ async function recoverItem(folder: string, item: JournalItem, result: CleanConfi
     if (item.kind === "remove-dirty") result.recoveryNotes?.push(`worktree gone; saved patches at ${join(folder, item.run_id)}`);
     return;
   }
-  if (item.kind === "drop" || lockedDir !== item.gitDir) throw new Error("worktree registration not locked; inspect it manually");
   const restore = async () => {
     const put = await putBackFile(claimPath, recordPath);
     if ("left" in put) {
@@ -820,6 +979,8 @@ async function recoverItem(folder: string, item: JournalItem, result: CleanConfi
     }
     if (!await exists(recordPath)) throw new Error("record and claim missing");
   };
+  if (item.kind === "drop") return restore();
+  if (lockedDir !== item.gitDir) throw new Error("worktree registration not locked; inspect it manually");
   if (action === "restore") return restore();
   if (item.kind !== "remove-dirty") throw new Error("invalid recovery action");
   if (action === "remove" || action === "unregister") {
@@ -888,7 +1049,8 @@ async function recoverJournals(stateDir: string, tokens: z.infer<typeof recoverI
 /**
  * Confirms and executes worktree cleanup for bound items from a preview token (#178).
  * Phase 1 takes locks in path order, re-checks bindings, and claims records; any failure rolls back.
- * Dirty removals persist their patches and journal, then move and verify the trees before forced removal.
+ * A journal written before the first claim makes an interrupted confirm recoverable.
+ * Dirty removals also persist their patches, then move and verify the trees before forced removal.
  * Phase 3 deletes claimed stale records. Every held lock is released before returning.
  */
 export async function cleanConfirmed(
@@ -946,8 +1108,8 @@ export async function cleanConfirmed(
   });
   let created = false;
   let phaseOne = true;
-  const checkDirty = async (path: string, gitDir: string, common: string) => {
-    const reason = await refusals(path, gitDir, common);
+  const checkDirty = async (path: string, gitDir: string, common: string, placed?: Placed[]) => {
+    const reason = await refusals(path, gitDir, common, placed);
     if (reason) throw new Error(reason);
     const scan = await scanTree(path);
     if ("refuse" in scan) throw new Error(scan.refuse);
@@ -985,9 +1147,9 @@ export async function cleanConfirmed(
   };
 
   try {
-    if (dirty.length) {
-      const markers = new Set(["done", ...dirty.map(item => `removing-${item.run_id}`)]);
-      if (dirty.some(item => markers.has(item.run_id))) return await refuse("patch folder conflicts with journal marker");
+    const markers = new Set(["done", ...dirty.map(item => `removing-${item.run_id}`)]);
+    if (dirty.some(item => markers.has(item.run_id))) return await refuse("patch folder conflicts with journal marker");
+    if (removals.length) {
       const base = patchesDir(stateDir);
       const dest = await exists(base) ? await realpath(base) : join(await realpath(stateDir), basename(base));
       for (const item of removals) {
@@ -1024,7 +1186,7 @@ export async function cleanConfirmed(
       const idCheck = await checkWorktreeIdentity(loaded.record, { gitDir: gitDirByRunId.get(item.run_id), head: item.head });
       if (!idCheck.ok) return await refuse(`${item.path}: ${idCheck.reason}`);
       try {
-        if (item.kind === "remove" && !(await isWorktreeClean(item.path))) return await refuse(`${item.path}: uncommitted changes`);
+        if (item.kind === "remove" && !await placedLinks(item.path, loaded.record.placed)) return await refuse(`${item.path}: uncommitted changes`);
         const reason = await removalReason(loaded.record, config, now);
         if ("kept" in reason || reason.reason !== item.reason) return await refuse(`${item.path}: reason no longer holds`);
       } catch {
@@ -1045,7 +1207,7 @@ export async function cleanConfirmed(
       recordsByRunId.set(item.run_id, loaded.record);
     }
 
-    if (dirty.length) {
+    if (removals.length || drops.length) {
       const base = patchesDir(stateDir);
       await mkdir(base, { recursive: true, mode: 0o700 });
       await fsyncDir(stateDir);
@@ -1056,24 +1218,24 @@ export async function cleanConfirmed(
         const record = recordsByRunId.get(item.run_id)!;
         const gitDir = gitDirByRunId.get(item.run_id)!;
         const { patches } = paths(item);
-        await checkDirty(item.path, gitDir, record.common_dir);
+        await checkDirty(item.path, gitDir, record.common_dir, record.placed);
         const saved = await capture(item.path, gitDir, record.common_dir, patches);
         if (saved.stagedSha256 !== item.staged_sha256 || saved.worktreeSha256 !== item.worktree_sha256) {
           return await refuse(`${item.path}: patch digest changed`);
         }
-        const checked = await compare(item.path, gitDir, record.common_dir, patches);
+        const checked = await compare(item.path, gitDir, record.common_dir, patches, undefined, record.placed);
         if (!checked.ok) return await refuse(`${item.path}: ${checked.reason}`);
         await writeRestoreMd(patches, { ...record, head: item.head });
       }
       const entries = [...removals, ...drops].map(item => {
-        const { common_dir, branch, marker } = recordsByRunId.get(item.run_id)!;
+        const { common_dir, branch, marker, placed } = recordsByRunId.get(item.run_id)!;
         return { kind: item.kind, run_id: item.run_id, path: item.path, ...claimPaths(item.run_id),
-          ...(item.kind !== "drop" && { common_dir, gitDir: gitDirByRunId.get(item.run_id), branch, marker }),
+          ...(item.kind !== "drop" && { common_dir, gitDir: gitDirByRunId.get(item.run_id), branch, marker, placed }),
           ...(item.kind === "remove-dirty" && paths(item)) };
       });
       const owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
       await fsyncPublish(join(journal, "journal.json"), JSON.stringify({ owner, items: entries }));
-      await hooks?.afterJournal?.(dirty[0].run_id);
+      await hooks?.afterJournal?.((dirty[0] ?? removals[0] ?? drops[0]).run_id);
     }
 
     // Claim every listed record and recheck its bytes (and drop rule).
@@ -1109,7 +1271,7 @@ export async function cleanConfirmed(
       const record = recordsByRunId.get(item.run_id)!;
       const { to, patches } = paths(item);
       return recheck({ ...record, path: to }, { gitDir: gitDirByRunId.get(item.run_id)!, head: item.head },
-        gitDir => compare(to, gitDir, record.common_dir, patches));
+        gitDir => compare(to, gitDir, record.common_dir, patches, undefined, record.placed));
     };
     const moveBack = async (item: typeof dirty[number]) => {
       const { to } = paths(item);
@@ -1189,17 +1351,30 @@ export async function cleanConfirmed(
       if (claim.item.kind !== "remove") continue;
       const record = claim.record!;
       const reason = await recheck(record, { gitDir: claim.gitDir!, head: claim.item.head });
-      if (reason) {
+      const links = reason ? undefined : await placedLinks(record.path, record.placed).catch(() => undefined);
+      if (!links) {
         await restoreClaim(claim);
-        failures.push({ path: claim.item.path, reason });
+        failures.push({ path: claim.item.path, reason: reason ?? "could not recheck worktree" });
         continue;
       }
+      const unlinked: Placed[] = [];
       try {
+        for (const entry of links) {
+          await unlink(join(record.path, entry.path));
+          unlinked.push(entry);
+        }
         // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
         await git(record.common_dir, [...showUntracked, "worktree", "remove", "--", claim.item.path]);
-      } catch {
+      } catch (error) {
+        const lost: string[] = [];
+        for (const entry of unlinked) await symlink(entry.link!, join(record.path, entry.path)).catch(() => lost.push(entry.path));
         await restoreClaim(claim);
-        failures.push({ path: claim.item.path, reason: "git worktree remove failed" });
+        // The first line only, made safe: git can quote a lock reason, which the child chooses.
+        const [line = ""] = ((error as { stderr?: string }).stderr ?? "").split("\n");
+        const why = terminalSafe(line).slice(0, 200);
+        const what = unlinked.length < links.length ? "could not remove a placed link" : "git worktree remove failed";
+        const missing = lost.length ? `; links not put back: ${lost.map(terminalSafe).join(", ")}` : "";
+        failures.push({ path: claim.item.path, reason: `${what}${why && `: ${why}`}${missing}` });
         continue;
       }
       heldLocks.delete(claim.item.run_id); // removed with the worktree's git dir
@@ -1224,7 +1399,11 @@ export async function cleanConfirmed(
     }
 
     await releaseLocks();
-    if (created && !leftClaims.length && !leftLocks.length) await fsyncPublish(join(journal, "done"), "");
+    if (created && !leftClaims.length && !leftLocks.length) {
+      if (dirty.length) await fsyncPublish(join(journal, "done"), "");
+      // Without patches nothing in it is worth keeping. After an error here, recovery finishes the journal.
+      else await unlink(join(journal, "journal.json")).then(() => rmdir(journal)).catch(() => {});
+    }
     return { removed, dropped, failures, leftClaims, leftLocks };
   } catch (error) {
     if (phaseOne) return await refuse(message(error));

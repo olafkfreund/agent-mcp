@@ -137,7 +137,7 @@ Listing entries that aren't plain names are dropped.
 | `compact` | no | with `resume_session`: compact the session before the prompt runs, so this and later follow-ups send less history. Worth it on a long session with much tool output (measured: about half the tokens on Codex and agy); a short one, or one that is mostly your own text, hardly shrinks, and the next turn loses most of its prompt cache. It drops detail for good; with `fork`, only in the copy. If compaction fails, the run fails before the prompt, and such a run is never retried. An agent that cannot gives `compact_unsupported` (Claude, Codex `exec`, agy `print`) (#209) |
 | `images` | no | 1–8 absolute paths of PNG, JPEG, GIF or WebP files to show with the prompt (CLI `--image`, repeatable), at most 5 MB each and 10 MB together. They go to the provider, so a file at a protected path or credential location, or with a second hard link, is refused. An agent that cannot take them gives `images_unsupported`: Claude (it can open image files itself), Codex `exec`, a Codex review without `output_schema`, and agy `print`. Follow-ups and a chained review do not get them. `images_busy`: unfinished runs hold 40 MB of images; try again when one ends (#207) |
 | `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
-| `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>` |
+| `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>`. For agy over ACP, untracked files are named, without content, for `uncommitted` and `base:` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default `defaults.wait_s` (20) |
 | `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
@@ -756,7 +756,7 @@ agent-mcp runs diff <run id> | git apply --check
 agent-mcp runs news --project "$PWD"
 agent-mcp runs labels export
 agent-mcp runs labels import <file|->
-agent-mcp worktree clean [--include-dirty]
+agent-mcp worktree clean [--include-dirty] [--json]
 agent-mcp worktree clean --confirm <token>
 ```
 
@@ -876,25 +876,54 @@ agent-mcp worktree clean --confirm <token>
 
 - `agent-mcp worktree clean` lists the worktrees agent-mcp created that are
   merged into their base (at least one commit), or older than
-  `worktrees.retain_days` with no commits. It prints one line per worktree
+  `worktrees.retain_days` with no commits. When the base was a commit, or its
+  branch is gone, a worktree with commits counts as merged if another local or
+  remote-tracking branch contains them; `agent/` branches do not count. A squash
+  merge is not detected. It prints one line per worktree
   (`would remove`, `kept (<why>)`, `would drop` for a record whose worktree is
-  gone) and a total. It keeps any worktree with uncommitted or untracked work,
+  gone) and a total. It keeps a worktree that holds agent-mcp's state directory
+  (`state directory inside a worktree`), and any worktree with uncommitted or untracked work,
   edits hidden by index flags (`assume-unchanged`, or `skip-worktree` on a file
   that exists), a live lock, or no longer matching its record. A stale lock (its process is
-  gone) does not keep it. With `--confirm <token>`, it:
+  gone) does not keep it. It also keeps a worktree whose path cannot be read
+  (`path unreadable`), and one git would refuse to remove: locked with
+  `git worktree lock` (`locked`) or holding a populated submodule (`submodules`).
+  A worktree that holds another worktree of the same repository, for example in an
+  ignored `.claude/worktrees/`, is kept too (`nested repository`). A link that
+  agent-mcp placed there (`worktrees.symlink`) is not untracked work, even when git
+  does not ignore it, as long as it still has its target and the worktree's record
+  lists it. It also lists a worktree at `<root>/<repo>/agent/<name>` that no
+  record names, as `kept (no record; check it and remove it by hand)`; a run that
+  is being created right now can show up this way, so check first. Where a
+  stopped cleanup left the record set aside with no journal, the line names that
+  file and says to move it back. Neither is ever removed by `--confirm`. With
+  `--confirm <token>`, it:
   - takes the listed worktrees' locks;
   - checks each one's identity, `HEAD` and clean state again, and moves its
     record aside;
   - right before each removal, checks its identity, `HEAD` and clean state once
-    more, and that no other process is using it, such as a shell or an editor;
-  - runs `git worktree remove` and `git branch -d`, never with force.
+    more, that it holds no other worktree, and that no other process is using it,
+    such as a shell or an editor;
+  - deletes the placed links git does not ignore, never what they point to;
+  - runs `git worktree remove` and `git branch -d`, never with force. If git
+    refuses to remove the worktree, it puts those links back; the failure names
+    any it cannot.
 
   It prints `removed`, `dropped` and a total. If one removal fails, the others
-  still run, and it exits 1 with `removed <n> of <total>` and each failure.
+  still run, and it exits 1 with `removed <n> of <total>` and each failure. When
+  `git worktree remove` refuses, the failure ends with the first line of git's
+  message.
   agent-mcp's lock does not stop other programs: a file saved, or a worktree
   moved with plain `git`, in the moment between the last check and the removal
   is not caught. Close your editors first.
 
+- `agent-mcp worktree clean --json` prints the same preview as one line,
+  `{"entries":[…],"token":<id or null>}`, and the token works with `--confirm`
+  as usual (`--json` with `--confirm` is a usage error). Each entry has `path`,
+  `outcome` and, when there is one, `why`; a worktree with a record also has
+  `run_id`, `branch` and `created_at` (milliseconds). Control and format
+  characters and line separators are written as `\uXXXX`. `token` is `null`
+  when there is nothing to confirm.
 - `agent-mcp worktree clean --include-dirty` is a preview-only flag (passing it
   with `--confirm` is a usage error). It also previews dirty worktrees that
   are eligible for removal, printing
@@ -903,7 +932,12 @@ agent-mcp worktree clean --confirm <token>
   `submodules`, a `nested repository`, a `special file`, `ignored files`, is
   `too large to save` (64 MiB per patch), `work can't be saved exactly`, is
   `in use by a process`, `cannot check processes`, or has the
-  `state directory inside a worktree`.
+  `state directory inside a worktree`. The preview looks for such processes once,
+  for all worktrees together; the confirm looks again right before each removal.
+  The copies and links that agent-mcp placed
+  there do not count as `ignored files` while they are unchanged, if the
+  worktree's record lists them: they are not in the patches, and go with the
+  worktree. An edited copy or a replaced link keeps it.
   On `--confirm <token>`, it writes patches under
   `<stateDir>/worktree-patches/confirm-<uuid>/<run_id>/` (`staged.patch`,
   `worktree.patch`, and `restore.md`; 0600 files in 0700 folders, kept until
@@ -912,12 +946,19 @@ agent-mcp worktree clean --confirm <token>
   `git apply --index staged.patch`, then `git apply worktree.patch`.
   A worktree that changed after its patches were written is moved back and
   reported, and the others still run.
-- An unfinished `--include-dirty` cleanup leaves an open journal. The next
-  preview lists each of its worktrees with the folder it was moved to, its
-  original path and what will happen; other worktrees are offered as usual, and
-  one `--confirm` does both. Recovery removes a moved folder only when its
-  `HEAD` is the saved one and every file still in it matches the saved patches.
-  A changed one goes back to its original path. If that path is taken, or the
+- Every confirm with something to remove or drop first writes a journal under
+  `<stateDir>/worktree-patches/`. Without dirty worktrees, the journal is
+  deleted at the end. Any unfinished cleanup, with or without
+  `--include-dirty`, leaves its journal open. The next preview lists each of
+  its worktrees as `would recover` with what will happen, and for a dirty one
+  also the folder it was moved to and its original path; other worktrees are
+  offered as usual, and one `--confirm` does both. Recovery puts back the
+  record of each worktree that is still there, and of each record that was to be
+  dropped, which the next preview offers again. It removes a moved folder only when its
+  `HEAD` is the saved one and every file still in it matches the saved patches,
+  or is an unchanged copy or link that agent-mcp placed.
+  A changed one, or one where such a copy or link has a folder of its own, goes
+  back to its original path. If that path is taken, or the
   folder lost its `.git` file, it is `kept` and the line says what to do. Once
   you have dealt with such a folder and deleted it, the next preview offers to
   drop its registration, unless git's index there holds staged work that is not

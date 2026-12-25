@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { guardHash } from "../src/probes.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import {
-  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
+  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, scratchObjects, snapshot,
   verdict,
   openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
@@ -51,8 +51,9 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout.trimEnd();
 }
 
-async function repo(t: TestContext) {
-  const root = await scratch(t);
+async function repo(t: TestContext, folder = "") {
+  const root = join(await scratch(t), folder);
+  await mkdir(root, { recursive: true });
   const primary = join(root, "primary");
   const cwd = join(root, "linked");
   await git(root, "init", "--initial-branch=base", primary);
@@ -287,6 +288,37 @@ test("the snapshot sees a same-size edit made in the same second as the index (r
   const edited = await snapshot(cwd);
   assert.ok(!clean.workspace_unverified && !edited.workspace_unverified);
   assert.notEqual(edited.tree, clean.tree);
+});
+
+test("snapshots with a scratch folder add nothing to the repository's object store", async (t) => {
+  const { root, primary, cwd, tracked } = await repo(t, 'a "quoted": folder');
+  const store = async () => (await readdir(join(primary, ".git", "objects"), { recursive: true })).sort();
+  const listed = await store();
+  await writeFile(join(cwd, "untracked"), "never stored\n");
+  const dir = join(root, "objects");
+  const objects = await scratchObjects(cwd, dir);
+  assert.equal(lstatSync(dir).mode & 0o777, 0o700);
+  const before = await snapshot(cwd, [], objects);
+  const first = await readdir(dir, { recursive: true });
+  const again = await snapshot(cwd, [], objects);
+  assert.deepEqual(again, before);
+  assert.deepEqual(await readdir(dir, { recursive: true }), first, "the second snapshot reuses the first one's objects");
+  await writeFile(tracked, "edited\n");
+  const after = await snapshot(cwd, [], objects);
+  assert.deepEqual(await store(), listed);
+  // The same trees as without the folder, which still writes to the repository.
+  assert.deepEqual(await snapshot(cwd), after);
+  assert.notDeepEqual(await store(), listed);
+});
+
+test("no scratch folder outside git, or for a store whose path git cannot read from the environment", async (t) => {
+  const root = await scratch(t);
+  const dir = join(root, "objects");
+  assert.equal(await scratchObjects(root, dir), undefined);
+  const cwd = join(root, "control\u0001character");
+  await git(root, "init", cwd);
+  assert.equal(await scratchObjects(cwd, dir), undefined);
+  assert.equal(existsSync(dir), false);
 });
 
 test("verdict uses the content baseline and checks the branch, HEAD and real index", async (t) => {

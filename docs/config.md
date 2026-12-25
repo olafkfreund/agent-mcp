@@ -494,7 +494,10 @@ the child. Defaults to `[]`. Changes are **loosening**.
 ### `symlink`
 
 Paths linked into a new worktree, such as `node_modules`. The child sees the
-live source. Defaults to `[]`. Changes are **loosening**.
+live source. Git-ignore them with a pattern without a trailing slash:
+`node_modules/` matches only a folder, never a link, so git shows the link as
+untracked and the child can commit it. Defaults to `[]`. Changes are
+**loosening**.
 
 ### `retain_days`
 

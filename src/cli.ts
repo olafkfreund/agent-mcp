@@ -42,7 +42,7 @@ Commands:
   runs    label <id> --outcome pass|model-fail|brief-fail|env-fail [--cause <text>]
   runs    labels export | labels import <file|->: move labels between hosts with the same ladder
   runs    pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K] | next <id>
-  worktree clean [--dry-run] [--include-dirty] | clean --confirm <token>: the same preview and token
+  worktree clean [--dry-run] [--include-dirty] [--json] | clean --confirm <token>: the same preview and token
   project check [dir]
 
 Options:
