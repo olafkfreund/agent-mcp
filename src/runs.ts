@@ -498,8 +498,13 @@ export class RunManager {
     const at = this.deadline(options);
     if (this.now() >= at) return { state: "failed" as const, reason: "deadline_exceeded" };
     const request = runRequestSchema.safeParse(input);
-    if (!request.success) return { state: "failed" as const, reason: "invalid_request" };
-    if (!request.data.dry_run && request.data.prompt === undefined) return { state: "failed" as const, reason: "invalid_request" };
+    if (!request.success) {
+      // Only a declared key is named: anything else in a path could be caller text.
+      const field = request.error.issues[0]?.path[0];
+      return { state: "failed" as const, reason: "invalid_request",
+        ...(typeof field === "string" && Object.hasOwn(runRequestSchema.shape, field) && { field }) };
+    }
+    if (!request.data.dry_run && request.data.prompt === undefined) return { state: "failed" as const, reason: "invalid_request", field: "prompt" };
     let expired = false;
     const prepared = await this.within(this.check(request.data, at, () => expired || this.now() >= at), at, () => {
       expired = true;
@@ -690,6 +695,7 @@ export class RunManager {
     let model: ReturnType<typeof resolveModel> = { model: "" };
     let gate: Refusal["gate"];
     let floor: RouteLabels["floor"];
+    let field: string | undefined;
     let routed: { root?: string; rung?: string; picked?: string; reasons?: string[] } = {};
     let reason: string;
     let release: Run["release"];
@@ -700,10 +706,10 @@ export class RunManager {
     let imageRoom = 0;
     try {
       if (this.closed) return { reason: "server_exiting" };
-      if (request.fork && request.resume_session === undefined) throw new PolicyError("invalid_request", "fork needs resume_session");
-      if (request.compact && request.resume_session === undefined) throw new PolicyError("invalid_request", "compact needs resume_session");
+      if (request.fork && request.resume_session === undefined) throw new PolicyError("invalid_request", "fork needs resume_session", { field: "fork" });
+      if (request.compact && request.resume_session === undefined) throw new PolicyError("invalid_request", "compact needs resume_session", { field: "compact" });
       if (kind === "implement" && request.read_dirs) {
-        throw new PolicyError("invalid_request", "implement runs cannot grant read_dirs");
+        throw new PolicyError("invalid_request", "implement runs cannot grant read_dirs", { field: "read_dirs" });
       }
       // The cwd resolves once, under the owner's policy; the project policy is read from it and checked against the
       // same resolved path, so a second resolution can never land in another checkout (#38).
@@ -976,6 +982,7 @@ export class RunManager {
       }
       reason = error.reason;
       floor = error.detail?.floor;
+      field = error.detail?.field;
     } finally {
       this.imageRoom -= imageRoom;
       if (!accepted) {
@@ -988,7 +995,7 @@ export class RunManager {
     }
     if (expired()) return;
     if (this.closed) return { reason: "server_exiting" };
-    if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason };
+    if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason, ...(field && { field }) };
     if (dry) {
       return { dry_run: true, admitted: false, reason, ...(routed.reasons && { reasons: routed.reasons }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) } satisfies DryReply as DryReply;
     }

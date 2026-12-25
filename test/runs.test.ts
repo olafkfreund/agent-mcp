@@ -1228,12 +1228,12 @@ test("an inline result persists privately without leaking the prompt to metadata
   assert.deepEqual({ tier: listed.tier, escalated_from: listed.escalated_from }, labels);
   assert.equal(listed.model, "fake-model");
   assert.equal(listed.retried, undefined);
-  assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
   for (const invalid of [{ tier: "" }, { tier: "pro/fast" }, { tier: "x".repeat(65) },
     { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) },
     { resume_session: "--dangerously-bypass-approvals-and-sandbox" }, { resume_session: "a b" },
     { resume_session: "x\ny" }, { resume_session: "a".repeat(129) }]) {
-    assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request" });
+    assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request", field: Object.keys(invalid)[0] });
   }
   assert.equal(start.mock.calls.length, 1);
   assert.equal((await manager.list(deadline())).length, 1);
@@ -1447,7 +1447,7 @@ test("an output schema that doesn't compile is refused as invalid_request (#64)"
   const start = t.mock.method(adapter, "start");
   const { manager, request } = await setup(t, adapter);
   const refused = await manager.start({ ...request, output_schema: { $ref: "#/nope" } }, deadline());
-  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field: "output_schema" });
   assert.equal(start.mock.callCount(), 0);
   assert.equal((await manager.list(deadline())).length, 0);
 });
@@ -3444,7 +3444,7 @@ test("timeout_s above 2 147 483 s is refused in single and batch input (#59)", a
     ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, policy: { ...config.policy, max_timeout_s: 2_147_483 },
     roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
   }), adapters);
-  assert.deepEqual(await manager.start({ ...request, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start({ ...request, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request", field: "timeout_s" });
   assert.equal((await manager.start({ ...request, timeout_s: 2_147_483, wait_s: 3 }, deadline())).state, "succeeded");
   const batch = { kind: "ask", prompt: "batch timeout", cwd, backends: ["agy", "codex"], wait_s: 3 };
   assert.deepEqual(await manager.startBatch({ ...batch, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
@@ -3826,8 +3826,8 @@ test("the late rechecks stop a dry admission (#65)", { skip: !linux }, async (t)
 test("a prompt is required unless dry_run (#65)", async (t) => {
   const { manager, request } = await setup(t, fakeAdapter());
   const { prompt: _prompt, ...noPrompt } = request;
-  assert.deepEqual(await manager.start(noPrompt, deadline()), { state: "failed", reason: "invalid_request" });
-  assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start(noPrompt, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
+  assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
   const { backend: _backend, ...shared } = noPrompt;
   assert.deepEqual(await manager.startBatch({ ...shared, backends: ["agy", "codex"] }, deadline()), { state: "failed", reason: "invalid_request" });
 });
@@ -6530,4 +6530,16 @@ test("a reviewed run's final write that hangs frees the worktree within a second
   assert.deepEqual(order.slice(0, 2), ["hung", "hung done"]);
   assert.equal((await metaOf(stateDir, parentId)).state, "succeeded");
   assert.equal(existsSync(join(stateDir, "active", parentId)), false, "the marker is gone");
+});
+
+test("a refusing rule names its own field", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  for (const [extra, field] of [
+    [{ images: ["gone.png"], read_dirs: ["relative"] }, "read_dirs"],
+    [{ images: ["gone.png"], read_dirs: [request.cwd] }, "images"],
+    [{ kind: "implement", read_dirs: [request.cwd] }, "read_dirs"],
+  ] as const) {
+    const reply = wire(await manager.start({ ...request, ...extra }, deadline()));
+    assert.deepEqual(reply, { state: "failed", reason: "invalid_request", field });
+  }
 });

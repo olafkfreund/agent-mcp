@@ -86,6 +86,7 @@ const runResult = {
   skills: z.array(z.strictObject({ name: text, path: text, bytes: z.int().nonnegative(), sha256: text })).optional(),
 };
 const names = z.array(text);
+const configError = z.literal("invalid_config").optional();
 const capability = z.boolean();
 
 /**
@@ -99,7 +100,7 @@ const ignoredInput = {
 
 const fullResult = { run_id: text, state, reason: maybe, refused, gate, ...runResult };
 const batchOutput = z.strictObject({
-  ...ignoredInput, batch_id: maybe, state: z.enum(["running", "done", "failed"]), reason: maybe,
+  ...ignoredInput, batch_id: maybe, state: z.enum(["running", "done", "failed"]), reason: maybe, config_error: configError,
   members: z.array(z.strictObject({
     backend: text, run_id: maybe, state: z.union([state, z.literal("pending")]), reason: maybe,
     project_policy: projectPolicy, result: z.strictObject(fullResult).optional(),
@@ -113,9 +114,9 @@ const batchOutput = z.strictObject({
  * run_start's three reply shapes (#65), each with the keys it may carry: a real start or ordinary failure, and a dry
  * run admitted or refused. A field added to run_start's output must be placed in a list here.
  */
-const SHARED_KEYS = ["stale_server", "ignored_input", "finished"];
+const SHARED_KEYS = ["stale_server", "ignored_input", "finished", "config_error"];
 const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "refused", "gate", "worktree", "review", "project_policy",
-  "waiting_on", "floor"];
+  "waiting_on", "floor", "field"];
 /** Why a queued run waits (#66). */
 const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
 const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "service_tier", "timeout_s", "caps",
@@ -149,7 +150,7 @@ export const outputSchemas = {
     max_depth: z.number(),
     reason: maybe,
     server: z.strictObject({
-      version: text, stale: z.boolean(), config_error: z.literal("invalid_config").optional(), notice: maybe,
+      version: text, stale: z.boolean(), config_error: configError, notice: maybe,
       waiting_on: z.strictObject({
         calls: z.int().nonnegative(), held: z.int().nonnegative(), runs: z.int().nonnegative(), preparing: z.int().nonnegative(),
       }),
@@ -157,6 +158,7 @@ export const outputSchemas = {
   }),
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state: state.optional(), reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
+    field: maybe, config_error: configError,
     refused, gate, worktree: z.union([runResult.worktree.unwrap(), z.literal("new")]).optional(), review, project_policy: projectPolicy,
     waiting_on: waitingOn,
     // A dry run (#65).
@@ -468,11 +470,14 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       if (name === "run_start" || name === "run_batch" || name === "run_send") source.refresh(true);
       else if (name === "agents_list" || name === "config_preview" || name === "config_apply") source.refresh();
       const snapshot = source.current();
+      // The tool itself failed, so the reply describes the call, not the run.
+      let toolFailed = stopping();
       try {
-        output = stopping() ? failure(input as z.output<Input>, "server_exiting", snapshot)
+        output = toolFailed ? failure(input as z.output<Input>, "server_exiting", snapshot)
           : batchTarget ? failure(input as z.output<Input>, "review_target_unsupported", snapshot)
           : await handle(input as z.output<Input>, at, ctx, snapshot);
       } catch (error) {
+        toolFailed = true;
         const reason = error instanceof PolicyError ? error.reason : "internal_error";
         if (reason === "internal_error") {
           log(name === "config_preview" || name === "config_apply" ? `${name} failed` : error);
@@ -502,7 +507,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       const isError = isBatch ? structuredContent.state === "failed" : name === "run_start"
         ? structuredContent.refused === true || (structuredContent.state === "failed" && !structuredContent.run_id)
         : (name === "run_status" || name === "run_result" || name === "run_send" || name === "run_cancel")
-          && structuredContent.reason === "not_found";
+          && (toolFailed || structuredContent.reason === "not_found");
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
       // The SDK drops a cancelled call's reply, so that one takes and reports nothing.
@@ -628,16 +633,18 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     }));
 
   tool("run_start", "Start a subagent run.", startInput,
-    async (input, at, ctx) => ({
+    async (input, at, ctx, { error }) => ({
       ...await manager.start(input, { deadlineAt: at, onAdmitted: (run_id) => watch(ctx, run_id) }),
       ...stale() && { stale_server: true as const },
+      config_error: error,
     }),
-    (_input, reason) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const } }));
+    (_input, reason, { error }) => ({ state: "failed" as const, reason, ...stale() && { stale_server: true as const }, config_error: error }));
 
   const failedBatch = (_input: unknown, reason: string) => ({ state: "failed" as const, reason });
   tool("run_batch", "Ask several providers to review or answer the same prompt.",
     z.object({ ...batchRequestSchema.shape, backends: z.array(text), kind: text, skills: z.array(z.string()).optional() }),
-    async (input, at) => manager.startBatch(input, { deadlineAt: at }), failedBatch);
+    async (input, at, _ctx, { error }) => ({ ...await manager.startBatch(input, { deadlineAt: at }), config_error: error }),
+    (input, reason, { error }) => ({ ...failedBatch(input, reason), config_error: error }));
   tool("batch_status", "Wait for batch members and read their results.",
     z.object({ batch_id: runId, wait_s: waitSeconds.default(20) }),
     async ({ batch_id, wait_s }, at) => manager.batchStatus(batch_id, wait_s, { deadlineAt: at }), failedBatch);
@@ -859,6 +866,7 @@ function classifiedHint(result: Record<string, any> | undefined): string | undef
 
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
 export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
+  const configHint = output.config_error ? "\nhint: the config file does not load; the previous policy is in force" : "";
   if ((name === "run_batch" || name === "batch_status") && output.members) {
     const members: Record<string, any>[] = output.members;
     // A classified failure adds its code and fixed hint (#89).
@@ -869,7 +877,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
       return answer ? ["## " + m.backend + "\n" + answer] : [];
     });
     return [output.batch_id, ...states, ...answers].join("\n")
-      + (members.some(m => m.reason === "project_policy_invalid") ? PROJECT_HINT : "");
+      + (members.some(m => m.reason === "project_policy_invalid") ? PROJECT_HINT : "") + configHint;
   }
   if (name === "config_preview") {
     return [
@@ -900,7 +908,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     const hint = output.reason === "project_policy_invalid" ? PROJECT_HINT : !["backend_unverified", "acp_probe_failed"].includes(output.reason ?? "") ? ""
       : backend && safeName.test(backend) ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
       : "\nhint: run `agent-mcp doctor --probe` for this backend";
-    return `${head}${hint}${reconnect}`;
+    return `${head}${hint}${configHint}${reconnect}`;
   }
   const { state, reason, run_id } = output;
   // The nested result's code shows only for the two classified failures, as before for every other code (#89).
@@ -914,7 +922,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const doing = Number.isInteger(progress?.tool_calls) && `${progress.tool_calls} tool calls`
     + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "")
     + (Number.isInteger(progress.files_changed) ? `, files changed: ${progress.files_changed}` : "");
-  const head = [state, waiting, doing, reason && `reason: ${reason}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
+  const head = [state, waiting, doing, reason && `reason: ${reason}`, output.field && `field: ${output.field}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   // A classified failure's hint is fixed text from failureHint (#89).
   const fixedHint = classifiedHint(output) ?? classifiedHint(output.result);
@@ -928,7 +936,7 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const reviewed = chained && [`review ${chained.state}${chained.reason ? `: ${chained.reason}` : ""}`
     + (classifiedHint(chained) ? `, error: ${chained.error}\nhint: ${classifiedHint(chained)}` : ""), chained.final_text]
     .filter(Boolean).join("\n");
-  return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${reconnect}`;
+  return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${configHint}${reconnect}`;
 }
 
 export const backendAdapters = (config: Config) => new Map<string, Adapter>([

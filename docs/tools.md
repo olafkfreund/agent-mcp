@@ -50,7 +50,8 @@ older server with a newer option. Intermediate config-approval replies and
 MCP validation errors don't carry it, and a top-level `__proto__` key is
 removed before agent-mcp sees it.
 Other invalid input gives an MCP error result that names the field and the
-rule, not the value.
+rule, not the value, or a `run_start` refusal with `field`
+([Tool errors](#tool-errors)).
 
 | Tool | readOnly | destructive | idempotent | openWorld |
 | --- | --- | --- | --- | --- |
@@ -247,8 +248,12 @@ error:
 - refused: `{dry_run: true, admitted: false, reason, gate?,
   project_policy?}`, with the reason a real run would be refused with.
 
-`deadline_exceeded`, `server_exiting`, `invalid_request` and
+`deadline_exceeded`, `server_exiting`, `invalid_request` (with `field`) and
 `preflight_failed` stay `{state: "failed", reason}`: the check didn't finish.
+
+While the config files don't load, every `run_start` answer carries
+`config_error: "invalid_config"` and the text adds a hint: the previous policy
+is in force.
 
 What the answer can't promise:
 
@@ -308,6 +313,9 @@ Whole-batch refusals have `state: failed` and a `reason`. Invalid backend
 counts, empty names and duplicates give `batch_backends_invalid`. An
 unsupported kind gives `batch_kind_unsupported`. Supplying `review_target`
 gives `review_target_unsupported`.
+
+While the config files don't load, `run_batch` answers carry
+`config_error: "invalid_config"` and the same hint as `run_start`.
 
 With `findings: true`, each provider receives an output schema requiring a
 `findings` array and a `not_checked` field (a string recording gaps, or
@@ -597,10 +605,18 @@ A run that merely succeeded teaches nothing. Picked runs record `work_class`, `d
 `isError: true` is set on:
 
 - `run_start` when it refuses, or fails before a run exists;
-- `run_status`, `run_result`, `run_send` and `run_cancel` on `not_found`.
+- `run_batch` and `batch_status` when `state` is `failed`;
+- `run_status`, `run_result`, `run_send` and `run_cancel` on `not_found`, and
+  when the tool itself fails (`internal_error`, `deadline_exceeded` before the
+  run could be read, `server_exiting`). `state: failed` then describes the
+  call, not the run.
 
 It is never set for a started run that failed. Read its `reason` and `state`
 instead.
+
+A `run_start` refused as `invalid_request` carries `field`, the input that was
+refused (never its value), and the text adds `field: <name>`. It is absent when
+the refusal isn't about one input.
 
 ## Resources
 

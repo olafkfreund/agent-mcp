@@ -1290,9 +1290,9 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
     const refusal = line(refused.stdout);
     assert.ok(refusal.run_id);
     assert.deepEqual([refused.code, refusal.state, refusal.reason], [1, "failed", "invalid_timeout"]);
-    for (const invalid of [["--tier", "bad/label"], ["--escalated-from", "../previous"]]) {
+    for (const [field, invalid] of [["tier", ["--tier", "bad/label"]], ["escalated_from", ["--escalated-from", "../previous"]]] as const) {
       const rejected = await exec([cli, ...ask, ...invalid], env, root);
-      assert.deepEqual([rejected.code, line(rejected.stdout)], [1, { state: "failed", reason: "invalid_request" }]);
+      assert.deepEqual([rejected.code, line(rejected.stdout)], [1, { state: "failed", reason: "invalid_request", field }]);
     }
 
     const listed = await exec([cli, "runs"], env, root);

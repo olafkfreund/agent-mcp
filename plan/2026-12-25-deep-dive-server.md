@@ -323,6 +323,8 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
 - 5: `node --test test/server.test.ts` 85 pass, 0 fail; `node --test test/cli.test.ts test/doctor.test.ts` 70 pass, 0 fail; lint
   and both tsc runs clean. The new test failed first with `Output validation error` for `runs_list` (unrecognized key, unknown
   state, missing `model`).
+- 6: `node --test test/server.test.ts test/runs.test.ts test/cli.test.ts` 477 pass, 0 fail; lint and both tsc runs clean. The
+  four new tests failed first: `internal_error` without `isError`, and replies without `field` or `config_error`.
 
 ## Review triage
 

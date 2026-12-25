@@ -1249,7 +1249,7 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
     assert.ok(!JSON.stringify(result).includes("SENTINEL"), JSON.stringify(result));
   }
   const refused = await server.call("run_start", server.request("claude", { cwd: "SENTINEL-VALUE" }), undefined, true);
-  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field: "cwd" });
   assert.ok(!server.text().includes("SENTINEL"));
   const how = await server.client.callTool({
     name: "run_send", arguments: { run_id: "x", message: "SENTINEL-VALUE", how: "SENTINEL-VALUE" },
@@ -1260,7 +1260,7 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
 test("run_start refuses an output schema that doesn't compile without echoing it (#64)", { timeout: 20_000 }, async (t) => {
   const server = await setup(t);
   const refused = await server.call("run_start", server.request("claude", { output_schema: { $ref: "#/SENTINEL-VALUE" } }), undefined, true);
-  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field: "output_schema" });
   assert.ok(!server.text().includes("SENTINEL"));
   assert.equal((await server.call("runs_list", {})).runs.length, 0);
 });
@@ -1270,7 +1270,7 @@ test("a read past the deadline is not an unknown run, and run_status pages at 10
   for (const [name, input] of [
     ["run_status", {}], ["run_result", {}], ["run_cancel", {}], ["run_send", { message: "m", how: "steer" }],
   ] as const) {
-    assert.equal((await late.call(name, { run_id: "any", ...input })).reason, "deadline_exceeded", name);
+    assert.equal((await late.call(name, { run_id: "any", ...input }, undefined, true)).reason, "deadline_exceeded", name);
   }
 
   const server = await setup(t);
@@ -2011,4 +2011,50 @@ test("every result envelope accepts denials and rejects an extra key or an unkno
     assert.throws(() => outputSchemas.run_result.parse({ ...result, denials: [bad] }), JSON.stringify(bad));
   }
   assert.throws(() => outputSchemas.run_result.parse({ ...result, denials: Array(21).fill(denials[1]) }));
+});
+
+test("a tool failure on a run is an error reply, not a failed run", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude", { args: ["--sleep", "60000"] })] });
+  const { run_id } = await server.call("run_start", server.request("claude", { wait_s: 1 }));
+  for (const name of ["run_status", "run_result"] as const) {
+    // Before each call: the live run may still write its record.
+    await writeFile(join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json"), "{ damaged");
+    assert.equal((await server.call(name, { run_id }, undefined, true)).reason, "internal_error", name);
+  }
+});
+
+test("invalid_request names the refused input, never its value", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t);
+  for (const [field, input] of [
+    ["service_tier", { service_tier: "SENTINEL VALUE" }], ["cwd", { cwd: "SENTINEL-VALUE" }],
+    ["skills", { skills: ["../SENTINEL"] }], ["images", { images: ["SENTINEL"] }],
+    ["read_dirs", { read_dirs: ["SENTINEL"] }], ["output_schema", { output_schema: { $ref: "#/SENTINEL-VALUE" } }],
+    ["fork", { fork: true }], ["compact", { compact: true }], ["prompt", { prompt: undefined }],
+  ] as const) {
+    const refused = await server.call("run_start", server.request("claude", input), undefined, true);
+    assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field });
+    assert.ok(server.text().includes(`field: ${field}`) && !server.text().includes("SENTINEL"), server.text());
+  }
+});
+
+test("run_start and run_batch say when the config does not load", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude"), fake("codex")] });
+  const original = await readFile(server.configPath, "utf8");
+  const batch = (backends: string[]) => ({ backends, kind: "ask", prompt: "p", cwd: server.cwd, wait_s: 4 });
+  const hint = "\nhint: the config file does not load; the previous policy is in force";
+  const check = async (error: string | undefined) => {
+    for (const [name, input, isError] of [
+      ["run_start", server.request("claude", { wait_s: 4 }), false],
+      ["run_start", server.request("claude", { fork: true }), true],
+      ["run_batch", batch(["claude", "codex"]), false],
+      ["run_batch", batch(["claude"]), true],
+    ] as const) {
+      assert.equal((await server.call(name, input, undefined, isError)).config_error, error, name);
+      assert.equal(server.text().includes(hint), Boolean(error), server.text());
+    }
+  };
+  await writeFile(server.configPath, "{ not json");
+  await check("invalid_config");
+  await writeFile(server.configPath, original);
+  await check(undefined);
 });
