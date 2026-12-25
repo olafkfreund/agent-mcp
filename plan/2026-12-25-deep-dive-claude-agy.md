@@ -430,6 +430,8 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 - 6: `node --test test/claude.test.ts` (50 tests, 50 pass), `npm run lint` and both `tsc` runs pass
 - 6 red: `node --test --test-name-pattern="Claude quota" test/claude.test.ts` before the change: 2 of 2 fail (`fake.adapter.quota is not a function`)
 - 7: `node --test --test-name-pattern="config|JSON Schema|XDG|doctor" test/config.test.ts test/cli.test.ts` (37 tests, 37 pass), `node --test test/config.test.ts test/cli.test.ts` (90 tests, 90 pass), `npm run lint` and both `tsc` runs pass
+- 8: `node --test --test-name-pattern="command guard|answerPermission" test/agy-acp.test.ts` (8 tests, 8 pass; the guard test takes 41 ms), `node --test test/agy-acp.test.ts` (149 tests, 149 pass), `npm run lint` and both `tsc` runs pass
+- 8 red: `node --test --test-name-pattern="command guard|answerPermission" test/agy-acp.test.ts` before the change: 1 of 8 fails (`the guard took 15665 ms`, limit 2,000); the added allow and deny lines pass on the old code
 
 ## Review triage
 

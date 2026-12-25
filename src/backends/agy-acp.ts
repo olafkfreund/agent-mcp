@@ -117,9 +117,21 @@ function credentialWords(line: string, cwd: string, directory: string, home: str
   const expand = (word: string) => word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home);
   const canonical = (path: string): string => {
     // Any other word, such as an inline script, need not be a path at all: its nearest real parent decides.
-    for (let head = path, tail = ""; ; tail = join(basename(head), tail), head = dirname(head)) {
-      try { return join(realpathSync.native(head), tail); } catch { if (head === dirname(head)) return path; }
+    const trim = (end: number) => { while (end > 1 && path[end - 1] === "/") end--; return end; };
+    // The path itself, then the length of each parent as `dirname` gives it; 0 is the root.
+    const heads = [path.length];
+    for (let end = path.length; end > 0; heads.push(end)) end = Math.max(0, path.lastIndexOf("/", trim(end) - 1));
+    // A parent that does not resolve makes every longer one fail too, so bisect for the longest that does.
+    let real: string | undefined, length = 0;
+    for (let low = 0, high = heads.length - 1; low <= high;) {
+      const middle = (low + high) >> 1;
+      try {
+        real = realpathSync.native(path.slice(0, heads[middle]) || (isAbsolute(path) ? "/" : "."));
+        length = heads[middle];
+        high = middle - 1;
+      } catch { low = middle + 1; }
     }
+    return real === undefined ? path : join(real, path.slice(length, trim(path.length)));
   };
   try {
     const roots = paths.flatMap(path => [resolve(path), canonical(isAbsolute(path) ? path : resolve(path))]);

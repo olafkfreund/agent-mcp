@@ -51,7 +51,16 @@ test("command guard checks relative fixture paths", async (t) => {
     assert.equal(ownHome(line), false, line);
   }
   assert.equal(ownHome("inspect ~/work/file"), true);
+  // These answers come from the walk to the nearest real parent; the long ones are over PATH_MAX and still resolve.
+  for (const path of ["alias//new/deep/file", "alias/a/b/", "'../private folder/a/b/'", "alias/" + "new/".repeat(3_000) + "file",
+    "./".repeat(3_000) + "alias/file", "alias/" + "./".repeat(3_000) + "file"]) {
+    assert.equal(decide("inspect " + path), false, path.slice(0, 40));
+  }
+  assert.equal(decide("inspect " + "./".repeat(3_000) + "plain/file"), true);
+  const started = performance.now();
   assert.equal(decide("inspect " + "x/".repeat(30_000)), true);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 2_000, `the guard took ${Math.round(elapsed)} ms`);
   // A whole script is one word, longer than any path can be.
   assert.equal(decide(`node -e '${"let a = 1; ".repeat(1_000)}'`), true);
   assert.equal(decide(`node -e '${"x/".repeat(3_000)}'`), true);
