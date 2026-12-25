@@ -212,6 +212,8 @@ type Run = {
   release?: () => Promise<void>;
   handle?: RunHandle;
   stop?: Stopped;
+  /** Ends the run when it has waited for queue_timeout_s. */
+  queueTimer?: NodeJS.Timeout;
   /** Resolves to whether the group stop was confirmed (always false unless the handle has afterStop, #159). Never rejects. */
   stopping?: Promise<boolean>;
   /** The group stop failed: the run still ends and frees its worktree, with a cleanup_unverified event. */
@@ -765,6 +767,11 @@ export class RunManager {
       if (timeout_s > config.policy.max_timeout_s) throw new PolicyError("invalid_timeout", "timeout exceeds policy");
       const depth = checkDepth(process.env, config);
       await this.ready;
+      // shortcut: runs admitted at the same time can pass the limit by their own number; check again at the push if that matters.
+      // A chained review is exempt: its implement run has already been paid for.
+      if (!link && this.queue.length >= config.policy.max_queued_runs) {
+        throw new PolicyError("queue_full", "too many runs are queued; try again when one starts");
+      }
       if (kind === "implement" && !dry) await this.reconcile({ deadlineAt: at, scope: "index" });
       if (expired()) return;
       const adapter = adapters.get(backend);
@@ -975,6 +982,10 @@ export class RunManager {
       marked = true;
       if (expired()) return;
       if (this.closed) return { reason: "server_exiting" };
+      // No await from here to active.set(), so of two parallel starts one sees the other.
+      if (request.resume_session !== undefined && !request.fork && this.sessionBusy(backend, request.resume_session)) {
+        throw new PolicyError("session_busy", "another run is using this session");
+      }
       let resolveDone!: () => void;
       let resolveStopStarted!: () => void;
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
@@ -987,6 +998,11 @@ export class RunManager {
       this.queue.push(run);
       accepted = true;
       this.drain();
+      if (!link && config.policy.queue_timeout_s !== undefined) {
+        run.queueTimer = setTimeout(() => {
+          if (run.meta.state === "queued") this.requestStop(run, "timed_out");
+        }, config.policy.queue_timeout_s * 1000).unref();
+      }
       return run;
     } catch (error) {
       if (expired()) return;
@@ -1042,6 +1058,13 @@ export class RunManager {
       await rm(runDir, { recursive: true, force: true });
       throw error;
     }
+  }
+
+  /** Whether an unfinished run of this server uses the session. A fork uses its copy, not its source. */
+  private sessionBusy(backend: string, session: string): boolean {
+    return [...this.active.values()].some(({ meta, spec, handle, settled, finishing }) =>
+      meta.request.backend === backend && !settled && !finishing
+      && (spec.resume_session === session ? !spec.fork : handle?.sessionId() === session));
   }
 
   /** The quota windows of the account a launch would use, cached for a short time; undefined when they cannot be read (#201). */
@@ -1355,7 +1378,10 @@ export class RunManager {
         if (run.stop || run.reviewStop) break;
         run.handle = undefined;
         await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });
-        if (run.stop || run.reviewStop) {
+        // A settled run frees its session, so another run may have resumed it since.
+        const { resume_session, fork } = run.spec;
+        const taken = resume_session !== undefined && !fork && this.sessionBusy(run.meta.request.backend, resume_session);
+        if (run.stop || run.reviewStop || taken) {
           run.meta.retried = undefined;
           break;
         }
@@ -1657,6 +1683,8 @@ export class RunManager {
 
   private async dispose(run: Run): Promise<void> {
     const taken = () => run.writer === "shutdown";
+    // The timer would hold the prompt and the images until it fires.
+    clearTimeout(run.queueTimer);
     try {
       await run.writes.catch(() => {});
       if (!terminal(run.meta.state) && !taken()) {

@@ -385,6 +385,23 @@ numeric value is **safe**. Other changes are **loosening**.
 Number of active runs before further runs queue. Defaults to `4`.
 Changes are **loosening**.
 
+### `max_queued_runs`
+
+Number of runs that may wait in one server's queue. A further `run_start`, or a
+dry run of it, is refused with `queue_full`, also when the new run could start
+at once under its own caps. Runs admitted at the same moment can pass the limit
+by their own number. Defaults to `100`. Changes are **loosening**.
+
+### `queue_timeout_s`
+
+Longest time in seconds a run may wait in the queue, set when it is admitted
+and at most `2147483`. A run that waits longer ends `timed_out` without a
+`started_at`. Unset by default: a run waits as long as it takes. Changes are
+**loosening**.
+
+A chained review (`review_by`) is exempt from `max_queued_runs` and
+`queue_timeout_s`.
+
 ### `max_concurrent_per_backend` and `max_concurrent_per_role`
 
 Extra caps under `max_concurrent_runs`: a map from a configured backend id,

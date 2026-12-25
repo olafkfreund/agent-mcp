@@ -49,6 +49,8 @@ test("missing files give the defaults", (t) => {
   assert.equal(config.policy.max_depth, 2);
   assert.equal(config.policy.default_timeout_s, 1200);
   assert.equal(config.policy.max_concurrent_runs, 4);
+  assert.equal(config.policy.max_queued_runs, 100);
+  assert.equal(config.policy.queue_timeout_s, undefined);
   assert.equal(config.backends.codex.profile_mode, "app-server");
   assert.equal(config.backends.claude.enabled, true);
   assert.equal(config.backends.agy.enabled, true);

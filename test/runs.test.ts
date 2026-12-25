@@ -6385,6 +6385,134 @@ test("a chained review, like a queued run, does not start when the folder of its
   assert.deepEqual([review?.state, review?.reason], ["failed", "protected_path"]);
 });
 
+test("a second run on a session in use is refused", { skip: !linux }, async (t) => {
+  const [held, other] = [heldAdapter(), heldAdapter()];
+  const { root, cwd, stateDir, manager, adapters, request, branches, records } = await mainCheckout(t, held.adapter);
+  adapters.set("codex", other.adapter);
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, worktrees: { root: join(root, "trees") },
+    roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
+  }), adapters);
+  const resume = { ...request, resume_session: "session-1" };
+  const both = await Promise.all([manager.start(resume, deadline()), manager.start(resume, deadline())]);
+  const refused = both.filter((started) => "reason" in started && started.reason === "session_busy");
+  const admitted = both.filter(({ state }) => state === "running");
+  assert.deepEqual([refused.length, admitted.length], [1, 1], JSON.stringify(both));
+  const first = idOf(admitted[0]!);
+
+  const linked = join(root, "linked");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
+  for (const place of [{ cwd: linked }, { worktree: "HEAD" }]) {
+    const started = await manager.start({ ...resume, kind: "implement", ...place }, deadline());
+    assert.equal("reason" in started && started.reason, "session_busy");
+  }
+  assert.equal(existsSync(lock), false);
+  assert.deepEqual([await branches(), await records()], ["", 0]);
+  assert.deepEqual(await readdir(join(stateDir, "active")), [first]);
+
+  // The fork reports its source's id, as Codex and Claude do until the copy exists: that id is not its own.
+  assert.equal((await manager.start({ ...resume, fork: true }, deadline())).state, "running");
+  assert.equal((await manager.start({ ...resume, backend: "codex" }, deadline())).state, "running");
+  await until(() => held.attempts.length, (count) => count === 2);
+  held.attempts[0]!.end(SUCCESS);
+  await statusIs(manager, first, "succeeded");
+  // A new session is in use once its backend has named it.
+  idOf(await manager.start(resume, deadline()));
+  await until(() => held.attempts.length, (count) => count === 3);
+  held.attempts[2]!.end(SUCCESS);
+  await until(async () => (await readdir(join(stateDir, "active"))).length, (count) => count === 2);
+  assert.equal((await manager.start(request, deadline())).state, "running");
+  await until(() => held.attempts.length, (count) => count === 4);
+  const last = await manager.start(resume, deadline());
+  assert.equal("reason" in last && last.reason, "session_busy");
+});
+
+test("a session in use by a queued run is refused, and free again while its ended run is still being saved", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const gate = deferred<void>();
+  t.after(() => gate.resolve());
+  const { finals, writeMeta } = watchedWrites(async ({ proceed }) => {
+    if (finals.length) await gate.promise;
+    return proceed();
+  });
+  const { manager, adapters, request } = await setup(t, adapter, { writeMeta });
+  manager.useConfig(oneSlotConfig({}), adapters);
+  const first = idOf(await manager.start({ ...request, resume_session: "a" }, deadline()));
+  const resume = { ...request, resume_session: "b" };
+  assert.equal((await manager.start(resume, deadline())).state, "queued");
+  const refused = await manager.start(resume, deadline());
+  assert.equal("reason" in refused && refused.reason, "session_busy");
+  await until(() => attempts.length, (count) => count === 1);
+  attempts[0]!.end(SUCCESS);
+  await until(() => finals.length, (count) => count === 1);
+  assert.equal((await manager.status(first, deadline()))?.state, "running", "not saved yet");
+  assert.equal((await manager.start({ ...request, resume_session: "a" }, deadline())).state, "queued");
+});
+
+test("a run is not retried on a session in use by a run admitted meanwhile", async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const [entered, gate] = [deferred<void>(), deferred<void>()];
+  t.after(() => gate.resolve());
+  const { manager, adapters, request } = await setup(t, adapter, {
+    stopGroup: async () => { entered.resolve(); await gate.promise; return true; },
+  });
+  manager.useConfig(configSchema.parse({ ...config, policy: { transient_errors: ["busy"] } }), adapters);
+  const resume = { ...request, resume_session: "session-1" };
+  const id = idOf(await manager.start(resume, deadline()));
+  await until(() => attempts.length, (count) => count === 1);
+  attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+  await entered.promise;
+  assert.equal((await manager.start(resume, deadline())).state, "running");
+  gate.resolve();
+  await statusIs(manager, id, "failed");
+  assert.equal((await manager.result(id, deadline()))?.error, "busy");
+  await until(() => attempts.length, (count) => count === 2);
+  assert.notEqual(attempts[1]!.spec.runDir.split("/").at(-1), id);
+});
+
+test("a full queue refuses a run and a dry run", { skip: !linux }, async (t) => {
+  const { manager, request } = await oneSlot(t, { max_queued_runs: 1 });
+  assert.equal((await manager.start(request, deadline())).state, "queued");
+  const refused = await manager.start(request, deadline());
+  assert.deepEqual([refused.state, "reason" in refused && refused.reason], ["failed", "queue_full"]);
+  const dry = await manager.start({ ...request, dry_run: true }, deadline());
+  assert.deepEqual(["admitted" in dry && dry.admitted, "reason" in dry && dry.reason], [false, "queue_full"]);
+});
+
+test("a chained review still queues in a full queue, and waits as long as it takes", { skip: !linux }, async (t) => {
+  const [implementer, reviewer] = [heldAdapter(), heldAdapter()];
+  const { trees, manager, adapters, request } = await mainCheckout(t, implementer.adapter);
+  adapters.set("codex", reviewer.adapter);
+  const both = (policy: Record<string, unknown>) => manager.useConfig(oneSlotConfig(policy, {
+    backends: { agy: { enabled: true }, codex: { enabled: true } }, worktrees: { root: trees },
+    roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+  }), adapters);
+  both({});
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD", review_by: "codex" }, deadline()));
+  await until(() => implementer.attempts.length, (count) => count === 1);
+  for (let i = 0; i < 2; i++) assert.equal((await manager.start(request, deadline())).state, "queued");
+  both({ max_queued_runs: 1, queue_timeout_s: 1 });
+  await writeFile(join(implementer.attempts[0]!.spec.cwd, "changed.txt"), "work\n");
+  implementer.attempts[0]!.end(SUCCESS);
+  const review = async () => (await manager.list(deadline())).find((run) => run.review_of === id)?.state;
+  assert.equal(await until(review, Boolean), "queued");
+  await sleep(1_300);
+  assert.equal(await review(), "queued");
+});
+
+test("a run that waits too long ends timed_out", { skip: !linux }, async (t) => {
+  const { stateDir, lock, manager, implement, attempts } = await oneSlot(t, { queue_timeout_s: 1 });
+  const first = attempts[0]!.spec.runDir.split("/").at(-1)!;
+  const id = idOf(await manager.start(implement, deadline()));
+  await statusIs(manager, id, "timed_out");
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as Meta;
+  assert.deepEqual([meta.reason, meta.started_at], ["timed_out", undefined]);
+  assert.equal(existsSync(lock), false);
+  assert.equal((await manager.status(first, deadline()))?.state, "running", "a run that started in time is left alone");
+  assert.equal(attempts.length, 1);
+});
+
 test("a run cancelled while it waits reports no changes (#224)", { skip: !linux }, async (t) => {
   const { cwd, linked, lock, manager, request, implement, attempts } = await oneSlot(t);
   const ids = [idOf(await manager.start(request, deadline())), idOf(await manager.start(implement, deadline()))];

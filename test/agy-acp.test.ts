@@ -830,10 +830,11 @@ async function imageManager(t: TestContext, scenario: object, options: {
     }) };
     return options.wrap ? options.wrap(wrapped) : wrapped;
   };
-  const manager = new RunManager({ config, adapters: new Map([["agy", adapter]]), stateDir: join(fake.cwd, "manager"),
+  const server = () => new RunManager({ config, adapters: new Map([["agy", adapter]]), stateDir: join(fake.cwd, "manager"),
     reconcileOnStart: false, ...options.manager });
-  return { fake, cwd, denied: () => denied, manager, async run(kind: RunSpec["kind"] = "implement", resume_session?: string) {
-    const reply = await manager.start({ backend: "agy", kind, cwd, role: "worker", prompt: "make image", resume_session,
+  const manager = server();
+  return { fake, cwd, denied: () => denied, manager, server, async run(kind: RunSpec["kind"] = "implement", resume_session?: string, by = manager) {
+    const reply = await by.start({ backend: "agy", kind, cwd, role: "worker", prompt: "make image", resume_session,
       wait_s: 10, ...(resume_session && { worktree: "HEAD" }), ...options.request }, { deadlineAt: Date.now() + 15_000 });
     assert.ok("result" in reply && reply.result, JSON.stringify(reply));
     return reply.result;
@@ -1010,7 +1011,8 @@ test("a concurrent resume cannot copy while the first turn holds the session loc
     }
     assert.ok(session);
     await writeFile(join(h.fake.cwd, "scenario.json"), JSON.stringify({ turns: [turn], delayOn: "session/prompt", delayMs: 30 }));
-    const second = await h.run("implement", session);
+    // From another server: one server refuses it with session_busy.
+    const second = await h.run("implement", session, h.server());
     assert.equal(second.verdict?.reason, "empty_diff");
     assert.deepEqual(second.changed_files, []);
     assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes(`agy-image-sessions/${session}`)));

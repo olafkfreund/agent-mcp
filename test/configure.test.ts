@@ -96,6 +96,8 @@ test("the loosening table covers every config schema path", () => {
   add("policy.default_timeout_s", 1200, 600);
   add("policy.max_timeout_s", 3600, 1800, true);
   add("policy.max_concurrent_runs", 4, 2);
+  add("policy.max_queued_runs", 100, 50);
+  add("policy.queue_timeout_s", 600, 300);
   add("policy.retain_days", 30, 7);
   add("policy.max_result_chars", 20000, 10000);
   add("policy.quota_check", true, false);

@@ -1488,6 +1488,17 @@
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
         },
+        "max_queued_runs": {
+          "default": 100,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "queue_timeout_s": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483
+        },
         "retain_days": {
           "default": 30,
           "type": "integer",

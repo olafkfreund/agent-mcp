@@ -424,6 +424,10 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - Step 7: one check more than named: the Codex exec test sends a numeric error message, for the `[not text]` replacement.
 - Step 8: a chained review gets the `source` of the run it reviews, because it runs in the same created worktree; one test more
   than named covers it. The three named tests also cover `protected_path_unresolved` and a retry on a disabled backend.
+- Step 9: a settled run frees its session, but it may still be retried on it. The retry is dropped when another run uses the session
+  by then, and the run keeps its failure; otherwise two runs could resume one session through that gap. One test more than named.
+- Step 9: `test/agy-acp.test.ts` "a concurrent resume cannot copy …" starts its second run from a second `RunManager` on the same
+  state: one server now refuses it with `session_busy`. Its assertions are unchanged. `test/configure.test.ts` lists both fields.
 
 ## Evidence
 
@@ -443,6 +447,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 7: `codex`, `claude` and `agy` test files → 190 pass, 0 fail, 1 skipped (real binary) over the last full pass and the repeat of `codex` alone (116); `runs`, `agy-acp`, `server`, `follow`, `notify` and `crash-recovery` → 338, 149, 72, 14, 5 and 3 pass, 0 fail; lint and both `tsc --noEmit` clean
 - 8 red: `node --test --test-name-pattern="queued run (does|on)|like a queued run" test/runs.test.ts`, old sources → 4 failed: the backend was started for the protected folder, the disabled backend and the protected source folder (2 launches instead of 1), and the chained review was started (1 instead of 0)
 - 8: `node --test --test-name-pattern="queued run" test/runs.test.ts` → 7 pass, 0 fail; `runs` → 342 pass, 0 fail, none skipped; `policy`, `project`, `server`, `follow`, `notify`, `agy-acp`, `package` and `crash-recovery` → 30, 8, 72, 14, 5, 149, 8 and 3 pass, 0 fail; lint and both `tsc --noEmit` clean
+- 9 red: `node --test --test-name-pattern="session in use|full queue|waits too long" test/runs.test.ts`, old `src/runs.ts` with the two config fields → 5 failed: both parallel resumes `running`, a resume beside a queued one admitted, a retry on a session taken meanwhile, a run beyond the limit admitted, and the waiting run never `timed_out`; `test/config.test.ts` and `test/configure.test.ts`, old `src/config.ts` → 1 failed each. The chained review test guards the exemption and passed; it fails with either `!link` taken out
+- 9: `node --test test/config.test.ts test/configure.test.ts` → 42 pass, 0 fail; `--test-name-pattern="session in use|full queue|waits too long"` → 7 pass, 0 fail; `runs` → 348 pass, 0 fail, none skipped; `agy-acp`, `server`, `follow`, `notify`, `project`, `package`, `cli`, `schema-check`, `crash-recovery`, `codex`, `claude`, `agy`, `policy` and `offline-e2e` → 149, 72, 14, 5, 8, 8, 67, 3, 3, 116, 42, 32, 30 and 14 pass, 0 fail, 1 skipped (real binary); lint and both `tsc --noEmit` clean
 
 ## Review triage
 
