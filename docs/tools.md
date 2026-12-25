@@ -79,6 +79,10 @@ version: `model`, `guard` and, for agy on ACP, `acp`, each `ok`, `failed`,
 `missing` or `not_needed` (a tested version, an ACP backend's model, or no
 guard command) (#124).
 
+`models`, `efforts`, `model_efforts`, `model_tiers`, `modes` and `agents` can be
+up to a minute old; a failed listing, or one without models, is asked again.
+`available`, `version` and `problems` are read at each call.
+
 `server` has `version`, `stale`, `config_error?`, `notice?` and `waiting_on`.
 `notice` names each enabled backend with a `missing` or `failed` probe and the
 command that fixes it: `agent-mcp doctor --probe-if-changed`, or
@@ -157,7 +161,7 @@ server; a check that doesn't finish in time is `failed` / `schema_timeout`,
 and the output is kept (#82).
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
-doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
+doesn't accept `output_schema` (refused as `output_schema_unsupported`); its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
 instructions. On agy and Claude the target is added to the prompt. On agy (ACP), `review_target` makes agent-mcp
 put the target's diff in the prompt, which agy follows (#139).
 
@@ -402,7 +406,8 @@ within 30 s of the turn's result, the run ends with that result and a
 `failed`. A run that ends for any other reason except a cancel, with a steer
 unconfirmed, gets the same warning. A steer is `unsupported` when no turn is active, or when the
 installed Claude Code does not echo input messages. agy and Claude queue a
-`follow_up` as the next turn. Codex in exec mode supports neither.
+`follow_up` as the next turn. Codex in exec mode supports neither. A Codex native review (a `review` without
+`output_schema`) takes no steer: it is `unsupported` for the whole run, including its later follow-up turns.
 
 ### run_cancel
 
@@ -464,6 +469,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
 `review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`, `fork_unsupported`, `images_unsupported`, `images_busy`, `compact_unsupported`,
+`output_schema_unsupported`, `resume_unsupported` (a Codex exec review without `output_schema` cannot resume),
 `project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
 [`quota_check`](config.md#quota_check)), `delegation_unenforced`,
@@ -502,6 +508,8 @@ git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
 `owner_action`, `interrupted`, `agent_selection`, `effective_settings_mismatch`,
 `agy_settings_changed`, `backend_event_unhandled` (agent-mcp could not handle a record of the backend; never retried),
+`backend_start_timeout` (Codex did not answer its first requests in time and no
+turn ran; retried only when listed in `transient_errors`),
 `mcp_inventory_unexpected`, `auth_required`,
 `quota_exhausted`, a configured transient pattern, or `backend_error`. The
 backend's own words are only in the event log.
@@ -819,7 +827,9 @@ group, `runs` counts all included outcomes, `passed` counts successes and
 Under `tokens`, each of `input_tokens`, `output_tokens` and `total_tokens`
 has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
 integers separately, including recorded zeroes. A field with no observations
-has a `null` sum. An empty window returns `groups: []`. A scan error or
+has a `null` sum. A native Codex review records no usage (one recording, Codex 0.172), so it is not counted here unless
+it took a follow-up, which is an ordinary turn with usage. Usage reported on a Codex sub-agent's own thread is not added
+to the run; whether the parent's total includes it was not checked against a live Codex. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
 
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`

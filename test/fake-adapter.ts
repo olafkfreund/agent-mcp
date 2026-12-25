@@ -19,6 +19,8 @@ export interface FakeOptions {
   describeDelayMs?: number;
   versionDelayMs?: number;
   models?: string[];
+  /** Each listing names its one model by its number: "listing-1", "listing-2". */
+  numberListings?: boolean;
   modelTiers?: Record<string, string[]>;
   modelEfforts?: Record<string, { supported: string[]; default?: string }>;
   killAfterMs?: number;
@@ -43,6 +45,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     credential_paths: "partial",
     ...options.capabilities,
   };
+  let listings = 0;
   return {
     id: options.id ?? "fake",
     testedVersion: "0.0.0",
@@ -55,7 +58,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     async describe() {
       if (options.describeDelayMs) await sleep(options.describeDelayMs, undefined, { ref: false });
       return {
-        models: options.models ?? ["fake-model"],
+        models: options.numberListings ? [`listing-${++listings}`] : options.models ?? ["fake-model"],
         efforts: ["low"],
         modes: [],
         agents: [],

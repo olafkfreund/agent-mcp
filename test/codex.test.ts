@@ -7,9 +7,11 @@ import { join, relative } from "node:path";
 import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import { codexAdapter, codexTestedVersion, launch, readLines } from "../src/backends/codex.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
+import { processIdentity } from "../src/policy.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
 type Message = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message: string } };
@@ -35,10 +37,11 @@ const schema = { type: "object", properties: { answer: { type: "string" } }, req
 async function harness(
   t: TestContext,
   records: RecordLine[] = [],
-  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, fakeFlags = [], execEvents, settings = {}, reply }: {
+  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, startLimits, fakeFlags = [], execEvents, settings = {}, reply }: {
     mode?: "app-server" | "exec";
     approvalTimeoutMs?: number;
     discoveryTimeoutMs?: number;
+    startLimits?: { initializeMs: number; threadMs: number };
     fakeFlags?: string[];
     execEvents?: object[];
     settings?: Record<string, unknown>;
@@ -76,7 +79,7 @@ async function harness(
   await writeFile(binary, `#!/bin/sh\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
     { mode: 0o700 });
   const config = configSchema.parse({ backends: { codex: { ...settings, binary, profile_mode: mode } } });
-  const adapter = codexAdapter(config, { approvalTimeoutMs, discoveryTimeoutMs });
+  const adapter = codexAdapter(config, { approvalTimeoutMs, discoveryTimeoutMs, startLimits });
   const spec: RunSpec = {
     kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "gpt-6-luna", effort: "low",
     timeout_s: 5, env: { PATH: process.env.PATH ?? "", HOME: cwd, AGENT_MCP_DEPTH: "2" },
@@ -313,6 +316,36 @@ test("Codex advertises images for app-server turns that accept them", async (t) 
   assert.equal(adapter.capabilities({ ...spec, kind: "review", output_schema: schema }).images, true);
   const exec = await harness(t, [], { mode: "exec" });
   assert.equal(exec.adapter.capabilities(exec.spec).images, false);
+});
+
+test("deep dive refusal: Codex capability answers follow the run's shape", async (t) => {
+  for (const mode of ["app-server", "exec"] as const) {
+    const { adapter, spec } = await harness(t, [], { mode });
+    const app = mode === "app-server";
+    const answer = (extra: Partial<RunSpec>) => {
+      const { steer, resume, output_schema, images } = adapter.capabilities({ ...spec, ...extra });
+      return { steer, resume, output_schema, images };
+    };
+    const turn = { steer: app, resume: true, output_schema: true, images: app };
+    const native = { steer: false, resume: app, output_schema: true, images: false };
+    assert.deepEqual(answer({}), turn);
+    assert.deepEqual(answer({ output_schema: schema }), turn);
+    assert.deepEqual(answer({ kind: "review" }), native);
+    assert.deepEqual(answer({ kind: "review", output_schema: schema }), turn);
+    assert.deepEqual(answer({ kind: "review", review_target: "uncommitted" }), { ...native, output_schema: false });
+    assert.deepEqual(adapter.capabilities(), adapter.capabilities(spec));
+  }
+});
+
+test("deep dive steer: a Codex native review refuses a steer and sends none", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...recorded.slice(review)]);
+  let steer: Promise<unknown> | undefined;
+  const handle = await fake.start({ kind: "review" }, (event) => {
+    if (event.type === "message") steer ??= handle.send("Steer", "steer").catch((error: unknown) => error);
+  });
+  assert.equal((await handle.done).status, "succeeded");
+  assert.ok((await steer) instanceof UnsupportedError);
+  assert.ok((await fake.messages()).every(({ method }) => method !== "turn/steer"));
 });
 
 test("Codex requests a service tier and warns once if the thread uses another tier", { timeout: 20_000 }, async (t) => {
@@ -653,6 +686,60 @@ test("launch handles no record after one it could not handle, and stops the chil
   assert.deepEqual(events.map((event) => "text" in event && event.text), ["backend_event_unhandled"]);
 });
 
+test("deep dive guard: a completion deferred behind an approval reply fails that run only", { timeout: 20_000 }, async (t) => {
+  const request = approvals[8].msg as Message;
+  const fake = await harness(t, [
+    ...approvals.slice(0, 8),
+    { t: 8, dir: "note", msg: "pause stdin" },
+    // Larger than the pipe, so the reply's write is still pending when the turn completes.
+    { t: 8, dir: "in", msg: { ...request, id: "x".repeat(1024 * 1024) } },
+    { t: 9, dir: "in", msg: { method: "turn/completed", params: { threadId: "approval-thread", turn: {
+      id: "approval-turn", items: [], status: "failed", error: { message: "boom", codexErrorInfo: null, additionalDetails: null } } } } },
+  ]);
+  let thrown = false;
+  const handle = await fake.start({}, (event) => {
+    if (event.type !== "error" || thrown) return;
+    thrown = true;
+    throw new Error("SENTINEL deferred");
+  });
+  // Unguarded, the run would never end.
+  const stop = setTimeout(() => process.kill(-handle.pid!, "SIGKILL"), 5_000);
+  const outcome = await handle.done.finally(() => clearTimeout(stop));
+  assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic],
+    ["failed", "backend_event_unhandled", "Error: SENTINEL deferred"]);
+  assert.deepEqual(outcome.denied_actions, ["item/commandExecution/requestApproval"]);
+});
+
+test("deep dive guard: readLines gives up on a line over the limit and reads nothing after it", async () => {
+  const read = async (...chunks: string[]) => {
+    const seen: string[] = [];
+    let tooLong = 0;
+    const stream = Readable.from(chunks.map((chunk) => Buffer.from(chunk)), { objectMode: false });
+    readLines(stream, (line) => seen.push(line), () => { tooLong++; }, 5);
+    await new Promise((resolve) => stream.once("close", resolve));
+    return { seen, tooLong };
+  };
+  // The limit is per line, and a line of exactly the limit passes.
+  assert.deepEqual(await read("12345\n123", "45\n1"), { seen: ["12345", "12345", "1"], tooLong: 0 });
+  assert.deepEqual(await read("ok\n123", "456", "789\nlater\n", "1234567\nlast"), { seen: ["ok"], tooLong: 1 });
+  assert.deepEqual(await read("ok\n123456\nlater\n"), { seen: ["ok"], tooLong: 1 });
+});
+
+test("deep dive guard: launch stops a child whose output line never ends", { timeout: 40_000 }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const events: RunEvent[] = [];
+  const seen: unknown[] = [];
+  const child = await launch<unknown>("/bin/sh", ["-c", "head -c 70000000 /dev/zero | tr '\\0' x; exec sleep 60"],
+    { cwd, env: { PATH: process.env.PATH ?? "" } }, (event) => { events.push(event); }, (message) => seen.push(message));
+  t.after(() => child.signalGroup("SIGKILL"));
+  const closed = await Promise.race([child.closed, sleep(20_000, "still open" as const, { ref: false })]);
+  assert.deepEqual(closed, { exit_code: null, signal: "SIGTERM" });
+  assert.deepEqual(seen, []);
+  assert.deepEqual(events.map((event) => "text" in event && event.text), ["backend_event_unhandled"]);
+  assert.match(String(child.unhandled()?.error), /output line too long/);
+});
+
 test("Codex exec passes the credential profile instead of --sandbox; full access and an empty list keep it (#88)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });
@@ -859,6 +946,37 @@ test("Codex probe initializes and describe reads the model catalog without start
   assert.deepEqual((await fake.messages()).map(({ method }) => method), ["initialize", "initialized", "initialize", "initialized", "model/list"]);
 });
 
+test("deep dive inspection: a process the app-server left in its group is stopped",
+  { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  const pidFile = join(dir, "grandchild");
+  const alive = (pid: number) => !["Z", undefined].includes(processIdentity(pid)?.state);
+  t.after(async () => {
+    const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+    if (alive(pid)) process.kill(pid, "SIGKILL");
+    await rm(dir, { force: true, recursive: true });
+  });
+  // The sleep gives the grandchild time to write its pid. It ignores SIGTERM, so only the group's SIGKILL ends it.
+  const fake = await harness(t, recorded.slice(0, threadStart), { fakeFlags: ["--grandchild", pidFile, "--sleep", "1000"] });
+  assert.ok((await fake.adapter.describe()).models.includes("gpt-6-luna"));
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(pid > 1);
+  assert.equal(alive(pid), false, "the grandchild outlived the inspection");
+
+  // As `agent-mcp doctor` awaits it: at top level, with nothing else holding the event loop (Node exits with 13 otherwise).
+  await rm(pidFile);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { codexAdapter } from ${url("../src/backends/codex.ts")};
+    import { configSchema } from ${url("../src/config.ts")};
+    const config = configSchema.parse({ backends: { codex: { binary: process.argv[1], profile_mode: "app-server" } } });
+    console.log((await codexAdapter(config).describe()).models.join());`, join(fake.cwd, "codex")]);
+  assert.match(stdout, /gpt-6-luna/);
+  const second = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(second > 1);
+  assert.equal(alive(second), false, "the grandchild outlived the top-level inspection");
+});
+
 test("Codex quota reads ordinary windows in the probe and launch contexts without exposing account data", async (t) => {
   const read: RecordLine = { t: 0, dir: "out", msg: { id: 2, method: "account/rateLimits/read" } };
   const primary = { usedPercent: 100, windowDurationMins: 10_080, resetsAt: 1798388598 };
@@ -960,7 +1078,7 @@ test("backend output is split on \\n only, whatever the chunks (#221)", async ()
   const lines = async (...chunks: (string | Uint8Array)[]) => {
     const seen: string[] = [];
     const stream = Readable.from(chunks.map((chunk) => Buffer.from(chunk)), { objectMode: false });
-    readLines(stream, (line) => seen.push(line));
+    readLines(stream, (line) => seen.push(line), () => assert.fail("no line is too long"));
     await new Promise((resolve) => stream.once("close", resolve));
     return seen;
   };
@@ -1056,6 +1174,65 @@ test("Codex exec classifies only the final 401 turn failure (#89)", { timeout: 3
   assert.equal(recovered.failure, undefined);
   assert.equal(recovered.error, undefined);
   assert.equal(unauthorized.error, "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header");
+});
+
+test("deep dive exec usage: total_tokens is the sum, and a missing count gives no usage", { timeout: 20_000 }, async (t) => {
+  const full = await harness(t, [], { mode: "exec", execEvents });
+  assert.deepEqual((await (await full.start()).done).usage, { input_tokens: 10, output_tokens: 2, total_tokens: 12 });
+  const partial = await harness(t, [], { mode: "exec",
+    execEvents: [...execEvents.slice(0, -1), { type: "turn.completed", usage: { input_tokens: 10 } }] });
+  assert.equal((await (await partial.start()).done).usage, undefined);
+  assert.ok(!partial.events.some((event) => event.type === "usage"));
+});
+
+test("deep dive retries: the app-server reports retried errors as one warning", { timeout: 20_000 }, async (t) => {
+  const completed = first[20].msg as Message & { params: { threadId: string; turn: { id: string } } };
+  const retry: RecordLine = { t: 0, dir: "in", msg: { method: "error", params: { threadId: completed.params.threadId,
+    turnId: completed.params.turn.id, willRetry: true,
+    error: { message: "SENTINEL_RETRY", codexErrorInfo: null, additionalDetails: null } } } as Message };
+  const fake = await harness(t, [...setup, ...first.slice(0, 8), retry, retry, ...first.slice(8)]);
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  assert.equal(fake.events.filter((event) => event.type === "warning" && event.text === "backend_retrying").length, 1);
+  assert.ok(!fake.events.some((event) => event.type === "error"));
+});
+
+// Item shapes are from the pinned ThreadItem.ts and SubAgentActivityKind.ts, not from a recording.
+test("deep dive sub-agents: activity and collab calls show as events (shapes from the types)", { timeout: 20_000 }, async (t) => {
+  const completed = first[20].msg as Message & { params: { threadId: string; turn: { id: string } } };
+  const item = (method: "item/started" | "item/completed", value: Record<string, unknown>): RecordLine => ({ t: 0, dir: "in",
+    msg: { method, params: { threadId: completed.params.threadId, turnId: completed.params.turn.id, item: value } } as Message });
+  const call = { id: "collab", type: "collabAgentToolCall", tool: "spawnAgent" };
+  const activity = (id: string, kind: string, agentPath: string) =>
+    item("item/completed", { id, type: "subAgentActivity", kind, agentPath, agentThreadId: "child" });
+  const fake = await harness(t, [...setup, ...first.slice(0, 8),
+    item("item/started", { ...call, status: "inProgress" }), item("item/completed", { ...call, status: "completed" }),
+    activity("a1", "started", "/root/scout"), activity("a2", "completed", "bad name\n!"), ...first.slice(8)]);
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  assert.deepEqual(fake.events.flatMap((event) => event.type === "subagent"
+    || ((event.type === "tool_call" || event.type === "tool_result") && event.name === call.type)
+    ? [{ ...event, t: 0 }] : []), [
+    { t: 0, type: "tool_call", name: call.type, id: "collab" },
+    { t: 0, type: "tool_result", name: call.type, id: "collab", ok: true },
+    { t: 0, type: "subagent", name: "/root/scout", status: "started" },
+    { t: 0, type: "subagent", name: "unknown", status: "completed" },
+  ]);
+});
+
+test("deep dive retries: exec has an error event only when the run failed", { timeout: 20_000 }, async (t) => {
+  const reconnect = { type: "error", message: "Reconnecting... 1/5" };
+  const recovered = await harness(t, [], { mode: "exec", execEvents: [execEvents[0]!, reconnect, ...execEvents.slice(1)] });
+  assert.equal((await (await recovered.start()).done).status, "succeeded");
+  assert.ok(recovered.events.some((event) => event.type === "warning" && event.text === "backend_error_reported"));
+  assert.ok(!recovered.events.some((event) => event.type === "error"));
+
+  const failed = await harness(t, [], { mode: "exec", fakeFlags: ["--exit", "1"],
+    execEvents: [execEvents[0]!, reconnect, { type: "error", message: "gave up" }] });
+  const result = await (await failed.start()).done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "gave up");
+  const errors = failed.events.filter((event) => event.type === "error");
+  assert.deepEqual(errors.map((event) => event.type === "error" && event.text), ["gave up"]);
+  assert.equal(failed.events.at(-1), errors[0]);
 });
 
 test("Codex denies a symlinked credential path at its real target; bwrap can't mount on a symlink (#96)", { timeout: 20_000 },
@@ -1196,6 +1373,37 @@ test("Codex tool discovery runs in the run's launch context and follows paginati
     { serverName: "allowed", detail: "toolsAndAuthOnly" }, { serverName: "allowed", detail: "toolsAndAuthOnly", cursor: "1" },
     { threadId: result.session_id, detail: "toolsAndAuthOnly" }, { threadId: result.session_id, detail: "toolsAndAuthOnly", cursor: "1" },
   ]);
+});
+
+test("deep dive discovery: one app-server answers for every server with tool rules", { timeout: 60_000 }, async (t) => {
+  const rules = { allowed: { allow: ["get"] }, nested: { block: ["search"] } } as RunSpec["child_mcp_tools"];
+  const nested = (tools: string[], extra: Row = {}) => row(tools, { name: "nested", ...extra });
+  const allowed = [page([row(["get", "status"])])];
+  const fake = await ruled(t, {
+    server: { allowed, nested: [page([], "1"), page([nested(["recent", "search"])])] },
+    thread: [page([row(["get"]), nested(["recent"])])],
+  });
+  const result = await (await fake.start({ child_mcp_tools: rules })).done;
+  assert.equal(result.status, "succeeded");
+  const launched = (await fake.argv()).filter((args) => args.includes("app-server"));
+  assert.equal(launched.length, 2, "one discovery and one run");
+  assert.ok(!launched[0].some((arg) => arg.includes("enabled_tools")));
+  assert.deepEqual(launched[1].filter((arg) => arg.includes("enabled_tools")),
+    ['mcp_servers.allowed.enabled_tools=["get"]', 'mcp_servers.nested.enabled_tools=["recent"]']);
+  // A bad answer for the last server still refuses the run, whatever the first one said.
+  const refusals: [string, unknown[]][] = [
+    ["missing row", [page([])]],
+    ["another server's row", [page([row(["recent"])])]],
+    ["toolsError", [page([nested([], { toolsError: "failed" })])]],
+    ["pluginId", [page([nested(["recent"], { pluginId: "p" })])]],
+    ["environmentId", [page([nested(["recent"], { environmentId: "e" })])]],
+    ["error reply", [{ error: "unknown method" }]],
+  ];
+  for (const [label, pages] of refusals) {
+    const refused = await ruled(t, { server: { allowed, nested: pages } });
+    await assert.rejects(refused.start({ child_mcp_tools: rules }), /^Error: tool_rules_unenforced/, label);
+    assert.ok(!(await refused.messages()).some(({ method }) => method === "thread/start"), label);
+  }
 });
 
 test("Codex refuses tool rules it cannot enforce before any turn starts (#114)", { timeout: 60_000 }, async (t) => {
@@ -2006,4 +2214,29 @@ test("Codex records safe effective model and provider in an init status event (#
     assert.deepEqual(statuses, [{ status: "init", provider: "openai" }]);
     assert.equal(Object.hasOwn(statuses[0], "model"), false);
   });
+});
+
+test("deep dive start: a Codex that does not answer fails the run as backend_start_timeout", { timeout: 20_000 }, async (t) => {
+  // The never-sent line keeps the fake alive and silent after it has read the request.
+  const never: RecordLine = { t: 0, dir: "out", msg: { method: "never/sent" } };
+  for (const [records, startLimits] of [
+    [initialize.slice(0, 1), { initializeMs: 200, threadMs: 10_000 }],
+    [[...initialize, recorded[threadStart]!], { initializeMs: 10_000, threadMs: 200 }],
+  ] as const) {
+    const fake = await harness(t, [...records, never], { startLimits });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, "failed");
+    assert.match(String(result.error), /^backend_start_timeout/);
+  }
+});
+
+test("deep dive listing: a probe shares a model listing that is under way", { timeout: 20_000 }, async (t) => {
+  // The sleep keeps the listing open until --version has answered.
+  const fake = await harness(t, recorded.slice(0, threadStart), { fakeFlags: ["--sleep", "1000"] });
+  const sessions = async () => (await fake.messages()).filter(({ method }) => method === "initialize").length;
+  const [probe] = await Promise.all([fake.adapter.probe(), fake.adapter.describe()]);
+  assert.equal(probe.available, true);
+  assert.equal(await sessions(), 1);
+  assert.equal((await fake.adapter.probe()).available, true);
+  assert.equal(await sessions(), 2);
 });

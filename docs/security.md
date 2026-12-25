@@ -308,7 +308,7 @@ enforce it is refused with `tool_rules_unenforced`.
 | Backend | How |
 | --- | --- |
 | Claude | a `PreToolUse` hook on `mcp__.*`, carrying the rules in its command. It blocks a refused call, and fails closed on any input it can't read |
-| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the same walk of the thread's own inventory checks that list and the allow-list (#146) |
+| Codex (app-server) | the servers' tools are discovered first, by one app-server in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the same walk of the thread's own inventory checks that list and the allow-list (#146) |
 | Codex (exec mode, or a profile) | refused: exec mode has no thread to check |
 | agy (ACP) | each `call_mcp_tool` permission request is checked by its `ToolName`; a ruled server's call without one is refused |
 | agy (`transport: "print"`) | refused: deny rules can't express an allow list |
@@ -372,6 +372,11 @@ by the role's `allow_delegate` (#145):
 | Codex | `multi_agent` and `multi_agent_v2` are disabled on both transports (prevented) |
 | agy (ACP) | a call to `invoke_subagent`, `run_workflow` or `swarm` is detected after the fact and fails the run (`denied_actions`, reason `delegation`); image generation on `implement` is allowed |
 | agy (`transport: "print"`) | not covered |
+
+With `allow_delegate`, Codex's sub-agents show as `subagent` events on the
+app-server transport; exec mode reports none. Their own tool calls are not
+reported, and usage reported on a sub-agent's own thread is not added to the
+run.
 
 ### 7. Guards
 
@@ -585,6 +590,9 @@ only.
   verified, the run records a `cleanup_unverified` event and the verdict is
   unchanged. Only the run's process group is stopped: a child that starts
   a new session (`setsid`, a double fork into another group) escapes it.
+  The same cleanup, also best effort, follows each short-lived Codex
+  app-server that serves a probe, a model listing, a quota read or tool
+  discovery; it records no event.
 - A leftover that keeps the backend's output open no longer holds the run:
   2 s after the backend exits, agent-mcp stops reading its output, records
   a `warning` event with the fixed text `output_held_open`, and the cleanup

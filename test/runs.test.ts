@@ -1341,7 +1341,8 @@ test("known adapter errors keep their code and everything else becomes backend_e
   const fixture = join(root, "error.ndjson");
   args.push("--replay", fixture);
   for (const [error, code] of [
-    ["approval_unanswered", "approval_unanswered"], ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
+    ["approval_unanswered", "approval_unanswered"], ["backend_start_timeout", "backend_start_timeout"],
+    ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
     ["unsupported: agy acp cannot resume", "unsupported"],
@@ -5782,6 +5783,25 @@ test("fork needs a session and a backend that can, and reaches the adapter and t
   assert.equal((wire(await manager.start(fork, deadline()))).reason, "fork_unsupported");
 });
 
+test("deep dive refusal: an output schema or a resume the run cannot have is refused at admission", async (t) => {
+  const adapter = fakeAdapter({ capabilities: { output_schema: false, resume: false, fork: false } });
+  let starts = 0;
+  adapter.start = async () => { starts++; throw new Error("must not start"); };
+  const { manager, request } = await setup(t, adapter);
+  const schema = { type: "object" };
+  for (const [extra, reason] of [
+    [{ output_schema: schema }, "output_schema_unsupported"],
+    [{ resume_session: "source-1" }, "resume_unsupported"],
+    [{ resume_session: "source-1", fork: true }, "fork_unsupported"],
+  ] as const) {
+    const dry = await manager.start({ ...request, ...extra, dry_run: true }, deadline());
+    assert.ok("admitted" in dry);
+    assert.deepEqual([dry.admitted, dry.reason], [false, reason]);
+    assert.equal((wire(await manager.start({ ...request, ...extra }, deadline()))).reason, reason);
+  }
+  assert.equal(starts, 0);
+});
+
 const PNG = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(600, 7)]);
 
 test("images are read once, checked, sent and never stored (#207)", async (t) => {
@@ -6530,4 +6550,28 @@ test("a reviewed run's final write that hangs frees the worktree within a second
   assert.deepEqual(order.slice(0, 2), ["hung", "hung done"]);
   assert.equal((await metaOf(stateDir, parentId)).state, "succeeded");
   assert.equal(existsSync(join(stateDir, "active", parentId)), false, "the marker is gone");
+});
+
+test("deep dive listing: a listing is kept for a minute, a failed or empty one is asked again", async (t) => {
+  const { stateDir } = await setup(t, fakeAdapter());
+  let now = Date.now();
+  const manager = new RunManager({ config, adapters: new Map(), stateDir, now: () => now, reconcileOnStart: false });
+  const listings: (string[] | undefined)[] = [undefined, [], ["a"], ["b"]];
+  let asked = 0;
+  const adapter: Adapter = {
+    ...fakeAdapter(),
+    async describe() {
+      const models = listings[asked++];
+      if (!models) throw new Error("listing failed");
+      return { models, efforts: [], modes: [], agents: [] };
+    },
+  };
+  await assert.rejects(manager.info(adapter), /listing failed/);
+  assert.deepEqual((await manager.info(adapter)).models, []);
+  assert.deepEqual((await manager.info(adapter)).models, ["a"]);
+  now += 59_999;
+  assert.deepEqual((await manager.info(adapter)).models, ["a"]);
+  now += 1;
+  assert.deepEqual((await manager.info(adapter)).models, ["b"]);
+  assert.equal(asked, 4);
 });

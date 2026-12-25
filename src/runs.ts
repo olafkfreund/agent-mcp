@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { z } from "zod";
-import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
+import type { Adapter, BackendInfo, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
 import { EVENT_UNHANDLED, UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
@@ -250,6 +250,7 @@ const QUOTA_TTL_MS = 60_000;
 const QUOTA_READ_MS = 5_000;
 const STATES = new Set<unknown>(RUN_STATES);
 const VERSION_TTL_MS = 30_000;
+const INFO_TTL_MS = 60_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
 const BATCH_GRACE_MS = 5_000;
 /** How much longer a server stop may take for runs still being saved, and the last part of it, for taking them over (#224). */
@@ -291,7 +292,7 @@ function errorCode(error: string, transient: string[]): string {
   if (error.startsWith("unsupported:")) return "unsupported";
   if (error.startsWith("review_diff_failed")) return "review_diff_failed";
   if (error.startsWith("owner_action:")) return "owner_action";
-  if (["agy_settings_changed", "approval_unanswered", "cleanup_failed", "interrupted", "mcp_inventory_unexpected", EVENT_UNHANDLED].includes(error)
+  if (["agy_settings_changed", "approval_unanswered", "backend_start_timeout", "cleanup_failed", "interrupted", "mcp_inventory_unexpected", EVENT_UNHANDLED].includes(error)
     || LAUNCH_REFUSALS.includes(error)) return error;
   if (error.startsWith("tool_rules_unenforced")) return "tool_rules_unenforced";
   if (error.startsWith("effective_settings_mismatch")) return "effective_settings_mismatch";
@@ -415,6 +416,7 @@ export class RunManager {
   private readonly stateDir: string;
   private readonly quotas = new WeakMap<Adapter, Map<string, { until: number; value: Promise<QuotaWindow[] | undefined> }>>();
   private readonly versions = new WeakMap<Adapter, { key?: string; until: number; value: Promise<string | undefined> }>();
+  private readonly infos = new WeakMap<Adapter, { key: string; until: number; value: Promise<BackendInfo> }>();
 
   constructor(options: {
     config: Config;
@@ -904,6 +906,8 @@ export class RunManager {
       if (images && !able.images) throw new PolicyError("images_unsupported", "this backend, mode or kind takes no images");
       if (spec.compact && !able.compact) throw new PolicyError("compact_unsupported", "this backend or mode cannot compact a session");
       if (spec.fork && !able.fork) throw new PolicyError("fork_unsupported", "this backend or mode cannot fork a session");
+      if (spec.output_schema && !able.output_schema) throw new PolicyError("output_schema_unsupported", "this backend, mode or run takes no output schema");
+      if (spec.resume_session && !able.resume) throw new PolicyError("resume_unsupported", "this backend, mode or run cannot resume a session");
       spec.child_mcp = childMcp(roleSettings, kind, able.mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);
@@ -1056,6 +1060,21 @@ export class RunManager {
       this.versions.set(adapter, entry);
       // A failed lookup is asked again.
       void entry.value.then((found) => { if (!found) this.versions.delete(adapter); });
+      cached = entry;
+    }
+    return cached.value;
+  }
+
+  /** The model and agent listing, kept for a minute; a failed listing, or one without models, is asked again. */
+  info(adapter: Adapter): Promise<BackendInfo> {
+    const path = adapter.binary();
+    const key = `${path}\0${fileIdentity(path)}`;
+    let cached = this.infos.get(adapter);
+    if (!cached || cached.key !== key || this.now() >= cached.until) {
+      const entry = { key, until: this.now() + INFO_TTL_MS, value: adapter.describe() };
+      this.infos.set(adapter, entry);
+      const drop = () => { if (this.infos.get(adapter) === entry) this.infos.delete(adapter); };
+      void entry.value.then((found) => { if (!found.models.length) drop(); }, drop);
       cached = entry;
     }
     return cached.value;

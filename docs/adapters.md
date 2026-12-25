@@ -34,7 +34,11 @@ export interface RunHandle {
 - `pid` is the leader of a new process group, so cancel and reaping reach every
   child process. Use `launch` from `src/backends/codex.ts`: it creates the
   group, parses NDJSON, applies the environment exclusions and the herdr
-  wrapper, and shuts the child down.
+  wrapper, and shuts the child down. A record whose handling throws fails that
+  run only, as `backend_event_unhandled`; handling that runs later than the
+  record, such as in a write callback, goes through the returned `guarded`.
+  One output line may hold 64 MiB (counted in characters); a longer one fails
+  the run the same way.
 - `send` rejects with `UnsupportedError` for a `how` the backend lacks.
 - Emit common `RunEvent`s to the sink. Their text is stored in the event log.
 - `BackendOutcome.error` is mapped to a fixed code for callers. Match
@@ -54,6 +58,13 @@ the CLI echoes each message it takes, with the `uuid` the adapter gave it. The
 adapter accepts a steer only after the echo of the run's first prompt, and keeps
 stdin open after a result while a steer has no echo yet (for at most 30 s), because
 the CLI then runs that steer as its next turn. Echoes are never run events.
+
+In the one recording of it (Codex 0.172, not repeated on 0.178) Codex sends no token usage for a native review: a `review`
+without `output_schema`, which includes every chained `review_by: codex` run. Such a run records no usage and lowers
+`observed_runs`. A follow-up on it is an ordinary turn, so the run then records the usage Codex reports for its thread;
+whether that includes the review was not checked. A review with `output_schema` runs as an ordinary turn and has usage.
+Usage reported on a Codex sub-agent's own thread is not added to the run; whether the parent's total includes it was not
+checked against a live Codex.
 
 ## Wiring
 

@@ -350,7 +350,7 @@ type Context = {
   calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
 };
 
-async function describeBackend(id: string, adapter: Adapter, enabled: boolean, at: number) {
+async function describeBackend(manager: RunManager, id: string, adapter: Adapter, enabled: boolean, at: number) {
   const none = {
     models: [] as string[], efforts: [] as string[], modes: [] as string[], agents: [] as string[],
     model_tiers: {} as Record<string, string[]>,
@@ -362,7 +362,7 @@ async function describeBackend(id: string, adapter: Adapter, enabled: boolean, a
   const late = { available: false, version: undefined, problems: ["version check failed or timed out"] };
   const [probe, info] = await Promise.all([
     within(Promise.resolve().then(() => adapter.probe()).catch(() => late), at, () => late),
-    within(Promise.resolve().then(() => adapter.describe()).catch(() => undefined), at, () => undefined),
+    within(Promise.resolve().then(() => manager.info(adapter)).catch(() => undefined), at, () => undefined),
   ]);
   const { models, efforts, modes, agents, model_efforts: rawModelEfforts, model_tiers: rawModelTiers } = info ?? none;
   // Listings come from CLI output, so anything that is not shaped like a name is dropped.
@@ -557,7 +557,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       const backends = await Promise.all(chosen.map(async ([id, adapter]) => {
         const enabled = config.backends[id]?.enabled !== false;
         const [described, windows] = await Promise.all([
-          describeBackend(id, adapter, enabled, at),
+          describeBackend(manager, id, adapter, enabled, at),
           enabled ? within(manager.quota(adapter), at, () => undefined) : undefined,
         ]);
         const quota = windows?.filter((window) => safeName.test(window.name) && Number.isFinite(window.used_percent));
