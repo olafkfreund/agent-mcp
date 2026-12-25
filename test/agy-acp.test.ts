@@ -204,7 +204,7 @@ test("only slash follow-ups receive the literal message prefix (#144)", async (t
     ["/first", "agent-mcp: the next line is a message, not a command.\n  /help", "ordinary"]);
 });
 
-async function harness(t: TestContext, scenario: object) {
+async function harness(t: TestContext, scenario: object, policy?: { transient_errors: string[] }) {
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-acp-"));
   const handles: RunHandle[] = [];
   t.after(async () => {
@@ -216,7 +216,7 @@ async function harness(t: TestContext, scenario: object) {
   await writeFile(join(cwd, "scenario.json"), JSON.stringify(scenario));
   await writeFile(binary, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fakeAcp)} ${quote(join(cwd, "scenario.json"))} ${quote(transcript)} "$@"\n`,
     { mode: 0o700 });
-  const config = configSchema.parse({ backends: { agy: { binary, transport: "acp" } } });
+  const config = configSchema.parse({ backends: { agy: { binary, transport: "acp" } }, ...(policy && { policy }) });
   const adapter = agyAdapter(config);
   const spec: RunSpec = {
     kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "gemini-4-hydrogen-low", role: "worker",
@@ -1941,4 +1941,34 @@ test("agy capabilities report images true for acp and false for print (#207)", (
   const print = agyAdapter(configSchema.parse({ backends: { agy: { transport: "print" } } }));
   assert.equal(acp.capabilities().images, true);
   assert.equal(print.capabilities().images, false);
+});
+
+test("agy acp keeps a fixed failure and no stale answer, and records the RPC error code", { timeout: 40_000 }, async t => {
+  // A failed follow-up turn must not answer with the turn before it.
+  for (const second of [{ promptError: true }, { exitEarly: true }]) {
+    const fake = await harness(t, { turns: [{ chunks: ["first answer"] }, second] });
+    const handle = await fake.start();
+    await handle.send("again", "follow_up");
+    const out = await handle.done;
+    assert.deepEqual([out.status, out.final_text], ["failed", ""], JSON.stringify(second));
+  }
+  const cut = await harness(t, { turns: [{ chunks: ["a"] }, { chunks: ["part"], stopReason: "max_tokens" }] });
+  const handle = await cut.start();
+  await handle.send("again", "follow_up");
+  assert.equal((await handle.done).final_text, "part");
+
+  const policy = { transient_errors: ["SENTINEL_SECRET"] };
+  for (const [scenario, overrides, error] of [
+    [{ turns: [{ chunks: ["x"], stopReason: "max_tokens" }] }, {}, "agy acp turn ended: max_tokens"],
+    [{ capabilities: {} }, { resume_session: "old-session" }, "unsupported: agy acp cannot resume"],
+    [{ turns: [{ promptError: true }] }, {}, "SENTINEL_SECRET"],
+  ] as const) {
+    const fake = await harness(t, { ...scenario, stderrSentinel: true }, policy);
+    assert.equal((await (await fake.start(overrides)).done).error, error);
+  }
+
+  const rpc = await harness(t, { turns: [{ promptError: true }] });
+  const out = await (await rpc.start()).done;
+  assert.equal(out.diagnostic, "agy acp error code -32603 on session/prompt");
+  assert.ok(!JSON.stringify([out, rpc.events]).includes("SENTINEL"));
 });

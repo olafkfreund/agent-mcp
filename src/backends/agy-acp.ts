@@ -532,6 +532,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let servers: string[] = [];
   let failure: string | undefined;
   let transient: string | undefined;
+  let rpcError: string | undefined;
   let stderr = "";
   let turnText = "";
   let finalText = "";
@@ -611,7 +612,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (!waiter) return;
       pending.delete(message.id);
       if (waiter.method === "session/prompt") prompting = false;
-      // agy's error text is never kept: fixed text only.
+      // agy's error text is never kept: fixed text only. The integer code goes to debug.log.
+      const code = (message.error as { code?: unknown } | null | undefined)?.code;
+      if (typeof code === "number" && Number.isInteger(code)) rpcError ??= `agy acp error code ${code} on ${waiter.method}`;
       // A response with neither an error nor a result is not a success.
       if (message.error !== undefined || !("result" in message)) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
       else waiter.resolve(message.result);
@@ -680,6 +683,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
 
   async function prompt(text: string, images?: RunSpec["images"]) {
     turnText = "";
+    finalText = "";
     const blocks: Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }> = [
       { type: "text", text },
       ...(images ?? []).map(({ mime, data }) => ({ type: "image" as const, mimeType: mime, data })),
@@ -874,11 +878,12 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       }
     }
     const error = status !== "failed" ? undefined
-      : transient ?? failure ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
+      // A fixed failure names the cause itself: a stderr match must not relabel it.
+      : (/^(unsupported:|agy acp turn ended:)/.test(failure ?? "") ? failure : undefined) ?? transient ?? failure ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
     if (error) sink({ t: Date.now(), type: "error", text: error });
     return {
       ...exit, exit_code, status, error, final_text: finalText,
-      structured_output, denied_actions: denied, ...(usage && { usage }), session_id: sessionId,
+      structured_output, denied_actions: denied, ...(status === "failed" && rpcError && { diagnostic: rpcError }), ...(usage && { usage }), session_id: sessionId,
     };
   }));
   // A child that exits mid-request must not leave the flow waiting forever.

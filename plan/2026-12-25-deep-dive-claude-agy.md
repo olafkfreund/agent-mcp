@@ -432,6 +432,8 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 - 7: `node --test --test-name-pattern="config|JSON Schema|XDG|doctor" test/config.test.ts test/cli.test.ts` (37 tests, 37 pass), `node --test test/config.test.ts test/cli.test.ts` (90 tests, 90 pass), `npm run lint` and both `tsc` runs pass
 - 8: `node --test --test-name-pattern="command guard|answerPermission" test/agy-acp.test.ts` (8 tests, 8 pass; the guard test takes 41 ms), `node --test test/agy-acp.test.ts` (149 tests, 149 pass), `npm run lint` and both `tsc` runs pass
 - 8 red: `node --test --test-name-pattern="command guard|answerPermission" test/agy-acp.test.ts` before the change: 1 of 8 fails (`the guard took 15665 ms`, limit 2,000); the added allow and deny lines pass on the old code
+- 9: `node --test --test-name-pattern="agy acp|agy ACP|transient" test/agy-acp.test.ts` (52 tests, 52 pass), `node --test test/agy-acp.test.ts` (150 tests, 150 pass), `npm run lint` and both `tsc` runs pass
+- 9 red: `node --test --test-name-pattern="keeps a fixed failure" test/agy-acp.test.ts` before the change: fails (`final_text` was `first answer` after a failed follow-up turn, expected empty)
 
 ## Review triage
 
