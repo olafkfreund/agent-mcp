@@ -668,12 +668,15 @@ Assigned skills are instructions, not code, and only come from trusted folders (
 - **Event logs** hold transcript and backend error text, which may include
   anything the child saw. They are private to your user. Before an event is
   written, agent-mcp replaces text that looks like a secret with
-  `[redacted:<kind>]`: private keys, GitHub, Anthropic, OpenAI, Google, AWS
-  and Slack tokens, JWTs, `Bearer` values, and values assigned to keys such as
-  `api_key`, `token`, `secret` or `password`, also with a prefix
+  `[redacted:<kind>]`: private keys (PEM, PGP and age), GitHub, GitLab, npm,
+  Hugging Face, Stripe, Anthropic, OpenAI, Google (API keys and OAuth access
+  tokens), AWS and Slack tokens, 1Password service account tokens, JWTs,
+  `Bearer` values, `Basic` values after `Authorization`, passwords in URLs
+  (`https://user:password@host`, from 8 to 255 characters), and values assigned
+  to keys such as `api_key`, `token`, `secret` or `password`, also with a prefix
   (`DB_PASSWORD`). An assigned value is recognised from 16 characters on, so a
   short password stays, and at most its first 4,096 characters are replaced.
-  Streamed text is held back until a line is complete, at most 32,768
+  Streamed text is held back at least until a line is complete, at most 32,768
   characters, so a secret split over the pieces of one message is found; one
   split over two messages, or by a tool call between them, is not. A server that
   is killed outright loses the text it still holds from the log. The child's answer is kept as

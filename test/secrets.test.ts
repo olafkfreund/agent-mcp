@@ -7,6 +7,13 @@ const header = "-----BEGIN " + "RSA PRIVATE KEY-----";
 const footer = "-----END " + "RSA PRIVATE KEY-----";
 const segment = "ey" + "J" + "a".repeat(7);
 const body = "b".repeat(20);
+const pgp = ["-----BEGIN " + "PGP PRIVATE KEY BLOCK-----", body, "-----END " + "PGP PRIVATE KEY BLOCK-----"].join("\n");
+const age = "AGE-SECRET-" + "KEY-1" + "Q".repeat(58);
+const vendor: [string, string][] = [
+  ["age", age], ["age", "AGE-SECRET-" + "KEY-PQ-1" + "Q".repeat(58)], ["gitlab", "gl" + "pat-" + body], ["npm", "np" + "m_" + "a".repeat(36)],
+  ["huggingface", "h" + "f_" + "a".repeat(30)], ["stripe", "sk" + "_live_" + body], ["stripe", "rk" + "_live_" + body],
+  ["onepassword", "op" + "s_ey" + "J" + body], ["google_oauth", "ya" + "29." + body],
+];
 
 test("each secret kind masks its value and respects word starts", () => {
   for (const [kind, prefix, value] of [
@@ -15,15 +22,30 @@ test("each secret kind masks its value and respects word starts", () => {
     ["openai", "", "sk-" + "proj-" + body], ["google", "", "AI" + "za" + "x".repeat(35)],
     ["aws", "", "AS" + "IA" + "A".repeat(16)], ["slack", "", "xo" + "xb-" + body],
     ["jwt", "", [segment, segment, body].join(".")], ["bearer", "Bearer ", body],
-    ["assignment", 'CLIENT_SECRET = "', body], ["private_key", "", [header, body, footer].join("\n")],
+    ["assignment", 'CLIENT_SECRET = "', body], ["private_key", "", [header, body, footer].join("\n")], ["private_key", "", pgp],
+    ["basic", "Authorization: Basic ", body],
+    ...vendor.map(([kind, secret]) => [kind, "", secret]),
   ]) {
     assert.deepEqual(maskSecrets(prefix + value), { text: prefix + `[redacted:${kind}]`, kinds: [kind] });
     // An assignment's name may have up to 64 word characters before its keyword.
     const word = kind === "assignment" ? "w".repeat(65) : "word";
     assert.deepEqual(maskSecrets(word + prefix + value), { text: word + prefix + value, kinds: [] });
   }
-  for (const text of [github.slice(0, -1), "token = getToken(request)", "sk-" + body.slice(1)]) {
+  for (const text of [github.slice(0, -1), "token = getToken(request)", "sk-" + body.slice(1), "Basic internationalization support",
+    "Authorization: Basic auth", "http://host:8080/x", "http://host:8080/x@y", "https://user:short@host", "git@host:owner/repository",
+    "-----BEGIN " + "PGP PUBLIC KEY BLOCK-----", ...vendor.map(([, secret]) => secret.slice(0, secret.startsWith("sk") || secret.startsWith("rk") ? 23 : -1))]) {
     assert.deepEqual(maskSecrets(text), { text, kinds: [] });
+  }
+});
+
+test("a password in a URL, a quoted Basic header and a JWT after a hyphen are masked", () => {
+  const quoted = '{"proxy-authorization": "Basic ';
+  assert.deepEqual(maskSecrets(quoted + body + '"}'), { text: quoted + '[redacted:basic]"}', kinds: ["basic"] });
+  for (const [before, after] of [["https://user:", "@host/path"], ["postgres://:", "@host:5432/db"], ["see https://a.b:", "@c, then https://host:8080/x"]]) {
+    assert.deepEqual(maskSecrets(before + body + after), { text: before + "[redacted:url_password]" + after, kinds: ["url_password"] });
+  }
+  for (const before of ["x-", "a-b_c-", "-", "w".repeat(64) + "-"]) {
+    assert.deepEqual(maskSecrets(before + jwt), { text: before + "[redacted:jwt]", kinds: ["jwt"] });
   }
 });
 
@@ -79,6 +101,14 @@ for (const [kind, fragment] of [
   });
 }
 
+test("1 MiB of token starts after hyphens masks in under 500 ms", () => {
+  const text = (segment + "a-").repeat(Math.ceil(1024 * 1024 / 12));
+  const start = performance.now();
+  maskSecrets(text);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 500, `${elapsed} ms`);
+});
+
 /** What the log would hold for these pieces, and the most text that was held back at once. */
 function stream(pieces: Iterable<string>) {
   const masker = new StreamMask();
@@ -99,7 +129,8 @@ const secrets: [string, string][] = [
   ["github", github], ["github", "github_" + "pat_" + "x_".repeat(11)], ["anthropic", "sk-" + "ant-" + body],
   ["openai", "sk-" + "proj-" + body], ["google", "AI" + "za" + "x".repeat(35)], ["aws", "AK" + "IA" + "A".repeat(16)],
   ["slack", "xo" + "xb-" + body], ["jwt", jwt], ["bearer", "Bearer " + body], ["assignment", "DB_PASSWORD=" + body],
-  ["assignment", '"access_token"\n :\n\n "' + body + '"'], ["assignment+github", "token:\n" + github], ["private_key", pem],
+  ["assignment", '"access_token"\n :\n\n "' + body + '"'], ["assignment+github", "token:\n" + github], ["private_key", pem], ["private_key", pgp],
+  ["jwt", "x-" + jwt], ["basic", "Authorization: Basic " + body], ["url_password", "https://user:" + body + "@host"], ...vendor,
 ];
 
 for (const [kind, secret] of secrets) {
@@ -201,3 +232,14 @@ for (const [name, fragment] of [
     assert.ok(elapsed < 2000, `${elapsed} ms`);
   });
 }
+
+test("20,000 streamed lines that begin a key are masked in under 4000 ms", () => {
+  const lines = Array<string>(20_000).fill("-----BEGIN " + "PRIVATE KEY-----\n");
+  const expected = maskSecrets(lines.join("")).text;
+  const start = performance.now();
+  const { text, held } = stream(lines);
+  const elapsed = performance.now() - start;
+  assert.ok(text === expected);
+  assert.ok(held <= 32 * 1024, `${held} characters`);
+  assert.ok(elapsed < 4000, `${elapsed} ms`);
+});

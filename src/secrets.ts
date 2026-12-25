@@ -16,12 +16,23 @@ const patterns: [string, RegExp][] = [
   ["google", /(?<!\w)AIza[0-9A-Za-z_-]{35}/g],
   ["aws", /(?<!\w)(?:AKIA|ASIA)[0-9A-Z]{16}/g],
   ["slack", /(?<!\w)xox[abprs]-[A-Za-z0-9-]{10,255}/g],
-  ["jwt", /(?<!\w)eyJ[A-Za-z0-9_-]{7,4093}\.eyJ[A-Za-z0-9_-]{7,4093}\.[A-Za-z0-9_-]{10,4096}/g],
+  // Starts once per run of token characters: trying each "eyJ" in a long run would take quadratic time.
+  ["jwt", /(?<![\w-])(?:[\w-]{0,64}-)?(eyJ[A-Za-z0-9_-]{7,4093}\.eyJ[A-Za-z0-9_-]{7,4093}\.[A-Za-z0-9_-]{10,4096})/g],
   ["bearer", /(?<!\w)Bearer ([A-Za-z0-9+/=_.~-]{20,4096})/g],
+  ["age", /(?<!\w)AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{58,255}/g],
+  ["basic", /(?<!\w)Authorization["']?[ \t]{0,16}[:=][ \t]{0,16}["']?Basic ([A-Za-z0-9+/=]{8,4096})/gi],
+  // A capture must end where the match ends, so the "@" is only looked at.
+  ["url_password", /:\/\/[^\s/:@]{0,255}:([^\s/@]{8,255})(?=@)/g],
+  ["gitlab", /(?<!\w)glpat-[A-Za-z0-9_.-]{20,255}/g],
+  ["npm", /(?<!\w)npm_[A-Za-z0-9]{36}/g],
+  ["huggingface", /(?<!\w)hf_[A-Za-z0-9]{30,255}/g],
+  ["stripe", /(?<!\w)[sr]k_live_[A-Za-z0-9]{16,255}/g],
+  ["onepassword", /(?<!\w)ops_eyJ[A-Za-z0-9+/=_-]{20,4096}/g],
+  ["google_oauth", /(?<!\w)ya29\.[A-Za-z0-9_-]{20,2048}/g],
   ["assignment", new RegExp(`${label}${separator}([A-Za-z0-9+/=_.-]{16,4096})`, "gi")],
 ];
 
-const pemMarker = /(?<!\w)-----(BEGIN|END) ([A-Z0-9 -]{0,64}PRIVATE KEY)-----/g;
+const pemMarker = /(?<!\w)-----(BEGIN|END) ([A-Z0-9 -]{0,64}PRIVATE KEY(?: BLOCK)?)-----/g;
 const PEM_MAX = 16 * 1024;
 
 /** The matches from an index on; the lookbehinds still see the text before it. */
@@ -102,6 +113,8 @@ export class StreamMask {
   private covered = new Map<string, number>();
   /** The key block that nothing can be released before the end of, so that it is not searched again for each of its lines. */
   private block?: { closing: string; end: number; searched: number };
+  /** The length held after the last release. A long rest is searched again only once it has grown by a sixteenth. */
+  private rest = 0;
 
   /** Adds a piece and returns what can be released, masked. */
   feed(piece: string): string {
@@ -113,6 +126,8 @@ export class StreamMask {
       block.searched = held.length - block.closing.length;
       return "";
     }
+    if (!full && !block && held.length - this.rest < this.rest / 16) return "";
+    this.rest = 0;
     this.block = undefined;
     const spans = findSecrets(held, index, this.covered);
     let to = full ? held.length - HELD_TAIL : 0;
@@ -136,6 +151,7 @@ export class StreamMask {
     }
     const { text, covered } = mask(held, spans, index, to);
     this.held = held.slice(to - 1);
+    this.rest = this.held.length;
     this.index = 1;
     this.covered = new Map([...covered].map(([kind, end]) => [kind, end - to + 1]));
     return text;
@@ -148,6 +164,7 @@ export class StreamMask {
     this.index = 0;
     this.covered.clear();
     this.block = undefined;
+    this.rest = 0;
     return text;
   }
 }

@@ -452,6 +452,11 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   fail (`cat ~u/.ssh/x` got no label).
 - 9: `node --test` per file: agy-acp 150 pass, denials 5, agy 31, claude 46, runs 321, doctor 5, probes 11; no failures. `npm run lint` and both
   `npx tsc --noEmit` clean.
+- 10 red: `node --test test/secrets.test.ts` (old src) → 16 fail: the kinds test, the URL test, the split test of each new kind, 1 MiB of
+  `eyJaaaaaaaa-` (2,151 ms, limit 500) and 20,000 streamed `BEGIN PRIVATE KEY` lines (14,944 ms, limit 4,000).
+- 10: `node --test` per file: secrets 53 pass (the two timed tests 24 ms and 691 ms), runs 321, package 8; no failures. 12,000 further random
+  rounds of stream against whole text from another seed: no difference. `npm run lint` and both `npx tsc --noEmit` clean. gitleaks is not
+  installed here, so the test file was not scanned.
 
 ## Review triage
 
