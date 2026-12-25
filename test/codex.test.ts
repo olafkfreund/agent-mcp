@@ -1271,6 +1271,37 @@ test("Codex tool discovery runs in the run's launch context and follows paginati
   ]);
 });
 
+test("deep dive discovery: one app-server answers for every server with tool rules", { timeout: 60_000 }, async (t) => {
+  const rules = { allowed: { allow: ["get"] }, nested: { block: ["search"] } } as RunSpec["child_mcp_tools"];
+  const nested = (tools: string[], extra: Row = {}) => row(tools, { name: "nested", ...extra });
+  const allowed = [page([row(["get", "status"])])];
+  const fake = await ruled(t, {
+    server: { allowed, nested: [page([], "1"), page([nested(["recent", "search"])])] },
+    thread: [page([row(["get"]), nested(["recent"])])],
+  });
+  const result = await (await fake.start({ child_mcp_tools: rules })).done;
+  assert.equal(result.status, "succeeded");
+  const launched = (await fake.argv()).filter((args) => args.includes("app-server"));
+  assert.equal(launched.length, 2, "one discovery and one run");
+  assert.ok(!launched[0].some((arg) => arg.includes("enabled_tools")));
+  assert.deepEqual(launched[1].filter((arg) => arg.includes("enabled_tools")),
+    ['mcp_servers.allowed.enabled_tools=["get"]', 'mcp_servers.nested.enabled_tools=["recent"]']);
+  // A bad answer for the last server still refuses the run, whatever the first one said.
+  const refusals: [string, unknown[]][] = [
+    ["missing row", [page([])]],
+    ["another server's row", [page([row(["recent"])])]],
+    ["toolsError", [page([nested([], { toolsError: "failed" })])]],
+    ["pluginId", [page([nested(["recent"], { pluginId: "p" })])]],
+    ["environmentId", [page([nested(["recent"], { environmentId: "e" })])]],
+    ["error reply", [{ error: "unknown method" }]],
+  ];
+  for (const [label, pages] of refusals) {
+    const refused = await ruled(t, { server: { allowed, nested: pages } });
+    await assert.rejects(refused.start({ child_mcp_tools: rules }), /^Error: tool_rules_unenforced/, label);
+    assert.ok(!(await refused.messages()).some(({ method }) => method === "thread/start"), label);
+  }
+});
+
 test("Codex refuses tool rules it cannot enforce before any turn starts (#114)", { timeout: 60_000 }, async (t) => {
   const refusals: [string, { server?: Record<string, unknown[]> }, Partial<RunSpec>?, string[]?][] = [
     ["toolsError", { server: { allowed: [page([row([], { toolsError: "failed" })])] } }],

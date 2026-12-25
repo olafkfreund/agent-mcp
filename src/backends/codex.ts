@@ -1084,11 +1084,21 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     const listed = new Set((await servers).map(({ name }) => name));
     for (const server of ruled) {
       if (!listed.has(server)) throw new Error(`tool_rules_unenforced: ${server} is not in codex mcp list`);
-      const rows = await inspect(spec.env, (rpc) => statusRows(rpc.request, { serverName: server, detail: "toolsAndAuthOnly" }),
-        { binary: spec.binary ?? binary(), args: [...profile, ...overrides], cwd: spec.cwd, timeoutMs: options.discoveryTimeoutMs ?? 15_000 })
-        .catch(() => {
-          throw new Error("tool_rules_unenforced: Codex tool discovery failed");
-        });
+    }
+    // One app-server answers for all of them; each server adds its share to the time limit.
+    const catalogs = !ruled.length ? new Map<string, StatusRow[]>() : await inspect(spec.env, async (rpc) => {
+      const found = new Map<string, StatusRow[]>();
+      for (const server of ruled) {
+        found.set(server, await statusRows(rpc.request, { serverName: server, detail: "toolsAndAuthOnly" }));
+      }
+      return found;
+    }, {
+      binary: spec.binary ?? binary(), args: [...profile, ...overrides], cwd: spec.cwd,
+      timeoutMs: (options.discoveryTimeoutMs ?? 15_000) * ruled.length,
+    }).catch(() => {
+      throw new Error("tool_rules_unenforced: Codex tool discovery failed");
+    });
+    for (const [server, rows] of catalogs) {
       const [row] = rows;
       if (rows.length !== 1 || row.name !== server || row.toolsError !== null) {
         throw new Error("tool_rules_unenforced: Codex tool discovery failed");

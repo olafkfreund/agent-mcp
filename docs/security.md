@@ -308,7 +308,7 @@ enforce it is refused with `tool_rules_unenforced`.
 | Backend | How |
 | --- | --- |
 | Claude | a `PreToolUse` hook on `mcp__.*`, carrying the rules in its command. It blocks a refused call, and fails closed on any input it can't read |
-| Codex (app-server) | the server's tools are discovered first, in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the same walk of the thread's own inventory checks that list and the allow-list (#146) |
+| Codex (app-server) | the servers' tools are discovered first, by one app-server in the run's own launch context, and only the allowed ones are written to `enabled_tools`. Before the first turn the same walk of the thread's own inventory checks that list and the allow-list (#146) |
 | Codex (exec mode, or a profile) | refused: exec mode has no thread to check |
 | agy (ACP) | each `call_mcp_tool` permission request is checked by its `ToolName`; a ruled server's call without one is refused |
 | agy (`transport: "print"`) | refused: deny rules can't express an allow list |
