@@ -60,7 +60,7 @@ export async function reviewDiff(cwd: string, target: ReviewTarget): Promise<str
   let { text, length } = target.startsWith("commit:")
     ? await reviewGit(cwd, "show", ["--format=medium", "--no-notes", "--no-show-signature", ...flags, sha, "--", "."])
     : await reviewGit(cwd, "diff", [...flags, sha, "--", "."]);
-  if (target === "uncommitted") {
+  if (!target.startsWith("commit:")) {
     const heading = "Untracked files (content not included):\n";
     const remaining = REVIEW_DIFF_CAP - text.length;
     const names = await reviewGit(cwd, "ls-files", ["--others", "--exclude-standard", "-z", "--", "."],
