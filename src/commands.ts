@@ -128,6 +128,7 @@ async function runOnce(args: string[]): Promise<number> {
     "service-tier": text, tier: text, route: text, "escalated-from": text,
     mode: text, agent: text, "review-target": text, "resume-session": text, fork: { type: "boolean" }, compact: { type: "boolean" }, image: { type: "string", multiple: true }, "output-schema": text,
     "timeout-s": text, "wait-s": text, "dry-run": { type: "boolean" }, skill: { type: "string", multiple: true },
+    worktree: text, "review-by": text, "read-dir": { type: "string", multiple: true },
   });
   const dry = values["dry-run"] === true;
   if (!values.kind) throw new UsageError("run needs --kind");
@@ -141,11 +142,13 @@ async function runOnce(args: string[]): Promise<number> {
     : await input("prompt-file", values["prompt-file"], (content) => content);
   const schema = values["output-schema"] === undefined ? undefined
     : await input("output-schema", values["output-schema"], (content): unknown => JSON.parse(content));
+  const absolute = (path: string) => isAbsolute(path) ? path : `${process.cwd()}/${path}`;
   const request = {
     backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
     role: values.role, model: values.model, effort: values.effort, mode: values.mode, agent: values.agent,
     service_tier: values["service-tier"], tier: values.tier, route: values.route, escalated_from: values["escalated-from"], skills: values.skill,
-    review_target: values["review-target"], resume_session: values["resume-session"], fork: values.fork, compact: values.compact, images: values.image?.map((path) => isAbsolute(path) ? path : `${process.cwd()}/${path}`), output_schema: schema,
+    review_target: values["review-target"], resume_session: values["resume-session"], fork: values.fork, compact: values.compact, images: values.image?.map(absolute), output_schema: schema,
+    worktree: values.worktree, review_by: values["review-by"], read_dirs: values["read-dir"]?.map(absolute),
     timeout_s: integer(values["timeout-s"], "timeout-s"),
     // Omitted: the manager uses config.defaults.wait_s, as for an MCP call (#38).
     wait_s: values["wait-s"] === undefined ? undefined : Math.min(50, integer(values["wait-s"], "wait-s")!),
@@ -205,6 +208,11 @@ async function runOnce(args: string[]): Promise<number> {
     print({
       run_id, state: run.state, reason: run.reason, error: result?.error, verdict: result?.verdict,
       session_id: result?.session_id, changed_files: result?.changed_files ?? [],
+      // The review's text is another agent's output: left out.
+      worktree: result?.worktree, review: result?.review && {
+        run_id: result.review.run_id, backend: result.review.backend, state: result.review.state,
+        reason: result.review.reason, error: result.review.error,
+      },
     });
     return run.state === "succeeded" ? 0 : 1;
   } finally {

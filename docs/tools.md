@@ -793,7 +793,16 @@ agent-mcp worktree clean --confirm <token>
   `succeeded`; Ctrl-C cancels. It spends model turns. Other options:
   `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--tier`,
   `--escalated-from`, `--mode`, `--agent`, `--review-target`,
-  `--resume-session`, `--output-schema` (a file), `--skill` (repeatable), `--timeout-s` and `--wait-s`.
+  `--resume-session`, `--output-schema` (a file), `--skill` (repeatable), `--timeout-s` and `--wait-s`,
+  `--image` (repeatable), `--compact`, `--worktree <base>`, `--review-by <backend>`
+  and `--read-dir` (repeatable). A relative `--image` or `--read-dir` path is
+  resolved against the current directory, not `--cwd`.
+  With `--worktree` the line has `worktree` (`path` and `branch`). With
+  `--review-by` it has `review`: the reviewer's `run_id`, `backend`, `state`,
+  `reason` and `error`, never its text (read it with `runs result`). The exit
+  status follows the implement run's own state, not the review's.
+  `-h` or `--help` prints the usage only as the first argument after `run`;
+  anywhere else it is a failure like any other bad input.
   If the run's record disappears while it waits, the backend is stopped and
   the line is `{"run_id":"…","state":"failed","reason":"run_not_found"}`.
 - `agent-mcp run --dry-run --kind ask --backend codex` checks admission only

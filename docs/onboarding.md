@@ -225,6 +225,12 @@ From a session, on the main checkout. `cwd` must be an absolute path:
  "prompt":"In calc.py, make average() raise ValueError(\"average of an empty list\") on an empty input, and use statistics.fmean so large floats don't overflow. Keep the change minimal."}
 ```
 
+The same from a shell, waiting for both runs:
+
+```bash
+agent-mcp run --kind implement --worktree HEAD --review-by codex --prompt "In calc.py, make average() raise ValueError on an empty input."
+```
+
 `worktree: "HEAD"` makes agent-mcp create a new branch and a linked
 worktree (a second checkout of the same repository, in its own folder) from
 `HEAD`. The agent works there, not in your checkout. The first reply comes at once:

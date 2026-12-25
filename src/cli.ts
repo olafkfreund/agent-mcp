@@ -23,6 +23,8 @@ Commands:
           [--service-tier default|priority] [--tier T] [--route C[/D]] [--escalated-from ID] [--skill NAME]...
           [--review-target T] [--resume-session S [--fork]] [--output-schema F]
           [--timeout-s N] [--wait-s N]
+          [--worktree <base>] [--review-by <backend>] [--read-dir <dir>]...
+          [--image F]... [--compact]
   run     --dry-run [--backend X] --kind K [the run options above]: admission
           only, no prompt needed; exit 0 admitted, 1 refused, 2 usage
   runs    [list [--state S] [--limit N]] | show <id>
@@ -44,16 +46,25 @@ Options:
 `;
 
 /** A parse error's own message can quote the file; such errors carry a fixed one to print instead. */
+/** The commands that take help anywhere among their arguments. Not `tool-gate`, and `run` has its own rule. */
+const HELPABLE = { serve: 1, doctor: 1, install: 1, config: 1, runs: 1, worktree: 1, project: 1 };
+
 const printable = (error: Error & { publicMessage?: string }) => error.publicMessage ?? error.message;
 const terminalSafe = (text: string) =>
   text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 
 export function main(argv: string[]): number | Promise<number> {
-  const [command = "serve"] = argv;
+  const [command = "serve", ...rest] = argv;
+  const isHelp = (arg: string | undefined) => arg === "--help" || arg === "-h";
+  // `run` is for scripts: help only as its first argument, so a prompt of -h can never look like success.
+  const help = isHelp(command) || command === "help"
+    || (command === "run" ? isHelp(rest[0]) : Object.hasOwn(HELPABLE, command) && rest.some(isHelp));
+  if (help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (argv.length === 0 && process.stdin.isTTY) process.stderr.write("agent-mcp: serving MCP on stdin; see agent-mcp --help\n");
   switch (command) {
-    case "--help":
-      process.stdout.write(USAGE);
-      return 0;
     case "--version": {
       const pkg = readFileSync(new URL("../package.json", import.meta.url), "utf8");
       process.stdout.write(`${JSON.parse(pkg).version}\n`);

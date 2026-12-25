@@ -2258,3 +2258,64 @@ test("doctor --probe-if-changed releases the probe lock when a check throws, and
   assert.equal(await main(["doctor", "--probe", "--probe-if-changed"]), 2);
   err.mock.restore();
 });
+
+test("every help form prints the usage and exits 0; run takes help only first", { timeout: 60_000 }, async (t) => {
+  const { root, env } = await home(t);
+  const forms = [["-h"], ["help"], ["run", "--help"], ["run", "-h"], ["serve", "--help"], ["doctor", "-h"], ["install", "--help"],
+    ["config", "-h"], ["runs", "--help"], ["runs", "show", "x", "-h"], ["runs", "--active", "--help"], ["worktree", "--help"], ["project", "check", "-h"]];
+  for (const form of forms) {
+    const answer = await exec([cli, ...form], env, root);
+    assert.equal(answer.code, 0, `${form.join(" ")}: ${answer.stderr}`);
+    assert.match(answer.stdout, /^Usage: agent-mcp/, form.join(" "));
+  }
+  assert.equal((await exec([cli, "nope", "--help"], env, root)).code, 2);
+  // `run` is for scripts: a later -h is a failure, so a prompt of -h can never look like success.
+  const late = await exec([cli, "run", "--kind", "ask", "--prompt", "-h"], env, root);
+  assert.equal(late.code, 1);
+  assert.equal(late.stdout, `{"state":"failed","reason":"invalid_input"}\n`);
+});
+
+test("run takes worktree and review options and prints where it worked", { timeout: 60_000 }, async (t) => {
+  const { root, env, script } = await dryHome(t);
+  // A reviewer that cannot start: the test must never reach a codex on PATH.
+  const codex = await script("codex", "exit 1");
+  const trace = join(root, "trace.ndjson");
+  await writeFile(trace, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok" } }));
+  const agy = await script("agy", `[ "$1" = --version ] && { echo ${agyTestedVersion}; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", trace]))}
+# Only the run itself writes: a quota probe in the worktree comes before the baseline snapshot.
+case "$1 $PWD" in --input-format*/worktrees/*) echo changed > new.txt ;; esac
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  const repo = join(root, "repo");
+  const git = (...args: string[]) => new Promise<void>((resolve, reject) => execFile("git",
+    ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false", ...args],
+    (error) => error ? reject(error) : resolve()));
+  await mkdir(repo);
+  await git("init", "-q", "-b", "main");
+  await git("commit", "-qm", "base", "--allow-empty");
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "print", binary: agy, enabled: true }, codex: { binary: codex, enabled: true } },
+    roles: { explorer: { agy: { model: "m" } }, worker: { agy: { model: "m" } } },
+  }));
+  const run = async (...args: string[]) => {
+    const answer = await exec([cli, "run", "--backend", "agy", "--cwd", repo, ...args], env, root);
+    return { ...answer, line: JSON.parse(answer.stdout) };
+  };
+  const dry = await run("--kind", "implement", "--dry-run", "--worktree", "HEAD", "--review-by", "codex");
+  assert.equal(dry.code, 0, dry.stdout + dry.stderr);
+  assert.deepEqual([dry.line.worktree, dry.line.review_by], ["new", "codex"]);
+  // A relative read dir is resolved against the current directory, not --cwd.
+  await mkdir(join(root, "extra"));
+  const read = await run("--kind", "ask", "--dry-run", "--read-dir", "extra", "--read-dir", "missing");
+  assert.equal(read.line.reason, "invalid_request", read.stdout);
+  assert.equal((await run("--kind", "ask", "--dry-run", "--read-dir", "extra")).line.admitted, true);
+  const plain = await run("--kind", "ask", "--prompt", "hi");
+  assert.deepEqual(Object.keys(plain.line).filter((key) => key === "worktree" || key === "review"), [], plain.stdout);
+  const made = await run("--kind", "implement", "--prompt", "hi", "--worktree", "HEAD", "--review-by", "codex");
+  assert.ok(made.line.worktree?.path, made.stdout + made.stderr);
+  assert.equal((await stat(made.line.worktree.path)).isDirectory(), true);
+  // The reviewer's run is named; its text is left out, and its failure does not change the exit status.
+  assert.equal(made.code, 0, made.stdout);
+  assert.ok(Object.keys(made.line.review).every((key) => ["run_id", "backend", "state", "reason", "error"].includes(key)), made.stdout);
+  assert.deepEqual([made.line.review.backend, made.line.review.state], ["codex", "failed"], made.stdout);
+});
