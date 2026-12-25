@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
+import { progress } from "../src/report.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
@@ -1484,7 +1485,7 @@ async function waitStore(t: TestContext) {
   const manager = manage();
   const wait = (after_event?: number, wait_s = 0, until: "event" | "terminal" = "event", deadlineAt = Infinity) =>
     manager.status("wait", { after_event, wait_s, until, deadlineAt });
-  return { wait, finish, log: join(dir, "events.ndjson"), now: at(0) };
+  return { wait, finish, manager, log: join(dir, "events.ndjson"), now: at(0) };
 }
 
 test("until terminal without a cursor returns the line count and no events", async (t) => {
@@ -1494,6 +1495,20 @@ test("until terminal without a cursor returns the line count and no events", asy
   assert.deepEqual([bare?.events, bare?.after_event], [[], 250]);
   const first = await wait(0, 0, "terminal");
   assert.deepEqual([first?.events.length, first?.after_event], [100, 100]);
+});
+
+test("a tick reads only the log lines it has not read", async (t) => {
+  const { log, manager } = await waitStore(t);
+  const call = JSON.stringify({ t: 1, type: "tool_call", name: "read" }) + "\n";
+  await writeFile(log, call + call);
+  const tail = { cursor: { offset: 0, partial: Buffer.alloc(0) }, activity: progress() };
+  assert.equal(await manager.describe("wait", tail), "running, 2 tool calls, last read");
+  await writeFile(log, "x".repeat(2 * call.length - 1) + "\n" + call);
+  assert.equal(await manager.describe("wait", tail), "running, 3 tool calls, last read");
+  // A page counts a damaged line and leaves out a partial last one.
+  await writeFile(log, call + "{torn\n" + call + '{"t":2');
+  const page = await manager.events("wait", 1, 10);
+  assert.deepEqual([page?.events.length, page?.total, page?.next], [1, 3, undefined]);
 });
 
 test("consecutive message deltas are one counted entry", async (t) => {

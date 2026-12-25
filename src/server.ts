@@ -19,7 +19,7 @@ import { PolicyError } from "./policy.ts";
 import { ACP_PROBE_KEY, gateState, guardFor, probeFor, readProbes, type BackendProbe, type Probes } from "./probes.ts";
 import type { Fields } from "./notify.ts";
 import { dropUnknownKeys } from "./reply-fit.ts";
-import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
+import { RunManager, batchRequestSchema, newTail, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
 import { progressFiles, serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
@@ -550,12 +550,13 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     let ticks = 0;
     let said: string | undefined;
     let asking = false;
+    const tail = newTail();
     // A tick sends the latest answer, so one that arrives after done() is never sent.
     const timer = setInterval(() => {
       ticks++;
       if (live.run_id && !asking) {
         asking = true;
-        manager.describe(live.run_id).then((text) => { said = text; }, () => {
+        manager.describe(live.run_id, tail).then((text) => { said = text; }, () => {
           said = undefined;
           log("progress: a run could not be described");
         })

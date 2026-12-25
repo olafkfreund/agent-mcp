@@ -77,6 +77,11 @@ function missingFile(error: NodeJS.ErrnoException): undefined {
   if (error.code !== "ENOENT") throw error;
 }
 
+/** Where one reader of a run's event log has got to, and what it has counted so far. */
+export function newTail() {
+  return { cursor: { offset: 0, partial: Buffer.alloc(0) }, activity: progress() };
+}
+
 async function resolveNearest(path: string): Promise<string> {
   let cur = path.replace(/(?<=.)\/+$/, "");
   const tail: string[] = [];
@@ -1766,12 +1771,16 @@ export class RunManager {
   /** One page of a run's full event log, which holds transcript text. */
   async events(id: string, after: number, limit: number, options?: Partial<Deadline>) {
     if (!(await this.get(id, options))) return;
-    const lines = await this.bounded(this.log(id), options);
-    const page = lines.slice(after, after + limit);
+    let total = 0;
+    const page: string[] = [];
+    await this.bounded(readNewLines(join(this.dir(id), "events.ndjson"), newTail().cursor, (line) => {
+      if (total >= after && page.length < limit) page.push(line);
+      total++;
+    }).catch(missingFile), options);
     // A damaged line is skipped, but the cursor counts it (#222).
     const events = page.map(parsed).filter((event) => event !== undefined) as RunEvent[];
     const next = after + page.length;
-    return { events, total: lines.length, ...(next < lines.length && { next }) };
+    return { events, total, ...(next < total && { next }) };
   }
 
   /** Stops every run this server owns, because the stdio server is going away. */
@@ -1911,16 +1920,6 @@ export class RunManager {
     return found as T;
   }
 
-  private async log(id: string): Promise<string[]> {
-    const log = await readFile(join(this.dir(id), "events.ndjson"), "utf8").catch((error) => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return "";
-    });
-    const lines = log.split("\n");
-    lines.pop(); // A concurrent append may still be writing its last line.
-    return lines;
-  }
-
   async status(id: string, options: Deadline & { after_event?: number; wait_s?: number; until?: "event" | "terminal" }) {
     const at = this.deadline(options);
     // The poll ends 300 ms early, so that its last read, with progress, beats the deadline.
@@ -1932,15 +1931,14 @@ export class RunManager {
   }
 
   /** One line for a progress notification (#66): fixed words, counts and checked names only. */
-  async describe(id: string): Promise<string | undefined> {
+  async describe(id: string, tail = newTail()): Promise<string | undefined> {
     const meta = await this.meta(id);
     if (!meta || !STATES.has(meta.state)) return;
     const waiting = meta.state === "queued" ? validWaiting(meta.waiting_on) : undefined;
     if (waiting) return `queued, waiting on ${waiting}`;
     if (!ACTIVE.has(meta.state)) return meta.state;
-    const activity = progress();
-    for (const line of await this.log(id)) activity.add(line);
-    const { tool_calls, last_tool, files_changed } = activity.value();
+    await readNewLines(join(this.dir(id), "events.ndjson"), tail.cursor, (line) => tail.activity.add(line)).catch(missingFile);
+    const { tool_calls, last_tool, files_changed } = tail.activity.value();
     const files = files_changed === undefined ? "" : `, ${files_changed} file${files_changed === 1 ? "" : "s"} changed`;
     return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}${files}`;
   }
