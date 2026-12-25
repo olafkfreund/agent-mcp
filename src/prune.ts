@@ -264,6 +264,69 @@ export async function prune(
   return { runs, batches, previews };
 }
 
+type ClaimItem = {
+  id: string;
+  path: string;
+  what: "file" | "run";
+  /** The path of the claim under this owner. */
+  claim: (uuid: string) => string;
+  recheck: (claim: string) => Promise<boolean>;
+  putBack: typeof putBackFile;
+  remove: (claim: string) => Promise<void>;
+};
+
+/** Claims one expired item under an owner record, checks the claim again, and deletes it or puts it back (#183). */
+async function claimAndDelete(
+  store: PruneStore, item: ClaimItem, hooks?: PruneHooks,
+): Promise<"deleted" | "kept" | "no_owner"> {
+  const { id, path, what } = item;
+  const owner = await publishOwner(store.stateDir).catch(() => undefined);
+  if (!owner) {
+    process.stderr.write("agent-mcp: could not publish prune owner\n");
+    return "no_owner";
+  }
+  // The rename is the claim: when two servers prune at once, only one of them gets it.
+  const claim = item.claim(owner.uuid);
+  try {
+    await rename(path, claim);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write(`agent-mcp: could not claim a ${what} to prune\n`);
+    await owner.release();
+    return "kept";
+  }
+  let committed = false;
+  try {
+    await hooks?.afterClaim?.(id, claim);
+    if (await item.recheck(claim)) {
+      await hooks?.afterCheck?.(id, claim);
+      await owner.commit();
+      committed = true;
+    }
+  } catch {
+    process.stderr.write(`agent-mcp: could not recheck or commit ${what} prune claim\n`);
+  }
+  if (!committed) {
+    const restored = await item.putBack(claim, path);
+    if ("left" in restored) {
+      process.stderr.write(`agent-mcp: prune left ${restored.left} in place (failed to put back claim)\n`);
+      await owner.abandon();
+    } else {
+      await owner.release();
+    }
+    return "kept";
+  }
+  try {
+    await hooks?.afterCommit?.();
+    await item.remove(claim);
+  } catch {
+    process.stderr.write(`agent-mcp: prune left ${claim} in place (failed to delete committed claim)\n`);
+    await owner.abandon();
+    return "kept";
+  }
+  await owner.release();
+  return "deleted";
+}
+
 /**
  * Removes the `<id>.json` regular files of a state subdirectory whose JSON passes `expired`; counts them.
  * Only a file that looks expired is claimed, under an owner record, and it is deleted only if the claim passes again (#183).
@@ -307,50 +370,14 @@ async function pruneFiles(
       count++;
       continue;
     }
-    const owner = await publishOwner(store.stateDir).catch(() => undefined);
-    if (!owner) {
-      process.stderr.write("agent-mcp: could not publish prune owner\n");
-      break;
-    }
-    const claim = join(dir, `.pruning-${id}-${owner.uuid}.json`);
-    try {
-      await rename(path, claim);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not claim a file to prune\n");
-      await owner.release();
-      continue;
-    }
-    let committed = false;
-    try {
-      await hooks?.afterClaim?.(id, claim);
-      if (await isExpired(claim, id)) {
-        await hooks?.afterCheck?.(id, claim);
-        await owner.commit();
-        committed = true;
-      }
-    } catch {
-      process.stderr.write("agent-mcp: could not recheck or commit file prune claim\n");
-    }
-    if (!committed) {
-      const restored = await putBackFile(claim, path);
-      if ("left" in restored) {
-        process.stderr.write(`agent-mcp: prune left ${restored.left} in place (failed to put back claim)\n`);
-        await owner.abandon();
-      } else {
-        await owner.release();
-      }
-      continue;
-    }
-    try {
-      await hooks?.afterCommit?.();
-      await unlink(claim);
-      count++;
-    } catch {
-      process.stderr.write(`agent-mcp: prune left ${claim} in place (failed to delete committed claim)\n`);
-      await owner.abandon();
-      continue;
-    }
-    await owner.release();
+    const outcome = await claimAndDelete(store, {
+      id, path, what: "file",
+      claim: (uuid) => join(dir, `.pruning-${id}-${uuid}.json`),
+      recheck: (claim) => isExpired(claim, id),
+      putBack: putBackFile, remove: unlink,
+    }, hooks);
+    if (outcome === "no_owner") break;
+    if (outcome === "deleted") count++;
   }
   return count;
 }
@@ -383,53 +410,18 @@ async function pruneRuns(
       count++;
       continue;
     }
-    const owner = await publishOwner(store.stateDir).catch(() => undefined);
-    if (!owner) {
-      process.stderr.write("agent-mcp: could not publish prune owner\n");
-      break;
-    }
-    // The rename is the claim: when two servers prune at once, only one of them gets it.
-    const claimed = join(directory, `.pruning-${entry.name}-${owner.uuid}`);
-    try {
-      await rename(dir, claimed);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write("agent-mcp: could not claim a run to prune\n");
-      await owner.release();
-      continue;
-    }
-    let committed = false;
-    try {
-      await hooks?.afterClaim?.(entry.name, claimed);
+    const outcome = await claimAndDelete(store, {
+      id: entry.name, path: dir, what: "run",
+      claim: (uuid) => join(directory, `.pruning-${entry.name}-${uuid}`),
       // Remove only what was checked: same directory (device and inode) and still an expired, finished run.
-      const now = await expired(claimed, entry.name, cutoff);
-      if (now && now.dev === seen.dev && now.ino === seen.ino) {
-        await hooks?.afterCheck?.(entry.name, claimed);
-        await owner.commit();
-        committed = true;
-      }
-    } catch {
-      process.stderr.write("agent-mcp: could not recheck or commit run prune claim\n");
-    }
-    if (!committed) {
-      const restored = await putBackDir(claimed, dir);
-      if ("left" in restored) {
-        process.stderr.write(`agent-mcp: prune left ${restored.left} in place (failed to put back claim)\n`);
-        await owner.abandon();
-      } else {
-        await owner.release();
-      }
-      continue;
-    }
-    try {
-      await hooks?.afterCommit?.();
-      await rm(claimed, { recursive: true });
-      count++;
-    } catch {
-      process.stderr.write(`agent-mcp: prune left ${claimed} in place (failed to delete committed claim)\n`);
-      await owner.abandon();
-      continue;
-    }
-    await owner.release();
+      recheck: async (claim) => {
+        const now = await expired(claim, entry.name, cutoff);
+        return !!now && now.dev === seen.dev && now.ino === seen.ino;
+      },
+      putBack: putBackDir, remove: (claim) => rm(claim, { recursive: true }),
+    }, hooks);
+    if (outcome === "no_owner") break;
+    if (outcome === "deleted") count++;
   }
   return count;
 }

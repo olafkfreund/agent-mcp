@@ -2025,6 +2025,37 @@ test("automatic prune puts a run and a batch back when the claim commit fails", 
   assert.ok(written.includes("agent-mcp: could not recheck or commit file prune claim\n"));
 });
 
+test("automatic prune releases its owner after a delete, a lost claim and a put-back, and stops without an owner", async (t) => {
+  const { stateDir, oldRun, manage, left } = await confirmedPruneStore(t);
+  const owners = join(stateDir, "prune-owners");
+  const written: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: unknown) => { written.push(String(chunk)); return true; });
+  await oldRun("a");
+  await oldRun("b");
+  // The first claim removes the other run, so its rename finds nothing.
+  const lost = await manage().prune({ hooks: {
+    afterClaim: (id) => rm(join(stateDir, "runs", id === "a" ? "b" : "a"), { recursive: true, force: true }),
+  } });
+  assert.equal(lost.runs, 1);
+  assert.deepEqual(await left(), []);
+  assert.deepEqual(await readdir(owners), []);
+  assert.deepEqual(written, []);
+
+  await oldRun("a");
+  await oldRun("b");
+  const failed = await manage().prune({ hooks: { afterCheck: () => { throw new Error("no"); } } });
+  assert.equal(failed.runs, 0);
+  assert.deepEqual((await left()).sort(), ["a", "b"]);
+  assert.deepEqual(await readdir(owners), []);
+
+  await rm(owners, { recursive: true });
+  await writeFile(owners, "");
+  written.length = 0;
+  assert.equal((await manage().prune()).runs, 0);
+  assert.deepEqual((await left()).sort(), ["a", "b"]);
+  assert.equal(written.filter((line) => line === "agent-mcp: could not publish prune owner\n").length, 1);
+});
+
 test("confirmed prune refuses changed bindings before claiming anything", async (t) => {
   for (const scenario of ["new inode", "changed finish", "larger retain_days", "gone", "unfinished", "batch bytes", "batch member unfinished"]) {
     await t.test(scenario, async (subtest) => {
