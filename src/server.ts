@@ -21,7 +21,7 @@ import type { Fields } from "./notify.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
-import { progressFiles, serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
+import { progressFiles, serviceTier, validReviewTarget, validSessionId, waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
@@ -222,7 +222,7 @@ const runId = z.string().min(1).max(128);
 const startInput = z.object({
   ...runRequestSchema.shape,
   // A refine, not a regex: agy compiles a published pattern as Go RE2, which rejects \0 (#10).
-  review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
+  review_target: z.string().refine((v) => validReviewTarget.test(v)).optional(),
   cwd: z.string(),
   service_tier: z.string().optional(),
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).

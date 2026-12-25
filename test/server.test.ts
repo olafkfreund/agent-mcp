@@ -14,6 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { configSchema } from "../src/config.ts";
 import { doctor } from "../src/doctor.ts";
 import { processIdentity } from "../src/policy.ts";
+import { runRequestSchema } from "../src/run-schemas.ts";
 import { fallbackText, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -1499,6 +1500,24 @@ test("a dry run_start is not an error and has no run_id (#65)", { timeout: 10_00
   assert.deepEqual([refused.dry_run, refused.admitted, refused.reason, refused.run_id], [true, false, "backend_unavailable", undefined]);
   assert.ok(server.text().startsWith("refused: backend_unavailable"), server.text());
   assert.equal((await server.call("runs_list")).runs.length, 0);
+});
+
+test("a review target cannot be read as an option", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t);
+  const start = (review_target: string) => server.client.callTool({ name: "run_start",
+    arguments: { backend: "claude", kind: "review", role: "explorer", cwd: server.cwd, dry_run: true, review_target } });
+  const valid = (review_target: string) => runRequestSchema.shape.review_target.safeParse(review_target).success;
+  for (const bad of ["base:--output=/tmp/x", "commit:-p", "base:", "base:a b"]) {
+    const reply = await start(bad);
+    assert.equal(reply.isError, true, bad);
+    assert.match((reply.content as { text: string }[])[0].text, /^Input validation error: .*review_target/, bad);
+    // The CLI and library callers reach only this schema.
+    assert.equal(valid(bad), false, bad);
+  }
+  for (const good of ["uncommitted", "base:main", "base:feature-x", "base:m", "commit:abc"]) {
+    assert.equal(((await start(good)).structuredContent as { admitted?: boolean }).admitted, true, good);
+    assert.equal(valid(good), true, good);
+  }
 });
 
 test("run_start and run_status report the requested Codex service tier", { timeout: 10_000 }, async (t) => {

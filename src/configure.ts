@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { codexHomes, ConfigError, configDir, configSchema, expandHome, loadRawBase, parseConfigJson, stateDir, type Config } from "./config.ts";
 import { apply, unifiedDiff, writable } from "./install.ts";
+import { escapeChar } from "./terminal.ts";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -213,10 +214,9 @@ export async function loadPreview(id: string, now = new Date(), env = process.en
   }
 }
 
-/** Text a config value controls, made safe for a form or terminal: no control characters (C0, DEL, C1). */
+/** Text a config value controls, made safe for a form or terminal: every control or invisible character but a line feed is escaped. */
 export function printable(text: string): string {
-  // oxlint-disable-next-line no-control-regex -- this regex matches control characters so they can be escaped
-  return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return text.replace(/[^\P{Cc}\n]|[\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]/gu, escapeChar);
 }
 
 /** One line per loosening key; JSON quoting keeps a key with newlines on its own line. */

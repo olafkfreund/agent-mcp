@@ -466,6 +466,12 @@ data changes format. An owner can get the old Claude behaviour without a revert 
 - 11: `node --test` per file: config 25 pass, claude 46, policy 25, project 8, configure 21, codex 116 (1 skipped), agy-acp 150, doctor 5,
   server 73, runs 321, cli 67, package 8, schema-check 3, offline-pins 5; no failures. `npm run schema` run, and a second run changes nothing.
   `npm run lint` and both `npx tsc --noEmit` clean. `namesCredential()` with `~/.config/op` matches `ls ~/.config/opencode` (measured).
+- 12 red: `node --test --test-name-pattern "invisible characters" test/configure.test.ts` (old src) → 1 fail (U+200B, U+2060, U+FEFF, U+00AD, U+3164 and
+  U+E0061 printed raw); `node --test --test-name-pattern "displayText escapes" test/project.test.ts` (old src) → 1 fail (`\udb40`, not
+  `\u{e0061}`); `node --test --test-name-pattern "review target cannot" test/server.test.ts` (old src) → 1 fail (`base:--output=/tmp/x` was
+  admitted). With the new src the last one also fails when the old pattern is put back in `server.ts` or in `run-schemas.ts` alone.
+- 12: `node --test` per file: configure 22 pass, project 9, server 74, cli 67, runs 321, config 25, package 8, agy-acp 150, codex 116 (1 skipped),
+  diff 10, doctor 5; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
 
 ## Review triage
 

@@ -467,6 +467,13 @@ test("loosening lines and printable keep model-written text on its own line", as
   assert.equal(printable("a\u0085b\u001b[2Jc\nd"), "a\\u0085b\\u001b[2Jc\nd");
 });
 
+test("printable shows invisible characters and keeps line feeds", async () => {
+  const { printable } = await import("../src/configure.ts");
+  assert.equal(printable("a\u200bb\u2060c\ufeffd\ne\u00adf\u3164g\u{e0061}h\u2028\ti"),
+    "a\\u200bb\\u2060c\\ufeffd\ne\\u00adf\\u3164g\\u{e0061}h\\u2028\\u0009i");
+  assert.equal(printable("+ é 日本 😀\n"), "+ é 日本 😀\n");
+});
+
 test("concurrency caps: a first or lower cap is safe, a raised or removed one is loosening (#38)", () => {
   const caps = (per: Record<string, number>) => ({ policy: { max_concurrent_per_backend: per } });
   assert.deepEqual(loosening({}, caps({ claude: 1 })), []);
