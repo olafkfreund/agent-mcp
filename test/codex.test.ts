@@ -1179,6 +1179,9 @@ test("Codex exec classifies only the final 401 turn failure (#89)", { timeout: 3
 test("deep dive exec usage: total_tokens is the sum, and a missing count gives no usage", { timeout: 20_000 }, async (t) => {
   const full = await harness(t, [], { mode: "exec", execEvents });
   assert.deepEqual((await (await full.start()).done).usage, { input_tokens: 10, output_tokens: 2, total_tokens: 12 });
+  const cached = await harness(t, [], { mode: "exec", execEvents: [...execEvents.slice(0, -1),
+    { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 7, output_tokens: 2 } }] });
+  assert.deepEqual((await (await cached.start()).done).usage, { input_tokens: 10, output_tokens: 2, total_tokens: 12, cached_input_tokens: 7 });
   const partial = await harness(t, [], { mode: "exec",
     execEvents: [...execEvents.slice(0, -1), { type: "turn.completed", usage: { input_tokens: 10 } }] });
   assert.equal((await (await partial.start()).done).usage, undefined);
@@ -1752,7 +1755,7 @@ test("Codex native review keeps usage reported before its start reply is handled
     ...slice.slice(completed + 1)]);
   const result = await (await replay.start({ kind: "review", review_target: "uncommitted", role: "reviewer" })).done;
   assert.equal(result.status, "succeeded");
-  assert.deepEqual(result.usage, { input_tokens: 1_000, output_tokens: 50, total_tokens: 1_050 });
+  assert.deepEqual(result.usage, { input_tokens: 1_000, output_tokens: 50, total_tokens: 1_050, cached_input_tokens: 0 });
 });
 
 test("Codex reports per-run usage on resumed threads using the resume report baseline (#141)", { timeout: 20_000 }, async (t) => {
@@ -1763,20 +1766,20 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
       : record
   ));
   const resumeReport = recorded[25]; // ask-schema-review.ndjson:26 (first turn's id and total 27,103)
-  const secondTurnTotal = { input_tokens: 92_396, output_tokens: 100, total_tokens: 92_496 };
+  const secondTurnTotal = { input_tokens: 92_396, output_tokens: 100, total_tokens: 92_496, cached_input_tokens: 39_552 };
 
   // Resumed setup + second with a resume report after turn/start (while active.id is unset): 92,496 - 27,103 = 65,393.
   const resumed = await harness(t, resumeRecords([...setup, second[0], resumeReport, ...second.slice(1)]));
   const resumedResult = await (await resumed.start({ resume_session: session })).done;
   assert.equal(resumedResult.status, "succeeded");
-  assert.deepEqual(resumedResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+  assert.deepEqual(resumedResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393, cached_input_tokens: 39_552 });
   assert.equal(resumed.events.filter((event) => event.type === "usage").length, 2);
 
   // Resume report arriving right after the thread/resume reply, before startTurn (while active is unset): same result.
   const beforeStart = await harness(t, resumeRecords([...setup, resumeReport, ...second]));
   const beforeStartResult = await (await beforeStart.start({ resume_session: session })).done;
   assert.equal(beforeStartResult.status, "succeeded");
-  assert.deepEqual(beforeStartResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+  assert.deepEqual(beforeStartResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393, cached_input_tokens: 39_552 });
   assert.equal(beforeStart.events.filter((event) => event.type === "usage").length, 2);
 
   // Resumed without a resume report leaves usage undefined and emits no usage event.
@@ -1803,7 +1806,7 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   await interruptHandle.cancel();
   const interruptResult = await interruptHandle.done;
   assert.equal(interruptResult.status, "cancelled");
-  assert.deepEqual(interruptResult.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  assert.deepEqual(interruptResult.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0, cached_input_tokens: 0 });
 
   // Codex diff review r4: usage belongs to a turn by id, not by arrival order.
   const priorUpdate = (turnId: string, extra: number): RecordLine => {
@@ -1817,12 +1820,12 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   const twoPrior = await harness(t, resumeRecords([...setup, second[0], resumeReport, priorUpdate("prior-b", 1_000),
     ...second.slice(1)]));
   const twoPriorResult = await (await twoPrior.start({ resume_session: session })).done;
-  assert.deepEqual(twoPriorResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393 });
+  assert.deepEqual(twoPriorResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393, cached_input_tokens: 39_552 });
   // Codex diff review r5: the older of two earlier reports arriving last does not lower the baseline.
   const reversed = await harness(t, resumeRecords([...setup, second[0], priorUpdate("prior-b", 1_000), resumeReport,
     ...second.slice(1)]));
   const reversedResult = await (await reversed.start({ resume_session: session })).done;
-  assert.deepEqual(reversedResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393 });
+  assert.deepEqual(reversedResult.usage, { input_tokens: 64_308, output_tokens: 85, total_tokens: 64_393, cached_input_tokens: 39_552 });
   // A late update for the resumed earlier turn, after this run's first own update, does not move the baseline.
   const isOwnUsage = (record: RecordLine) => record.dir === "in" && typeof record.msg === "object"
     && record.msg.method === "thread/tokenUsage/updated";
@@ -1830,7 +1833,7 @@ test("Codex reports per-run usage on resumed threads using the resume report bas
   const late = await harness(t, resumeRecords([...setup, resumeReport, ...second.slice(0, firstOwn + 1),
     priorUpdate(((resumeReport.msg as Message).params as { turnId: string }).turnId, -1_000), ...second.slice(firstOwn + 1)]));
   const lateResult = await (await late.start({ resume_session: session })).done;
-  assert.deepEqual(lateResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393 });
+  assert.deepEqual(lateResult.usage, { input_tokens: 65_308, output_tokens: 85, total_tokens: 65_393, cached_input_tokens: 39_552 });
 
   // Codex diff review r5: a stale own snapshot arriving after a newer one does not rewind usage.
   const lastOwn = second.findLastIndex(isOwnUsage);

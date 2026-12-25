@@ -130,6 +130,7 @@ export function agyAdapter(config: Config): Adapter {
 
     let sessionId = spec.resume_session;
     let result: Result | undefined;
+    let usage: Result["usage"];
     let pending = false;
     let closing = false;
     let cancelled = false;
@@ -179,6 +180,8 @@ export function agyAdapter(config: Config): Adapter {
         // A failed tool (including a deny rule) is not a failed run.
         if (state === "DONE" || state === "ERROR") sink({ t, type: "tool_result", name, id, ok: state === "DONE" });
       } else if (message.event === "result" && message.result) {
+        // A result after the last one answers nothing.
+        if (closing && !pending) return;
         result = message.result;
         pending = false;
         for (const action of result.denied_actions ?? []) {
@@ -187,6 +190,7 @@ export function agyAdapter(config: Config): Adapter {
           sink({ t, type: "permission_denied", name: "unknown", kind: "other" });
         }
         if (result.usage) {
+          usage = result.usage; // Outlives write(), which clears the result.
           const { input_tokens, output_tokens, total_tokens } = result.usage;
           sink({ t, type: "usage", usage: { input_tokens, output_tokens, total_tokens } });
         }
@@ -226,7 +230,7 @@ export function agyAdapter(config: Config): Adapter {
       if (error) sink({ t: Date.now(), type: "error", text: error });
       return {
         ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied,
-        usage: result?.usage, session_id: sessionId,
+        usage, session_id: sessionId,
       };
     }));
 
@@ -254,6 +258,9 @@ export function agyAdapter(config: Config): Adapter {
     const home = spec.env.HOME;
     if (!home || !isAbsolute(home)) throw new Error("unsupported: agy needs an absolute HOME");
     const before = await settingsFingerprint(home);
+    // Before startTransport, whose discovery already runs agy.
+    const over = [...before].find(([, value]) => value === "over")?.[0];
+    if (over) throw new Error(`unsupported: agy settings too large to verify: ${over}`);
     const reported = new Set<string>();
     // Each label is reported once, whichever check sees it first (#159).
     const check = async () => {

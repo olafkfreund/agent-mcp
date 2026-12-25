@@ -1481,6 +1481,8 @@ test("a text-only client sees a chained review next to the implementer's answer"
   // The run_result output schema accepts the review field and the reviewing state.
   outputSchemas.run_result.parse({ run_id: "i1", state: "reviewing", review });
   outputSchemas.run_status.parse({ run_id: "i1", state: "reviewing", review: { run_id: "r1" } });
+  outputSchemas.run_result.parse({ run_id: "i1", state: "succeeded",
+    usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6, cached_input_tokens: 4 } });
 });
 
 test("a stale reply carries the reconnect hint; runs_list says why it is empty while exiting (#80)", () => {

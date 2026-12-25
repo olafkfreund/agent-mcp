@@ -28,7 +28,7 @@ const validRoute = (route: string) => route.split("/").length <= 2 && route.spli
 // A skill is a direct entry of a trusted folder: no "/" and no "..", so a name never walks out of one (#110).
 export const skillName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 export const validVersion = /^[0-9A-Za-z.+_-]{1,64}$/;
-export const tokenFields = ["input_tokens", "output_tokens", "total_tokens"] as const;
+export const tokenFields = ["input_tokens", "output_tokens", "total_tokens", "cached_input_tokens"] as const;
 export const runRequestSchema = z.strictObject({
   // Optional: config.defaults supplies it by role, then kind (#38).
   backend: name.optional(),

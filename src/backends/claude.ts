@@ -11,7 +11,7 @@ import { commandWhere, programOf, whereOf, workspacePath, type Denial, type Deni
 import { childEnv, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
 import { launch, outcomeOf } from "./codex.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage, type QuotaWindow } from "./types.ts";
 
 export const claudeTestedVersion = "2.1.357";
 
@@ -68,6 +68,7 @@ type Block = { type: string; text?: string; content?: unknown; id?: string; name
 type Result = {
   subtype: string;
   is_error: boolean;
+  api_error_status?: unknown;
   result?: string;
   structured_output?: unknown;
   usage?: {
@@ -76,6 +77,12 @@ type Result = {
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
   };
+  model_usage_since_last_result?: Record<string, {
+    inputTokens?: unknown;
+    outputTokens?: unknown;
+    cacheReadInputTokens?: unknown;
+    cacheCreationInputTokens?: unknown;
+  }>;
   permission_denials?: { tool_name?: string; tool_use_id?: string; tool_input?: unknown }[];
 };
 /** A Claude denial as fixed values and checked tokens; the tool's input text is never kept (#123). */
@@ -98,10 +105,14 @@ export function claudeDenial(logged: unknown, input: unknown, ctx: DenialCtx): D
 }
 
 type ClaudeEvent = Partial<Result> & {
+  /** On a rate_limit_event. */
+  rate_limit_info?: unknown;
   type?: string;
   session_id?: string;
   permissionMode?: string;
   agents?: string[];
+  /** On the init event: the servers the CLI loaded. */
+  mcp_servers?: unknown;
   /** On an assistant message: the CLI's API error class (`api_error:<value>` in the CLI, #89). */
   error?: unknown;
   message?: { content?: Block[] | string; model?: unknown };
@@ -117,6 +128,27 @@ export function claudeFailure(error: unknown): Failure | undefined {
   if (error === "authentication_failed") return "auth_required";
   if (error === "rate_limit" || error === "billing_error") return "quota_exhausted";
   return undefined;
+}
+
+/** One turn's tokens, cached input counted in the input. An interrupted turn has zeros in `usage`, not in the per-model sum. */
+function turnUsage(result: Result): { input: number; output: number; cached?: number } | undefined {
+  const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  const { usage } = result;
+  let input = count(usage?.input_tokens) + count(usage?.cache_creation_input_tokens) + count(usage?.cache_read_input_tokens);
+  let output = count(usage?.output_tokens);
+  let reads: unknown[] = [usage?.cache_read_input_tokens];
+  if (!input && !output) {
+    const models = Object.values(result.model_usage_since_last_result ?? {});
+    if (models.length) reads = models.map((model) => model?.cacheReadInputTokens);
+    for (const model of models) {
+      input += count(model?.inputTokens) + count(model?.cacheCreationInputTokens) + count(model?.cacheReadInputTokens);
+      output += count(model?.outputTokens);
+    }
+  }
+  // A success with zeros is a real zero; an error with zeros is a turn without figures.
+  // Part of `input`; absent when the turn gave no cache-read figure.
+  const cached = reads.some(Number.isFinite) ? reads.reduce<number>((sum, read) => sum + count(read), 0) : undefined;
+  return input || output || (usage && !result.is_error) ? { input, output, cached } : undefined;
 }
 
 /** `-p` silently ignores an invalid file, so each one is read back before it is used. */
@@ -161,7 +193,26 @@ async function mcpServers(spec: RunSpec, allowed: string[]): Promise<Record<stri
 
 const shellQuote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 
+/** Claude's figures come from its last run, so an older set is unknown. */
+const QUOTA_MAX_AGE_MS = 3_600_000;
+
+/** The two windows of a `rate_limit_event`; any other name in the reply is left out. */
+function quotaWindows(info: unknown): QuotaWindow[] {
+  return (["five_hour", "seven_day"] as const).flatMap((name) => {
+    const window = own(own(info, "unifiedWindows"), name);
+    const used = own(window, "utilization");
+    if (typeof used !== "number" || !Number.isFinite(used) || used < 0) return [];
+    const reset = own(window, "resetsAt");
+    const resets_at = typeof reset === "number" && Number.isFinite(reset) ? reset * 1000 : undefined;
+    const rejected = own(info, "status") === "rejected" && own(window, "status") === "rejected" && resets_at !== undefined;
+    return [{ name, used_percent: rejected ? 100 : Math.min(99, used * 100), ...(resets_at !== undefined && { resets_at }) }];
+  });
+}
+
 export function claudeAdapter(config: Config): Adapter {
+  /** The last windows seen, by the config directory that names the account. */
+  const quotas = new Map<string | undefined, { at: number; windows: QuotaWindow[] }>();
+  const account = (env: Record<string, string>) => env.CLAUDE_CONFIG_DIR || env.HOME;
   const binary = pinnedBinary(config.backends.claude.binary ?? "claude");
 
   function settings(spec: RunSpec, nonce: string | undefined): object {
@@ -191,6 +242,11 @@ export function claudeAdapter(config: Config): Adapter {
   }
 
   async function start(spec: RunSpec, sink: EventSink) {
+    const schema = spec.output_schema && JSON.stringify(spec.output_schema);
+    // Linux caps one argument at 128 KiB including its NUL; a longer one fails the spawn with E2BIG.
+    if (schema && Buffer.byteLength(schema) > 131_071) {
+      throw new UnsupportedError("output_schema is too large for Claude Code (limit 128 KiB)");
+    }
     const servers = spec.child_mcp === "inherit" ? undefined : await mcpServers(spec, spec.child_mcp);
     const mcpPath = join(spec.runDir, "mcp.json");
     const removeMcp = () => rm(mcpPath, { force: true });
@@ -217,7 +273,7 @@ export function claudeAdapter(config: Config): Adapter {
     // The snapshot is off so a resumed session gets the current contract, not its first one.
     if (spec.instructions) argv.push("--append-system-prompt", spec.instructions, "--system-prompt-snapshot", "off");
     if (spec.agent) argv.push("--agent", spec.agent);
-    if (spec.output_schema) argv.push("--json-schema", JSON.stringify(spec.output_schema));
+    if (schema) argv.push("--json-schema", schema);
     argv.push(...parts.flags);
     if (spec.resume_session) argv.push("--resume", spec.resume_session);
     if (spec.fork) argv.push("--fork-session");
@@ -234,6 +290,9 @@ export function claudeAdapter(config: Config): Adapter {
     let transient: string | undefined;
     let usage: Usage | undefined;
     let apiError: Failure | undefined;
+    /** The main thread's last API error class: a fixed word of the CLI, never free text. */
+    let apiClass: string | undefined;
+    let inventoryWarned = false;
     let interruptTimer: NodeJS.Timeout | undefined;
     let echoTimer: NodeJS.Timeout | undefined;
     // A steer is accepted only once the CLI has echoed the first prompt: an echo is how a late steer is noticed (#205).
@@ -284,6 +343,7 @@ export function claudeAdapter(config: Config): Adapter {
       result = undefined;
       modelUsed = undefined;
       apiError = undefined;
+      apiClass = undefined;
     }
 
     function write(content: string, uuid?: string) {
@@ -313,6 +373,9 @@ export function claudeAdapter(config: Config): Adapter {
       if (fatal) return;
       const t = Date.now();
       const content = Array.isArray(event.message?.content) ? event.message.content : [];
+      if (event.type === "rate_limit_event") {
+        quotas.set(account(spec.env), { at: t, windows: quotaWindows(event.rate_limit_info) });
+      }
       if (spec.fork && event.session_id === spec.resume_session && (event.type === "system" || event.type === "result")) {
         return abort("claude did not fork the session");
       }
@@ -322,10 +385,26 @@ export function claudeAdapter(config: Config): Adapter {
         if (mode === "bypassPermissions" && event.permissionMode !== mode) return abort(ownerAction);
         if (spec.agent && !Array.isArray(event.agents)) return abort("agent selection could not be verified");
         if (spec.agent && !event.agents!.includes(spec.agent)) return abort(`unknown claude agent: ${spec.agent}`);
+        // The CLI may load a server the run did not list. Each turn repeats the init; one warning is enough.
+        if (servers && spec.lean?.connectors !== true && !inventoryWarned && Array.isArray(event.mcp_servers)) {
+          const extra = event.mcp_servers.flatMap((entry) => {
+            const { name, status } = (typeof entry === "string" ? { name: entry } : entry ?? {}) as
+              { name?: unknown; status?: unknown };
+            if (typeof name !== "string" || status === "disabled" || (spec.child_mcp as string[]).includes(name)) return [];
+            return [toolName.test(name) ? name : "?"];
+          });
+          if (extra.length) {
+            inventoryWarned = true;
+            sink({ t, type: "warning", text: `mcp_inventory_unexpected: ${extra.join(", ")}` });
+          }
+        }
         sink({ t, type: "status", status: "init" });
       } else if (event.type === "assistant") {
         // The last assistant message decides: a later one without a recognised class clears it (#89).
         apiError = claudeFailure(event.error);
+        if (!event.parent_tool_use_id) {
+          apiClass = typeof event.error === "string" && /^[a-z_]{1,40}$/.test(event.error) ? event.error : undefined;
+        }
         // The main thread's last named model answered; a subagent's or a synthetic one is not it (#208).
         const named = event.message?.model;
         if (!event.parent_tool_use_id && typeof named === "string" && toolName.test(named)) modelUsed = named;
@@ -384,13 +463,15 @@ export function claudeAdapter(config: Config): Adapter {
           const logged = typeof denial.tool_use_id === "string" ? tools.get(denial.tool_use_id) : undefined;
           sink({ t, type: "permission_denied", ...claudeDenial(logged, denial.tool_input, ctx) });
         }
-        if (result.usage) {
-          // Claude reports each turn on its own, with cached input counted separately.
-          const { input_tokens = 0, output_tokens = 0, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 } =
-            result.usage;
-          const input = (usage?.input_tokens ?? 0) + input_tokens + cache_creation_input_tokens + cache_read_input_tokens;
-          const output = (usage?.output_tokens ?? 0) + output_tokens;
-          usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
+        const turn = turnUsage(result);
+        if (turn) {
+          // Claude reports each turn on its own, so the turns are added.
+          const input = (usage?.input_tokens ?? 0) + turn.input;
+          const output = (usage?.output_tokens ?? 0) + turn.output;
+          const cached = turn.cached === undefined ? usage?.cached_input_tokens
+            : (usage?.cached_input_tokens ?? 0) + turn.cached;
+          usage = { input_tokens: input, output_tokens: output, total_tokens: input + output,
+            ...(cached !== undefined && { cached_input_tokens: cached }) };
           sink({ t, type: "usage", usage });
         }
         clearTimeout(interruptTimer);
@@ -427,8 +508,8 @@ export function claudeAdapter(config: Config): Adapter {
       // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
       const exit_code = answered && running.stoppedByUs(exit) ? 0 : exit.exit_code;
       const status = cancelled ? "cancelled" : removed && answered && exit_code === 0 ? "succeeded" : "failed";
-      // A signed-out or out-of-quota reply may carry account text: never returned, even when cleanup also failed (#89).
-      const withheld = status === "failed" && apiError !== undefined;
+      // A signed-out or out-of-quota reply may carry account text: never returned, whatever ended the run (#89).
+      const withheld = status !== "succeeded" && apiError !== undefined;
       const final_text = withheld ? "" : result?.result ?? "";
       let structured_output = withheld ? undefined : result?.structured_output;
       if (spec.output_schema && structured_output === undefined && status === "succeeded") {
@@ -438,12 +519,18 @@ export function claudeAdapter(config: Config): Adapter {
           sink({ t: Date.now(), type: "warning", text: "Claude final message is not valid JSON" });
         }
       }
+      const httpStatus = result?.api_error_status;
+      const api = !result?.is_error || apiError ? "" : [
+        apiClass, Number.isInteger(httpStatus) && Number(httpStatus) >= 400 && Number(httpStatus) <= 599 && httpStatus,
+      ].filter(Boolean).join(" ");
+      // A limit the run reached would be reached again, so a stderr match must not get it retried.
+      const limited = String(result?.subtype).startsWith("error_max_");
       // Credentials left on disk outrank every other failure, and are never retried.
-      const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? transient
+      const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? (limited ? undefined : transient)
         ?? (answered ? "claude exited with an error"
           : !result ? "claude exited before the turn completed"
           : queued.length && result.subtype === "success" && !result.is_error ? "claude ended before a queued follow-up ran"
-          : `claude result: ${result.subtype}`);
+          : api ? `claude api error: ${api}` : `claude result: ${result.subtype}`);
       if (error) sink({ t: Date.now(), type: "error", text: error });
       // cleanup_failed and our own aborts outrank the backend's class.
       const failure = status === "failed" && removed && !fatal ? apiError : undefined;
@@ -475,7 +562,9 @@ export function claudeAdapter(config: Config): Adapter {
           clearTimeout(echoTimer);
           if (!closing) {
             send({ type: "control_request", request_id: randomUUID(), request: { subtype: "interrupt" } });
-            interruptTimer = setTimeout(() => {
+            // Between turns (a steer's echo is awaited) no result will answer the interrupt.
+            if (!pending) next(false);
+            else interruptTimer = setTimeout(() => {
               running.signalGroup("SIGINT");
               interruptTimer = setTimeout(running.terminate, 2_000).unref();
             }, 5_000).unref();
@@ -516,6 +605,15 @@ export function claudeAdapter(config: Config): Adapter {
         modes: ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"],
         agents: [],
       };
+    },
+    quotaFromRuns: true,
+    async quota(launch) {
+      const entry = quotas.get(account(launch?.env ?? childEnv(process.env, "claude", config, 0)));
+      const now = Date.now();
+      const windows = entry && now - entry.at <= QUOTA_MAX_AGE_MS
+        ? entry.windows.filter((window) => window.resets_at === undefined || window.resets_at > now) : [];
+      if (!windows.length) throw new Error("Claude quota is not known");
+      return windows;
     },
     start,
   };

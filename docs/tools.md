@@ -129,9 +129,9 @@ Listing entries that aren't plain names are dropped.
 | `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
 | `route` | no | `"<work_class>"` or `"<work_class>/<domain>"`, each part like `tier`. Without `model` and `effort` it asks for the [automatic pick](#routing); with either it only labels the run and sets its floors |
 | `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names. A run with a `route` names the attempt itself, never a refused run (`escalated_from_refused`) |
-| `mode` | no | can only lower the role's permissions |
+| `mode` | no | can only lower the role's permissions. On agy ACP, `plan` works for `implement` too and is read-only there: a shell command or a delegation is denied, and a denied request fails the run. agent-mcp does not block workspace edits in that mode, and an `implement` run that changes nothing still ends `failed` with `empty_diff`, with its text in `final_text`; use `ask` for a read-only answer |
 | `agent` | no | a named agent of the backend |
-| `output_schema` | no | JSON Schema for `structured_output` |
+| `output_schema` | no | JSON Schema for `structured_output`; Claude takes at most 128 KiB of it as JSON and refuses a larger one before the run starts |
 | `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). |
 | `fork` | no | with `resume_session`: work in a copy of that session. The source stays as it was, and the result has a new `session_id`. Works from another worktree. An agy CLI that cannot fork fails the run before any prompt; a dry run cannot see that. Start reviewers fresh instead, so they do not share the implementer's view (#202) |
 | `compact` | no | with `resume_session`: compact the session before the prompt runs, so this and later follow-ups send less history. Worth it on a long session with much tool output (measured: about half the tokens on Codex and agy); a short one, or one that is mostly your own text, hardly shrinks, and the next turn loses most of its prompt cache. It drops detail for good; with `fork`, only in the copy. If compaction fails, the run fails before the prompt, and such a run is never retried. An agent that cannot gives `compact_unsupported` (Claude, Codex `exec`, agy `print`) (#209) |
@@ -568,7 +568,8 @@ backend's own words are only in the event log.
 limit) are read from the backend's structured error fields only: Codex
 `codexErrorInfo`, the final `turn.failed` 401 of `codex exec`, and Claude's
 assistant `error`. agy is not classified. Such a run is never retried,
-returns no `final_text` or `structured_output`, and carries a fixed `hint`:
+returns no `final_text` or `structured_output` (for Claude, also when it was
+cancelled or timed out), and carries a fixed `hint`:
 `log in to <backend> again: …` or `the <backend> subscription is out of
 quota; try later or use another backend`.
 
@@ -988,10 +989,15 @@ group, `runs` counts all included outcomes, `passed` counts successes and
 `escalations` counts runs with an `escalated_from` link. `pass_rate` and
 `escalation_rate` are fractions of `runs`.
 
-Under `tokens`, each of `input_tokens`, `output_tokens` and `total_tokens`
-has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
-integers separately, including recorded zeroes. A field with no observations
-has a `null` sum. A native Codex review records no usage (one recording, Codex 0.172), so it is not counted here unless
+Under `tokens`, each of `input_tokens`, `output_tokens`, `total_tokens` and
+`cached_input_tokens` has a `sum` and an `observed_runs` count.
+`cached_input_tokens` is the part of `input_tokens` read from the provider's
+cache, not an addition to it, and is absent from a run that gave no figure.
+agy `print` runs never have it: agy counts their cache reads outside
+`input_tokens`, so agent-mcp leaves them out of every column.
+Each field counts finite nonnegative integers separately, including recorded
+zeroes. A field with no observations has a `null` sum.
+A native Codex review records no usage (one recording, Codex 0.172), so it is not counted here unless
 it took a follow-up, which is an ordinary turn with usage. Usage reported on a Codex sub-agent's own thread is not added
 to the run; whether the parent's total includes it was not checked against a live Codex.
 

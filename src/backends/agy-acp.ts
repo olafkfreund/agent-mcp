@@ -70,14 +70,14 @@ export async function workspaceServers(cwd: string): Promise<string[]> {
 
 /**
  * Every MCP server agy may start for this run: `agy mcp list` plus workspace servers (#144). Names are kept as
- * listed, safe or not, so a prefix shared with any of them stays ambiguous; any failure gives [] (all eager calls denied).
+ * listed, safe or not, so a prefix shared with any of them stays ambiguous; any failure gives undefined (all eager calls denied).
  */
-async function configuredServers(binary: string, cwd: string, env: Record<string, string>): Promise<string[]> {
+async function configuredServers(binary: string, cwd: string, env: Record<string, string>): Promise<string[] | undefined> {
   try {
     const { stdout } = await promisify(execFile)(binary, ["mcp", "list"], { cwd, env: stripSecrets(env), timeout: 10_000, killSignal: "SIGKILL" });
     return [...new Set([...parseServers(stdout), ...await workspaceServers(cwd)])];
   } catch {
-    return [];
+    return undefined;
   }
 }
 
@@ -117,9 +117,21 @@ function credentialWords(line: string, cwd: string, directory: string, home: str
   const expand = (word: string) => word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home);
   const canonical = (path: string): string => {
     // Any other word, such as an inline script, need not be a path at all: its nearest real parent decides.
-    for (let head = path, tail = ""; ; tail = join(basename(head), tail), head = dirname(head)) {
-      try { return join(realpathSync.native(head), tail); } catch { if (head === dirname(head)) return path; }
+    const trim = (end: number) => { while (end > 1 && path[end - 1] === "/") end--; return end; };
+    // The path itself, then the length of each parent as `dirname` gives it; 0 is the root.
+    const heads = [path.length];
+    for (let end = path.length; end > 0; heads.push(end)) end = Math.max(0, path.lastIndexOf("/", trim(end) - 1));
+    // A parent that does not resolve makes every longer one fail too, so bisect for the longest that does.
+    let real: string | undefined, length = 0;
+    for (let low = 0, high = heads.length - 1; low <= high;) {
+      const middle = (low + high) >> 1;
+      try {
+        real = realpathSync.native(path.slice(0, heads[middle]) || (isAbsolute(path) ? "/" : "."));
+        length = heads[middle];
+        high = middle - 1;
+      } catch { low = middle + 1; }
     }
+    return real === undefined ? path : join(real, path.slice(length, trim(path.length)));
   };
   try {
     const roots = paths.flatMap(path => [resolve(path), canonical(isAbsolute(path) ? path : resolve(path))]);
@@ -351,7 +363,7 @@ const NO_SHELL_NOTE = "agent-mcp: this run is read-only and has no shell. Do not
   "the MCP tools you are allowed. If the prompt names a review target or a git range, review the files and any " +
   "diff the prompt gives; do not try to run git to see it.";
 
-/** The first ACP prompt, with a no-shell note for review and ask runs outside the doctor probe. */
+/** The first ACP prompt, with a no-shell note for review, ask and `plan` implement runs outside the doctor probe. */
 export function firstPrompt(spec: RunSpec, diff?: string): string {
   let diffBlock: string | undefined;
   if (typeof diff === "string") {
@@ -361,7 +373,7 @@ export function firstPrompt(spec: RunSpec, diff?: string): string {
     const newline = diff.endsWith("\n") ? "" : "\n";
     diffBlock = `Diff for ${spec.review_target}, produced by agent-mcp:\n${fence}\n${diff}${newline}${fence}`;
   }
-  return [(spec.kind === "review" || spec.kind === "ask") && !spec.acp_probe && NO_SHELL_NOTE,
+  return [(spec.kind !== "implement" || spec.mode === "plan") && !spec.acp_probe && NO_SHELL_NOTE,
     spec.read_dirs?.length && `Readable folders: ${JSON.stringify([spec.cwd, ...spec.read_dirs])}. Reads elsewhere are denied and fail the run.`,
     spec.instructions, spec.kind === "review" && spec.review_target && `Review target: ${spec.review_target}`,
     diffBlock, spec.output_schema && `Output JSON schema: ${JSON.stringify(spec.output_schema)}`, spec.prompt]
@@ -465,6 +477,19 @@ async function copyImage(session: FileHandle, tree: FileHandle, name: string, si
   }
 }
 
+/** True when an earlier turn delivered this image: an old source whose name is already a regular file in `agy-images/`. */
+async function delivered(session: FileHandle, tree: FileHandle, name: string, since: number): Promise<boolean> {
+  try {
+    const source = await lstat(join(fdPath(session), name));
+    if (!source.isFile() || source.mtimeMs >= since) return false;
+    let found = false;
+    await withDirectory(join(fdPath(tree), "agy-images"), async dest => { found = (await lstat(join(fdPath(dest), name))).isFile(); });
+    return found;
+  } catch {
+    return false;
+  }
+}
+
 async function copyCandidates(session: FileHandle, tree: FileHandle, since: number, warn: Warn) {
   for (const entry of await readdir(fdPath(session), { withFileTypes: true })) {
     if (!imageName.test(entry.name)) continue;
@@ -472,7 +497,7 @@ async function copyCandidates(session: FileHandle, tree: FileHandle, since: numb
       if (!entry.isFile()) throw new Error("invalid image type");
       await copyImage(session, tree, entry.name, since);
     } catch {
-      warn(`refused image ${entry.name}`);
+      if (!await delivered(session, tree, entry.name, since)) warn(`refused image ${entry.name}`);
       continue;
     }
     try {
@@ -496,7 +521,9 @@ async function copyImages(spec: RunSpec, sessionId: string, since: number, cwd: 
 export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, binary: string): Promise<RunHandle & { discovery: Promise<unknown> }> {
   const implement = spec.kind === "implement";
   const mode = implement ? spec.mode ?? "accept-edits" : "plan";
-  if (implement && !ACP_IMPLEMENT_MODES.includes(mode)) throw new UnsupportedError(`mode ${mode} is not supported by agy acp`);
+  // `plan` implement is read-only: its permission requests are answered as for an ask.
+  const answerKind = mode === "plan" ? "ask" : spec.kind;
+  if (implement && mode !== "plan" && !ACP_IMPLEMENT_MODES.includes(mode)) throw new UnsupportedError(`mode ${mode} is not supported by agy acp`);
   if (spec.effort && !ACP_EFFORTS.includes(spec.effort)) throw new UnsupportedError(`effort ${spec.effort} is not supported by agy acp`);
 
   const diff = spec.kind === "review" && spec.review_target && !spec.acp_probe
@@ -520,6 +547,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let servers: string[] = [];
   let failure: string | undefined;
   let transient: string | undefined;
+  let rpcError: string | undefined;
   let stderr = "";
   let turnText = "";
   let finalText = "";
@@ -571,7 +599,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       // A request from agy. Its text never reaches events: only the decision and the tool name.
       if (message.method === "session/request_permission") {
         // Only during this run's own turn: before the prompt, after a cancel or for another session, nothing is allowed.
-        const decided = answerPermission(spec.kind, message.params, spec.child_mcp, spec.credential_paths, undefined,
+        const decided = answerPermission(answerKind, message.params, spec.child_mcp, spec.credential_paths, undefined,
           spec.child_mcp_tools, servers, spec.env.HOME, spec.allow_delegate, spec.cwd);
         if (live) {
           const permCall = message.params?.toolCall as ToolCall | undefined;
@@ -599,7 +627,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (!waiter) return;
       pending.delete(message.id);
       if (waiter.method === "session/prompt") prompting = false;
-      // agy's error text is never kept: fixed text only.
+      // agy's error text is never kept: fixed text only. The integer code goes to debug.log.
+      const code = (message.error as { code?: unknown } | null | undefined)?.code;
+      if (typeof code === "number" && Number.isInteger(code)) rpcError ??= `agy acp error code ${code} on ${waiter.method}`;
       // A response with neither an error nor a result is not a success.
       if (message.error !== undefined || !("result" in message)) waiter.reject(new Error(`agy acp request failed: ${waiter.method}`));
       else waiter.resolve(message.result);
@@ -632,8 +662,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         let reason: DenialReason | undefined;
         if ((name === "list_resources" || name === "read_resource") && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
           reason = "server_not_allowed";
-        } else if (spec.allow_delegate !== true && DELEGATION.includes(name) && !isImageCall(spec.kind, call)) {
-          reason = "delegation";
+        } else if ((spec.allow_delegate !== true || (implement && mode === "plan")) && DELEGATION.includes(name)
+          && !isImageCall(spec.kind, call)) {
+          reason = spec.allow_delegate === true ? "read_only" : "delegation";
         }
         if (reason) {
           policyStopped = true;
@@ -668,6 +699,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
 
   async function prompt(text: string, images?: RunSpec["images"]) {
     turnText = "";
+    finalText = "";
     const blocks: Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }> = [
       { type: "text", text },
       ...(images ?? []).map(({ mime, data }) => ({ type: "image" as const, mimeType: mime, data })),
@@ -684,7 +716,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     if ([inputTokens, cacheRead, cacheWrite, outputTokens, thoughts].some(value => value !== undefined)) {
       const input = (usage?.input_tokens ?? 0) + (inputTokens ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
       const output = (usage?.output_tokens ?? 0) + (outputTokens ?? 0) + (thoughts ?? 0);
-      usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
+      const cached = cacheRead === undefined ? usage?.cached_input_tokens : (usage?.cached_input_tokens ?? 0) + cacheRead;
+      usage = { input_tokens: input, output_tokens: output, total_tokens: input + output,
+        ...(cached !== undefined && { cached_input_tokens: cached }) };
       sink({ t: Date.now(), type: "usage", usage });
     }
     finalText = turnText;
@@ -774,7 +808,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         };
       }>("initialize", INITIALIZE_PARAMS),
       discovery]);
-    servers = names;
+    servers = names ?? [];
+    // Fixed text: the error may carry agy's stderr.
+    if (!names && (spec.child_mcp === "inherit" || spec.child_mcp.length)) warn("mcp_discovery_failed");
     if (!handshakeOf(init)) throw new Error("agy acp handshake failed");
     const caps = init.agentCapabilities;
     if (spec.images?.length && caps?.promptCapabilities?.image !== true) {
@@ -860,11 +896,12 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       }
     }
     const error = status !== "failed" ? undefined
-      : transient ?? failure ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
+      // A fixed failure names the cause itself: a stderr match must not relabel it.
+      : (/^(unsupported:|agy acp turn ended:)/.test(failure ?? "") ? failure : undefined) ?? transient ?? failure ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
     if (error) sink({ t: Date.now(), type: "error", text: error });
     return {
       ...exit, exit_code, status, error, final_text: finalText,
-      structured_output, denied_actions: denied, ...(usage && { usage }), session_id: sessionId,
+      structured_output, denied_actions: denied, ...(status === "failed" && rpcError && { diagnostic: rpcError }), ...(usage && { usage }), session_id: sessionId,
     };
   }));
   // A child that exits mid-request must not leave the flow waiting forever.

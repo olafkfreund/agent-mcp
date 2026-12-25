@@ -92,7 +92,7 @@ const role = z
 
 const backend = z.strictObject({
   enabled: z.boolean().default(true),
-  binary: name.optional(),
+  binary: name.regex(/^(\/|~\/|[^/]+$)/, "must be a bare name, an absolute path or start with ~/").optional(),
   extra_env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
   allow_unverified: z.boolean().default(false),
 });

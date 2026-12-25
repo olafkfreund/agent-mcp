@@ -583,9 +583,9 @@ async function startAppServer(
   let pendingFiles: number | undefined;
   let nextDiffAt = 0;
   let diffTimer: NodeJS.Timeout | undefined;
-  let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
+  let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "cachedInputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
     ? undefined
-    : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    : { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 };
   // Usage belongs to a turn by id (#141): this run's own ids come from the start replies; an update for a turn
   // not yet known waits until the reply names it. A resumed or forked run's baseline is the highest earlier turn
   // total seen before its first own update, then frozen.
@@ -790,7 +790,7 @@ async function startAppServer(
   function usageUpdate({ turnId, tokenUsage: { total } }: ThreadTokenUsageUpdatedNotification) {
     if (!ownTurns.has(turnId)) {
       if (spec.resume_session && !ownUsageSeen && total.totalTokens > (baseline?.totalTokens ?? -1)) {
-        baseline = { inputTokens: total.inputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
+        baseline = { inputTokens: total.inputTokens, cachedInputTokens: total.cachedInputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
       }
       return;
     }
@@ -805,7 +805,9 @@ async function startAppServer(
       outcome.usage = undefined;
       return;
     }
-    outcome.usage = { input_tokens, output_tokens, total_tokens };
+    const cached_input_tokens = total.cachedInputTokens - baseline.cachedInputTokens;
+    // absent unless the figure is known and not negative; a negative one must not hide the other figures
+    outcome.usage = { input_tokens, output_tokens, total_tokens, ...(cached_input_tokens >= 0 && { cached_input_tokens }) };
     sink({ t: Date.now(), type: "usage", usage: outcome.usage });
   }
 
@@ -954,16 +956,17 @@ async function startAppServer(
   };
 }
 
-function execUsage(raw: { input_tokens?: number; output_tokens?: number } | undefined): BackendOutcome["usage"] {
-  const { input_tokens, output_tokens } = raw ?? {};
+function execUsage(raw: BackendOutcome["usage"]): BackendOutcome["usage"] {
+  const { input_tokens, output_tokens, cached_input_tokens } = raw ?? {};
   if (!Number.isFinite(input_tokens) || !Number.isFinite(output_tokens)) return undefined;
-  return { input_tokens: input_tokens!, output_tokens: output_tokens!, total_tokens: input_tokens! + output_tokens! };
+  return { input_tokens: input_tokens!, output_tokens: output_tokens!, total_tokens: input_tokens! + output_tokens!,
+    ...(Number.isFinite(cached_input_tokens) && { cached_input_tokens }) };
 }
 
 type ExecEvent =
   | { type: "thread.started"; thread_id: string }
   | { type: "item.started" | "item.completed"; item: { id?: string; type: string; text?: string; status?: string; server?: unknown; tool?: unknown } }
-  | { type: "turn.completed"; usage?: { input_tokens?: number; output_tokens?: number } }
+  | { type: "turn.completed"; usage: BackendOutcome["usage"] }
   | { type: "turn.failed"; error: { message: string } }
   | { type: "error"; message: string };
 

@@ -42,7 +42,8 @@ export interface RunHandle {
 - `send` rejects with `UnsupportedError` for a `how` the backend lacks.
 - Emit common `RunEvent`s to the sink. Their text is stored in the event log.
 - `BackendOutcome.error` is mapped to a fixed code for callers. Match
-  configured transient errors there so the one retry can happen.
+  configured transient errors there so the one retry can happen. A specific
+  failure, such as a reached turn limit, wins over a match in stderr.
 
 ## Capabilities
 

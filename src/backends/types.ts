@@ -30,6 +30,8 @@ export interface Adapter {
   describe(): Promise<BackendInfo>;
   /** Quota windows, read without a model turn (#201); a launch reads the account that run would use. May reject. */
   quota?(launch?: QuotaLaunch): Promise<QuotaWindow[]>;
+  /** quota() only knows what this process's own runs reported, so a fresh process such as doctor cannot read it. */
+  quotaFromRuns?: true;
   /** Without a spec: the configured defaults. With one: what that run would get (e.g. exec mode). */
   capabilities(spec?: RunSpec): Capabilities;
   /** Spawns the backend; rejects if it cannot be started. */
@@ -169,6 +171,8 @@ export interface Usage {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  /** A part of `input_tokens`, not an addition to it. */
+  cached_input_tokens?: number;
 }
 /** A backend event in common form; `t` is Unix time in milliseconds. */
 export type RunEvent = { t: number } & (

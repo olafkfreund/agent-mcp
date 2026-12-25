@@ -216,15 +216,28 @@ test("agy marks the first text of each answer and of each step", { timeout: 20_0
     [["a", true], ["b", false], ["c", true], ["d", true], ["e", false]]);
 });
 
+const usage = { input_tokens: 2, output_tokens: 3, total_tokens: 5 };
+
 test("agy does not report an earlier answer when a follow-up never answers", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
-    { note: { send: 1 } }, answer("one"), { note: { send: 2 } }, { note: { exit: 1, now: true } },
+    { note: { send: 1 } }, answer("one", { usage }), { note: { send: 2 } }, { note: { exit: 1, now: true } },
   ]);
   const handle = await fake.start();
   await handle.send("again", "follow_up");
   const result = await handle.done;
   assert.equal(result.status, "failed");
   assert.equal(result.final_text, "");
+  assert.deepEqual(result.usage, usage);
+});
+
+test("agy ignores a second result after the last one", { timeout: 20_000 }, async (t) => {
+  for (const late of [answer("late", { usage }), { event: "result", result: { status: "ERROR", response: "", usage } }]) {
+    const fake = await harness(t, [answer("one", { usage }), late]);
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.final_text, "one");
+    assert.equal(fake.events.filter((event) => event.type === "usage").length, 1);
+  }
 });
 
 test("agy review target only prefixes review runs", { timeout: 20_000 }, async (t) => {

@@ -1537,6 +1537,7 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
       input_tokens: { sum: 28696, observed_runs: 1 },
       output_tokens: { sum: 77, observed_runs: 1 },
       total_tokens: { sum: 28773, observed_runs: 1 },
+      cached_input_tokens: { sum: null, observed_runs: 0 },
     });
     assert.ok(!reported.stdout.includes("SENTINEL-PROMPT"));
   });
@@ -2336,6 +2337,26 @@ test("a failed isolated ACP probe is refused with the doctor hint, in run and ru
   }
 });
 
+test("doctor records no ACP probe that agy settings over the bound kept from starting", { timeout: 60_000 }, async (t) => {
+  const { root, env, script, stateDir } = await home(t);
+  await writeFile(join(root, "scenario.json"), "{}");
+  const binary = await script("agy", `exec ${quote(process.execPath)} ${quote(new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname)} ${quote(join(root, "scenario.json"))} ${quote(join(root, "t.ndjson"))} "$@"`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "acp", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  const skills = join(env.HOME, ".gemini/config/skills");
+  await mkdir(skills, { recursive: true });
+  for (let i = 0; i < 2001; i++) await writeFile(join(skills, String(i)), "");
+  for (const flag of ["--probe", "--probe-if-changed"]) {
+    const ran = await exec([cli, "doctor", "--backend", "agy", "--json", flag], env, root);
+    const { checks } = JSON.parse(ran.stdout) as { checks: { check: string; message: string }[] };
+    assert.equal(checks.find(({ check }) => check === "acp-probe")?.message,
+      "not probed: the probe did not start (agy_settings_too_large)", flag);
+    assert.equal(readProbes(stateDir)[ACP_PROBE_KEY("agy")], undefined, flag);
+  }
+});
+
 /** An untested fake backend that counts its turns; `quota` ends every turn out of quota (#124). */
 async function changing(t: TestContext, options: { quota?: boolean; startDelayMs?: number; guard?: string[]; enabled?: boolean } = {}) {
   const { root, env, stateDir } = await home(t);
@@ -2348,7 +2369,7 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
     roles: { explorer: { agy: { model: "fake-model" }, claude: { model: "fake-model" } } },
     ...(guard && { policy: { guard_probe: { agy: guard } } }),
   });
-  const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[] } = {}) => {
+  const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[]; plain?: boolean } = {}) => {
     const base = { ...fakeAdapter({ args: ["--replay", fixture], startDelayMs: options.startDelayMs }), testedVersion: "1.0.0" };
     const quota = extra.quota ?? options.quota;
     const adapter: typeof base = {
@@ -2364,7 +2385,7 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
       },
     };
     const probed: Probed[] = [];
-    const checks = await doctor({ config: settings(extra.guard), adapters: new Map([["agy", adapter]]), stateDir, probeIfChanged: true, probed, env });
+    const checks = await doctor({ config: settings(extra.guard), adapters: new Map([["agy", adapter]]), stateDir, ...(extra.plain ? { probe: true } : { probeIfChanged: true }), probed, env });
     return { checks, probed, failed: checks.some(({ status }) => status === "fail") };
   };
   return { stateDir, turns, run, probes: () => readProbes(stateDir).agy as BackendProbe | undefined };
@@ -2444,6 +2465,19 @@ test("doctor --probe-if-changed skips a disabled backend and fails without recor
   assert.deepEqual(unknown.probed, [{ backend: "agy", version: null, result: "not_run", probes: [] }]);
 });
 
+test("doctor --probe records nothing when the probe could not run", { timeout: 60_000 }, async (t) => {
+  const { turns, run, probes } = await changing(t);
+  const quota = await run("0.0.1", { quota: true, plain: true });
+  assert.equal(turns.n, 1);
+  assert.equal(quota.failed, true);
+  assert.equal(quota.checks.find(({ check }) => check === "version-gate")?.message, "not probed: the probe could not run (quota_exhausted)");
+  assert.equal(probes(), undefined);
+  const later = await run("0.0.1");
+  assert.equal(turns.n, 2);
+  assert.equal(probeFor(probes(), "0.0.1")?.ok, true);
+  assert.equal(later.probed[0]!.result, "probed");
+});
+
 test("doctor --probe-if-changed probes only a legacy record's stale guard, and one of two callers probes (#124)", { timeout: 60_000 }, async (t) => {
   // (g) a file from before per-version entries: model ok for this version, guard for an older one.
   const legacy = await changing(t, { guard: [process.execPath, "-e", "0"] });
@@ -2479,6 +2513,7 @@ esac`);
   const plain = await exec([cli, "doctor", "--backend", "claude", "--json"], env, root);
   const changed = await exec([cli, "doctor", "--backend", "claude", "--json", "--probe-if-changed"], env, root);
   assert.deepEqual(Object.keys(JSON.parse(plain.stdout)), ["checks"]);
+  assert.ok(!plain.stdout.includes("quota cannot be read"), "Claude's quota is only known after a run in the same process");
   assert.deepEqual(JSON.parse(changed.stdout).checks, JSON.parse(plain.stdout).checks);
   assert.deepEqual(JSON.parse(changed.stdout).probed, [{ backend: "claude", version: "2.1.357", result: "skipped", probes: [] }]);
   assert.equal(changed.code, plain.code);

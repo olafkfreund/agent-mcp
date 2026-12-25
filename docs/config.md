@@ -286,10 +286,11 @@ from `true` to `false` is **safe**. Other changes are **loosening**.
 
 ### `binary`
 
-An absolute path is resolved once to a real file; a bare name is looked up
-on `PATH` again at most every 5 seconds, and each run uses the file whose
-version passed the gate. Defaults to the backend's name. Changes are
-**loosening**.
+A bare name, an absolute path or a path that starts with `~/`. A relative path
+(`./x`, `bin/x`) is refused, and the config does not load. A path or a bare name
+(looked up on `PATH`) is resolved to a real file again at most every 5 seconds,
+and each run uses the file whose version passed the gate. Defaults to the
+backend's name. Changes are **loosening**.
 
 ### `extra_env`
 
@@ -416,9 +417,15 @@ Defaults to `20000`. Changes are **loosening**.
 
 Whether a run is refused with `quota_exhausted` when its backend reports that
 the quota for its model is used up (#201). Codex and agy report it without a
-model turn; Claude does not, so its runs are never refused here. The answer is
-reused for 60 seconds, and a quota that cannot be read within 5 seconds lets
-the run through. A run already in the queue is not checked again.
+model turn. Claude does not: its windows come from its last run, at most an
+hour old, and are unknown before the first run and after a server restart.
+So after a used-up window, signing in to another account or raising the limit
+does not help at once: Claude runs can be refused for up to an hour more, or
+until the window resets if that is sooner. Restart the server, or set
+`quota_check: false`, to run before that.
+The answer is reused for 60 seconds, and a quota that cannot be read within
+5 seconds lets the run through. A run already in the queue is not checked
+again.
 Defaults to `true`. Changes are **loosening**.
 
 ### `required_guards`
@@ -451,6 +458,13 @@ previews and logs name the setting without its value.
 
 Error text patterns that get one retry. Defaults to
 `["connecting to sandbox server"]`. Changes are **loosening**.
+
+For a failed Claude API call the text is `claude api error: <class> <status>`,
+for example `claude api error: server_error 529`; a part Claude Code did not
+report is left out. No default pattern matches it. A match in stderr does not
+retry a Claude run that reached a limit of its own (`error_max_*`), nor an agy
+ACP run that ended with one of agent-mcp's fixed failures (`unsupported: …`,
+`agy acp turn ended: …`).
 
 ### `coder_markers`
 

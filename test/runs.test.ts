@@ -1026,7 +1026,7 @@ test("usage report aggregates the whole retained window by backend, model and ti
   const oldest = await write("oldest", {
     tier: "economy", escalated_from: "absent-parent", finished_at: since,
     request: { ...meta.request, prompt: "PRIVATE-PROMPT" },
-    result: { usage: { input_tokens: 0, total_tokens: 8 } },
+    result: { usage: { input_tokens: 0, total_tokens: 8, cached_input_tokens: 4 } },
   });
   await writeFile(join(oldest, "final.md"), "PRIVATE-ANSWER");
   await writeFile(join(oldest, "events.ndjson"), "PRIVATE-EVENT");
@@ -1059,7 +1059,7 @@ test("usage report aggregates the whole retained window by backend, model and ti
   const absent = { sum: null, observed_runs: 0 };
   const single = (backend: string, model: string, tier: string | null) => ({
     backend, model, tier, runs: 1, passed: 1, escalations: 0, pass_rate: 1, escalation_rate: 0,
-    tokens: { input_tokens: absent, output_tokens: absent, total_tokens: absent },
+    tokens: { input_tokens: absent, output_tokens: absent, total_tokens: absent, cached_input_tokens: absent },
   });
   const zero = single("agy", "fake-model", "Z");
   assert.deepEqual(report, {
@@ -1073,7 +1073,7 @@ test("usage report aggregates the whole retained window by backend, model and ti
         runs: 4, passed: 1, escalations: 1, pass_rate: 0.25, escalation_rate: 0.25,
         tokens: {
           input_tokens: { sum: 7, observed_runs: 2 }, output_tokens: { sum: 2, observed_runs: 2 },
-          total_tokens: { sum: 8, observed_runs: 1 },
+          total_tokens: { sum: 8, observed_runs: 1 }, cached_input_tokens: { sum: 4, observed_runs: 1 },
         },
       },
       single("codex", "fake-model", null),

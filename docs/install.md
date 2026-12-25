@@ -98,7 +98,10 @@ windows, whether any role is usable and whether configured models are listed.
   and, for an untested version, one read-only model turn. It records the
   results in `probes.json`, one entry per version, so probing a new version
   keeps an older one that a running server still uses verified (#59). The
-  model turn only runs when no other check for that backend failed.
+  model turn only runs when no other check for that backend failed. A model
+  turn that ran out of quota, was signed out, timed out or found the backend
+  unavailable fails and is not recorded. Neither is a probe that agy settings
+  over the [bound](security.md#agy-settings) kept from starting.
 - After that model turn, a `tools` line says whether the reply carried the
   contents of a file in the probe's temporary directory. A warning means it
   didn't: most often the model skipped its tools, which a low-effort model

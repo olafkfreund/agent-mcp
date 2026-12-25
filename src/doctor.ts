@@ -28,9 +28,11 @@ export type Probed = {
 /** SIGINT, SIGTERM or SIGHUP arrived during a model probe: nothing is recorded. */
 export class ProbeInterrupted extends Error {}
 
-// A probe that ended like this says nothing about the version, so --probe-if-changed records nothing (#124).
-const cannotRun = (result: { reason?: string; error?: string }) => result.error === "quota_exhausted"
-  || result.error === "auth_required" || ["backend_failed", "backend_unavailable", "timed_out"].includes(result.reason ?? "");
+// A probe that ended like this says nothing about the version, so neither probe mode records its model turn.
+const saysNothing = (result: { reason?: string; error?: string }) => result.error === "quota_exhausted"
+  || result.error === "auth_required" || ["backend_unavailable", "timed_out"].includes(result.reason ?? "");
+// --probe-if-changed also leaves a generic failure unrecorded, so the next call tries again (#124).
+const cannotRun = (result: { reason?: string; error?: string }) => saysNothing(result) || result.reason === "backend_failed";
 
 const exec = promisify(execFile);
 const versionShape = /^\d+\.\d+\.\d+[\w.+-]{0,40}$/;
@@ -100,11 +102,16 @@ async function modelProbe(
   if (await adapter.version(path).catch(() => undefined) !== version) return { passed: false, reason: "binary_changed", read: false };
   // The ACP probe needs to see its shell command denied, not just any denial (#87).
   let shellDenied = false;
+  // agy's settings check refused the start: no agy turn ran, so the version is not to blame.
+  let settingsRefused = false;
   const bound: Adapter = {
     ...adapter, binary: () => path,
     start: (spec, sink) => adapter.start(spec, (event) => {
       if (event.type === "warning" && event.text === "denied run_command") shellDenied = true;
       sink(event);
+    }).catch((error: unknown) => {
+      settingsRefused = error instanceof Error && error.message.startsWith("unsupported: agy settings too large");
+      throw error;
     }),
   };
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
@@ -168,6 +175,7 @@ async function modelProbe(
     // Only compared, never printed: the reply is child output.
     const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
     stopIfInterrupted();
+    if (settingsRefused) return { passed: false, unstarted: true, reason: "agy_settings_too_large", read: false };
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
     if (denial) {
       const denied = reason === "denied_actions" && shellDenied;
@@ -338,7 +346,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         else add("models", info.models.length ? "ok" : "warn", `${info.models.length} listed`);
         // Not under --probe-if-changed, which reports probes only; an unforced Codex never gets here.
         if (adapter.quota && !auto) {
-          const line = quotaLine(await reader.quota(adapter), config.policy.quota_check);
+          const line = quotaLine(await reader.quota(adapter), config.policy.quota_check && !adapter.quotaFromRuns);
           if (line) add("quota", ...line);
         }
         if ((backend === "codex" || backend === "agy") && info?.models.length) {
@@ -504,7 +512,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         } else if (result.refused || result.unstarted) {
           add("version-gate", skipped, result.refused ? `not probed: refused by policy (${reason(result.reason)})`
             : `not probed: the probe did not start (${reason(result.reason)})`);
-        } else if (auto && cannotRun(result)) {
+        } else if ((auto ? cannotRun : saysNothing)(result)) {
           add("version-gate", "fail", `not probed: the probe could not run (${reason(result.error ?? result.reason)})`);
         } else {
           await recordProbe(stateDir, backend, version, { ok: result.passed });
