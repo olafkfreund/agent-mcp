@@ -423,8 +423,24 @@ async function checkWorktreeIdentity(
 
 const showUntracked = ["-c", "status.showUntrackedFiles=normal"];
 
-async function isWorktreeClean(path: string): Promise<boolean> {
-  return (await probe(path, [...showUntracked, "status", "--porcelain"])) === "";
+/**
+ * Undefined for a worktree with uncommitted work. Otherwise the untouched links from `placed` that git shows as
+ * untracked, because no ignore pattern matches a link: they are not work, but must go before git removes the tree.
+ */
+async function placedLinks(path: string, placed: Placed[] = []): Promise<Placed[] | undefined> {
+  const recorded = placed.filter((entry) => entry.link !== undefined);
+  if (!recorded.length) return (await probe(path, [...showUntracked, "status", "--porcelain"])) === "" ? [] : undefined;
+  let lines: string[];
+  try {
+    lines = (await probe(path, ["status", "--porcelain", "-z", "--untracked-files=all"])).split("\0").filter(Boolean);
+  } catch (error) {
+    // More names than the buffer holds: far more than the links.
+    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return undefined;
+    throw error;
+  }
+  const same = await untouched(path, recorded);
+  const links = recorded.filter((entry) => same.includes(entry.path) && lines.includes(`?? ${entry.path}`));
+  return lines.every((line) => links.some((entry) => line === `?? ${entry.path}`)) ? links : undefined;
 }
 
 /**
@@ -448,7 +464,7 @@ async function holdsWorktree(path: string, commonDir: string): Promise<boolean> 
 }
 
 async function recheck(
-  record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker">,
+  record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker" | "placed">,
   expected: { gitDir: string; head: string },
   compareContent?: (gitDir: string) => ReturnType<typeof compare>,
 ): Promise<string | undefined> {
@@ -465,7 +481,7 @@ async function recheck(
       if (!compared.ok) return compared.reason;
     } else {
       if (hiddenIndexEdits(path, identity.gitDir, common_dir)) return "index flags";
-      if (!await isWorktreeClean(path)) return "uncommitted changes";
+      if (!await placedLinks(path, record.placed)) return "uncommitted changes";
       if (await holdsWorktree(path, common_dir)) return "nested repository";
     }
   } catch {
@@ -658,7 +674,7 @@ async function previewOne(
     const idCheck = await checkWorktreeIdentity(record, { gitDir });
     if (!idCheck.ok) return kept(idCheck.reason);
     if (hiddenIndexEdits(path, gitDir, common_dir)) return kept("index flags");
-    if (!(await isWorktreeClean(path))) {
+    if (!await placedLinks(path, record.placed)) {
       // The default path never captures (#182 O1).
       if (dirtyStateDir === undefined) return kept("uncommitted changes");
       const reason = await removalReason(record, config, now);
@@ -1086,7 +1102,7 @@ export async function cleanConfirmed(
       const idCheck = await checkWorktreeIdentity(loaded.record, { gitDir: gitDirByRunId.get(item.run_id), head: item.head });
       if (!idCheck.ok) return await refuse(`${item.path}: ${idCheck.reason}`);
       try {
-        if (item.kind === "remove" && !(await isWorktreeClean(item.path))) return await refuse(`${item.path}: uncommitted changes`);
+        if (item.kind === "remove" && !await placedLinks(item.path, loaded.record.placed)) return await refuse(`${item.path}: uncommitted changes`);
         const reason = await removalReason(loaded.record, config, now);
         if ("kept" in reason || reason.reason !== item.reason) return await refuse(`${item.path}: reason no longer holds`);
       } catch {
@@ -1251,20 +1267,30 @@ export async function cleanConfirmed(
       if (claim.item.kind !== "remove") continue;
       const record = claim.record!;
       const reason = await recheck(record, { gitDir: claim.gitDir!, head: claim.item.head });
-      if (reason) {
+      const links = reason ? undefined : await placedLinks(record.path, record.placed).catch(() => undefined);
+      if (!links) {
         await restoreClaim(claim);
-        failures.push({ path: claim.item.path, reason });
+        failures.push({ path: claim.item.path, reason: reason ?? "could not recheck worktree" });
         continue;
       }
+      const unlinked: Placed[] = [];
       try {
+        for (const entry of links) {
+          await unlink(join(record.path, entry.path));
+          unlinked.push(entry);
+        }
         // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
         await git(record.common_dir, [...showUntracked, "worktree", "remove", "--", claim.item.path]);
       } catch (error) {
+        const lost: string[] = [];
+        for (const entry of unlinked) await symlink(entry.link!, join(record.path, entry.path)).catch(() => lost.push(entry.path));
         await restoreClaim(claim);
         // The first line only, made safe: git can quote a lock reason, which the child chooses.
         const [line = ""] = ((error as { stderr?: string }).stderr ?? "").split("\n");
         const why = terminalSafe(line).slice(0, 200);
-        failures.push({ path: claim.item.path, reason: `git worktree remove failed${why && `: ${why}`}` });
+        const what = unlinked.length < links.length ? "could not remove a placed link" : "git worktree remove failed";
+        const missing = lost.length ? `; links not put back: ${lost.map(terminalSafe).join(", ")}` : "";
+        failures.push({ path: claim.item.path, reason: `${what}${why && `: ${why}`}${missing}` });
         continue;
       }
       heldLocks.delete(claim.item.run_id); // removed with the worktree's git dir

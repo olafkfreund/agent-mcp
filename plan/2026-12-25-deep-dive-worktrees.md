@@ -344,6 +344,8 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 3: `node --test test/worktrees.test.ts` → pass 120, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 4 red: `node --test --test-name-pattern='placed|is recorded' test/worktrees.test.ts` (before step 4) → fail 3: the record had no `placed`, and records with an invalid list were still previewed as `would remove (3 ignored: .env, build/, node_modules)`
 - 4: `node --test test/worktrees.test.ts` → pass 123, fail 0; `test/worktree-patches.test.ts` → pass 14; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 5 red: `node --test --test-name-pattern='placed link|listing too long' test/worktrees.test.ts` (before step 5) → fail 3: the untouched links were `kept (uncommitted changes)` and the preview gave no item; the 1 MiB test passed, and fails with `git error` when the buffer rule is taken out
+- 5: `node --test test/worktrees.test.ts` → pass 128, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

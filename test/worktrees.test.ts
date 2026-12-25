@@ -1937,3 +1937,101 @@ test("cleanup confirm: a worktree added inside after the check is kept with its 
   assert.equal(await readFile(unsaved, "utf8"), "work\n");
   assert.deepEqual(await records(), before);
 });
+
+/** One removable tree with two placed links that git shows as untracked: a pattern with a trailing slash matches no link. */
+async function linkedTree(t: TestContext) {
+  const context = await cleaning(t, { symlink: ["linked", "web/linked"] });
+  const { source, stateDir, config, create } = context;
+  await writeFile(join(source, ".gitignore"), "linked/\n");
+  await git(source, "commit", "-qam", "ignore linked folders");
+  for (const folder of ["linked", "web/linked"]) {
+    await mkdir(join(source, folder), { recursive: true });
+    await writeFile(join(source, folder, "file.txt"), "source\n");
+  }
+  const { path } = await create("HEAD", "linked00-1");
+  assert.equal(await git(path, "status", "--porcelain", "--untracked-files=all"), "?? linked\n?? web/linked");
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const links = () => Promise.all(["linked", "web/linked"].map((name) => readlink(join(path, name))));
+  const targets = [join(source, "linked"), join(source, "web", "linked")];
+  return { ...context, path, file: join(stateDir, "worktrees", "linked00-1.json"), args, links, targets };
+}
+
+test("placed links that git does not ignore are clean, and go without their targets", { skip: !linux }, async (t) => {
+  const { path, args, targets, records } = await linkedTree(t);
+  const { entries, items } = await cleanWorktrees(args);
+  assert.deepEqual(entries, [{ path, outcome: "would remove" }]);
+  const result = await cleanConfirmed({ ...args, token: items });
+  assert.deepEqual([result.refused, result.failures, result.removed], [undefined, [], [{ path, branchKept: false }]]);
+  assert.ok(!existsSync(path));
+  assert.deepEqual(await records(), []);
+  for (const target of targets) assert.equal(await readFile(join(target, "file.txt"), "utf8"), "source\n");
+});
+
+test("a placed link that changed, other untracked work and an old record keep the worktree", { skip: !linux }, async (t) => {
+  const { source, path, file, args } = await linkedTree(t);
+  const link = join(path, "linked");
+  const kept = async (what: string) => {
+    const { entries, items } = await cleanWorktrees(args);
+    assert.deepEqual([entries, items], [[{ path, outcome: "kept", why: "uncommitted changes" }], []], what);
+  };
+  await rm(link);
+  await symlink(join(source, "web"), link);
+  await kept("the link points elsewhere");
+  await rm(link);
+  await writeFile(link, "work\n");
+  await kept("a file took its place");
+  await rm(link);
+  await symlink(join(source, "linked"), link);
+  await writeFile(join(path, "web", "new.txt"), "work\n");
+  await kept("one more untracked file");
+  await rm(join(path, "web", "new.txt"));
+  assert.equal((await cleanWorktrees(args)).entries[0].outcome, "would remove", "as placed again");
+  await git(path, "add", "linked");
+  await kept("a staged link is a change");
+  await git(path, "reset", "-q");
+  await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), placed: undefined }));
+  await kept("the record does not say what was placed");
+});
+
+test("a listing too long to read is uncommitted work, not a git error", { skip: !linux }, async (t) => {
+  const { path, args } = await linkedTree(t);
+  await mkdir(join(path, "many"));
+  for (let i = 0; i < 4500; i++) await writeFile(join(path, "many", String(i).padStart(240, "n")), "");
+  assert.deepEqual((await cleanWorktrees(args)).entries, [{ path, outcome: "kept", why: "uncommitted changes" }]);
+});
+
+test("cleanup confirm: placed links are put back when the worktree can't be removed", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const { source, path, args, links, targets, records } = await linkedTree(t);
+  const web = join(path, "web");
+  const confirm = async (afterCheck: () => Promise<void>) => {
+    const { items } = await cleanWorktrees(args);
+    assert.equal(items.length, 1);
+    const result = await cleanConfirmed({ ...args, token: items, hooks: { afterCheck } });
+    assert.deepEqual([result.removed, result.leftClaims, await records()], [[], [], ["linked00-1.json"]]);
+    return result.failures.map((failure) => failure.reason);
+  };
+  const [locked] = await confirm(async () => { await git(source, "worktree", "lock", path); });
+  assert.match(locked, /^git worktree remove failed: .*locked/);
+  assert.deepEqual(await links(), targets);
+  await git(source, "worktree", "unlock", path);
+
+  // The first link goes, the second can't.
+  assert.deepEqual(await confirm(() => chmod(web, 0o555)), ["could not remove a placed link"]);
+  assert.deepEqual(await links(), targets);
+  await chmod(web, 0o755);
+
+  const work = join(path, "linked");
+  assert.deepEqual(await confirm(async () => { await rm(work); await writeFile(work, "work\n"); }), ["uncommitted changes"]);
+  assert.equal(await readFile(work, "utf8"), "work\n");
+});
+
+test("cleanup confirm: a placed link that can't be put back is named", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const { path, args } = await linkedTree(t);
+  // Git empties the worktree, `web/` too, then can't delete the folder itself.
+  const parent = dirname(path);
+  const { items } = await cleanWorktrees(args);
+  const result = await cleanConfirmed({ ...args, token: items, hooks: { afterCheck: () => chmod(parent, 0o555) } });
+  await chmod(parent, 0o755);
+  assert.deepEqual(result.removed, []);
+  assert.match(result.failures[0].reason, /^git worktree remove failed: .*; links not put back: web\/linked$/);
+});

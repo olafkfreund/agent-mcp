@@ -725,14 +725,20 @@ agent-mcp worktree clean --confirm <token>
   (`path unreadable`), and one git would refuse to remove: locked with
   `git worktree lock` (`locked`) or holding a populated submodule (`submodules`).
   A worktree that holds another worktree of the same repository, for example in an
-  ignored `.claude/worktrees/`, is kept too (`nested repository`). With `--confirm <token>`, it:
+  ignored `.claude/worktrees/`, is kept too (`nested repository`). A link that
+  agent-mcp placed there (`worktrees.symlink`) is not untracked work, even when git
+  does not ignore it, as long as it still has its target and the worktree's record
+  lists it. With `--confirm <token>`, it:
   - takes the listed worktrees' locks;
   - checks each one's identity, `HEAD` and clean state again, and moves its
     record aside;
   - right before each removal, checks its identity, `HEAD` and clean state once
     more, that it holds no other worktree, and that no other process is using it,
     such as a shell or an editor;
-  - runs `git worktree remove` and `git branch -d`, never with force.
+  - deletes the placed links git does not ignore, never what they point to;
+  - runs `git worktree remove` and `git branch -d`, never with force. If git
+    refuses to remove the worktree, it puts those links back; the failure names
+    any it cannot.
 
   It prints `removed`, `dropped` and a total. If one removal fails, the others
   still run, and it exits 1 with `removed <n> of <total>` and each failure. When
