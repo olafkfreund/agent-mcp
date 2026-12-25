@@ -5,7 +5,7 @@ import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
 import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, parseServers, settingsChanges, settingsFingerprint, startAcp, workspaceServers } from "./agy-acp.ts";
-import { launch, outcomeOf, type Launch } from "./codex.ts";
+import { launch, outcomeOf, type Launch } from "./transport.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type QuotaLaunch, type QuotaWindow, type RunSpec, type Usage } from "./types.ts";
 
 export const agyTestedVersion = "1.5.18";

@@ -13,7 +13,7 @@ import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { commandWhere, namesCredential, programOf, tildes, type Denial, type DenialReason } from "../denials.ts";
 import { reviewDiff } from "../diff.ts";
-import { launch, outcomeOf } from "./codex.ts";
+import { launch, outcomeOf } from "./transport.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type ToolRules, type Usage } from "./types.ts";
 
 /** The handshake agent-mcp was tested with; the gate compares this, not the CLI version (#87). */

@@ -25,7 +25,7 @@ import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
 import { publishOwner } from "../src/prune-claims.ts";
 import { roleContract } from "../src/roles.ts";
-import { launch } from "../src/backends/codex.ts";
+import { launch } from "../src/backends/transport.ts";
 import { claudeDenial } from "../src/backends/claude.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
@@ -931,7 +931,8 @@ test("a send() that rejects answers not_accepting_input without the backend's me
   const { manager, request } = await setup(t, adapter);
   const id = idOf(await manager.start(request, deadline()));
   await statusIs(manager, id, "running");
-  const answer = await manager.send(id, "more", "steer", deadline());
+  // The record says running a moment before the handle is there.
+  const answer = await until(() => manager.send(id, "more", "steer", deadline()), (sent) => sent?.error !== "not_running");
   assert.equal(answer?.error, "not_accepting_input");
   assert.doesNotMatch(JSON.stringify(answer), /SENTINEL/);
 });

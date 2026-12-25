@@ -10,7 +10,7 @@ import type { ClaudeLean, Config } from "../config.ts";
 import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
 import { childEnv, git, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
-import { launch, outcomeOf } from "./codex.ts";
+import { launch, outcomeOf } from "./transport.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage, type QuotaWindow } from "./types.ts";
 
 export const claudeTestedVersion = "2.1.357";

@@ -32,7 +32,7 @@ export interface RunHandle {
 - `start()` rejects if the backend can't be started safely. Await the spawn
   before creating `done`; `done` always resolves.
 - `pid` is the leader of a new process group, so cancel and reaping reach every
-  child process. Use `launch` from `src/backends/codex.ts`: it creates the
+  child process. Use `launch` from `src/backends/transport.ts`: it creates the
   group, parses NDJSON, applies the environment exclusions and the herdr
   wrapper, and shuts the child down. A record whose handling throws fails that
   run only, as `backend_event_unhandled`; handling that runs later than the
@@ -69,7 +69,7 @@ checked against a live Codex.
 
 ## Wiring
 
-- Add the adapter to `backendAdapters` in `src/server.ts`.
+- Add the adapter to `backendAdapters` in `src/backends/all.ts`.
 - Add the backend's permission mapping to `capFor` in `src/policy.ts`; a
   backend without one is refused. `review` and `ask` must map to read-only.
 - Add its config keys in `src/config.ts`, then run `npm run schema`.

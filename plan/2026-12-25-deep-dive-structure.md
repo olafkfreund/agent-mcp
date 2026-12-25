@@ -275,6 +275,8 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
 
 - Step 2: the delayed write is in "a settled run keeps its result when the server stops before it is saved" (`:7129`), not in the test at `:7529`. That one passes
   today with a 700 ms delay: its write is the stop's only work and fits in 1.5 s. It still gets `PATIENT_STOP`, as `:7540` in the list says.
+- Step 4: besides the imports, one line of a step 1 test changed, "a send() that rejects answers not_accepting_input" in `test/runs.test.ts`. It waited for the state `running`, but the record says so
+  (`src/runs.ts:1280`) before the handle is set (`:1404`), so `send()` could answer `not_running`. It now repeats `send()` until the handle is there; the assertions are the same. It can move to the commit of step 1.
 
 ## Evidence
 
@@ -282,6 +284,8 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
 - 2: with a 700 ms write delay the settled-run test failed with `running`; with the option it passes. The 19-test loop: 20 of 20 clean after one failed first iteration (load average 19; `stop with 12` counted 3 `/proc` walks, not 1); that test then passed 8 of 8 alone with the option and 8 of 8 without. `runs.test.ts` 379/379, `policy.test.ts` 36/36, `server.test.ts` 96/96, lint and both `tsc` clean.
 - 3 red: `node --test test/package.test.ts` failed the new cycle test with exactly `policy.ts > probes.ts > policy.ts`, `policy.ts > git-env.ts > policy.ts` and `denials.ts > backends/agy-acp.ts > denials.ts`; `node --test test/follow.test.ts` failed its two `importGuard()` tests with `unexpected import` (19 pass, 2 fail).
 - 3: the `diff` of the step shows only a blank line and `export` before `LockOwner`, `KeptRuns` and `readLockOwner`. One file at a time, 0 failures: `follow` 21, `package` 9, `policy` 36, `probes` 11, `prune-claims` 15, `orphans` 9, `process-group` 9, `denials` 5, `crash-recovery` 4, `worktrees` 144, `secrets` 55, `active` 16, `schema-check` 3, `cancel` 9, `cli` 89, `codex` 135 and 1 skipped, `agy-acp` 156, `agy` 33, `claude` 57, `offline-e2e` 17, `server` 96, `runs` 379. Two reruns under load (average 30 to 50): `agy-acp` had hit a 280 s limit of the caller with 128 passed; `runs` had one `deadline_exceeded` in "a stalled repository probe" (#176), which then passed 5 of 5 alone and in the full rerun. Lint and both `tsc` clean.
+- 4 red: no test of a move can fail first. Before it, the step's `grep` printed the import from `./codex.ts` in `claude.ts:13`, `agy.ts:8` and `agy-acp.ts:16`.
+- 4: that `grep` now has no hit. The `diff` of the moved lines shows two blank lines and the reworded comment; the rest of `codex.ts` differs only in its imports. One file at a time, 0 failures: `package` 9, `codex` 135 and 1 skipped, `claude` 57, `agy` 33, `agy-acp` 156, `crash-recovery` 4, `orphans` 9, `offline-pins` 5, `runs` 379. The first `runs` run had 1 failure, a race in a step 1 test that also failed 1 of 10 alone (see Deviations): with a delayed start the old test failed and the new one passes; with `send()` answering the raw error the new one fails; then 20 of 20 alone and the full rerun. Lint and both `tsc` clean.
 
 ## Review triage
 
