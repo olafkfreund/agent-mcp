@@ -364,6 +364,7 @@ file before the first import to undo one.
 - Step 3: the vanished-record test passes `--wait-s 0`. Without it `manager.start` itself waits `defaults.wait_s` (20 s) before the wait loop, so a record removed early is reported only after that; `src/runs.ts` is outside this step.
 - Step 9, not in the plan: with `--project`, a run whose worktree record cannot be read is left out and named on stderr, so one damaged file does not fail the whole list. `news` still fails silently on it, as before.
 - Step 10, not in the plan: the one-day limit also covers `attempt_at`, because a future attempt would sort last in its task and distort `runs report --by route`; and `import` creates a missing state directory (0700), so it works on a host that has run nothing yet.
+- 12: the copy for the build is under `scratchpad/code-cli/hm`, not `plan-cli/hm`. The invalid variant asserts the message "config file is invalid": `config show` does not name the unknown key.
 
 ## Evidence
 
@@ -383,6 +384,7 @@ file before the first import to undo one.
 - 10: after the change `test/label-transfer.test.ts` and `test/route-memory.test.ts` 12/12, `cli` 83/83, `package` 8/8, `follow` 21/21, `active` 15/15; lint and both `tsc` runs clean.
 - 11 red: `node --test test/cancel.test.ts` first failed with `ERR_MODULE_NOT_FOUND` (no `src/cancel.ts`). With the CLI side in place but no `watchCancels()`: 5 pass, 3 fail, the three that need the owner (the running and the queued run answered `not_picked_up` after 10 s where `cancelled` was expected; no 1 s interval was started).
 - 11: after the change `test/cancel.test.ts` 8/8, `--test-name-pattern="commands are registered" test/package.test.ts` 1/1, `cli`, `package`, `follow` and `active` tests 127/127, `runs` 321/321, `server` 72/72 (load about 55); lint and both `tsc` runs clean.
+- 12: `nix build --no-link "path:$S#checks.x86_64-linux.home-module"` on a copy of the tree passes. Before `nix/home-manager.nix` existed it failed with "path ... does not exist"; with the `config show` line removed it failed with "The builder did not fail, but a failure was expected!".
 
 ## Review triage
 

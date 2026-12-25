@@ -32,6 +32,39 @@ nix run . -- doctor
 To put it on your `PATH`, use `nix profile add .` or add the flake to your
 Home Manager or NixOS configuration.
 
+## Home Manager
+
+The flake has a module for the package, `config.json` and the skill links.
+
+```nix
+# flake inputs: agent-mcp.url = "github:olafkfreund/agent-mcp";
+imports = [ inputs.agent-mcp.homeManagerModules.default ];
+
+programs.agent-mcp = {
+  enable = true;
+  settings.policy.max_concurrent_runs = 2;
+  skills = [ "claude" "codex" ];
+};
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `enable` | `false` | Adds `package` to `home.packages`. |
+| `package` | this flake's package | The build of agent-mcp to use. |
+| `settings` | `{}` | When not empty, becomes `~/.config/agent-mcp/config.json`. |
+| `skills` | `[]` | Any of `claude`, `codex`, `agy`: links the package's skills into `~/.claude/skills`, `~/.codex/skills` or `~/.gemini/config/skills`. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are not followed. |
+
+The build runs `agent-mcp config show` on `settings` and fails when agent-mcp
+refuses them. The message does not name the setting.
+
+- The module does not register clients. Run `agent-mcp install` for that:
+  Codex and agy write their own config files.
+- `settings` is stored in the Nix store, which every user of the host can read.
+  Keep `policy.coder_markers` values out of it.
+- Home Manager will not replace a `config.json` or a skill link that already
+  exists, such as one made by `agent-mcp install --yes`. Remove it first.
+- `config apply` cannot change the managed file. Change `settings` instead.
+
 ## Check the backends
 
 ```sh
