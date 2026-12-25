@@ -2202,9 +2202,10 @@ export class RunManager {
     let delay = 25;
     for (;;) {
       const [metaStat, logStat] = await Promise.all([stat(metaPath).catch(missingFile), stat(logPath).catch(missingFile)]);
-      if (!metaStat) return;
+      // A final record may exist in memory only, even without its folder.
+      if (!metaStat && !this.unsaved.has(id)) return;
       // atomicMeta renames a new file in, so the inode catches a same-size rewrite within one mtime tick.
-      const changed = this.unsaved.has(id) || metaStat.ino !== previousMeta?.ino || metaStat.mtimeMs !== previousMeta?.mtimeMs || metaStat.size !== previousMeta?.size ||
+      const changed = this.unsaved.has(id) || metaStat?.ino !== previousMeta?.ino || metaStat?.mtimeMs !== previousMeta?.mtimeMs || metaStat?.size !== previousMeta?.size ||
         logStat?.mtimeMs !== previousLog?.mtimeMs || logStat?.size !== previousLog?.size;
       const previousState: RunState | undefined = meta?.state;
       if (!meta || changed) meta = await this.current(id);

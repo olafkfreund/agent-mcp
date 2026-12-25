@@ -162,6 +162,10 @@ test("runs news sets its marker on first use and then lists only this project's 
   await plant(made, finished(20, { worktree: { path: "/wt", branch: "agent/implement-x" }, request: { cwd: "/wt" } }), false);
   await mkdir(join(stateDir, "worktrees"), { recursive: true });
   await writeFile(join(stateDir, "worktrees", `${made}.json`), JSON.stringify({ common_dir: join(real, ".git") }));
+  // A resumed run works in a worktree another run created.
+  const resumed = id();
+  await plant(resumed, finished(30, { request: { cwd: "/wt2/sub" } }), false);
+  await writeFile(join(stateDir, "worktrees", `${id()}.json`), JSON.stringify({ common_dir: join(real, ".git"), path: "/wt2" }));
   await plant(id(), finished(90), false); // before the marker
   await plant(id(), finished(5, { request: { cwd: "/elsewhere" } }), false);
   await plant(id(), finished(5, { request: { cwd: `${real}-other` } }), false);
@@ -169,10 +173,11 @@ test("runs news sets its marker on first use and then lists only this project's 
   await plant(id(), finished(5, { review_of: listed, request: { backend: "codex", kind: "review" } }), false);
   const output = await news();
   assert.equal(output, [
-    "agent-mcp: 3 runs finished since your last session in this project:",
+    "agent-mcp: 4 runs finished since your last session in this project:",
     `- ${listed} claude implement succeeded, review codex succeeded, 5m ago`,
     `- ${skipped} claude implement failed, review skipped, 10m ago`,
     `- ${made} claude implement succeeded, 20m ago`,
+    `- ${resumed} claude implement succeeded, 30m ago`,
     "Use /agent-mcp:result <id> (or agent-mcp runs result <id>) to read one.",
     "",
   ].join("\n"));
@@ -246,6 +251,31 @@ test("runs news keeps its marker when a read fails, and a second session at the 
   assert.match(await news(), /1 runs finished/, "a stale lock is taken over");
   assert.equal(existsSync(`${path}.lock`), false);
   assert.deepEqual((await readdir(sessions)).filter((name) => name.endsWith(".tmp")), []);
+});
+
+test("runs news keeps its marker while a run's own worktree record is damaged", { skip: !linux }, async (t) => {
+  const { stateDir, plant, real, sessions, markers, setMarker, news, finished } = await newsStore(t);
+  await news();
+  await setMarker(Date.now() - 60 * 60_000);
+  const path = join(sessions, (await markers())[0]!);
+  const saved = await readFile(path, "utf8");
+  const made = randomUUID();
+  await plant(made, finished(5, { worktree: { path: "/wt", branch: "b" }, request: { cwd: "/wt" } }), false);
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  const record = join(stateDir, "worktrees", `${made}.json`);
+  for (const damaged of ["{SENTINEL", "null"]) {
+    await writeFile(record, damaged);
+    assert.equal(await news(), "", damaged);
+    assert.equal(await readFile(path, "utf8"), saved, damaged);
+  }
+  await writeFile(record, JSON.stringify({ common_dir: join(real, ".git") }));
+  if (process.getuid?.() !== 0) {
+    await chmod(join(stateDir, "worktrees"), 0);
+    assert.equal(await news(), "", "a folder that cannot be listed");
+    await chmod(join(stateDir, "worktrees"), 0o700);
+    assert.equal(await readFile(path, "utf8"), saved);
+  }
+  assert.match(await news(), new RegExp(`^- ${made} `, "m"), "listed once the record is repaired");
 });
 
 test("runs news reports a run that publishes an earlier finish after a scan, once", { skip: !linux }, async (t) => {

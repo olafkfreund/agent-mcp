@@ -2357,3 +2357,25 @@ test("A helper command that ignores SIGTERM is killed at its time limit", { time
   await fake.start({ binary: stubborn }).catch(() => {});
   assert.ok(Date.now() - began < 15_000, `start() took ${Date.now() - began} ms`);
 });
+
+/** Puts a git first in PATH that hangs on the calls whose arguments match `pattern`. */
+async function hangingGit(t: TestContext, pattern: string) {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-git-"));
+  const PATH = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = PATH;
+    await rm(bin, { force: true, recursive: true });
+  });
+  await writeFile(join(bin, "git"), `#!/bin/sh\ncase "$*" in ${pattern}) exec sleep 20 ;; esac\nPATH=${quote(PATH ?? "")} exec git "$@"\n`, { mode: 0o700 });
+  process.env.PATH = `${bin}:${PATH}`;
+}
+
+test("Codex exec starts although git does not answer", { timeout: 40_000 }, async (t) => {
+  const fake = await harness(t, [], { mode: "exec", execEvents: [] });
+  await hangingGit(t, "*--is-inside-work-tree*");
+  const began = Date.now();
+  await (await fake.start({ child_mcp: [] })).done;
+  const took = Date.now() - began;
+  assert.ok(took < 15_000, `${took} ms`);
+  assert.ok((await fake.argv()).some((argv) => argv.includes("--skip-git-repo-check")));
+});

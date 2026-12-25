@@ -1,7 +1,7 @@
 // The argument handling of `doctor`, `install`, `config`, `run`, `runs` and `worktree`.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { text as readText } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -12,6 +12,7 @@ import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable
 import { readDebugLog, type DebugEntry } from "./debuglog.ts";
 import { doctor, ProbeInterrupted, type Check, type Probed } from "./doctor.ts";
 import { displayText, inspectProject } from "./project.ts";
+import { inProject } from "./project-filter.ts";
 import { clients, install, type Client } from "./install.ts";
 import { exportLabels, importLabels } from "./label-transfer.ts";
 import { ownerGone, PolicyError } from "./policy.ts";
@@ -222,8 +223,14 @@ async function runOnce(args: string[]): Promise<number> {
       const status = await manager.status(run_id, { ...deadline(), wait_s: 50, after_event: Number.MAX_SAFE_INTEGER });
       if (status) {
         if (!(UNFINISHED as readonly string[]).includes(status.state)) break;
-      // A slow disk gives no status for a live run too; only a record that reads as absent is gone.
-      } else if (await manager.get(run_id, deadline()).then((found) => !found, () => false)) return await vanished();
+      } else {
+        // A slow disk gives no status for a live run too; only a record that reads as absent is gone.
+        const found = await manager.get(run_id, deadline()).catch(() => null);
+        if (found === undefined) return await vanished();
+        if (found && FINAL_STATES.has(found.state)) break;
+      }
+      // Whatever status() answers at once must not make this loop spin.
+      await sleep(200);
     }
     const result = await manager.result(run_id, deadline());
     const run = await manager.get(run_id, deadline());
@@ -263,21 +270,6 @@ function newsLine(meta: Meta, now: number): string {
     + ` ${pick(meta.state, [...FINAL_STATES] as string[])}${review}, ${age(now - meta.finished_at!)} ago`;
 }
 
-/** Whether a run worked in this project: its folder is inside it, or is a worktree agent-mcp made from it (#37). */
-const inProject = (project: string) => async (meta: Meta): Promise<boolean> => {
-  const cwd: unknown = meta.request?.cwd;
-  if (typeof cwd === "string" && isAbsolute(cwd)) {
-    const rel = relative(project, resolve(cwd));
-    if (rel === "" || (rel.split(sep)[0] !== ".." && !isAbsolute(rel))) return true;
-  }
-  if (!meta.worktree || !validId.test(meta.run_id)) return false;
-  const text = await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch((error) => {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "{}";
-    throw error;
-  });
-  return JSON.parse(text).common_dir === join(project, ".git");
-};
-
 /** `runs news --project <dir>`: what finished in this project since the last session started here (#37). */
 async function news(args: string[]): Promise<number> {
   const { values } = parse(args, { project: { type: "string" } });
@@ -315,14 +307,15 @@ async function news(args: string[]): Promise<number> {
     const now = Date.now();
     const { manager } = manage({ reconcileOnStart: false, createStore: false });
     const records = await manager.newsRecords(since ?? now);
-    const isHere = inProject(project);
-    const here = async (list: Meta[]) => {
-      const kept: Meta[] = [];
-      for (const meta of list) if (await isHere(meta)) kept.push(meta);
-      return kept;
+    const isHere = await inProject(stateDir(), project);
+    const here = (meta: Meta) => {
+      const belongs = isHere(meta);
+      // Before the marker moves, so the run is still news once its record is repaired.
+      if (belongs === undefined) throw new Error("unreadable worktree record");
+      return belongs;
     };
-    const done = await here(records.finished);
-    const pending = await here(records.pending);
+    const done = records.finished.filter(here);
+    const pending = records.pending.filter(here);
     const shown = since === undefined ? [] : done.filter((meta) => !seen.has(meta.run_id));
     // A run still going may publish a finished_at earlier than now; the next window starts before it, and
     // `seen` keeps what this one already reported from being reported again.
@@ -401,26 +394,23 @@ async function listFilter(values: { backend?: string; kind?: string; since?: str
   if (backend !== undefined && !(BACKENDS as readonly string[]).includes(backend)) throw new UsageError("--backend is not a backend");
   if (kind !== undefined && !(KINDS as readonly string[]).includes(kind)) throw new UsageError("--kind is not a run kind");
   const since = values.since === undefined ? undefined : utcTimestamp(values.since, "since");
-  let here: ReturnType<typeof inProject> | undefined;
+  let here: Awaited<ReturnType<typeof inProject>> | undefined;
   if (values.project !== undefined) {
     const project = await realpath(values.project).catch(() => undefined);
     if (!project || !(await stat(project)).isDirectory()) throw new UsageError("--project must be an existing directory");
-    here = inProject(project);
+    here = await inProject(stateDir(), project);
   }
   if (backend === undefined && kind === undefined && since === undefined && !here && !unlabelled) return;
-  return async (meta: Meta): Promise<boolean> => {
+  return (meta: Meta): boolean => {
     if (backend !== undefined && meta.request?.backend !== backend) return false;
     if (kind !== undefined && meta.request?.kind !== kind) return false;
     if (since !== undefined && !(meta.created_at >= since)) return false;
     // What `runs label` accepts and has not had yet.
     if (unlabelled && !(meta.rung && meta.work_class && !meta.label && !meta.refused && FINAL_STATES.has(meta.state))) return false;
     if (!here) return true;
-    try {
-      return await here(meta);
-    } catch {
-      process.stderr.write(`agent-mcp runs list: left out ${meta.run_id}: its worktree record is unreadable\n`);
-      return false;
-    }
+    const belongs = here(meta);
+    if (belongs === undefined) process.stderr.write(`agent-mcp runs list: left out ${meta.run_id}: its worktree record is unreadable\n`);
+    return belongs ?? false;
   };
 }
 

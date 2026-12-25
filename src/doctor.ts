@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
-import { leanParts } from "./backends/claude.ts";
+import { leanParts, RULE_PATH_ERROR } from "./backends/claude.ts";
 import { isAgentMcp, type McpServer } from "./backends/codex.ts";
 import type { Adapter, Capabilities, QuotaWindow, RunKind } from "./backends/types.ts";
 import { type Config, expandHome, skillDirectory } from "./config.ts";
@@ -32,7 +32,8 @@ export class ProbeInterrupted extends Error {}
 
 // A probe that ended like this says nothing about the version, so neither probe mode records its model turn.
 const saysNothing = (result: { reason?: string; error?: string }) => result.error === "quota_exhausted"
-  || result.error === "auth_required" || ["backend_unavailable", "timed_out"].includes(result.reason ?? "");
+  || result.error === "auth_required" || result.error === "backend_start_timeout"
+  || ["backend_unavailable", "timed_out"].includes(result.reason ?? "");
 // --probe-if-changed also leaves a generic failure unrecorded, so the next call tries again (#124).
 const cannotRun = (result: { reason?: string; error?: string }) => saysNothing(result) || result.reason === "backend_failed";
 
@@ -93,7 +94,7 @@ const startsAgentMcp = (server: McpServer) => isAgentMcp({ ...server, transport:
 /** What Codex's own agent-mcp entry does not pass to the server. Without an entry, or a list that can be read, nothing is said. */
 async function codexEntry(binary: () => string, env: Record<string, string>): Promise<[Check["status"], string] | undefined> {
   try {
-    const { stdout } = await exec(binary(), ["mcp", "list", "--json"], { env, timeout: 5_000 });
+    const { stdout } = await exec(binary(), ["mcp", "list", "--json"], { env, timeout: 5_000, killSignal: "SIGKILL" });
     const entries = (JSON.parse(stdout) as McpServer[]).filter((server) => server.enabled !== false && startsAgentMcp(server));
     if (!entries.length) return;
     const missing = codexEnvVars.filter((name) => entries.some(({ transport }) => !Object.hasOwn(transport.env ?? {}, name)
@@ -121,15 +122,17 @@ async function modelProbe(
   if (await adapter.version(path).catch(() => undefined) !== version) return { passed: false, reason: "binary_changed", read: false };
   // The ACP probe needs to see its shell command denied, not just any denial (#87).
   let shellDenied = false;
-  // agy's settings check refused the start: no agy turn ran, so the version is not to blame.
-  let settingsRefused = false;
+  // The adapter refused the start over the owner's settings: no turn ran, so the version is not to blame.
+  let refusal: string | undefined;
   const bound: Adapter = {
     ...adapter, binary: () => path,
     start: (spec, sink) => adapter.start(spec, (event) => {
       if (event.type === "warning" && event.text === "denied run_command") shellDenied = true;
       sink(event);
     }).catch((error: unknown) => {
-      settingsRefused = error instanceof Error && error.message.startsWith("unsupported: agy settings too large");
+      const text = error instanceof Error ? error.message : "";
+      refusal = text.startsWith("unsupported: agy settings too large") ? "agy_settings_too_large"
+        : text === RULE_PATH_ERROR ? "claude_rule_path" : undefined;
       throw error;
     }),
   };
@@ -194,7 +197,7 @@ async function modelProbe(
     // Only compared, never printed: the reply is child output.
     const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
     stopIfInterrupted();
-    if (settingsRefused) return { passed: false, unstarted: true, reason: "agy_settings_too_large", read: false };
+    if (refusal) return { passed: false, unstarted: true, reason: refusal, read: false };
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
     if (denial) {
       const denied = reason === "denied_actions" && shellDenied;

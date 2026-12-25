@@ -431,7 +431,7 @@ export const OWN_GIT_DIR = ["-c", "safe.bareRepository=all"];
 export const OFFLINE = { GIT_NO_LAZY_FETCH: "1" } as const;
 
 /** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */
-export async function git(cwd: string, args: string[], index?: string, extra?: Record<string, string>): Promise<string> {
+export async function git(cwd: string, args: string[], index?: string, extra?: Record<string, string>, timeout?: number): Promise<string> {
   const env: NodeJS.ProcessEnv = {
     ...gitEnv(),
     LC_ALL: "C",
@@ -439,7 +439,7 @@ export async function git(cwd: string, args: string[], index?: string, extra?: R
     ...(index !== undefined && { GIT_INDEX_FILE: index }),
     ...extra,
   };
-  const { stdout } = await exec("git", ["-C", cwd, ...GIT_SAFE, ...args], { env });
+  const { stdout } = await exec("git", ["-C", cwd, ...GIT_SAFE, ...args], { env, timeout, killSignal: "SIGKILL" });
   return stdout.replace(/\n$/, "");
 }
 
