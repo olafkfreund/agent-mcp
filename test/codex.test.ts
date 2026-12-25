@@ -617,6 +617,38 @@ test("Codex app-server resume carries the same credential profile, :workspace fo
   });
 });
 
+test("Codex passes the overlay and the XDG folders to agent-mcp's own MCP entry", { timeout: 20_000 }, async (t) => {
+  const list = JSON.stringify([
+    { name: "nested", transport: { type: "stdio", command: "/bin/agent-mcp", env: null } },
+    { name: "agent_mcp", transport: { type: "stdio", command: "node", args: ["/src/cli.ts", "serve"] } },
+    { name: "agent-mcp", transport: { type: "stdio", command: "agent-mcp", env: { AGENT_MCP_CONFIG: "/own.json" } } },
+    { name: "allowed", transport: { type: "stdio", command: "server" } },
+  ]);
+  const fake = await harness(t, [...setup, ...first], { fakeFlags: ["--mcp-list", list] });
+  const handle = await fake.start({ child_mcp: "inherit", env: {
+    ...fake.spec.env, AGENT_MCP_CONFIG: '/o/"a"\x7f.json', XDG_CONFIG_HOME: "/c", XDG_STATE_HOME: "/s", XDG_RUNTIME_DIR: "/r",
+  } });
+  assert.equal((await handle.done).status, "succeeded");
+  const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
+  const overlay = 'AGENT_MCP_CONFIG="/o/\\"a\\"\\u007f.json"';
+  const folders = ['XDG_CONFIG_HOME="/c"', 'XDG_STATE_HOME="/s"'];
+  const expected = (name: string, values: string[]) => values.map((value) => `mcp_servers.${name}.env.${value}`);
+  assert.deepEqual(argv.filter((arg) => arg.startsWith("mcp_servers.")), [
+    ...expected("nested", ['AGENT_MCP_DEPTH="2"', overlay, ...folders]),
+    ...expected("agent_mcp", ['AGENT_MCP_DEPTH="2"', overlay, ...folders]),
+    // The entry's own env wins.
+    ...expected("agent-mcp", ['AGENT_MCP_DEPTH="2"', ...folders]),
+  ]);
+});
+
+test("an HTTP server named agent-mcp gets no env override", { timeout: 20_000 }, async (t) => {
+  const list = JSON.stringify([{ name: "agent-mcp", transport: { type: "streamable_http", url: "http://127.0.0.1:1/mcp" } }]);
+  const fake = await harness(t, [...setup, ...first], { fakeFlags: ["--mcp-list", list] });
+  assert.equal((await (await fake.start({ child_mcp: "inherit" })).done).status, "succeeded");
+  const argv = (await fake.argv()).filter((args) => !args.includes("list")).at(-1)!;
+  assert.deepEqual(argv.filter((arg) => arg.startsWith("mcp_servers.")), []);
+});
+
 test("a record Codex's handler cannot take fails that run only, on both transports (#224)", { timeout: 20_000 }, async (t) => {
   // Records after the app server's last turn are ignored before anything handles them, so it has no case after success.
   for (const [mode, type] of [["exec", "message"], ["exec", "usage"], ["app-server", "message"]] as const) {

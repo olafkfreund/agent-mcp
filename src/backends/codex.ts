@@ -1011,7 +1011,16 @@ async function startExec(
   };
 }
 
-type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[] } };
+type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[]; env?: Record<string, string> | null } };
+
+/** Whether an entry of `codex mcp list` starts agent-mcp. Only a stdio entry can: an HTTP one takes no `env`. */
+export function isAgentMcp({ name, transport: { command, args } }: McpServer): boolean {
+  return typeof command === "string" && (basename(command) === "agent-mcp" || /^agent[-_]mcp$/.test(name)
+    || Boolean(args?.some((arg) => arg.includes("agent-mcp"))));
+}
+
+/** What a nested server needs to find the owner's config, overlay and state: Codex passes MCP servers no environment. */
+const NESTED_ENV = ["AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
 
 export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Adapter {
   const settings = config.backends.codex;
@@ -1037,15 +1046,22 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
       ? ["--disable", "apps"] : [];
     const disabled = new Set<string>();
-    for (const { name, transport } of await servers) {
+    for (const server of await servers) {
+      const { name, transport } = server;
       const path = `mcp_servers.${name}`;
       if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) {
         overrides.push("-c", `${path}.enabled=false`);
         // "disabled" was confirmed live for stdio and streamable_http servers only (#146); others are never exempt.
         if (name !== "codex_apps" && (transport.type === "stdio" || transport.type === "streamable_http")) disabled.add(name);
       }
-      if (basename(transport.command ?? "") === "agent-mcp" || transport.args?.some((arg) => arg.includes("agent-mcp"))) {
+      if (isAgentMcp(server)) {
         overrides.push("-c", `${path}.env.AGENT_MCP_DEPTH=${JSON.stringify(spec.env.AGENT_MCP_DEPTH ?? String(spec.depth))}`);
+        for (const key of NESTED_ENV) {
+          const value = spec.env[key];
+          if (value === undefined || Object.hasOwn(transport.env ?? {}, key)) continue;
+          // TOML needs DEL escaped too.
+          overrides.push("-c", `${path}.env.${key}=${JSON.stringify(value).replaceAll("\x7f", "\\u007f")}`);
+        }
       }
     }
     // Tool rules (#114): the positive enabled_tools list from each ruled server's own catalog, discovered in the

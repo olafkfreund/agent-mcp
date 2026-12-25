@@ -225,8 +225,9 @@ owner-only directory. Treat each answer as advice that needs verification.
 
 A child gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`,
 `TZ`, `XDG_*`, `SHELL`, `TMPDIR`, `NIX_*`, `SSH_AUTH_SOCK`, the backend's
-config directory variable, your `extra_env` names, any coder markers and
-`AGENT_MCP_DEPTH`. Variables ending in `_API_KEY` or `_API_KEY_FILE`,
+config directory variable, your `extra_env` names, any coder markers,
+`AGENT_MCP_DEPTH` and, when it is set, `AGENT_MCP_CONFIG` as an absolute path,
+so that a nested server applies your overlay too. Variables ending in `_API_KEY` or `_API_KEY_FILE`,
 `ANTHROPIC_AUTH_TOKEN` and `NIX_CONFIG` (which can carry a GitHub token) are
 always removed. Codex is also started with
 `forced_login_method=chatgpt`.
@@ -371,6 +372,18 @@ Text inside an image can carry instructions aimed at the agent.
 
 Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is
 refused at `max_depth` (default 2), whatever the allowlist says.
+
+Codex does not pass its environment to MCP servers. agent-mcp therefore sets
+the depth, `AGENT_MCP_CONFIG`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+`XDG_DATA_HOME` on its own entry in Codex's MCP list; except for the depth, a
+name in the entry's own `env` keeps its value. It knows the entry by its name
+(`agent-mcp` or `agent_mcp`) or by `agent-mcp` in its command or arguments. A
+server that Codex starts through any other entry begins at depth 0, without
+your overlay, unless that entry passes the variables itself.
+
+A child that can run commands can also remove `AGENT_MCP_DEPTH` and start
+`agent-mcp` again at depth 0. The depth limit stops accidental recursion, not
+a program that runs as you and works around it.
 
 `max_depth` counts agent-mcp runs only. A backend's own sub-agents are governed
 by the role's `allow_delegate` (#145):

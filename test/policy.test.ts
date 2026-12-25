@@ -7,12 +7,12 @@ import fs, { existsSync, lstatSync, mkdirSync, readFileSync, utimesSync, writeFi
 import { syncBuiltinESMExports } from "node:module";
 import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
-import { configSchema } from "../src/config.ts";
+import { configFiles, configSchema, loadConfig } from "../src/config.ts";
 import { gitEnv } from "../src/git-env.ts";
 import {
   acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
@@ -418,6 +418,33 @@ test("a backend's relocated config directory reaches only that backend", () => {
   assert.equal(childEnv(parent, "claude", defaults, 0).CODEX_HOME, undefined);
   assert.equal(childEnv(parent, "codex", defaults, 0).CODEX_HOME, "/x");
   assert.equal(childEnv(parent, "agy", defaults, 0).CLAUDE_CONFIG_DIR, undefined);
+});
+
+test("a nested server loads the parent's overlay on every backend", async (t) => {
+  const root = await scratch(t);
+  const guards = [{ path: "/owner/guard", kind: "file" }];
+  await writeFile(join(root, "overlay.json"), JSON.stringify({ policy: {
+    max_depth: 1, protected_paths: ["/owner/live"], required_guards: { claude: guards },
+  } }));
+  // Relative to this process's folder: the child starts in another one.
+  const relativePath = relative(process.cwd(), join(root, "overlay.json"));
+  for (const backend of ["claude", "codex", "agy"]) {
+    for (const value of [join(root, "overlay.json"), relativePath, "~/overlay.json"]) {
+      const parent = { HOME: root, XDG_CONFIG_HOME: root, AGENT_MCP_CONFIG: value };
+      // extra_env is the old workaround: its raw copy must not win.
+      const config = configSchema.parse({ backends: { [backend]: { extra_env: ["AGENT_MCP_CONFIG"] } } });
+      for (const settings of [defaults, config]) {
+        const env = childEnv(parent, backend, settings, 0);
+        assert.equal(env.AGENT_MCP_CONFIG, configFiles(parent)[1], `${backend} ${value}`);
+        const { policy } = loadConfig(env);
+        assert.equal(policy.max_depth, 1);
+        assert.deepEqual(policy.protected_paths, ["/owner/live"]);
+        assert.deepEqual(policy.required_guards.claude, guards);
+      }
+    }
+    assert.ok(!("AGENT_MCP_CONFIG" in childEnv({ HOME: root }, backend, defaults, 0)));
+    assert.ok(!("AGENT_MCP_CONFIG" in childEnv({ HOME: root, AGENT_MCP_CONFIG: "" }, backend, defaults, 0)));
+  }
 });
 
 test("secret names never reach the fake backend, even through markers or extra_env", async (t) => {

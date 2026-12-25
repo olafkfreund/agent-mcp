@@ -7,7 +7,7 @@ import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { BackendOutcome, Capabilities, RunImage, RunKind, RunSpec } from "./backends/types.ts";
@@ -674,6 +674,9 @@ export function childEnv(
       env[name] = value;
     }
   }
+  const overlay = processEnv.AGENT_MCP_CONFIG;
+  // The rule of configFiles() in config.ts, which this module cannot import: a child starts in another folder.
+  if (overlay) env.AGENT_MCP_CONFIG = resolve(overlay.replace(/^~(?=\/|$)/, () => processEnv.HOME || homedir()));
   if (kind === "implement") Object.assign(env, config.policy.coder_markers[backend]);
   env.AGENT_MCP_DEPTH = String(depth + 1);
   return stripSecrets(env);

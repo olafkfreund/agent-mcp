@@ -379,6 +379,8 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   decision gives the first word of a `guard_probe` the wrapper's lookup rule, but the step named only the config check; a bare name with
   `PATH=./bin:…` ran a file from the temporary folder (measured). `resolveOnPath()` is not used there: it returns the real path, which
   breaks a guard that is a link to a multi-call program such as coreutils' `false`.
+- Step 3: `isAgentMcp()` matches the name `agent-mcp` or `agent_mcp` only on an entry with a command. The name test alone would also put
+  `env` overrides on an HTTP server of that name, where `env` has no meaning; that Codex refuses such an entry was not measured.
 
 ## Evidence
 
@@ -393,6 +395,11 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   1 fail (a planted guard in the temporary folder `passed`).
 - 2: `node --test` per file: config 23 pass, probes 11, cli 67, doctor 4, configure 20, codex 114 (1 skipped), agy 31, agy-acp 149, claude 41,
   policy 24, project 8; no failures. `npm run schema` changes nothing. `npm run lint` and both `npx tsc --noEmit` clean.
+- 3 red: `node --test --test-name-pattern "nested server loads" test/policy.test.ts` (old src) → 1 fail (`AGENT_MCP_CONFIG` undefined in the
+  child's environment); `node --test --test-name-pattern "passes the overlay" test/codex.test.ts` (old src) → 1 fail (only the depth
+  overrides, and none for `agent_mcp` with `command: "node"`). The HTTP-entry test guards the new name match: it passes on the old src.
+- 3: `node --test` per file: policy 25 pass, codex 116 (1 skipped), config 23, doctor 4, configure 20, server 72, cli 67, offline-pins 5,
+  runs 321, agy 31, agy-acp 149, claude 41; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
 
 ## Review triage
 
