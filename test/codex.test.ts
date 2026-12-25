@@ -10,8 +10,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { codexAdapter, codexTestedVersion, launch, outcomeOf, readLines } from "../src/backends/codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
-import { configSchema } from "../src/config.ts";
+import { configSchema, stateDir } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
+import { recordHerdr } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
@@ -717,6 +718,39 @@ test("launch handles no record after one it could not handle, and stops the chil
   assert.equal((await child.closed).signal, "SIGTERM");
   assert.deepEqual(seen, [{ n: 1 }]);
   assert.deepEqual(events.map((event) => "text" in event && event.text), ["backend_event_unhandled"]);
+});
+
+test("a turn/completed with status failed and no error ends the run failed with its turn status", { timeout: 20_000 }, async (t) => {
+  const completed = first[20].msg as Message & { params: { threadId: string; turn: Record<string, unknown> } };
+  const msg = { ...completed, params: { ...completed.params, turn: { ...completed.params.turn, status: "failed", error: null } } };
+  const fake = await harness(t, [...setup, ...first.slice(0, 8), { t: 0, dir: "in", msg }]);
+  const outcome = await (await fake.start()).done;
+  assert.deepEqual([outcome.status, outcome.error], ["failed", "Codex turn status: failed"]);
+});
+
+test("launch runs the binary itself when the wrapper's interpreter is missing", { timeout: 20_000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  const saved = { HERDR_ENV: process.env.HERDR_ENV, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  t.after(async () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(home, { force: true, recursive: true });
+  });
+  Object.assign(process.env, { HERDR_ENV: "1", XDG_STATE_HOME: home });
+  const wrapper = join(home, "herdr-run");
+  await writeFile(wrapper, `#!${join(home, "no-interpreter")}\n`, { mode: 0o700 });
+  await recordHerdr(stateDir(process.env), wrapper, "probe-interpreter", true);
+  const warnings = t.mock.method(process.stderr, "write", () => true);
+  const seen: unknown[] = [];
+  const config = configSchema.parse({ herdr: { enabled: true, wrapper } });
+  const child = await launch<unknown>("/bin/sh", ["-c", "echo '{\"n\":1}'"],
+    { cwd: home, env: { PATH: process.env.PATH ?? "" }, herdr: { config, label: "probe-interpreter" } },
+    () => {}, (message) => seen.push(message));
+  assert.equal((await child.closed).exit_code, 0);
+  assert.deepEqual(seen, [{ n: 1 }]);
+  assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes("the wrapper was not found")));
 });
 
 test("deep dive guard: a completion deferred behind an approval reply fails that run only", { timeout: 20_000 }, async (t) => {

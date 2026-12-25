@@ -405,6 +405,12 @@ test("verdict preserves cancellation and prioritizes backend failures and denial
   assert.equal(verdict(before, before, { ...denied, status: "timed_out", exit_code: null }, "ask").status, "timed_out");
 });
 
+test("capFor throws invalid_permissions for an unknown backend or Codex sandbox", () => {
+  for (const [backend, role] of [["other", {}], ["codex", { sandbox: "nope" }]] as const) {
+    assert.throws(() => capFor("implement", backend, role), { reason: "invalid_permissions" });
+  }
+});
+
 test("permission caps apply to fresh runs and resumed sessions", () => {
   const resume = { resume_session: "write-created-session", mode: "danger-full-access", agent: "writer" };
   const codex = { sandbox: "workspace-write" };

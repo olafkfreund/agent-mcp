@@ -916,6 +916,22 @@ test("two managers see shared records and leave live owners alone", async (t) =>
   assert.equal((await other.status(id, deadline()))?.state, "cancelled");
 });
 
+test("a send() that rejects answers not_accepting_input without the backend's message", async (t) => {
+  const adapter = fakeAdapter();
+  const done = deferred<BackendOutcome>();
+  adapter.start = async () => ({
+    pid: undefined, sessionId: () => undefined, done: done.promise,
+    send: async () => { throw new Error("SENTINEL message"); },
+    cancel: async () => done.resolve({ status: "cancelled", exit_code: null, signal: null, final_text: "", denied_actions: [] }),
+  });
+  const { manager, request } = await setup(t, adapter);
+  const id = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, id, "running");
+  const answer = await manager.send(id, "more", "steer", deadline());
+  assert.equal(answer?.error, "not_accepting_input");
+  assert.doesNotMatch(JSON.stringify(answer), /SENTINEL/);
+});
+
 test("terminal status waits for completion and returns only the allowed event fields from the cursor", async (t) => {
   const adapter = fakeAdapter();
   const entered = deferred<EventSink>();
@@ -1979,6 +1995,22 @@ for (const mode of ["confirmed", "automatic"] as const) {
     assert.equal(existsSync(marker), true);
   });
 }
+
+test("automatic prune puts a run and a batch back when the claim commit fails", async (t) => {
+  const { stateDir, oldRun, manage, batch, seedBatch, left } = await confirmedPruneStore(t);
+  await oldRun("old");
+  await seedBatch();
+  const written: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: unknown) => { written.push(String(chunk)); return true; });
+  const result = await manage().prune({ hooks: {
+    afterCheck: () => rm(join(stateDir, "prune-owners"), { recursive: true }),
+  } });
+  assert.deepEqual(result, { runs: 0, batches: 0, previews: 0 });
+  assert.deepEqual(await left(), ["old"]);
+  assert.deepEqual(await readdir(dirname(batch)), ["batch.json"]);
+  assert.ok(written.includes("agent-mcp: could not recheck or commit run prune claim\n"));
+  assert.ok(written.includes("agent-mcp: could not recheck or commit file prune claim\n"));
+});
 
 test("confirmed prune refuses changed bindings before claiming anything", async (t) => {
   for (const scenario of ["new inode", "changed finish", "larger retain_days", "gone", "unfinished", "batch bytes", "batch member unfinished"]) {

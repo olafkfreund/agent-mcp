@@ -277,7 +277,7 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1: tests only. Each branch was broken by hand, its new test failed, and the file was restored (`send()` answering the raw error; each `capFor` throw removed; the turn-status line removed; the ENOENT fallback rethrowing; each prune put-back skipped). With the code restored: the step's check 5/5, `runs.test.ts` 379/379, `policy.test.ts` 36/36, `codex.test.ts` 135 pass and 1 skipped, lint and both `tsc` clean. A first `runs.test.ts` run under load had 5 timing failures and did not finish; the rerun passed all.
 
 ## Review triage
 
