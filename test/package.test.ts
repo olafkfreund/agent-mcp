@@ -81,9 +81,9 @@ test("the plugin's SessionStart hook and commands are registered exactly (#37)",
     hooks: [{ type: "command", command: "agent-mcp runs news --project \"$CLAUDE_PROJECT_DIR\"", timeout: 10 }],
   }] } });
   const expected: Record<string, { tools: string; hint: boolean }> = {
-    runs: { tools: "Bash(agent-mcp runs:*)", hint: false },
-    status: { tools: "Bash(agent-mcp runs:*)", hint: true },
-    result: { tools: "Bash(agent-mcp runs:*)", hint: true },
+    runs: { tools: "Bash(agent-mcp runs list:*)", hint: false },
+    status: { tools: "Bash(agent-mcp runs show:*)", hint: true },
+    result: { tools: "Bash(agent-mcp runs result:*)", hint: true },
     cancel: { tools: "mcp__plugin_agent-mcp_agent-mcp__run_cancel", hint: true },
   };
   assert.deepEqual((await readdir(join(root, "plugins/claude/commands"))).sort(), Object.keys(expected).map((name) => `${name}.md`).sort());

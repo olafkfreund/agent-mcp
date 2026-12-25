@@ -1,7 +1,7 @@
 ---
 description: Read a finished agent-mcp run's result
 argument-hint: <run id>
-allowed-tools: Bash(agent-mcp runs:*)
+allowed-tools: Bash(agent-mcp runs result:*)
 ---
 
 !`agent-mcp runs result "$ARGUMENTS"`

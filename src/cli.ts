@@ -32,6 +32,7 @@ Commands:
   runs    --active [--short] | result <id> [--full] | diff <id> | news --project <dir>
   runs    --follow [<id> [--replay]]
   runs    wait <id>... [--any]: exit 0 succeeded, 1 ended otherwise, 2 usage, 3 gone or unknown
+  runs    cancel <id>: ask the server that owns the run to stop it; exit 0 once it has ended
   runs    observe [--limit N | <id> [--after-event N]]: run and event metadata as JSON
   runs    report --since <UTC timestamp> [--until <UTC timestamp>] [--by route]
           --since and --until also take an age: 30m, 24h or 7d

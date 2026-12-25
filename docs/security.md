@@ -114,6 +114,17 @@ owner-only directory. Treat each answer as advice that needs verification.
   your own shell, the same as typing `agent-mcp runs result <id>` yourself.
 - `/agent-mcp:result` shows a run's answer and review text, which come from
   other agents: the command tells the model to treat them as advice.
+- The three read commands are allowed `runs list`, `runs show` and
+  `runs result` only, so none of them lets the model run `runs cancel`
+  without a prompt.
+- `agent-mcp runs cancel <id>` creates the empty file `runs/<id>/cancel`
+  (0600) in the state directory. The server that owns the run removes it and
+  cancels the run; other servers never look at it, and the `run_cancel` tool
+  still answers `run_not_owned` for another server's run. Any process of your
+  user that can write the store, an unsandboxed child included, can create
+  that file, as it can already edit the store or kill the server. The command
+  refuses when `AGENT_MCP_DEPTH` is set and not `0`. That stops mistakes; it
+  is not a security boundary.
 
 ### Chained reviews (#35)
 

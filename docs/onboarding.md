@@ -485,6 +485,9 @@ agent-mcp runs --follow
 09:00:08 9391e56c succeeded in 49s, 193601 tokens, review codex succeeded
 ```
 
+**Stop a run** from any terminal: `agent-mcp runs cancel <run-id>`, whichever
+session started it.
+
 **Usage:** `agent-mcp runs report --since 2026-12-06T00:00:00Z` groups
 runs by backend and model, with pass rates and token sums. See
 [usage reports](tools.md#usage-reports).

@@ -4,7 +4,9 @@ import { mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } fro
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { text as readText } from "node:stream/consumers";
+import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs, type ParseArgsConfig } from "node:util";
+import { requestCancel, takeCancel } from "./cancel.ts";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { readDebugLog, type DebugEntry } from "./debuglog.ts";
@@ -12,12 +14,12 @@ import { doctor, ProbeInterrupted, type Check, type Probed } from "./doctor.ts";
 import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
 import { exportLabels, importLabels } from "./label-transfer.ts";
-import { PolicyError } from "./policy.ts";
+import { ownerGone, PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
 import type { RunEvent } from "./backends/types.ts";
 import { parsed } from "./report.ts";
-import { readNewLines } from "./run-store.ts";
+import { readJson, readNewLines } from "./run-store.ts";
 import { backendAdapters } from "./backends/all.ts";
 import { BACKENDS, FINAL_STATES, KINDS, RUN_STATES, UNFINISHED, validId } from "./states.ts";
 import { cleanConfirmed, cleanWorktrees } from "./worktrees.ts";
@@ -418,6 +420,54 @@ async function listFilter(values: { backend?: string; kind?: string; since?: str
   };
 }
 
+/** `agent-mcp runs cancel <id>`: asks the server that owns the run to stop it, and waits for the end (cli:7). */
+export async function cancelCommand(args: string[], { tickMs = 200, pickupMs = 10_000, stopMs = 50_000 } = {}): Promise<number> {
+  const [id] = parse(args, {}, 1).positionals;
+  if (!id) throw new UsageError("runs cancel needs a run id");
+  const refuse = (reason: string) => {
+    process.stderr.write(`agent-mcp runs cancel: ${reason}\n`);
+    return 1;
+  };
+  // As config apply: against mistakes only, because a child of the same user can write the request itself.
+  if (!["", "0"].includes(process.env.AGENT_MCP_DEPTH ?? "")) return refuse("delegated");
+  const read = async () => validId.test(id) ? readJson<Meta>(join(stateDir(), "runs", id, "meta.json")) : undefined;
+
+  let askedAt: number | undefined;
+  let pickup: "waiting" | "taken" | "withdrawn" = "waiting";
+  while (true) {
+    let meta = await read();
+    const orphan = meta && !FINAL_STATES.has(meta.state) && ownerGone(meta.owner);
+    if (orphan) {
+      await manage({ reconcileOnStart: false }).manager.reconcile().catch(() => {});
+      meta = await read();
+    }
+    if (!meta) return refuse("no such run");
+    const { state } = meta;
+    const final = FINAL_STATES.has(state);
+    if (final || orphan) {
+      // The run may have ended before its server saw the request.
+      if (askedAt !== undefined) await takeCancel(stateDir(), id);
+      print({ run_id: id, state });
+      return final ? 0 : 1;
+    }
+    const failed = (reason: string) => {
+      print({ run_id: id, state, reason });
+      return 1;
+    };
+    if (pickup === "withdrawn") return failed("not_picked_up");
+    if (askedAt === undefined) {
+      if (!await requestCancel(stateDir(), id)) return failed("request_failed");
+      askedAt = Date.now();
+    } else if (pickup === "waiting" && Date.now() - askedAt >= pickupMs) {
+      pickup = await takeCancel(stateDir(), id) ? "withdrawn" : "taken";
+      // The run may have ended meanwhile: one more look before the answer.
+      if (pickup === "withdrawn") continue;
+    }
+    if (Date.now() - askedAt >= stopMs) return failed("still_stopping");
+    await sleep(tickMs);
+  }
+}
+
 async function runsCommand(args: string[]): Promise<number> {
   const [action = "list", ...rest] = args[0]?.startsWith("-") ? ["list", ...args] : args;
   if (action === "list") {
@@ -515,6 +565,7 @@ async function runsCommand(args: string[]): Promise<number> {
     return news(rest).catch(() => 0);
   }
   if (action === "why") return runsWhy(rest);
+  if (action === "cancel") return cancelCommand(rest);
   if (action === "pick" || action === "next") {
     // What routing would choose (#118), without starting anything.
     const { manager } = manage({ reconcileOnStart: false });
@@ -590,7 +641,7 @@ async function runsCommand(args: string[]): Promise<number> {
     process.stdout.write(process.stdout.isTTY ? diff.split("\t").map(printable).join("\t") : diff);
     return 0;
   }
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, diff, label, labels, pick, next, news, report, prune or why");
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, diff, cancel, label, labels, pick, next, news, report, prune or why");
   const { values, positionals: [id] } = parse(rest, action === "result" ? { full: { type: "boolean" } } : {}, 1);
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {

@@ -408,7 +408,8 @@ installed Claude Code does not echo input messages. agy and Claude queue a
 ### run_cancel
 
 Input: `run_id`. Output: `run_id`, `state` (final, `cancelling`, or
-`reviewing` while a chained review is still stopping), `reason?`. `run_not_owned` means another server process started the run.
+`reviewing` while a chained review is still stopping), `reason?`. `run_not_owned` means another server process started the run;
+`agent-mcp runs cancel <id>` in your own terminal stops it (see [Command line](#command-line)).
 On a `reviewing` run it cancels the review; the run then ends with its own
 verdict and `review.state: "cancelled"`. `run_send` on a `reviewing` run
 answers `run_finished`.
@@ -666,6 +667,7 @@ agent-mcp runs prune --confirm <token>
 agent-mcp runs --active --short
 agent-mcp runs --follow [<id> [--replay]]
 agent-mcp runs observe [--limit N | <id> [--after-event N]]
+agent-mcp runs cancel <run id>
 agent-mcp runs result <run id> [--full]
 agent-mcp runs diff <run id> | git apply --check
 agent-mcp runs news --project "$PWD"
@@ -722,6 +724,22 @@ agent-mcp worktree clean --confirm <token>
   | 1 | a run ended otherwise (failed, cancelled or timed out) |
   | 2 | usage error |
   | 3 | a run has no record, an unknown state, or its server died; wins over 1 |
+
+- `agent-mcp runs cancel <id>` stops a run from any terminal, whichever server
+  started it. It leaves a request in the store; the server that owns the run
+  looks for one every second and cancels the run as `run_cancel` does. The
+  command waits for the end, prints `{"run_id", "state"}` and exits 0. The
+  state is the real one: a run whose backend had already ended keeps its
+  result. A finished run prints its state, and a run whose server died is
+  recovered first. Otherwise it exits 1:
+
+  | Answer | Meaning |
+  |---|---|
+  | `reason: "not_picked_up"` | after 10 s the server had not taken the request (an older version, or it hangs); the request is withdrawn |
+  | `reason: "still_stopping"` | the request was taken, but the run had not ended after 50 s |
+  | `reason: "request_failed"` | the request could not be written |
+  | `no such run` on stderr | the store has no such run |
+  | `delegated` on stderr | `AGENT_MCP_DEPTH` is set and not `0`: a delegated agent may not ask |
 
 - `agent-mcp runs result <id>` prints a finished run's result as one JSON
   object, the same as the `run_result` tool, answer included. An unfinished

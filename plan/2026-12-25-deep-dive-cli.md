@@ -381,6 +381,8 @@ file before the first import to undo one.
 - 9: the "byte for byte" test is a pin and passed before the change; the five others failed first (unknown options `--full` and `--backend`, unknown action `diff`, `--since 24h` refused). After the change the step's two checks 14/14 and 5/5, `cli` 83/83, `active` 15/15, `package` 8/8, `follow` 21/21; `runs` 320/321, where the `no_diff (#222)` test hit a deadline under load (about 29) and passed three times alone; lint and both `tsc` runs clean.
 - 10 red: `node --test test/label-transfer.test.ts` first failed with `ERR_MODULE_NOT_FOUND` (no `src/label-transfer.ts`). Against a naive import that trusts its input: 0 pass, 5 fail (no ladder hash in the header; 4 lines imported where 1 was expected, so older labels replaced newer ones; no refusal of a missing header; a line over 4 KiB aborted the import; `runs labels` unknown, exit 2).
 - 10: after the change `test/label-transfer.test.ts` and `test/route-memory.test.ts` 12/12, `cli` 83/83, `package` 8/8, `follow` 21/21, `active` 15/15; lint and both `tsc` runs clean.
+- 11 red: `node --test test/cancel.test.ts` first failed with `ERR_MODULE_NOT_FOUND` (no `src/cancel.ts`). With the CLI side in place but no `watchCancels()`: 5 pass, 3 fail, the three that need the owner (the running and the queued run answered `not_picked_up` after 10 s where `cancelled` was expected; no 1 s interval was started).
+- 11: after the change `test/cancel.test.ts` 8/8, `--test-name-pattern="commands are registered" test/package.test.ts` 1/1, `cli`, `package`, `follow` and `active` tests 127/127, `runs` 321/321, `server` 72/72 (load about 55); lint and both `tsc` runs clean.
 
 ## Review triage
 
