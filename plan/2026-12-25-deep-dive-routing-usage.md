@@ -288,6 +288,8 @@ stay valid.
 - 2: `node --test test/routing.test.ts test/route-memory.test.ts` → 29 pass, 0 fail; `--test-name-pattern "runs label" test/cli.test.ts` → 1 pass; with `test/runs.test.ts` and `test/cli.test.ts` whole, 416 of 417 pass, the one failure a wrong expectation in the new test, fixed and rerun above; lint and both `tsc` clean
 - 3 red: `node --test test/routing.test.ts` before the change → 19 pass, 4 fail (`no_rung` for failures at `top`; `standard` where `light` was expected; `heavy` for the floored domain's `standard`)
 - 3: `node --test test/routing.test.ts` → 23 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 388 pass, 0 fail; `npm run lint` and both `tsc` clean
+- 4 red: `node --test --test-name-pattern "routing: a run that ended" test/runs.test.ts` before the change → 0 pass, 1 fail (`Missing expected rejection: quota_exhausted`)
+- 4: `--test-name-pattern "routing:" test/runs.test.ts` → 10 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 389 pass, 0 fail; `npm run lint` and both `tsc` clean
 
 ## Review triage
 

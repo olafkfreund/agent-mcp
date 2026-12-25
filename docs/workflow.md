@@ -108,7 +108,9 @@ A failed attempt is triaged first. The class decides the label.
 |---|---|
 | Capability: the model could not do it | `model-fail` |
 | Plan gap: the brief was wrong or incomplete | `brief-fail` |
-| Environment or flaky check | `env-fail` |
+| Environment or flaky check, out of quota or signed out | `env-fail` |
+
+`model-fail` is refused on a run that ended out of quota or signed out.
 
 Before a retry, ask for the next rung:
 

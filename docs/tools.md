@@ -584,7 +584,9 @@ be one of its attempts. Without a routing block
 the pick is `routing_unconfigured`.
 
 Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
-A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
+`model-fail` is refused with
+`label_conflicts_with_failure` on a run that ended with `quota_exhausted` or `auth_required`;
+label such a run `env-fail`. A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
 `picked`, and a labelled run its `label`, on `run_result` and `runs_list`.
 
 ## Tool errors

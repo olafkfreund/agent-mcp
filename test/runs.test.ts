@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
+import { readAll } from "../src/route-memory.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
@@ -4935,6 +4936,25 @@ test("routing: an automatic run records route, root, rung and picked, and runs l
   assert.equal((await manager.result(id, deadline()))?.label?.outcome, "pass");
   const [listed] = await manager.list(deadline());
   assert.deepEqual([listed.rung, listed.label?.outcome], ["r0", "pass"]);
+});
+
+test("routing: a run that ended for quota or sign-in refuses model-fail and takes the other labels", async (t) => {
+  const { manager, request, adapters, stateDir } = await routed(t);
+  const base = adapters.get("agy")!;
+  for (const failure of ["quota_exhausted", "auth_required"] as const) {
+    adapters.set("agy", { ...base, start: async (spec, sink) => {
+      const handle = await base.start(spec, sink);
+      return { ...handle, done: handle.done.then((outcome) => ({ ...outcome, status: "failed" as const, failure })) };
+    } });
+    const id = idOf(await manager.start({ ...request, route: "ask", tier: "light" }, deadline()));
+    await statusIs(manager, id, "failed");
+    assert.equal((await manager.result(id, deadline()))?.error, failure);
+    const before = await readAll(stateDir);
+    await assert.rejects(manager.label(id, "model-fail"), { reason: "label_conflicts_with_failure" }, failure);
+    assert.deepEqual(await readAll(stateDir), before, failure);
+    assert.equal((await manager.label(id, "env-fail")).outcome, "env-fail");
+    assert.equal((await manager.label(id, "pass")).outcome, "pass");
+  }
 });
 
 test("routing: retries follow the chain by root, rise to a raised floor and stop after model failures", async (t) => {
