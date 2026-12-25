@@ -834,7 +834,9 @@ has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
 integers separately, including recorded zeroes. A field with no observations
 has a `null` sum. A run's figures include the attempt before a transient
 retry, and a run stopped without an answer from the backend counts with what it
-last reported. An empty window returns `groups: []`. A scan error or
+last reported, also when its server closed or died before it ended. For Claude
+and agy that is their last finished turn. After a transient retry, a dead
+server's run has only the figures of the last attempt that reported any. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
 
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`

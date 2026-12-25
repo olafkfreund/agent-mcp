@@ -42,7 +42,7 @@ const live = (pid: number) => {
 };
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
-  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta"
+  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta" | "killAfterMs"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -4402,6 +4402,25 @@ test("index reconcile reaps indexed orphans, skips mismatched run_ids and symlin
   assert.equal(await stateOf("mismatched"), "running");
 });
 
+test("a reaped orphan keeps the last usage its log reported", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const orphan = {
+    state: "running", owner: { pid: 2 ** 22 - 3, start_time: "1" }, created_at: 1,
+    request: { backend: "agy", kind: "ask", cwd: "/" },
+  };
+  await plant("counted", orphan);
+  await plant("uncounted", orphan);
+  const used = (total_tokens: number) => `${JSON.stringify({ t: 0, type: "usage", usage: { total_tokens } })}\n`;
+  await writeFile(join(runs, "counted", "events.ndjson"), `${used(400)}${used(900)}{"t":0,"type":"usa`);
+
+  await new RunManager({ config, adapters: new Map(), stateDir, reconcileOnStart: false }).reconcile(deadline());
+  const counted = await readJson<Meta>(join(runs, "counted", "meta.json"));
+  const uncounted = await readJson<Meta>(join(runs, "uncounted", "meta.json"));
+  assert.deepEqual([counted?.reason, counted?.result?.usage], ["server_exited", { total_tokens: 900 }]);
+  assert.deepEqual([uncounted?.reason, uncounted?.result], ["server_exited", undefined]);
+});
+
 test("a failed review rescan leaves the reviewing parent's lock in place", { skip: !linux }, async (t) => {
   const { runs, plant } = await pruneStore(t);
   const stateDir = join(runs, "..");
@@ -5290,6 +5309,20 @@ test("an abandoned run keeps its logged denials (#123)", { skip: !linux }, async
   const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
   assert.equal(meta.state, "cancelled");
   assert.deepEqual(meta.result.denials, [{ name: "tool0", kind: "command", program: "git" }]);
+});
+
+test("an abandoned run keeps its last reported usage", { skip: !linux }, async (t) => {
+  const { adapter } = usageAdapter([{ event: 900, hang: true }]);
+  const start = adapter.start;
+  // A backend that never answers the stop either: nothing is decided when shutdown gives up.
+  adapter.start = async (spec, sink) => ({ ...await start(spec, sink), cancel: () => new Promise<void>(() => {}) });
+  const { manager, request, stateDir } = await setup(t, adapter, { killAfterMs: 2000 });
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => ""), (log) => log.includes("usage"));
+  await manager.shutdown({ deadlineAt: Date.now() + 100 });
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+  assert.equal(meta.state, "cancelled");
+  assert.deepEqual(meta.result?.usage, { total_tokens: 900 });
 });
 
 test("a denial whose event append fails is not listed (#123)", async (t) => {

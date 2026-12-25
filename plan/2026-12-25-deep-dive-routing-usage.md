@@ -281,6 +281,7 @@ stay valid.
 ## Deviations
 
 - 3: step 2's test `a label counts only for the rung's current pair` relied on passes at `top` raising a `standard` start; it now picks with `tier: "heavy"`.
+- 8: the shutdown test's backend never answers the stop and uses `killAfterMs: 2000` (added to `setup`'s options): with a fake that answers, the run is decided before `abandon()` and already kept its usage.
 
 ## Evidence
 
@@ -296,6 +297,9 @@ stay valid.
 - 6: `--test-name-pattern "routing:" test/runs.test.ts` → 13 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 392 pass, 0 fail; `npm run lint` and both `tsc` clean
 - 7 red: `node --test --test-name-pattern "usage covers|keeps its last reported|counts the failed attempt" test/runs.test.ts` before the change → 1 pass, 2 fail (`15` where `1215` was expected; `undefined` where `{ total_tokens: 900 }` was); the third test guards the move, so it passes before too
 - 7: `node --test test/usage.test.ts` → 1 pass; `--test-name-pattern "usage|transient|retry|#224" test/runs.test.ts` → 37 pass, 0 fail; `test/runs.test.ts` → 328 pass and `test/cli.test.ts` whole, 0 fail; `npm run lint` and both `tsc` clean
+- 8 red: before the change `node --test test/usage.test.ts` → 0 pass, 1 fail (`does not provide an export named 'loggedUsage'`); `node --test --test-name-pattern "reaped orphan keeps|abandoned run keeps its last" test/runs.test.ts` → 0 pass, 2 fail (`undefined` where `{ total_tokens: 900 }` was)
+- 8: `node --test test/usage.test.ts` → 2 pass; `--test-name-pattern "abandon|reap|orphan|shutdown|#123|#224" test/runs.test.ts` → 45 pass, 0 fail; `test/runs.test.ts` → 330 pass, `test/cli.test.ts` → 67 pass, 0 fail; `npm run lint` and both `tsc` clean
+
 
 ## Review triage
 

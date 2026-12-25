@@ -31,7 +31,7 @@ import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
 import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
-import { addUsage } from "./usage.ts";
+import { addUsage, loggedUsage } from "./usage.ts";
 import {
   batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
@@ -1862,8 +1862,10 @@ export class RunManager {
       const decision: Verdict = decided?.verdict ?? { status: "cancelled", reason: "cancelled", workspace_unverified: true };
       const backend = run.meta.request.review_by;
       answer = outcome?.final_text;
+      const usage = outcome ? undefined : addUsage(run.carriedUsage, run.lastUsage);
       changes = {
         state: decision.status, reason: decision.reason, verdict: decision,
+        ...(usage && { result: { changed_files: [], usage } }),
         ...(outcome && {
           session_id: outcome.session_id ?? run.handle?.sessionId(), result: this.resultFields(run, outcome, decided!.files),
           ...(backend && {
@@ -2690,8 +2692,10 @@ export class RunManager {
       return;
     }
     const decision: Verdict = { status: "failed", reason: "server_exited", workspace_unverified: true };
+    const usage = await loggedUsage(join(this.dir(run_id), "events.ndjson"));
     await atomicMeta(this.dir(run_id), {
       ...current, waiting_on: undefined, state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
+      ...(usage && { result: { changed_files: [], ...current.result, usage } }),
     });
   }
 }
