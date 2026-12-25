@@ -414,9 +414,11 @@ Defaults to `20000`. Changes are **loosening**.
 
 Whether a run is refused with `quota_exhausted` when its backend reports that
 the quota for its model is used up (#201). Codex and agy report it without a
-model turn; Claude does not, so its runs are never refused here. The answer is
-reused for 60 seconds, and a quota that cannot be read within 5 seconds lets
-the run through. A run already in the queue is not checked again.
+model turn. Claude does not: its windows come from its last run, at most an
+hour old, and are unknown before the first run and after a server restart.
+The answer is reused for 60 seconds, and a quota that cannot be read within
+5 seconds lets the run through. A run already in the queue is not checked
+again.
 Defaults to `true`. Changes are **loosening**.
 
 ### `required_guards`

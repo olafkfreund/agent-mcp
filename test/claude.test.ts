@@ -999,3 +999,38 @@ test("an unexpected MCP server in the init event is warned about once, and the r
   assert.deepEqual(await warned({ lean: { connectors: true } }), []);
   assert.deepEqual(await warned({}, {}), []);
 });
+
+test("Claude quota windows come from the last run's rate_limit_event", { timeout: 20_000 }, async (t) => {
+  const reset = 1_796_482_800_000;
+  const unknown = { message: "Claude quota is not known" };
+  t.mock.timers.enable({ apis: ["Date"], now: reset - 7_200_000 });
+  const fake = await harness(t);
+  const launch = { binary: "claude", env: fake.spec.env, cwd: fake.cwd };
+  await assert.rejects(fake.adapter.quota!(launch), unknown);
+  await (await fake.start()).done;
+  const windows = await fake.adapter.quota!(launch);
+  assert.deepEqual(windows.map((window) => ({ ...window, used_percent: Math.round(window.used_percent) })),
+    [{ name: "seven_day", used_percent: 13, resets_at: reset }]);
+  await assert.rejects(fake.adapter.quota!({ ...launch, env: { ...fake.spec.env, HOME: join(fake.cwd, "other") } }), unknown);
+  t.mock.timers.setTime(reset - 3_600_000 + 1);
+  await assert.rejects(fake.adapter.quota!(launch), unknown, "over an hour old");
+  // A run shortly before the reset, so that the reset passes while the entry is still fresh.
+  t.mock.timers.setTime(reset - 60_000);
+  await (await fake.start()).done;
+  assert.equal((await fake.adapter.quota!(launch)).length, 1);
+  t.mock.timers.setTime(reset + 1);
+  await assert.rejects(fake.adapter.quota!(launch), unknown, "reset passed");
+});
+
+test("Claude quota is 100 only when the account and the window are both rejected", { timeout: 20_000 }, async (t) => {
+  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+  for (const [status, expected] of [["rejected", 100], ["allowed", 99]] as const) {
+    const window = { utilization: 1, resetsAt, status: "rejected" };
+    const fake = await harness(t, [init(), { type: "rate_limit_event", rate_limit_info: {
+      status, unifiedWindows: { five_hour: window, SENTINEL_window: window, seven_day: { resetsAt } },
+    } }, answer("done", used)]);
+    await (await fake.start()).done;
+    assert.deepEqual(await fake.adapter.quota!({ binary: "claude", env: fake.spec.env, cwd: fake.cwd }),
+      [{ name: "five_hour", used_percent: expected, resets_at: resetsAt * 1000 }], status);
+  }
+});

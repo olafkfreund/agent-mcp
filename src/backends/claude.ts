@@ -11,7 +11,7 @@ import { commandWhere, programOf, whereOf, workspacePath, type Denial, type Deni
 import { childEnv, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
 import { launch, outcomeOf } from "./codex.ts";
-import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage, type QuotaWindow } from "./types.ts";
 
 export const claudeTestedVersion = "2.1.357";
 
@@ -105,6 +105,8 @@ export function claudeDenial(logged: unknown, input: unknown, ctx: DenialCtx): D
 }
 
 type ClaudeEvent = Partial<Result> & {
+  /** On a rate_limit_event. */
+  rate_limit_info?: unknown;
   type?: string;
   session_id?: string;
   permissionMode?: string;
@@ -191,7 +193,26 @@ async function mcpServers(spec: RunSpec, allowed: string[]): Promise<Record<stri
 
 const shellQuote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 
+/** Claude's figures come from its last run, so an older set is unknown. */
+const QUOTA_MAX_AGE_MS = 3_600_000;
+
+/** The two windows of a `rate_limit_event`; any other name in the reply is left out. */
+function quotaWindows(info: unknown): QuotaWindow[] {
+  return (["five_hour", "seven_day"] as const).flatMap((name) => {
+    const window = own(own(info, "unifiedWindows"), name);
+    const used = own(window, "utilization");
+    if (typeof used !== "number" || !Number.isFinite(used) || used < 0) return [];
+    const reset = own(window, "resetsAt");
+    const resets_at = typeof reset === "number" && Number.isFinite(reset) ? reset * 1000 : undefined;
+    const rejected = own(info, "status") === "rejected" && own(window, "status") === "rejected" && resets_at !== undefined;
+    return [{ name, used_percent: rejected ? 100 : Math.min(99, used * 100), ...(resets_at !== undefined && { resets_at }) }];
+  });
+}
+
 export function claudeAdapter(config: Config): Adapter {
+  /** The last windows seen, by the config directory that names the account. */
+  const quotas = new Map<string | undefined, { at: number; windows: QuotaWindow[] }>();
+  const account = (env: Record<string, string>) => env.CLAUDE_CONFIG_DIR || env.HOME;
   const binary = pinnedBinary(config.backends.claude.binary ?? "claude");
 
   function settings(spec: RunSpec, nonce: string | undefined): object {
@@ -352,6 +373,9 @@ export function claudeAdapter(config: Config): Adapter {
       if (fatal) return;
       const t = Date.now();
       const content = Array.isArray(event.message?.content) ? event.message.content : [];
+      if (event.type === "rate_limit_event") {
+        quotas.set(account(spec.env), { at: t, windows: quotaWindows(event.rate_limit_info) });
+      }
       if (spec.fork && event.session_id === spec.resume_session && (event.type === "system" || event.type === "result")) {
         return abort("claude did not fork the session");
       }
@@ -581,6 +605,14 @@ export function claudeAdapter(config: Config): Adapter {
         modes: ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"],
         agents: [],
       };
+    },
+    async quota(launch) {
+      const entry = quotas.get(account(launch?.env ?? childEnv(process.env, "claude", config, 0)));
+      const now = Date.now();
+      const windows = entry && now - entry.at <= QUOTA_MAX_AGE_MS
+        ? entry.windows.filter((window) => window.resets_at === undefined || window.resets_at > now) : [];
+      if (!windows.length) throw new Error("Claude quota is not known");
+      return windows;
     },
     start,
   };

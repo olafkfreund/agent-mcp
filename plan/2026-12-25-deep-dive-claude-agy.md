@@ -427,6 +427,8 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 - 4: `node --test test/claude.test.ts` (46 tests, 46 pass), `npm run lint` and both `tsc` runs pass
 - 5: `node --test test/claude.test.ts` (48 tests, 48 pass), `npm run lint` and both `tsc` runs pass
 - 5 red: `node --test --test-name-pattern="argument limit|unexpected MCP" test/claude.test.ts` before the change: 2 of 2 fail (`spawn E2BIG` instead of `UnsupportedError`; no warning event)
+- 6: `node --test test/claude.test.ts` (50 tests, 50 pass), `npm run lint` and both `tsc` runs pass
+- 6 red: `node --test --test-name-pattern="Claude quota" test/claude.test.ts` before the change: 2 of 2 fail (`fake.adapter.quota is not a function`)
 
 ## Review triage
 
