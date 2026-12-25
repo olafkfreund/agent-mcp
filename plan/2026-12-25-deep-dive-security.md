@@ -441,6 +441,10 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   a fake token. Without the opt-in `checkClaudeResult()` passes; with it the skill's text is in the request and the hook ran, so both checks
   can fail. An `ask` in a subfolder got the top's `CLAUDE.md`; an `implement` there did not, and warned. `sh scripts/offline-e2e.sh --backend
   claude normal` (Docker, the pinned 2.1.357) was not run: that is the manager's.
+- 8 red: `node --test --test-name-pattern "escape brackets" test/claude.test.ts` (old src) → 1 fail (`Read(//srv/a[b)`, not `Read(//srv/a\[b)`). With
+  the escaping alone it still fails: a run with `/srv/a\b` is not refused.
+- 8: `node --test` per file: claude 46 pass, doctor 5, offline-pins 5, runs 321; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
+  The real CLI was not run again for this step; the escapes rest on the spec's offline measurement.
 
 ## Review triage
 

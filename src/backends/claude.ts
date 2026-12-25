@@ -182,6 +182,14 @@ async function mcpServers(spec: RunSpec, main: string): Promise<Record<string, o
 
 const shellQuote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 
+// "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
+// Checked offline on 2.1.358: a raw "[" matches nothing, while an escaped "?" breaks a rule that works.
+function rulePath(path: string) {
+  // No spelling names these; the path stays out of the message.
+  if (/[\\\p{Cc}]|\s$/u.test(path)) throw new Error("a credential or skill path cannot be written as a Claude rule");
+  return `/${path.replace(/[[\]]/g, "\\$&")}`;
+}
+
 export function claudeAdapter(config: Config): Adapter {
   const binary = pinnedBinary(config.backends.claude.binary ?? "claude");
 
@@ -195,13 +203,13 @@ export function claudeAdapter(config: Config): Adapter {
       const command = [process.execPath, cli, "tool-gate", encoded, nonce].map(shellQuote).join(" ");
       preToolUse.push({ matcher: "mcp__.*", hooks: [{ type: "command", command, timeout: 5, onFailure: "block" }] });
     }
-    // "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
     // A rule on a path covers everything under it; a Read deny also blocks Edit and Write; Edit covers
     // NotebookEdit; Write(path) rules match nothing (#107).
-    const deny = (spec.credential_paths ?? []).flatMap((path) => [`Read(/${path})`, `Edit(/${path})`]);
-    const allow = (spec.skill_dirs ?? []).flatMap((dir) => [`Read(/${dir})`, `Read(/${dir}/**)`]);
+    const deny = (spec.credential_paths ?? []).map(rulePath).flatMap((path) => [`Read(${path})`, `Edit(${path})`]);
+    const skills = (spec.skill_dirs ?? []).map(rulePath);
+    const allow = skills.flatMap((dir) => [`Read(${dir})`, `Read(${dir}/**)`]);
     // A skill folder holds instructions for later runs: no run may change it, even in bypassPermissions (#110).
-    deny.push(...(spec.skill_dirs ?? []).map((dir) => `Edit(/${dir})`));
+    deny.push(...skills.map((dir) => `Edit(${dir})`));
     return {
       ...((deny.length || allow.length) && { permissions: {
         ...(deny.length && { deny }),

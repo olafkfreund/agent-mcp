@@ -265,6 +265,27 @@ test("Claude denies Read and Edit on each credential path in absolute // form, k
   assert.ok(!rules.some((rule) => /\(\/\/home\/u\/\.claude(\/\*\*)?\)$/.test(rule)));
 });
 
+test("Claude deny rules escape brackets, and a path no rule can name refuses the run", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  await (await fake.start({ credential_paths: ["/srv/a[b", "/srv/[c]", "/srv/a(b)*?"], skill_dirs: ["/skills/[d]"] })).done;
+  assert.deepEqual(JSON.parse(await fake.read("settings.json")).permissions, {
+    allow: ["Read(//skills/\\[d\\])", "Read(//skills/\\[d\\]/**)"],
+    deny: [
+      "Read(//srv/a\\[b)", "Edit(//srv/a\\[b)", "Read(//srv/\\[c\\])", "Edit(//srv/\\[c\\])",
+      "Read(//srv/a(b)*?)", "Edit(//srv/a(b)*?)", "Edit(//skills/\\[d\\])",
+    ],
+  });
+  // With tool rules the settings travel as an argument instead of a file.
+  const tools = { local: { allow: ["read"] } };
+  for (const path of ["/srv/a\\b", "/srv/a\nb", "/srv/a "]) {
+    for (const spec of [{ credential_paths: [path] }, { skill_dirs: [path] }, { credential_paths: [path], child_mcp_tools: tools }]) {
+      await assert.rejects(fake.start(spec), { message: "a credential or skill path cannot be written as a Claude rule" },
+        JSON.stringify(spec));
+    }
+  }
+  assert.equal((await fake.runs()).length, 1, "a refused run was spawned");
+});
+
 test("Claude may read assigned skill directories but never edit them, beside credential denials", async (t) => {
   const fake = await harness(t);
   await (await fake.start({ skill_dirs: ["/skills/a", "/skills/b"], credential_paths: ["/tmp/cred"] })).done;
