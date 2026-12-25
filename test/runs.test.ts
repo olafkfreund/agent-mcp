@@ -60,7 +60,8 @@ async function setup(t: TestContext, adapter: Adapter, options: Pick<
     for (const run of await manager.list(deadline())) {
       await manager.cancel(run.run_id, deadline());
     }
-    await rm(root, { recursive: true, force: true });
+    // A late write must not fail this hook: the hooks after it would be skipped, and a timer of theirs keeps the file alive.
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const request = { backend: "agy", kind: "ask", prompt: "run manager test", cwd, wait_s: 0 } satisfies RunRequest;
   return { root, stateDir, cwd, manager, adapters, request };
@@ -2784,7 +2785,7 @@ test("reconcile stops an orphaned review before ending its reviewing parent with
 
 /** A shell that leads its own session, with a job in another process group of that session, both carrying a run id. */
 async function taggedSession(t: TestContext, run_id: string) {
-  const shell = spawn("/bin/sh", ["-c", "set -m; sleep 300 >/dev/null & echo $!; wait"], {
+  const shell = spawn("bash", ["-c", "set -m; sleep 300 >/dev/null & echo $!; wait"], {
     env: { PATH: process.env.PATH, AGENT_MCP_RUN_ID: run_id }, detached: true, stdio: ["ignore", "pipe", "ignore"],
   });
   const [line] = await once(shell.stdout.setEncoding("utf8"), "data") as [string];
