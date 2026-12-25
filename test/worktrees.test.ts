@@ -296,7 +296,7 @@ test("clean keeps a worktree in use, takes a stale lock, and keeps one that no l
   assert.ok(existsSync(moved.path) && existsSync(switched.path));
 });
 
-test("clean drops the record of a deleted worktree, ignores unrecorded worktrees and bad records", { skip: !linux }, async (t) => {
+test("clean drops the record of a deleted worktree, lists unrecorded worktrees and bad records without removing them", { skip: !linux }, async (t) => {
   const { root, source, stateDir, create, outcome, branchExists, clean } = await cleaning(t);
   const gone = await create();
   await rm(gone.path, { recursive: true });
@@ -318,10 +318,42 @@ test("clean drops the record of a deleted worktree, ignores unrecorded worktrees
   await writeFile(join(dir, "mismatch.json"), JSON.stringify(record));
   await writeFile(join(dir, "broken.json"), "{ not json");
   await writeFile(join(dir, "badpath.json"), JSON.stringify({ ...record, run_id: "badpath", path: "relative" }));
+  // A claim without its confirm folder is stranded; one with it belongs to that confirm.
+  const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+  const stranded = await create("HEAD", "stranded-1");
+  const claim = join(dir, `.pruning-stranded-1-${uuid(1)}.json`);
+  await rename(join(dir, "stranded-1.json"), claim);
+  const journaled = await create("HEAD", "journaled-1");
+  await rename(join(dir, "journaled-1.json"), join(dir, `.pruning-journaled-1-${uuid(2)}.json`));
+  await mkdir(join(stateDir, "worktree-patches", `confirm-${uuid(2)}`), { recursive: true });
+  // Not worktrees: a plain folder, a dot name, a symlink, and a `.git` that is a folder.
+  const agent = dirname(manual);
+  await mkdir(join(agent, "plain"));
+  await mkdir(join(agent, "clone", ".git"), { recursive: true });
+  await mkdir(join(agent, ".hidden"));
+  await writeFile(join(agent, ".hidden", ".git"), "gitdir: x");
+  await symlink(manual, join(agent, "linked"));
+  const locked = join(root, "trees", "locked", "agent");
+  await mkdir(locked, { recursive: true });
+  await chmod(locked, 0o000);
+  const old = await create("HEAD", "old-1");
+
   const entries = await clean({ days: 30 });
-  assert.deepEqual(entries.filter(({ path }) => path === manual || path === victim.path || path === "relative"), []);
-  assert.ok(existsSync(manual) && existsSync(victim.path));
-  assert.deepEqual((await readdir(dir)).sort(), ["badpath.json", "broken.json", "mismatch.json", "victim00-1.json"]);
+  await chmod(locked, 0o700);
+  const listed = (path: string) => entries.filter((entry) => entry.path === path).map(({ outcome, why }) => `${outcome} (${why})`);
+  const none = ["kept (no record; check it and remove it by hand)"];
+  assert.deepEqual(listed(manual), none);
+  assert.deepEqual(listed(victim.path), none);
+  assert.deepEqual(listed(stranded.path), [
+    `kept (cleanup was interrupted; if none is running, move ${claim} back to stranded-1.json and preview again)`,
+  ]);
+  assert.deepEqual(listed(journaled.path), []);
+  assert.deepEqual(listed(locked), ["kept (path unreadable)"]);
+  assert.equal(entries.find(({ path }) => path === old.path)?.outcome, "removed");
+  assert.deepEqual(new Set(entries.map(({ path }) => path)), new Set([locked, manual, old.path, stranded.path, victim.path]));
+  assert.ok([manual, victim.path, stranded.path, journaled.path].every((path) => existsSync(path)));
+  assert.deepEqual((await readdir(dir)).filter((name) => !name.startsWith(".pruning-")).sort(),
+    ["badpath.json", "broken.json", "mismatch.json", "victim00-1.json"]);
 });
 
 test("clean removes the worktree but keeps a branch git won't delete", { skip: !linux }, async (t) => {
@@ -1109,9 +1141,9 @@ test("a record with an invalid placed list is ignored, and its worktree stays", 
   ];
   for (const placed of bad) {
     await writeFile(file, JSON.stringify({ ...record, placed }));
-    assert.deepEqual(await preview(), [], JSON.stringify(placed));
+    assert.deepEqual(await preview(), ["kept (no record; check it and remove it by hand)"], JSON.stringify(placed));
   }
-  assert.equal(await outcome(made.path, { days: 30 }), undefined);
+  assert.equal(await outcome(made.path, { days: 30 }), "kept (no record; check it and remove it by hand)");
   assert.ok(existsSync(join(made.path, ".env")));
 });
 

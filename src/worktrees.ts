@@ -519,6 +519,56 @@ async function dropEligible(path: string, commonDir: string): Promise<boolean> {
 }
 
 /**
+ * Worktrees at `<root>/<repo>/agent/<name>` that no record names, say after a run was killed before writing one.
+ * They are listed only, never made an item.
+ */
+async function unrecorded(stateDir: string, config: Config, entries: CleanEntry[]): Promise<CleanEntry[]> {
+  const listed: CleanEntry[] = [];
+  const failed = (path: string) => (error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") listed.push({ path, outcome: "kept", why: "path unreadable" });
+    return undefined;
+  };
+  // Real folders only: a symlink is not a directory to readdir.
+  const folders = async (dir: string) => ((await readdir(dir, { withFileTypes: true }).catch(failed(dir))) ?? [])
+    .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+  const configured = config.worktrees.root ?? worktreeRoot();
+  const root = await realpath(configured).catch(failed(configured));
+  const found: string[] = [];
+  for (const repo of root === undefined ? [] : await folders(root)) {
+    if (!(await folders(join(root!, repo))).includes("agent")) continue;
+    const agent = join(root!, repo, "agent");
+    for (const name of await folders(agent)) {
+      if (name.startsWith(".")) continue;
+      const path = join(agent, name);
+      // A linked worktree has a `.git` file; a folder there is somebody's own repository.
+      if ((await lstat(join(path, ".git")).catch(failed(path)))?.isFile()) found.push(path);
+    }
+  }
+  // Read after the walk, so that a record written in the meantime counts.
+  const dir = recordsDir(stateDir);
+  const known = new Set(entries.map((entry) => entry.path));
+  const stranded = new Map<string, string>();
+  for (const name of found.length ? await readdir(dir).catch(() => [] as string[]) : []) {
+    const [, id, uuid] = /^\.pruning-(.+)-([0-9a-f-]{36})\.json$/.exec(name) ?? [];
+    if (id === undefined) {
+      const loaded = await readRecord(dir, name);
+      if (loaded) known.add(loaded.record.path);
+      continue;
+    }
+    const claim = join(dir, name);
+    const loaded = validId.test(id) ? await readRecordFile(claim, id) : undefined;
+    if (!loaded) continue;
+    if (await exists(join(patchesDir(stateDir), `confirm-${uuid}`))) known.add(loaded.record.path);
+    else stranded.set(loaded.record.path, terminalSafe(
+      `cleanup was interrupted; if none is running, move ${claim} back to ${id}.json and preview again`));
+  }
+  for (const path of found) {
+    if (!known.has(path)) listed.push({ path, outcome: "kept", why: stranded.get(path) ?? "no record; check it and remove it by hand" });
+  }
+  return listed;
+}
+
+/**
  * Previews worktree cleanup without modifying worktrees or records (#34, #178).
  * Returns display entries and bound items for `--confirm`.
  */
@@ -552,6 +602,7 @@ export async function cleanWorktrees(
     entries.push(preview.entry);
     if (preview.item) items.push(preview.item);
   }
+  entries.push(...await unrecorded(stateDir, config, entries));
   return { entries, items };
 }
 

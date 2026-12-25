@@ -728,7 +728,12 @@ agent-mcp worktree clean --confirm <token>
   ignored `.claude/worktrees/`, is kept too (`nested repository`). A link that
   agent-mcp placed there (`worktrees.symlink`) is not untracked work, even when git
   does not ignore it, as long as it still has its target and the worktree's record
-  lists it. With `--confirm <token>`, it:
+  lists it. It also lists a worktree at `<root>/<repo>/agent/<name>` that no
+  record names, as `kept (no record; check it and remove it by hand)`; a run that
+  is being created right now can show up this way, so check first. Where a
+  stopped cleanup left the record set aside with no journal, the line names that
+  file and says to move it back. Neither is ever removed by `--confirm`. With
+  `--confirm <token>`, it:
   - takes the listed worktrees' locks;
   - checks each one's identity, `HEAD` and clean state again, and moves its
     record aside;

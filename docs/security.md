@@ -168,6 +168,8 @@ owner-only directory. Treat each answer as advice that needs verification.
   A failed `git worktree add` removes nothing.
 - The worktree's git directory holds a random marker that the record repeats,
   so `clean` never removes a worktree re-added at a recorded path.
+- A worktree under `worktrees.root` that no record names is only listed by
+  `clean`, never offered for removal.
 - The record of a created worktree is in
   `$XDG_STATE_HOME/agent-mcp/worktrees/`, outside the worktree and the run
   store. Like the run store, any process of your user can edit it. It lists
