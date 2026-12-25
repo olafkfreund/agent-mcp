@@ -254,6 +254,16 @@ test("a stricter config with the same time and size applies to the very next run
   assert.deepEqual(await listed(), { error: undefined, claude: true });
 });
 
+test("the server sends instructions that name its tools, within 700 characters", { timeout: 10_000 }, async (t) => {
+  const { client } = await setup(t);
+  const instructions = client.getInstructions() ?? "";
+  assert.ok(instructions.length > 0 && instructions.length <= 700, `${instructions.length} characters`);
+  for (const name of ["agents_list", "run_start", "run_status", "run_result", "run_batch", "runs_list"]) {
+    assert.match(instructions, new RegExp(`\\b${name}\\b`));
+  }
+  assert.match(instructions, /until: "terminal"/);
+});
+
 test("the tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
   const { tools } = await setup(t);
   const hints = (readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean) =>

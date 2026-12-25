@@ -345,6 +345,9 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
   timed out (#63, two #224 stop tests, #40, the batch tools test, the #126 ACP hint test); all six pass when run alone.
   lint and both tsc runs clean. Before the change the run_result test failed on the missing `diff_size` and the new test on the
   missing `diffSize` export.
+- 12: `node --test test/server.test.ts test/package.test.ts` 99 pass, 0 fail (exit 0); lint and both tsc runs clean. The new test
+  failed first with `0 characters`: the server sent no instructions. The instructions are 521 characters. `tools/list` is 42656 B
+  over stdio (before: about 40.4 KB; the limit is 43 KB), and this step does not change it. The skill stays at 149 lines.
 
 ## Review triage
 

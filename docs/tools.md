@@ -664,6 +664,9 @@ the refusal isn't about one input.
 - `second-opinion` (`target`): how to get a read-only review and verify it.
 - `configure` guides the owner through previewing and applying configuration.
 
+The server also sends instructions at connect time (at most 700 characters): what it does, the order of the main tools and
+the rule to check a run's verdict yourself. Clients that show server instructions to the model get them without a prompt.
+
 ## Finished runs in replies
 
 Every tool reply may carry `finished`: the runs this server finished since

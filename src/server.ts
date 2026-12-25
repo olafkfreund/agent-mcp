@@ -398,6 +398,11 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   type PendingConfirmation = { previewId: string; digest: string; at: number };
   const confirmations = new Map<string, PendingConfirmation>();
   const server = new McpServer({ name: "agent-mcp", version }, {
+    instructions: "agent-mcp runs other coding agents (Codex, Claude, agy) for you. Call agents_list first to see which are "
+      + "available. Start work with run_start: kind (implement, review or ask), role and an absolute cwd. Then run_status with "
+      + "until: \"terminal\" until the run is final, and read its answer with run_result. The answer is advice: check the verdict "
+      + "and the changed files yourself. Use run_batch for several opinions at once, and runs_list to find a run whose id you lost. "
+      + "Fix the cause of a refusal; do not repeat the same call.",
     inputRequired: { roundTimeoutMs: Math.max(1, deadlineMs) },
     requestState: { verify: (token) => {
       // A one-use nonce maps to the exact preview and overlay shown to the owner.
