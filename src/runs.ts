@@ -502,7 +502,7 @@ export class RunManager {
     return readJson<Meta>(join(this.dir(id), "meta.json"));
   }
 
-  /** For answers about one run only: recovery, prune and labels need what the disk says, so they use meta(). */
+  /** For answers about one run only: recovery and labels need what the disk says, so they use meta(); prune.ts reads the disk itself. */
   private async current(id: string): Promise<Meta | undefined> {
     return this.unsaved.get(id) ?? await this.meta(id);
   }

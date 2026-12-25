@@ -309,3 +309,7 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
 ## Review triage
 
 None yet.
+- claude-diff r1: 1 findings
+- claude-diff r1 F1 The comment above `current()` became untrue in step 7. It says "recovery, prune and labels need what the disk says, so they use meta()", but the prune no longer calls `RunManager.meta()`. Nothing breaks at run time. => fixed (review fixes commit)
+- claude-diff r2: 0 findings
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)
