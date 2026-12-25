@@ -10,7 +10,7 @@ import type { ClaudeLean, Config } from "../config.ts";
 import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
 import { childEnv, git, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
-import { launch, outcomeOf } from "./transport.ts";
+import { launch, outcomeOf, stderrTail } from "./transport.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage, type QuotaWindow } from "./types.ts";
 
 export const claudeTestedVersion = "2.1.357";
@@ -333,8 +333,7 @@ export function claudeAdapter(config: Config): Adapter {
     let closing = false;
     let cancelled = false;
     let fatal: string | undefined;
-    let stderr = "";
-    let transient: string | undefined;
+    const stderr = stderrTail(config.policy.transient_errors);
     let usage: Usage | undefined;
     let apiError: Failure | undefined;
     /** The main thread's last API error class: a fixed word of the CLI, never free text. */
@@ -353,10 +352,9 @@ export function claudeAdapter(config: Config): Adapter {
 
     function onStderr(text: string) {
       // Only fixed or configured text is kept: stderr may name accounts or paths.
-      stderr = (stderr + text).slice(-4096);
-      transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));
+      stderr.read(text);
       // The child may stay open after saying this, so it is stopped now.
-      if (!fatal && mode === "bypassPermissions" && stderr.includes("skipDangerousModePermissionPrompt")) abort(ownerAction);
+      if (!fatal && mode === "bypassPermissions" && stderr.text.includes("skipDangerousModePermissionPrompt")) abort(ownerAction);
     }
 
     // mcp.json may hold credentials, so it lives only as long as the child.
@@ -576,7 +574,7 @@ export function claudeAdapter(config: Config): Adapter {
       // A limit the run reached would be reached again, so a stderr match must not get it retried.
       const limited = String(result?.subtype).startsWith("error_max_");
       // Credentials left on disk outrank every other failure, and are never retried.
-      const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? (limited ? undefined : transient)
+      const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? (limited ? undefined : stderr.transient)
         ?? (answered ? "claude exited with an error"
           : !result ? "claude exited before the turn completed"
           : queued.length && result.subtype === "success" && !result.is_error ? "claude ended before a queued follow-up ran"

@@ -203,3 +203,18 @@ export async function outcomeOf(
     ...(outcome.failure && { failure: undefined, final_text: "", structured_output: undefined }),
   };
 }
+
+/** A child's stderr: its last 4096 characters, and the first configured transient pattern seen in them. */
+export function stderrTail(patterns: readonly string[]) {
+  let text = "";
+  let transient: string | undefined;
+  return {
+    // Only fixed or configured text may leave the server: stderr may name accounts or paths.
+    read: (chunk: string) => {
+      text = (text + chunk).slice(-4096);
+      transient ??= patterns.find((pattern) => text.includes(pattern));
+    },
+    get text() { return text; },
+    get transient() { return transient; },
+  };
+}

@@ -13,7 +13,7 @@ import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
 import { commandWhere, namesCredential, programOf, tildes, type Denial, type DenialReason } from "../denials.ts";
 import { reviewDiff } from "../diff.ts";
-import { launch, outcomeOf } from "./transport.ts";
+import { launch, outcomeOf, stderrTail } from "./transport.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type ToolRules, type Usage } from "./types.ts";
 
 /** The handshake agent-mcp was tested with; the gate compares this, not the CLI version (#87). */
@@ -43,6 +43,9 @@ function serverAllowed(server: unknown, childMcp: RunSpec["child_mcp"]): server 
 }
 
 const lines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+
+/** agy has no native schema output and often fences its JSON. Throws as JSON.parse does. */
+export const parseFenced = (text: string): unknown => JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(text)?.[1] ?? text);
 
 /** `agy mcp list` prints a table only; anything unrecognised is an error, so the allowlist fails closed. */
 export function parseServers(text: string): string[] {
@@ -544,9 +547,8 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   let policyStopped = false;
   let servers: string[] = [];
   let failure: string | undefined;
-  let transient: string | undefined;
   let rpcError: string | undefined;
-  let stderr = "";
+  const stderr = stderrTail(config.policy.transient_errors);
   let turnText = "";
   let finalText = "";
   let usage: Usage | undefined;
@@ -564,11 +566,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   const imageStarts = new Set<string>();
   let imageCompleted = false;
 
-  const child = await launch<Message>(binary, argv, { cwd: spec.cwd, env, run_id: spec.run_id, herdr: { config, label: "agy" } }, sink, receive, (text) => {
-    // Only the configured pattern is kept: stderr may name accounts or paths.
-    stderr = (stderr + text).slice(-4096);
-    transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));
-  });
+  const child = await launch<Message>(binary, argv, { cwd: spec.cwd, env, run_id: spec.run_id, herdr: { config, label: "agy" } }, sink, receive, stderr.read);
 
   function write(message: object) {
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -887,15 +885,14 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
     let structured_output: unknown;
     if (spec.output_schema && status === "succeeded" && !policyStopped) {
       try {
-        // agy has no native schema output and often fences its JSON.
-        structured_output = JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(finalText)?.[1] ?? finalText);
+        structured_output = parseFenced(finalText);
       } catch {
         sink({ t: Date.now(), type: "warning", text: "agy final message is not valid JSON" });
       }
     }
     const error = status !== "failed" ? undefined
       // A fixed failure names the cause itself: a stderr match must not relabel it.
-      : (/^(unsupported:|agy acp turn ended:)/.test(failure ?? "") ? failure : undefined) ?? transient ?? failure ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
+      : (/^(unsupported:|agy acp turn ended:)/.test(failure ?? "") ? failure : undefined) ?? stderr.transient ?? failure ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
     if (error) sink({ t: Date.now(), type: "error", text: error });
     return {
       ...exit, exit_code, status, error, final_text: finalText,

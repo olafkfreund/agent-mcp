@@ -856,13 +856,18 @@ export class RunManager {
       const lookup = kind === "implement" ? adapter.version(path).catch(() => undefined) : this.version(adapter, path);
       const installed = await this.within(lookup, at, () => null);
       if (installed === null) return;
+      const gateOf = (state: NonNullable<Refusal["gate"]>["state"], tested: boolean): Refusal["gate"] => ({
+        ...(installed && validVersion.test(installed) && { installed_version: installed }),
+        ...(tested && validVersion.test(adapter.testedVersion) && { tested_version: adapter.testedVersion }),
+        state,
+      });
       const probes = readProbesOrEmpty(this.stateDir)[backend] as BackendProbe | undefined;
       // A transport with a protocol handshake (agy on ACP) is gated by it, not by the CLI version, and allow_unverified
       // does not cover a mismatch: an unknown protocol cannot be trusted to ask before acting (#87).
       const handshake = adapter.handshake && await this.within(adapter.handshake(path).catch(() => undefined), at, () => null);
       if (handshake === null) return;
       if (adapter.handshake && handshake !== adapter.testedHandshake) {
-        gate = { ...(installed && validVersion.test(installed) && { installed_version: installed }), state: "failed" };
+        gate = gateOf("failed", false);
         throw new PolicyError("backend_unverified", "backend handshake did not pass the gate");
       }
       // The ACP probe of the isolated launch: a failure refuses every kind, and allow_unverified does not lift it (#126).
@@ -870,7 +875,7 @@ export class RunManager {
       if (adapter.handshake && !this.acpProbe) {
         const acp = probeFor(readProbesOrEmpty(this.stateDir)[ACP_PROBE_KEY(backend)] as BackendProbe | undefined, installed ?? undefined);
         if (acp?.ok === false) {
-          gate = { ...(installed && validVersion.test(installed) && { installed_version: installed }), state: "failed" };
+          gate = gateOf("failed", false);
           throw new PolicyError("acp_probe_failed", "agy's ACP permission probe failed for this version");
         }
         if (!acp?.ok) {
@@ -884,20 +889,12 @@ export class RunManager {
       const rules = config.roles[role] && effectiveRules(config.roles[role]);
       if (rules && (state !== "verified"
         || (adapter.toolRulesMinVersion && !versionAtLeast(installed ?? undefined, adapter.toolRulesMinVersion)))) {
-        gate = {
-          ...(installed && validVersion.test(installed) && { installed_version: installed }),
-          ...(validVersion.test(adapter.testedVersion) && { tested_version: adapter.testedVersion }),
-          // A verified version below the floor is reported as unverified for this purpose.
-          state: state === "verified" ? "unverified" : state,
-        };
+        // A verified version below the floor is reported as unverified for this purpose.
+        gate = gateOf(state === "verified" ? "unverified" : state, true);
         throw new PolicyError("tool_rules_unverified", "this backend version is not verified to enforce tool rules");
       }
       if (state !== "verified" && !(config.backends[backend]?.allow_unverified && kind !== "implement")) {
-        gate = {
-          ...(installed && validVersion.test(installed) && { installed_version: installed }),
-          ...(validVersion.test(adapter.testedVersion) && { tested_version: adapter.testedVersion }),
-          state,
-        };
+        gate = gateOf(state, true);
         throw new PolicyError("backend_unverified", "backend version did not pass the gate");
       }
       if (request.worktree !== undefined) {

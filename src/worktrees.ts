@@ -11,6 +11,7 @@ import { lockHeld, ownerState, selfOwner } from "./owner.ts";
 import { scanTree, scanTrees, type ScanTreeResult } from "./process-scan.ts";
 import { capture, compare, digest, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, readRestoreHead, refusals, resolvedParent, savedIndexMatches, untouched, writeRestoreMd, type Placed } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
+import { terminalSafe } from "./terminal.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
 export type WorktreeRecord = {
@@ -678,13 +679,6 @@ async function previewDirty(
     await rm(out, { recursive: true, force: true });
   }
 }
-
-/** A child chooses these names: escape control and format characters so one can't drive the terminal or fake a line. */
-const terminalSafe = (text: string) =>
-  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => {
-    const code = char.codePointAt(0)!;
-    return code > 0xffff ? `\\u{${code.toString(16)}}` : "\\u" + code.toString(16).padStart(4, "0");
-  });
 
 /**
  * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the `placed` copies
