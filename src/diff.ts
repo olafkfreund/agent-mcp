@@ -118,9 +118,12 @@ export async function captureDiff(argv: string[], file: string, env: NodeJS.Proc
   }
 }
 
-export async function changedFiles(cwd: string, before: Snapshot, after: Snapshot): Promise<ResultFields["changed_files"]> {
+/** `objects`: the environment both snapshots were taken with (scratchObjects). */
+export async function changedFiles(
+  cwd: string, before: Snapshot, after: Snapshot, objects?: Record<string, string>,
+): Promise<ResultFields["changed_files"]> {
   if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
-  const env = gitEnv();
+  const env = { ...gitEnv(), ...objects };
   const { stdout } = await exec("git", [
     "-C", cwd, ...GIT_SAFE, "diff", "--name-status", "-z", "--no-ext-diff", ...WHOLE_TREE, "-M", before.tree, after.tree, "--",
   ], { env, maxBuffer: 64 * 1024 ** 2 });

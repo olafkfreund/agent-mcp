@@ -13,7 +13,7 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, LAUNCH_REFUSALS, ownerGone, PolicyError, versionAtLeast,
-  IMAGES_LIMIT, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
+  IMAGES_LIMIT, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, scratchObjects, snapshot, verdict,
   type ProcessOwner, type SchemaMatch, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -198,6 +198,8 @@ type Run = {
   originalPrompt: string;
   /** Set at the first launch: a run that never starts has no changes of its own (#224). */
   before?: Snapshot;
+  /** Where both snapshots write their objects: `<runDir>/objects`, not the repository (scratchObjects). */
+  treeEnv?: Record<string, string>;
   /** Paths agent-mcp put into a created worktree; left out of both snapshots (#34). */
   exclude: string[];
   /** The backend version that passed the gate. */
@@ -1218,7 +1220,7 @@ export class RunManager {
       };
       // Taken once: a retry keeps it, so the first attempt's changes still count (#224).
       const baseline = run.stop ? undefined
-        : await snapshot(run.spec.cwd, run.exclude).catch((error) => { outcome = refused(error); });
+        : await this.takeSnapshot(run).catch((error) => { outcome = refused(error); });
       while (baseline && !run.stop) {
         try {
           // The binary may have changed while the run was queued, or before a retry: a file replaced at the same path
@@ -1379,11 +1381,17 @@ export class RunManager {
     run.resolveStopStarted();
   }
 
+  /** The first snapshot of a run creates its objects folder; a run cancelled in the queue takes only the last one. */
+  private async takeSnapshot(run: Run): Promise<Snapshot> {
+    run.treeEnv ??= await scratchObjects(run.spec.cwd, join(run.spec.runDir, "objects"));
+    return snapshot(run.spec.cwd, run.exclude, run.treeEnv);
+  }
+
   private async finish(run: Run, outcome: BackendOutcome): Promise<void> {
     await run.stopping;
-    const after = await snapshot(run.spec.cwd, run.exclude).catch((): Snapshot => ({ workspace_unverified: true }));
+    const after = await this.takeSnapshot(run).catch((): Snapshot => ({ workspace_unverified: true }));
     const before = run.before ?? after;
-    const listed = await changedFiles(run.spec.cwd, before, after).catch(() => undefined);
+    const listed = await changedFiles(run.spec.cwd, before, after, run.treeEnv).catch(() => undefined);
     const files = listed ?? [];
     // Only a run that would otherwise succeed waits for its schema. The check runs before `finishing`, so a stop during
     // it is handled like a stop during the snapshot above (#82).
@@ -1406,7 +1414,9 @@ export class RunManager {
     // The trees decide, not the list: an unreadable list must not hide the change (#222).
     const changed = comparable && before.tree !== after.tree;
     const has_diff = changed && await captureDiff(["git", "-C", run.spec.cwd, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv",
-      "--no-color", ...WHOLE_TREE, "-M", before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
+      "--no-color", ...WHOLE_TREE, "-M", before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"), { ...gitEnv(), ...run.treeEnv });
+    // They can hold untracked files. A failed removal must not cost the run its final record; pruning the run removes them.
+    await rm(join(run.spec.runDir, "objects"), { recursive: true, force: true }).catch(() => {});
     const warnings = [...(listed ? [] : ["changed_files_unavailable"]), ...(changed && !has_diff ? ["diff_unavailable"] : [])];
     if (warnings.length) {
       const text = warnings.map((text) => JSON.stringify({ t: this.now(), type: "warning", text } satisfies RunEvent) + "\n").join("");

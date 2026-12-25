@@ -358,6 +358,8 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 9 red: `node --test --test-name-pattern='without its base|another branch does not count' test/worktrees.test.ts` (before step 9) → fail 1: `kept (unmerged commits)` instead of `would remove` with the commits in `feature`; the test of the kept cases passed before and after, and fails when any one of its conditions is taken out
 - 9: `node --test test/worktrees.test.ts` → pass 138, fail 0; `test/cli.test.ts` → pass 68 (a first run under load hit the 30 s limit of the herdr probe test, which then passed alone and in the full file); `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 10: `node --test test/cli.test.ts test/worktrees.test.ts` → pass 207, fail 0 (before the change, `--test-name-pattern='worktree clean --json'` failed: `--json` printed nothing); `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 11 red: `node --test --test-name-pattern='adds no object|cancelled while it waits' test/runs.test.ts` (before step 11) → fail 2: new loose objects in the repository after the `ask` run and after the runs cancelled in the queue; `test/policy.test.ts` → no export `scratchObjects`. The test of a folder that cannot be removed fails when the `catch` is taken out
+- 11: `node --test test/policy.test.ts test/diff.test.ts test/runs.test.ts` → pass 357, fail 0; `test/worktrees.test.ts` → pass 138, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

@@ -53,7 +53,13 @@ owner-only directory. Treat each answer as advice that needs verification.
   `implement` run at a time.
 - Right before the backend starts, agent-mcp records the branch, HEAD, the staged tree and a
   content tree of tracked and untracked non-ignored files, built in a temporary
-  index. Your index is never written.
+  index. Your index is never written, and neither is the repository's object
+  store: the objects of this record and of the one taken at the end go to
+  `runs/<id>/objects` (0700) in the state directory. They can hold the content
+  of untracked files. The folder is deleted once the run's diff is written; a
+  server that dies first leaves it there until the run is pruned. Only in a
+  repository whose path holds a control character do they still go to its
+  object store.
 
 ### Per-project policy (#38)
 
@@ -128,8 +134,8 @@ owner-only directory. Treat each answer as advice that needs verification.
   backend (see "What is not protected"). A review that changes files fails,
   and its edits stay for you to inspect.
 - Both of the review's snapshots leave out the files a created worktree
-  copied or linked (#34), so a reviewer in that worktree can't put a copied
-  secret into git's object store either.
+  copied or linked (#34), so a copied secret gets into neither the review's
+  temporary objects nor git's object store.
 - An unknown `review_by` value is refused and never stored. The review
   checks run after the backend check, so an unknown `backend` is refused as
   `backend_unavailable`, as before.
@@ -158,8 +164,8 @@ owner-only directory. Treat each answer as advice that needs verification.
   symlinks and checked again after opening; it is written with `O_EXCL`
   under parents that are real directories, and must be git-ignored. Both
   snapshots leave copied and linked paths out even if the child edits
-  `.gitignore`, so they never reach the shared object store or the run's
-  diff. Copying a secret such as `.env` hands it to the child. A symlink
+  `.gitignore`, so they never reach the snapshots' temporary objects or the
+  run's diff. Copying a secret such as `.env` hands it to the child. A symlink
   gives the child the live source. Not covered: another process of your user
   swapping a parent directory for a symlink between the check and the write;
   such a process can read the source file anyway.

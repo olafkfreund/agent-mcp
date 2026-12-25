@@ -138,7 +138,7 @@ async function copyInto(
   } finally {
     await input.close();
   }
-  // An unignored copy would be staged by the run's snapshot, writing the secret into the shared object store.
+  // An unignored copy would be staged by the run's snapshot, so the secret would still reach the run's diff.
   if ((await git(worktree, ["check-ignore", "-q", "--", entry]).then(() => true, () => false)) !== true) throw failed();
 }
 

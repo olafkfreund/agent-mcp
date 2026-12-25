@@ -1982,6 +1982,53 @@ test("an implement run that changes files stores its diff; one that changes noth
   assert.equal(await manager.diffText("bad.id"), undefined);
 });
 
+/** Every name in a repository's object store. */
+const storedObjects = async (cwd: string) => (await readdir(join(cwd, ".git", "objects"), { recursive: true })).sort();
+
+test("a run adds no object to the repository and leaves no objects folder", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  const during: boolean[] = [];
+  adapter.start = async (spec, sink) => {
+    during.push(existsSync(join(spec.runDir, "objects")));
+    if (spec.kind === "implement") await writeFile(join(spec.cwd, "new.txt"), "NEW-LINE\n");
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, stateDir, request } = await setup(t, adapter);
+  const linked = await linkedWorktree(root, cwd);
+  await writeFile(join(cwd, "untracked.txt"), "untracked\n");
+  const before = await storedObjects(cwd);
+  const ask = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, ask, "succeeded");
+  assert.deepEqual(await storedObjects(cwd), before, "ask");
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual(await storedObjects(cwd), before, "implement");
+  assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [{ status: "A", path: "new.txt" }]);
+  assert.match(await readFile(join(stateDir, "runs", id, "diff.patch"), "utf8"), /^\+NEW-LINE$/m);
+  assert.deepEqual(during, [true, true]);
+  for (const run of [ask, id]) assert.equal(existsSync(join(stateDir, "runs", run, "objects")), false);
+});
+
+test("an objects folder that cannot be removed does not cost the run its result", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let locked = "";
+  adapter.start = async (spec, sink) => {
+    locked = join(spec.runDir, "objects", "locked");
+    await mkdir(join(locked, "child"), { recursive: true });
+    await chmod(locked, 0o500);
+    return start(spec, sink);
+  };
+  const { cwd, manager, request } = await setup(t, adapter);
+  await git(cwd, "init", "-b", "base");
+  const id = idOf(await manager.start(request, deadline()));
+  const { state } = await until(async () => (await manager.get(id))!, ({ state }) => !["queued", "running"].includes(state));
+  assert.equal(existsSync(join(locked, "child")), true);
+  await chmod(locked, 0o700);
+  assert.equal(state, "succeeded");
+});
+
 test("captureDiff keeps exactly 1 MiB whole, cuts more with a marker, and leaves nothing on failure", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-diff-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -6059,15 +6106,18 @@ test("the branch and index are checked again after a held handshake and before a
 });
 
 test("a run cancelled while it waits reports no changes (#224)", { skip: !linux }, async (t) => {
-  const { cwd, linked, lock, manager, request, implement, attempts } = await oneSlot(t);
+  const { cwd, linked, lock, manager, request, implement, attempts, stateDir } = await oneSlot(t);
   const ids = [idOf(await manager.start(request, deadline())), idOf(await manager.start(implement, deadline()))];
   await writeFile(join(cwd, "foreign.txt"), "foreign\n");
   await writeFile(join(linked, "foreign.txt"), "foreign\n");
+  const stored = await storedObjects(cwd);
   for (const id of ids) {
     assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
     const result = await manager.result(id, deadline());
     assert.deepEqual([result?.changed_files, result?.diff], [[], undefined]);
+    assert.equal(existsSync(join(stateDir, "runs", id, "objects")), false);
   }
+  assert.deepEqual(await storedObjects(cwd), stored);
   assert.equal(attempts.length, 1);
   assert.equal(existsSync(lock), false);
 });

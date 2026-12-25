@@ -2,7 +2,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { access, copyFile, link, lstat, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
+import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -471,8 +471,24 @@ export async function acquireLock(
   return lock;
 }
 
-/** `exclude`: paths agent-mcp copied or linked into a created worktree, never part of the run's tree (#34). */
-export async function snapshot(cwd: string, exclude: string[] = []): Promise<Snapshot> {
+/**
+ * Creates `dir` and returns the environment that makes git write new objects there and still read the repository's.
+ * Undefined, with nothing created, outside a git work tree and for a store whose path git cannot read from the environment.
+ */
+export async function scratchObjects(cwd: string, dir: string): Promise<Record<string, string> | undefined> {
+  if (!(await insideWorktree(cwd))) return undefined;
+  const store = await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]);
+  // JSON.stringify writes a control character as \u00XX, which git's unquoting does not know.
+  if (store.split("").some((char) => char < " ")) return undefined;
+  await mkdir(dir, { mode: 0o700 });
+  return { GIT_OBJECT_DIRECTORY: dir, GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(store) };
+}
+
+/**
+ * `exclude`: paths agent-mcp copied or linked into a created worktree, never part of the run's tree (#34).
+ * `objects`: from scratchObjects(); without it the trees are written to the repository's object store.
+ */
+export async function snapshot(cwd: string, exclude: string[] = [], objects?: Record<string, string>): Promise<Snapshot> {
   if (!(await insideWorktree(cwd))) return { workspace_unverified: true };
 
   const [branch, head, realIndex, empty] = await Promise.all([
@@ -497,14 +513,16 @@ export async function snapshot(cwd: string, exclude: string[] = []): Promise<Sna
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     // The staged state, so a read-only run that stages files is caught even when content is unchanged.
-    const indexTree = await git(cwd, ["write-tree"], index);
+    const indexTree = await git(cwd, ["write-tree"], index, objects);
     // Only unignored entries need excluding; git add refuses (exit 1) a pathspec naming an ignored path, even an exclusion.
     const visible = [];
     for (const path of exclude) {
       if (!(await git(cwd, ["check-ignore", "-q", "--", path]).then(() => true, () => false))) visible.push(path);
     }
-    await git(cwd, visible.length ? ["add", "-A", "--", ":/", ...visible.map((path) => `:(top,exclude,literal)${path}`)] : ["add", "-A"], index);
-    const tree = await git(cwd, ["write-tree"], index);
+    const paths = visible.length ? ["--", ":/", ...visible.map((path) => `:(top,exclude,literal)${path}`)] : [];
+    // Scratch objects are deleted soon, so compressing them is wasted time.
+    await git(cwd, [...(objects ? ["-c", "core.looseCompression=0"] : []), "add", "-A", ...paths], index, objects);
+    const tree = await git(cwd, ["write-tree"], index, objects);
     return { workspace_unverified: false, branch: branch || null, head, tree, indexTree, indexEmpty: empty };
   } finally {
     await rm(temp, { recursive: true, force: true });
