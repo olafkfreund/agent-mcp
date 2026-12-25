@@ -1365,6 +1365,9 @@ test("runs list filters by backend, kind, age, project and missing label before 
   assert.deepEqual([damaged.code, damaged.stderr], [0, "agent-mcp runs list: left out made: its worktree record is unreadable\n"]);
   assert.deepEqual(damaged.stdout.trim().split("\n").map((line) => JSON.parse(line).run_id), ["inside", "chained", "retry"]);
   assert.deepEqual(await ids("--project", project, "--unlabelled"), ["retry"], "a run another filter leaves out is not named");
+  for (const other of [["--backend", "agy"], ["--kind", "review"], ["--state", "failed"], ["--since", "24h"]]) {
+    assert.deepEqual(await ids("--project", project, ...other), [], `not named either: ${other.join(" ")}`);
+  }
 });
 
 test("runs report takes an age for --since and --until", { timeout: 30_000 }, async (t) => {

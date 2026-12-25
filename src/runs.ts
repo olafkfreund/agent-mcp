@@ -2316,14 +2316,16 @@ export class RunManager {
     state?: RunState | "active"; limit?: number; cwd?: string; backend?: string; kind?: string;
     /** Whether the caller can show this row; one it cannot show does not count towards the limit. */
     shows?: (row: ReturnType<typeof summary<Meta>>) => boolean;
+    /** A further filter of the record, asked only about one the state, backend and kind filters keep. */
+    where?: (meta: Meta) => boolean;
   } = {}) {
     const read = async () => {
       await this.ready;
       const { records } = await this.records();
-      const { state, backend, kind } = options;
+      const { state, backend, kind, where } = options;
       const states: readonly (string | undefined)[] = state === "active" ? UNFINISHED : [state];
       const matching = records.filter((meta) => (!state || states.includes(meta.state))
-        && (!backend || meta.request?.backend === backend) && (!kind || meta.request?.kind === kind))
+        && (!backend || meta.request?.backend === backend) && (!kind || meta.request?.kind === kind) && (!where || where(meta)))
         .sort((a, b) => b.created_at - a.created_at);
       const limit = Math.max(0, options.limit ?? 50);
       const belongs = options.cwd ? await inProject(this.stateDir, options.cwd) : () => true;
@@ -2335,19 +2337,6 @@ export class RunManager {
         if (options.shows?.(row) ?? true) rows.push(row);
       }
       return rows;
-    };
-    return this.bounded(read(), options);
-  }
-
-  /** As list(), for the records `where` keeps: it sees every record, before the sort and the limit. */
-  async select(where: (meta: Meta) => boolean | Promise<boolean>, options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
-    const read = async () => {
-      await this.ready;
-      const kept: Meta[] = [];
-      for (const meta of (await this.records()).records) {
-        if ((!options.state || meta.state === options.state) && await where(meta)) kept.push(meta);
-      }
-      return kept.sort((a, b) => b.created_at - a.created_at).slice(0, Math.max(0, options.limit ?? 50)).map(summary);
     };
     return this.bounded(read(), options);
   }

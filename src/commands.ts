@@ -389,7 +389,7 @@ async function runsWhy(args: string[]): Promise<number> {
   return 0;
 }
 
-/** The record filter of `runs list`, or undefined when no filter is given. */
+/** The list() filters of `runs list`, checked; `where` holds the ones list() does not have. */
 async function listFilter(values: { backend?: string; kind?: string; since?: string; project?: string; unlabelled?: boolean }) {
   const { backend, kind, unlabelled } = values;
   if (backend !== undefined && !(BACKENDS as readonly string[]).includes(backend)) throw new UsageError("--backend is not a backend");
@@ -401,10 +401,7 @@ async function listFilter(values: { backend?: string; kind?: string; since?: str
     if (!project || !(await stat(project)).isDirectory()) throw new UsageError("--project must be an existing directory");
     here = await inProject(stateDir(), project);
   }
-  if (backend === undefined && kind === undefined && since === undefined && !here && !unlabelled) return;
-  return (meta: Meta): boolean => {
-    if (backend !== undefined && meta.request?.backend !== backend) return false;
-    if (kind !== undefined && meta.request?.kind !== kind) return false;
+  const where = (meta: Meta): boolean => {
     if (since !== undefined && !(meta.created_at >= since)) return false;
     // What `runs label` accepts and has not had yet.
     if (unlabelled && !(meta.rung && meta.work_class && !meta.label && !meta.refused && FINAL_STATES.has(meta.state))) return false;
@@ -413,6 +410,7 @@ async function listFilter(values: { backend?: string; kind?: string; since?: str
     if (belongs === undefined) process.stderr.write(`agent-mcp runs list: left out ${meta.run_id}: its worktree record is unreadable\n`);
     return belongs ?? false;
   };
+  return { backend, kind, where };
 }
 
 /** `agent-mcp runs cancel <id>`: asks the server that owns the run to stop it, and waits for the end (cli:7). */
@@ -476,14 +474,13 @@ async function runsCommand(args: string[]): Promise<number> {
     if (values.state !== undefined && !(RUN_STATES as readonly string[]).includes(values.state)) {
       throw new UsageError(`--state must be one of ${RUN_STATES.join(", ")}`);
     }
-    const where = await listFilter(values);
+    const filter = await listFilter(values);
     let runs;
     try {
       const { manager } = manage({ reconcileOnStart: false });
       // Awaited, so this first read already shows orphans as ended.
       await manager.reconcile().catch(() => {});
-      const options = { state: values.state as RunState | undefined, limit };
-      runs = await (where ? manager.select(where, options) : manager.list(options));
+      runs = await manager.list({ ...filter, state: values.state as RunState | undefined, limit });
     } catch (error) {
       if (!(error instanceof PolicyError)) throw error;
       process.stderr.write(`agent-mcp runs list: ${error.reason}\n`);
