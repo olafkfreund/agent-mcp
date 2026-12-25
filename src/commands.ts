@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { text as readText } from "node:stream/consumers";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
@@ -10,6 +11,7 @@ import { readDebugLog, type DebugEntry } from "./debuglog.ts";
 import { doctor, ProbeInterrupted, type Check, type Probed } from "./doctor.ts";
 import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
+import { exportLabels, importLabels } from "./label-transfer.ts";
 import { PolicyError } from "./policy.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
@@ -559,6 +561,23 @@ async function runsCommand(args: string[]): Promise<number> {
       return 1;
     }
   }
+  if (action === "labels") {
+    const [direction, file] = parse(rest, {}, 2).positionals;
+    if (direction === "export" ? file !== undefined : direction !== "import" || !file) {
+      throw new UsageError("runs labels takes export, or import <file|->");
+    }
+    try {
+      const { routing } = loadConfig();
+      if (!routing) throw new PolicyError("routing_unconfigured", "the config has no routing block");
+      if (!file) process.stdout.write(await exportLabels(stateDir(), routing));
+      else print(await importLabels(stateDir(), routing, file === "-" ? await readText(process.stdin) : await readFile(file, "utf8"), Date.now()));
+      return 0;
+    } catch (error) {
+      if (!(error instanceof PolicyError)) throw error;
+      process.stderr.write(`agent-mcp runs labels: ${error.reason}\n`);
+      return 1;
+    }
+  }
   if (action === "diff") {
     const [id] = parse(rest, {}, 1).positionals;
     if (!id) throw new UsageError("runs diff needs a run id");
@@ -571,7 +590,7 @@ async function runsCommand(args: string[]): Promise<number> {
     process.stdout.write(process.stdout.isTTY ? diff.split("\t").map(printable).join("\t") : diff);
     return 0;
   }
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, diff, label, pick, next, news, report, prune or why");
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, diff, label, labels, pick, next, news, report, prune or why");
   const { values, positionals: [id] } = parse(rest, action === "result" ? { full: { type: "boolean" } } : {}, 1);
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {

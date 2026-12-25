@@ -627,7 +627,8 @@ use is on it, so no current role pair is `off_ladder`.
 
 Labels go to `route-memory.ndjson` in the state directory (mode 0600), one line
 per `agent-mcp runs label`, with no prompt, path or cause text. Run pruning
-never touches it. See [routing](tools.md#routing).
+never touches it. `runs labels export` and `runs labels import` move labels
+between hosts with the same `ladder`. See [routing](tools.md#routing).
 
 ## Per-project policy (`.agent-mcp.json`)
 

@@ -363,6 +363,7 @@ file before the first import to undo one.
 
 - Step 3: the vanished-record test passes `--wait-s 0`. Without it `manager.start` itself waits `defaults.wait_s` (20 s) before the wait loop, so a record removed early is reported only after that; `src/runs.ts` is outside this step.
 - Step 9, not in the plan: with `--project`, a run whose worktree record cannot be read is left out and named on stderr, so one damaged file does not fail the whole list. `news` still fails silently on it, as before.
+- Step 10, not in the plan: the one-day limit also covers `attempt_at`, because a future attempt would sort last in its task and distort `runs report --by route`; and `import` creates a missing state directory (0700), so it works on a host that has run nothing yet.
 
 ## Evidence
 
@@ -378,6 +379,8 @@ file before the first import to undo one.
 - 8: the wait tests failed first (`src/active.ts` does not provide an export named `waitCommand`); after the change `--test-name-pattern="wait" test/follow.test.ts` 6/6, `follow`, `active`, `cli` and `package` tests 121/121; lint and both `tsc` runs clean.
 - 9 red: `node --test --test-name-pattern="full answer|stored diff|runs list filters|takes an age" test/cli.test.ts` with everything in place but the escaping: 4 pass, 2 fail. One was the new report test, whose planted records had no `model` (fixture completed). The escape test got the raw bytes on the fake terminal (`+\x1B]0;title\x07`, U+202E, `\x9B2J`, `\x7F`, `\r`) where it expects `\u001b` and so on.
 - 9: the "byte for byte" test is a pin and passed before the change; the five others failed first (unknown options `--full` and `--backend`, unknown action `diff`, `--since 24h` refused). After the change the step's two checks 14/14 and 5/5, `cli` 83/83, `active` 15/15, `package` 8/8, `follow` 21/21; `runs` 320/321, where the `no_diff (#222)` test hit a deadline under load (about 29) and passed three times alone; lint and both `tsc` runs clean.
+- 10 red: `node --test test/label-transfer.test.ts` first failed with `ERR_MODULE_NOT_FOUND` (no `src/label-transfer.ts`). Against a naive import that trusts its input: 0 pass, 5 fail (no ladder hash in the header; 4 lines imported where 1 was expected, so older labels replaced newer ones; no refusal of a missing header; a line over 4 KiB aborted the import; `runs labels` unknown, exit 2).
+- 10: after the change `test/label-transfer.test.ts` and `test/route-memory.test.ts` 12/12, `cli` 83/83, `package` 8/8, `follow` 21/21, `active` 15/15; lint and both `tsc` runs clean.
 
 ## Review triage
 

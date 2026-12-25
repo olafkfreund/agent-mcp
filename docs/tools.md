@@ -583,6 +583,22 @@ Route memory holds only the manager's labels: `agent-mcp runs label <id> --outco
 A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
 `picked`, and a labelled run its `label`, on `run_result` and `runs_list`.
 
+To teach this host's pick what another host learned, move the labels over:
+
+```bash
+ssh other agent-mcp runs labels export | agent-mcp runs labels import -
+```
+
+Both hosts need the same `ladder` in their routing block, because the same rung id could otherwise mean another
+model. Any other ladder is refused with `ladder_mismatch`, input without the export's header with
+`not_a_label_export`, and a host without a routing block with `routing_unconfigured`: exit 1, and nothing is
+written. `import` also takes a file. It prints `{"imported":N,"skipped":N,"invalid":N}`. A label is `skipped` when
+this host already has one for that run with the same or a later date, so importing twice is harmless. A line is
+`invalid` when a field is not what `runs label` writes, or it is dated more than a day ahead; such lines are
+only counted. `runs report --by route` counts imported attempts, but `runs next` and `runs show` do not know the
+imported run ids: those runs are on the other host. Keep a copy of `route-memory.ndjson` before a first import
+if you may want to undo it.
+
 ## Tool errors
 
 `isError: true` is set on:
@@ -653,6 +669,8 @@ agent-mcp runs observe [--limit N | <id> [--after-event N]]
 agent-mcp runs result <run id> [--full]
 agent-mcp runs diff <run id> | git apply --check
 agent-mcp runs news --project "$PWD"
+agent-mcp runs labels export
+agent-mcp runs labels import <file|->
 agent-mcp worktree clean [--include-dirty]
 agent-mcp worktree clean --confirm <token>
 ```
