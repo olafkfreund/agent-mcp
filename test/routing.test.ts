@@ -90,7 +90,23 @@ test("a good rung probes the next lower distinct pair when untested", () => {
 test("without a good rung, climb above the highest too-weak rung", () => {
   const history = [...twice("light", "model-fail"), ...twice("repeat", "model-fail"), ...twice("repeat", "pass")];
   selected(pick(routing, history, request, now), "top");
-  assert.deepEqual(pick(routing, twice("top", "model-fail"), request, now), { reason: "no_rung", floor: undefined });
+  const choice = selected(pick(routing, twice("top", "model-fail"), request, now), "standard");
+  assert.deepEqual(choice.reasons, ["cold start at standard"]);
+});
+
+test("passes on dearer rungs alone do not raise a pick above the start rung", () => {
+  const light = { ...request, tier: "light" };
+  selected(pick(routing, twice("heavy", "pass"), light, now), "light");
+  selected(pick(routing, twice("heavy", "pass", { domain: "db" }), { ...light, domain: "db" }, now), "light");
+  selected(pick(routing, [...twice("heavy", "pass"), ...twice("light", "model-fail")], light, now), "standard");
+});
+
+test("failures on the top rung never refuse a pick", () => {
+  const failed = twice("top", "model-fail");
+  selected(pick(routing, failed, { ...request, tier: "light" }, now), "light");
+  const floor = { rung: "top", reasons: [] };
+  const choice = selected(pick(routing, failed, { ...request, tier: "light", floor }, now), "top");
+  assert.deepEqual(choice.reasons, ["implement: model failures at top, no higher rung"]);
 });
 
 test("only matching class and backend outcomes count toward a pick", () => {
@@ -111,14 +127,16 @@ test("only the ten newest passes and model failures of a rung count", () => {
 });
 
 test("a label counts only for the rung's current pair, and a line without a model always counts", () => {
-  const cold = (rung: string, fields: Partial<RouteEntry>) =>
-    selected(pick(routing, twice(rung, "pass", fields), request, now), "standard");
+  // A heavy start, so counted passes at top still answer.
+  const heavy = { ...request, tier: "heavy" };
+  const cold = (rung: string, fields: Partial<RouteEntry>) => assert.deepEqual(
+    selected(pick(routing, twice(rung, "pass", fields), heavy, now), "heavy").reasons, ["cold start at heavy"]);
   cold("top", { model: "older" });
   cold("light", { model: "small", effort: "high" });
   cold("top", { model: "largest", effort: "low" });
   // Counted passes at the effort-less top rung probe the rung below it.
   for (const fields of [{}, { model: "largest" }]) {
-    const choice = selected(pick(routing, twice("top", "pass", fields), request, now), "heavy");
+    const choice = selected(pick(routing, twice("top", "pass", fields), heavy, now), "heavy");
     assert.deepEqual(choice.reasons, ["implement: probe below top"]);
   }
 });
@@ -132,6 +150,10 @@ test("a domain uses its own history first and a floored domain stays at that lev
   const withFloor = configSchema.parse({ routing: { ladder, start, floors: { domains: { db: "standard" } } } }).routing!;
   const floor = floorOf(withFloor, { ...db, kind: "implement", role: "worker" });
   selected(pick(withFloor, elsewhere, { ...db, floor }, now), "standard");
+  // Unanswered domain history under a floor cold starts; the class history here would pick heavy.
+  const dear = [...twice("top", "pass", { domain: "db" }), ...twice("standard", "model-fail", { domain: "ui" })];
+  selected(pick(routing, dear, { ...db, domain: undefined }, now), "heavy");
+  selected(pick(withFloor, dear, { ...db, floor }, now), "standard");
 });
 
 test("picks clamp both history and a configured cold start to the floor", () => {

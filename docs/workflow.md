@@ -77,8 +77,11 @@ A tiered handoff passes `tier` and `route: "<work class>[/<domain>]"`, with no
 
 > A `route` without `model` and `effort` picks a rung from route memory: the
 > cheapest rung with at least two passes and more passes than model failures,
-> one rung lower if that is untested, else the tier's start rung, always raised
-> to the floor.
+> one rung lower if that is untested. Without one it climbs above the highest
+> rung that is too weak (two or more model failures and no more passes than
+> failures), else it takes the tier's start rung, always raised to the floor.
+> History goes below the start rung freely, but above it (or above a higher
+> floor) only when a rung in between is too weak.
 
 Floors stop a run from going too low. Set domain floors, in
 `routing.floors.domains`, for risky work such as security, secrets and deploys.

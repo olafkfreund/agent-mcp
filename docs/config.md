@@ -586,7 +586,9 @@ the run's. Rung order is the cost order.
 ### `start`
 
 The cold-start rung per tier: `light`, `standard` and `heavy`. A run with
-no tier, or a tier without an entry, starts at `standard`.
+no tier, or a tier without an entry, starts at `standard`. History picks below
+the start rung freely, but above it only on model failures: passes on dearer
+rungs alone do not raise a pick.
 
 ### `floors`
 
