@@ -216,8 +216,8 @@ owner-only directory. Treat each answer as advice that needs verification.
 
 A child gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`,
 `TZ`, `XDG_*`, `SHELL`, `TMPDIR`, `NIX_*`, `SSH_AUTH_SOCK`, the backend's
-config directory variable, your `extra_env` names, any coder markers and
-`AGENT_MCP_DEPTH`. Variables ending in `_API_KEY` or `_API_KEY_FILE`,
+config directory variable, your `extra_env` names, any coder markers,
+`AGENT_MCP_DEPTH` and `AGENT_MCP_RUN_ID`, the run's own id. Variables ending in `_API_KEY` or `_API_KEY_FILE`,
 `ANTHROPIC_AUTH_TOKEN` and `NIX_CONFIG` (which can carry a GitHub token) are
 always removed. Codex is also started with
 `forced_login_method=chatgpt`.
@@ -636,7 +636,12 @@ Assigned skills are instructions, not code, and only come from trusted folders (
   to the log. Patterns can miss a secret in another shape, and logs written
   before this change are not rewritten (#174).
 - **Crashes.** If the server is killed outright, children keep running until
-  the next server start reaps them (Linux only).
+  the next server start reaps them (Linux only). A run whose process group was
+  not recorded yet is found by `AGENT_MCP_RUN_ID` in the environment of its
+  processes. When they can't be shown to be gone, the run stays `running` and
+  its worktree locked, and the next recovery pass looks again. Accepted gap: a
+  backend that hides its environment from `/proc`, as a hardened binary can, is
+  not seen then, and a run in its worktree may start beside it.
 - **Same-user trust.** Anything running as your user can edit the config, the
   state directory or the backends.
 

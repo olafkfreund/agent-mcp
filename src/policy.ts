@@ -191,7 +191,7 @@ function emptyLock(lock: string): bigint | undefined {
   return found?.isFile() && found.size === 0n ? found.ino : undefined;
 }
 
-/** Runs whose lock counts as held although their owner is gone: their review could not be read (#224). */
+/** Runs whose lock counts as held although their owner is gone: their processes or review may still be at work (#224). */
 type KeptRuns = ReadonlySet<string | null>;
 
 /** Whether acquireLock would refuse this worktree's lock now, read-only (#65). */

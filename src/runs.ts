@@ -29,6 +29,7 @@ import { within } from "./deadline.ts";
 import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
 import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
 import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
+import { stopTagged } from "./orphans.ts";
 import { processTable, stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
 import {
@@ -396,7 +397,10 @@ export class RunManager {
   private savingUnsaved?: Promise<void>;
   /** Unsaved records whose last write has not ended yet (#224). */
   private readonly writing = new Set<string>();
-  /** Reviewing parents of a dead server whose review may be in an unreadable record: their worktree stays locked (#224). */
+  /**
+   * Runs of a dead server whose worktree stays locked: reviewing parents whose review may be in an unreadable record
+   * (#224), and runs whose processes could not be shown to be gone.
+   */
   private readonly keptParents = new Set<string>();
   /** Runs whose record could not be read last time: one may hold a worktree with its agent still at work (#224). */
   private readonly unreadableRuns = new Set<string>();
@@ -942,6 +946,8 @@ export class RunManager {
       // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
       const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
       if (expired()) return;
+      // Recovery finds the run's processes by it when no process group was recorded (stopTagged).
+      spec.env.AGENT_MCP_RUN_ID = run_id;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model, ...service,
         ...(request.fork && { forked_from: request.resume_session }),
@@ -2705,13 +2711,24 @@ export class RunManager {
     const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
     // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
     if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
+    // Started, but its group was never recorded. Only a child of this boot, started by a version that records the boot,
+    // carries the run id and can still be alive.
+    else if (meta.state !== "reviewing" && meta.started_at !== undefined
+      && meta.owner.boot !== undefined && meta.owner.boot === this.owner.boot) {
+      if (!await stopTagged(run_id, this.killAfterMs)) {
+        this.keptParents.add(run_id);
+        return;
+      }
+      this.keptParents.delete(run_id);
+    }
     if (meta.state === "reviewing") {
       // A review may have started after the first listing: look again now that the owner is known to be gone (#35).
       const { records, unreadable } = scope === "index" ? await this.indexedRecords() : await this.records();
       const reviews = records.filter((other) => other.review_of === run_id && !terminal(other.state));
       await settleAll(reviews.filter((other) => ownerGone(other.owner)).map((other) => this.reapOne(other, scope)));
-      if (unreadable.length) {
-        // One of them may be this parent's review, still running in its worktree: the next reconcile looks again (#224).
+      if (unreadable.length || reviews.some((other) => this.keptParents.has(other.run_id))) {
+        // One of them may be this parent's review, or its review's processes could not be stopped: still running in its
+        // worktree, so the next reconcile looks again (#224).
         this.keptParents.add(run_id);
         return;
       }

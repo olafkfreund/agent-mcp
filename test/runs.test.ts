@@ -2495,6 +2495,68 @@ test("reconcile stops an orphaned review before ending its reviewing parent with
   assert.deepEqual([child.state, child.reason], ["failed", "server_exited"]);
 });
 
+/** A shell that leads its own session, with a job in another process group of that session, both carrying a run id. */
+async function taggedSession(t: TestContext, run_id: string) {
+  const shell = spawn("/bin/sh", ["-c", "set -m; sleep 300 >/dev/null & echo $!; wait"], {
+    env: { PATH: process.env.PATH, AGENT_MCP_RUN_ID: run_id }, detached: true, stdio: ["ignore", "pipe", "ignore"],
+  });
+  const [line] = await once(shell.stdout.setEncoding("utf8"), "data") as [string];
+  const job = Number(line);
+  t.after(() => {
+    for (const group of [shell.pid!, job]) {
+      try { process.kill(-group, "SIGKILL"); } catch { /* gone */ }
+    }
+  });
+  return { shell: shell.pid!, job };
+}
+
+test("a record without owner.boot is recovered as before although a process with its id lives", { skip: !linux }, async (t) => {
+  const { runs, plant, manage } = await pruneStore(t);
+  const { shell, job } = await taggedSession(t, "old");
+  const owner = { pid: 2 ** 22 - 3, start_time: "1" };
+  const lock = join(runs, "..", "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ ...owner, run_id: "old" }));
+  await plant("old", {
+    state: "running", owner, created_at: 1, started_at: 1, worktree_lock: lock, request: { backend: "agy", kind: "implement", cwd: "/x" },
+  });
+  await manage().reconcile(deadline(8000));
+  const meta = JSON.parse(await readFile(join(runs, "old", "meta.json"), "utf8"));
+  assert.deepEqual([meta.state, meta.reason, existsSync(lock)], ["failed", "server_exited", false]);
+  assert.deepEqual([live(shell), live(job)], [true, true]);
+});
+
+for (const reviewing of [false, true]) {
+  test(`a dead server's ${reviewing ? "review" : "run"} whose process cannot be stopped keeps its record and the worktree`, { skip: !linux }, async (t) => {
+    const { root, stateDir, cwd, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+    const linked = await linkedWorktree(root, cwd);
+    const implement = { ...request, kind: "implement", cwd: linked } satisfies RunRequest;
+    const { job } = await taggedSession(t, reviewing ? "child" : "parent");
+    const owner = { ...selfOwner(), pid: 2 ** 22 - 3, start_time: "1" };
+    const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+    await writeFile(lock, JSON.stringify({ ...owner, run_id: "parent" }));
+    const plant = async (id: string, meta: Record<string, unknown>) => {
+      await mkdir(join(stateDir, "runs", id), { mode: 0o700 });
+      await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({ run_id: id, owner, created_at: 1, started_at: 1, ...meta }));
+      await mkdir(join(stateDir, "active"), { recursive: true, mode: 0o700 });
+      await writeFile(join(stateDir, "active", id), "");
+    };
+    await plant("parent", {
+      state: reviewing ? "reviewing" : "running", worktree_lock: lock, request: { ...implement, ...(reviewing && { review_by: "agy" }) },
+      ...(reviewing && { verdict: { status: "succeeded", workspace_unverified: false } }),
+    });
+    if (reviewing) await plant("child", { state: "running", review_of: "parent", request: { ...request, kind: "review", cwd: linked } });
+    const states = () => Promise.all((reviewing ? ["parent", "child"] : ["parent"]).map(async (id) => (await metaOf(stateDir, id)).state));
+
+    const refused = await manager.start(implement, deadline(8000));
+    assert.equal("reason" in refused && refused.reason, "worktree_locked");
+    assert.deepEqual([await states(), existsSync(lock), live(job)], [reviewing ? ["reviewing", "running"] : ["running"], true, true]);
+    process.kill(job, "SIGKILL");
+    await until(() => live(job), (alive) => !alive);
+    idOf(await manager.start(implement, deadline(8000)));
+    assert.deepEqual(await states(), reviewing ? ["succeeded", "failed"] : ["failed"]);
+  });
+}
+
 test("long answers are capped separately for the implementer and its review", { skip: !linux }, async (t) => {
   const { manager, input } = await chained(t, { policy: { max_result_chars: 5 } });
   const started = await manager.start({ ...input, wait_s: 5 }, deadline(8000));

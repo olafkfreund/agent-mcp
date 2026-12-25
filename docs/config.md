@@ -684,5 +684,6 @@ Under `$XDG_STATE_HOME/agent-mcp/` (`~/.local/state/agent-mcp/` by default):
 | --- | --- |
 | `AGENT_MCP_CONFIG` | overlay file |
 | `AGENT_MCP_DEPTH` | delegation depth; set by agent-mcp on children |
+| `AGENT_MCP_RUN_ID` | the run's id; set by agent-mcp on children, so that the next server finds them after a crash |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | locations; relative values are ignored |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | passed to that backend's children |
