@@ -2019,7 +2019,7 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
     backends: { agy: { enabled: options.enabled ?? true } }, roles: { explorer: { agy: { model: "fake-model" } } },
     ...(guard && { policy: { guard_probe: { agy: guard } } }),
   });
-  const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[] } = {}) => {
+  const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[]; plain?: boolean } = {}) => {
     const base = { ...fakeAdapter({ args: ["--replay", fixture], startDelayMs: options.startDelayMs }), testedVersion: "1.0.0" };
     const quota = extra.quota ?? options.quota;
     const adapter: typeof base = {
@@ -2035,7 +2035,7 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
       },
     };
     const probed: Probed[] = [];
-    const checks = await doctor({ config: settings(extra.guard), adapters: new Map([["agy", adapter]]), stateDir, probeIfChanged: true, probed, env });
+    const checks = await doctor({ config: settings(extra.guard), adapters: new Map([["agy", adapter]]), stateDir, ...(extra.plain ? { probe: true } : { probeIfChanged: true }), probed, env });
     return { checks, probed, failed: checks.some(({ status }) => status === "fail") };
   };
   return { stateDir, turns, run, probes: () => readProbes(stateDir).agy as BackendProbe | undefined };
@@ -2113,6 +2113,19 @@ test("doctor --probe-if-changed skips a disabled backend and fails without recor
   const unknown = await (await changing(t)).run(undefined);
   assert.equal(unknown.failed, true);
   assert.deepEqual(unknown.probed, [{ backend: "agy", version: null, result: "not_run", probes: [] }]);
+});
+
+test("doctor --probe records nothing when the probe could not run", { timeout: 60_000 }, async (t) => {
+  const { turns, run, probes } = await changing(t);
+  const quota = await run("0.0.1", { quota: true, plain: true });
+  assert.equal(turns.n, 1);
+  assert.equal(quota.failed, true);
+  assert.equal(quota.checks.find(({ check }) => check === "version-gate")?.message, "not probed: the probe could not run (quota_exhausted)");
+  assert.equal(probes(), undefined);
+  const later = await run("0.0.1");
+  assert.equal(turns.n, 2);
+  assert.equal(probeFor(probes(), "0.0.1")?.ok, true);
+  assert.equal(later.probed[0]!.result, "probed");
 });
 
 test("doctor --probe-if-changed probes only a legacy record's stale guard, and one of two callers probes (#124)", { timeout: 60_000 }, async (t) => {

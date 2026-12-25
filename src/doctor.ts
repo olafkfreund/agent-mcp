@@ -25,9 +25,11 @@ export type Probed = {
   result: "probed" | "not_run" | "skipped";
   probes: { kind: "guard" | "acp" | "model"; result: "ok" | "failed" | "not_run" | "recorded" }[];
 };
-// A probe that ended like this says nothing about the version, so --probe-if-changed records nothing (#124).
-const cannotRun = (result: { reason?: string; error?: string }) => result.error === "quota_exhausted"
-  || result.error === "auth_required" || ["backend_failed", "backend_unavailable", "timed_out"].includes(result.reason ?? "");
+// A probe that ended like this says nothing about the version, so neither probe mode records its model turn.
+const saysNothing = (result: { reason?: string; error?: string }) => result.error === "quota_exhausted"
+  || result.error === "auth_required" || ["backend_unavailable", "timed_out"].includes(result.reason ?? "");
+// --probe-if-changed also leaves a generic failure unrecorded, so the next call tries again (#124).
+const cannotRun = (result: { reason?: string; error?: string }) => saysNothing(result) || result.reason === "backend_failed";
 
 const exec = promisify(execFile);
 const versionShape = /^\d+\.\d+\.\d+[\w.+-]{0,40}$/;
@@ -437,7 +439,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         } else if (result.refused || result.unstarted) {
           add("version-gate", skipped, result.refused ? `not probed: refused by policy (${reason(result.reason)})`
             : `not probed: the probe did not start (${reason(result.reason)})`);
-        } else if (auto && cannotRun(result)) {
+        } else if ((auto ? cannotRun : saysNothing)(result)) {
           add("version-gate", "fail", `not probed: the probe could not run (${reason(result.error ?? result.reason)})`);
         } else {
           await recordProbe(stateDir, backend, version, { ok: result.passed });

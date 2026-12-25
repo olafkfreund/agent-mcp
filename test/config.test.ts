@@ -95,6 +95,7 @@ test("bad configs are rejected, naming the file and path", (t) => {
     [{ roles: { worker: { child_mcp: "all" } } }, /roles\.worker\.child_mcp/],
     [{ roles: { worker: { alow_delegate: true } } }, /alow_delegate/],
     [{ policy: { protected_paths: ["repo"] } }, /policy\.protected_paths/],
+    ...["./claude", "bin/claude", "../claude", ""].map((binary): [unknown, RegExp] => [{ backends: { claude: { binary } } }, /backends\.claude\.binary/]),
     [{ policy: { required_guards: { codxe: [] } } }, /policy\.required_guards\.codxe/],
     [{ policy: { default_timeout_s: 4000 } }, /policy\.default_timeout_s/],
     [{ backends: { claude: { profile_mode: "exec" } } }, /profile_mode/],

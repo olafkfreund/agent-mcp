@@ -284,10 +284,11 @@ from `true` to `false` is **safe**. Other changes are **loosening**.
 
 ### `binary`
 
-An absolute path is resolved once to a real file; a bare name is looked up
-on `PATH` again at most every 5 seconds, and each run uses the file whose
-version passed the gate. Defaults to the backend's name. Changes are
-**loosening**.
+A bare name, an absolute path or a path that starts with `~/`. A relative path
+(`./x`, `bin/x`) is refused, and the config does not load. A path or a bare name
+(looked up on `PATH`) is resolved to a real file again at most every 5 seconds,
+and each run uses the file whose version passed the gate. Defaults to the
+backend's name. Changes are **loosening**.
 
 ### `extra_env`
 
