@@ -293,6 +293,18 @@ test("backends.codex.trust_cwd was removed: a config that sets it fails to load 
   }
 });
 
+test("the herdr wrapper and a guard probe's command are a bare name, an absolute path or ~/", () => {
+  const issues = (config: unknown) => configSchema.safeParse(config).error?.issues.map(({ path }) => path.join(".")) ?? [];
+  const cases: [string, boolean][] = [["./tools/herdr-run", false], ["tools/herdr-run", false], ["../x", false],
+    ["herdr-run", true], ["/x/herdr-run", true], ["~/bin/herdr-run", true]];
+  for (const [path, accepted] of cases) {
+    assert.deepEqual(issues({ herdr: { wrapper: path } }), accepted ? [] : ["herdr.wrapper"], path);
+    // Only the first word is a command: a later argument may be any path.
+    assert.deepEqual(issues({ policy: { guard_probe: { codex: [path, "./argument"] } } }), accepted ? [] : ["policy.guard_probe.codex"], path);
+  }
+  assert.deepEqual(issues({ policy: { guard_probe: { codex: [] } } }), ["policy.guard_probe.codex"]);
+});
+
 test("a Claude role's lean block takes one tool name per element (#106)", () => {
   const parse = (lean: unknown) => configSchema.safeParse({ roles: { reviewer: { claude: { model: "sonnet", lean } } } }).success;
   for (const lean of [{}, { tools: ["Read"] }, { tools: [] }, { tools: false }, { tools: true },

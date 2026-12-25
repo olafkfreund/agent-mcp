@@ -26,6 +26,27 @@ test("doctor binds the guard result to the configured argv before expanding home
   assert.equal(await check(join(root, "guard")), "missing: run doctor --probe");
 });
 
+test("doctor never looks a guard command up in the temporary folder it runs in", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const saved = process.env.TMPDIR;
+  t.after(() => {
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+  });
+  process.env.TMPDIR = root;
+  const ran = join(root, "ran");
+  await mkdir(join(root, "bin"));
+  for (const file of ["planted-guard", "bin/planted-guard"]) await writeFile(join(root, file), `#!/bin/sh\n: > '${ran}'\n`, { mode: 0o700 });
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, policy: { guard_probe: { agy: ["planted-guard"] } } });
+  for (const PATH of ["./bin:/usr/bin", ":/usr/bin", ""]) {
+    const env = { PATH, HOME: root, XDG_CONFIG_HOME: root };
+    const checks = await doctor({ config, adapters: new Map([["agy", fakeAdapter({ id: "agy" })]]), stateDir: root, env, probeIfChanged: true });
+    assert.equal(checks.find(({ check }) => check === "guard-probe")?.message, "not probed: the guard command could not run", PATH);
+    assert.equal(existsSync(ran), false, PATH);
+  }
+});
+
 test("doctor warns about run records it cannot read, with their number and folder (#224)", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
   t.after(() => rm(root, { recursive: true, force: true }));

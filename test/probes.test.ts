@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
-import { herdrWrap } from "../src/herdr.ts";
+import { herdrWrap, probeHerdr } from "../src/herdr.ts";
 import { checkGuards, processIdentity } from "../src/policy.ts";
 import { gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 
@@ -121,6 +122,32 @@ test("herdr falls back to a direct spawn when the probes file is corrupt (#62)",
   const config = configSchema.parse({ herdr: { enabled: true, wrapper: "herdr-run" } });
   assert.equal(herdrWrap(config, "probe-62", env), undefined);
   assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes("probe has not passed")));
+});
+
+test("a bare wrapper name is never looked up in a relative PATH entry", async (t) => {
+  const home = await realpath(await stateDir(t));
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  process.chdir(home);
+  const ran = join(home, "relative-ran");
+  for (const [dir, body] of [["relative", `: > '${ran}'\nshift\nexec "$@"`], ["absolute", 'shift\nexec "$@"']] as const) {
+    await mkdir(join(home, dir));
+    await writeFile(join(home, dir, "herdr-run"), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  }
+  const system = process.env.PATH ?? "";
+  const env = { HERDR_ENV: "1", XDG_STATE_HOME: home, PATH: `./relative:${join(home, "absolute")}:${system}` };
+  await recordHerdr(stateDirOf(env), "herdr-run", "probe-path", true);
+  const config = configSchema.parse({ herdr: { enabled: true, wrapper: "herdr-run" } });
+  assert.equal(herdrWrap(config, "probe-path", env)?.command, join(home, "absolute", "herdr-run"));
+  assert.equal(await probeHerdr("herdr-run", "probe-path", env), true);
+
+  const only = { ...env, PATH: "./relative" };
+  const warnings = t.mock.method(process.stderr, "write", () => true);
+  assert.equal(herdrWrap(config, "probe-path", only), undefined);
+  assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes("the wrapper was not found")));
+  warnings.mock.restore();
+  assert.equal(await probeHerdr("herdr-run", "probe-path", only), false);
+  assert.equal(existsSync(ran), false, "the relative wrapper ran");
 });
 
 test("a new wrapper probe discards all labels recorded before depth was checked", async (t) => {

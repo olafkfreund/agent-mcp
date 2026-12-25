@@ -7,6 +7,9 @@ import { serviceTier, skillName, waitSeconds } from "./run-schemas.ts";
 const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
 export const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolute path or start with ~/");
+// A relative command would run a file of whatever folder the server or doctor is in.
+const isCommand = (path: string): boolean => !path.includes("/") || isAbsolute(path) || path.startsWith("~/");
+const commandRule = "must be a command name or an absolute path";
 
 export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
   const home = env.HOME || homedir();
@@ -138,7 +141,7 @@ const policy = z.strictObject({
   required_guards: z
     .record(name, z.array(z.strictObject({ path: absolutePath, kind: z.enum(["executable", "file"]) })))
     .default({}),
-  guard_probe: z.record(name, z.array(name).min(1)).default({}),
+  guard_probe: z.record(name, z.array(name).min(1).refine(([command]) => !command || isCommand(command), commandRule)).default({}),
   // An empty string would make every error transient.
   transient_errors: z.array(name).default(["connecting to sandbox server"]),
   coder_markers: z.record(name, z.record(name, z.string())).default({}),
@@ -232,7 +235,7 @@ export const configSchema = z
     notifications: notifications.prefault({}),
     skills: z.strictObject({ folders: z.array(absolutePath).min(1).optional() }).prefault({}),
     herdr: z
-      .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
+      .strictObject({ enabled: z.boolean().default(false), wrapper: name.refine(isCommand, commandRule).default("herdr-run") })
       .prefault({}),
     routing: routing.optional(),
   })

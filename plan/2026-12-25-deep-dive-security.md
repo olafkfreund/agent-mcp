@@ -375,6 +375,10 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   `./git` from the current folder (measured); with no `PATH` it uses the system's default folders.
 - Step 1: `test/runs.test.ts` ("the run's git diff commands disable hooks and fsmonitor") pinned the exact options of `GIT_SAFE`; its
   pattern now requires `safe.bareRepository=explicit` too. `test/codex.test.ts` gained a test for the changed git check in `codex.ts`.
+- Step 2: `src/doctor.ts` also runs the guard probe without empty and relative `PATH` entries, with a test in `test/doctor.test.ts`. The
+  decision gives the first word of a `guard_probe` the wrapper's lookup rule, but the step named only the config check; a bare name with
+  `PATH=./bin:…` ran a file from the temporary folder (measured). `resolveOnPath()` is not used there: it returns the real path, which
+  breaks a guard that is a link to a multi-call program such as coreutils' `false`.
 
 ## Evidence
 
@@ -384,6 +388,11 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   taken out of any one of its ten calls.
 - 1: `node --test` per file: policy 24 pass, worktrees 108, diff 10, project 8, worktree-patches 13, codex 114 (1 skipped), runs 321, cli 67,
   cleanup 13, package 8, denials 5; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
+- 2 red: `node --test --test-name-pattern "bare name|relative PATH|temporary folder" <file>` (old src) → `test/config.test.ts` 1 fail
+  (`./tools/herdr-run` accepted), `test/probes.test.ts` 1 fail (`command` was `herdr-run`, not the absolute path), `test/doctor.test.ts`
+  1 fail (a planted guard in the temporary folder `passed`).
+- 2: `node --test` per file: config 23 pass, probes 11, cli 67, doctor 4, configure 20, codex 114 (1 skipped), agy 31, agy-acp 149, claude 41,
+  policy 24, project 8; no failures. `npm run schema` changes nothing. `npm run lint` and both `npx tsc --noEmit` clean.
 
 ## Review triage
 

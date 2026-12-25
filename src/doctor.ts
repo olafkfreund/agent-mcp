@@ -345,7 +345,9 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (command && version && probeGuard) {
       // A guard command that cannot start says nothing about the version: under --probe-if-changed nothing is recorded.
       const argv = command.map((arg) => expandHome(arg, env));
-      const passed = await exec(argv[0]!, argv.slice(1), { env: childVars, cwd: tmpdir(), timeout: 600_000 })
+      // In the temporary folder an empty or relative PATH entry, or an empty PATH, would find a file anyone put there.
+      const PATH = childVars.PATH?.split(":").filter((dir) => dir.startsWith("/")).join(":") || undefined;
+      const passed = await exec(argv[0]!, argv.slice(1), { env: { ...childVars, PATH }, cwd: tmpdir(), timeout: 600_000 })
         .then(() => true, (error: { code?: unknown }) => auto && typeof error.code !== "number" ? undefined : false);
       if (passed === undefined) {
         add("guard-probe", "fail", "not probed: the guard command could not run");

@@ -437,7 +437,10 @@ a blocking `PreToolUse` hook on `Bash`.
 Per-backend command arguments for testing a guard. Defaults to `{}`.
 When configured, `implement` requires a passed probe for the current
 backend version or returns `guard_unprobed`. The command runs with the
-child environment during `agent-mcp doctor --probe`. Exit 0 means passed.
+child environment, without empty and relative `PATH` entries, during
+`agent-mcp doctor --probe`. Exit 0 means passed.
+The first word is a command name, an absolute path or a `~/` path. A relative
+path such as `./guard` is refused: the config does not load until it is changed.
 The result belongs to this exact command: after a change, and once after an
 update from a version that did not record the command, `implement` returns
 `guard_unprobed` until `agent-mcp doctor --probe` has run again.
@@ -567,7 +570,10 @@ Defaults to `false`. Changes are **loosening**.
 
 ### `wrapper`
 
-Wrapper command. Defaults to `"herdr-run"`. Changes are **loosening**.
+Wrapper command: a command name, an absolute path or a `~/` path. Defaults to
+`"herdr-run"`. A name is looked up in the absolute entries of `PATH` only. A
+relative path such as `./tools/herdr-run` is refused: the config does not load
+until it is changed. Changes are **loosening**.
 
 ## `routing`
 
