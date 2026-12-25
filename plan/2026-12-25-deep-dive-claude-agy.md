@@ -439,6 +439,7 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 - 10 red: `node --test --test-name-pattern="image copy|agy acp implement|agy ACP refuses|agy acp tells|discovery|eager MCP|plan" test/agy-acp.test.ts` before the change: the 3 new behaviour tests fail (no `mcp_discovery_failed` warning; `mode plan is not supported by agy acp`; a `refused image` warning for the delivered `first.jpg`); a fourth, "image copy warns when git ignores the image", hit `deadline_exceeded` under load and passes in the run above
 - 11: `node --test --test-name-pattern="settings|2000 entries|#159" test/agy-acp.test.ts` (34 tests, 34 pass), `node --test test/agy-acp.test.ts` (155 tests, 155 pass), `node --test test/agy.test.ts` (31 tests, 31 pass), `npm run lint` and both `tsc` runs pass
 - 11 red: `node --test --test-name-pattern="settings|2000 entries|#159" test/agy-acp.test.ts` before the change: 2 of 34 fail (both `linked` cases: `Missing expected rejection`, the run was launched); the new growth test passes on the old code
+- 12: `node --test test/agy.test.ts` (32 tests, 32 pass), `npm run lint` and both `tsc` runs pass
 
 ## Review triage
 
