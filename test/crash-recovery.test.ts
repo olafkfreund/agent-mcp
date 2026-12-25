@@ -37,7 +37,15 @@ async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean)
 /** A first server with one implement run in a linked worktree whose child is alive, and a way to start the second. */
 async function firstRun(t: TestContext, extra: Partial<FakeOptions>) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-crash-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const clients: Client[] = [];
+  let child: number | undefined;
+  // One hook in this order: hooks run in the order they were added, and one that fails skips the rest. A folder deleted
+  // under a live server fails, and the server left behind keeps this file from ever exiting.
+  t.after(async () => {
+    await Promise.allSettled(clients.map((client) => client.close()));
+    try { if (child) process.kill(-child, "SIGKILL"); } catch { /* gone */ }
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
+  });
   const repo = join(root, "repo");
   const cwd = join(root, "linked");
   const capture = join(root, "capture");
@@ -57,7 +65,7 @@ async function firstRun(t: TestContext, extra: Partial<FakeOptions>) {
       command: process.execPath, args: [file("fake-server.ts"), JSON.stringify({ fakes: [fake], deadlineMs: 15_000 })], env, stderr: "ignore",
     });
     const client = new Client({ name: "test", version: "0" });
-    t.after(() => client.close());
+    clients.push(client);
     await client.connect(transport);
     const start = async (): Promise<Output> => (await client.callTool({
       name: "run_start", arguments: { backend: "claude", kind: "implement", prompt: "work", cwd, wait_s: 0 },
@@ -68,8 +76,7 @@ async function firstRun(t: TestContext, extra: Partial<FakeOptions>) {
   const first = await server({ id: "claude", args: ["--sleep", "60000", "--capture", capture], ...extra });
   const { run_id } = await first.start();
   assert.ok(run_id);
-  const child = Number(await until(() => readFile(join(capture, "spawns"), "utf8").catch(() => ""), Boolean));
-  t.after(() => { try { process.kill(-child, "SIGKILL"); } catch { /* gone */ } });
+  child = Number(await until(() => readFile(join(capture, "spawns"), "utf8").catch(() => ""), Boolean));
   const state = join(root, "state", "agent-mcp");
   const metaPath = join(state, "runs", run_id, "meta.json");
   const meta = async (): Promise<Output> => JSON.parse(await readFile(metaPath, "utf8"));
@@ -104,7 +111,6 @@ for (const [name, holdAfterSpawn] of [["while its run is running", false], ["bef
 
 test("the next server leaves the terminal of a server alone that was killed during a helper command", { skip: !linux, timeout: 60_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-crash-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
   // The helper runs before the backend, in the session of the server.
   await writeFile(join(root, "codex"), `#!/bin/sh
 case "$*" in
@@ -130,7 +136,10 @@ esac
   const terminal = spawn("/bin/sh", ["-c", 'sleep 300 >/dev/null & echo $!; "$@" & wait', "sh", process.execPath, "--input-type=module", "-e", server], {
     env: { PATH: process.env.PATH, HOME: root }, detached: true, stdio: ["ignore", "pipe", "ignore"],
   });
-  t.after(() => { try { process.kill(-terminal.pid!, "SIGKILL"); } catch { /* gone */ } });
+  t.after(async () => {
+    try { process.kill(-terminal.pid!, "SIGKILL"); } catch { /* gone */ }
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
+  });
   let output = "";
   terminal.stdout.setEncoding("utf8").on("data", (text) => { output += text; });
   await once(terminal, "spawn");

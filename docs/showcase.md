@@ -296,6 +296,8 @@ stateDiagram-v2
   [*] --> queued
   queued --> running
   queued --> cancelled
+  queued --> timed_out: queue_timeout_s
+  queued --> failed: refused right before launch
   running --> succeeded
   running --> failed
   running --> cancelling

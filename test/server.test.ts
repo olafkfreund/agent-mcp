@@ -76,7 +76,7 @@ async function setup(
   });
   t.after(async () => {
     await client.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
     // Outside such a test, a dropped key is a reply field that is missing from its output schema.
     if (!drops) assert.doesNotMatch(stderr, /dropped reply fields|runs_list left out/);
   });

@@ -23,9 +23,9 @@ const live = (pid: number) => {
   return !!identity && identity.state !== "Z";
 };
 
-/** A shell that leads a new session and prints the pid of the process it starts. */
+/** A bash (dash has no job control without a terminal) that leads a new session and prints the pid of the process it starts. */
 async function session(t: TestContext, script: string, env: Record<string, string>) {
-  const shell = spawn("/bin/sh", ["-c", script], {
+  const shell = spawn("bash", ["-c", script], {
     env: { PATH: process.env.PATH, ...env }, detached: true, stdio: ["ignore", "pipe", "ignore"],
   });
   const exited = once(shell, "exit");
