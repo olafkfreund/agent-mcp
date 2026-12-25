@@ -50,6 +50,13 @@ test("route memory: the last label per run wins, and readLabels drops old lines"
   assert.deepEqual((await readLabels(dir, Date.parse("2026-06-01T00:00:00.000Z"))).map(({ run_id }) => run_id), ["a"]);
 });
 
+test("route memory: model and effort survive a write and a read, and a non-string one is skipped", async (t) => {
+  const dir = state(t);
+  await appendLabel(dir, line("a", { model: "sol", effort: "medium" }));
+  appendFileSync(routeLog(dir), `\n${JSON.stringify({ ...line("b"), model: 5 })}\n${JSON.stringify({ ...line("c"), effort: 5 })}\n`);
+  assert.deepEqual(await readAll(dir), [line("a", { model: "sol", effort: "medium" })]);
+});
+
 test("route memory: a missing log reads as empty", async (t) => {
   assert.deepEqual(await readAll(state(t)), []);
 });

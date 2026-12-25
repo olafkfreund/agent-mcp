@@ -1894,9 +1894,9 @@ test("runs label appends to route memory first, refuses unfinished, refused and 
     const first = await label("routed", "--outcome", "model-fail", "--cause", "SENTINEL-CAUSE");
     assert.equal(first.code, 0, first.stderr);
     const lines = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((raw) => JSON.parse(raw));
-    assert.deepEqual(lines().map(({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend }) =>
-      ({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend })),
-    [{ run_id: "routed", root: "first", rung: "r3", work_class: "implement-step", domain: "security", outcome: "model-fail", tokens: 7, backend: "codex" }]);
+    assert.deepEqual(lines().map(({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend, model }) =>
+      ({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend, model })),
+    [{ run_id: "routed", root: "first", rung: "r3", work_class: "implement-step", domain: "security", outcome: "model-fail", tokens: 7, backend: "codex", model: "sol" }]);
     assert.ok(!readFileSync(log, "utf8").includes("SENTINEL"), "no cause text in the log");
     assert.deepEqual([(await meta("routed")).label.outcome, (await meta("routed")).label.cause], ["model-fail", "SENTINEL-CAUSE"]);
 

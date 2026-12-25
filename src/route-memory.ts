@@ -30,9 +30,9 @@ export async function appendLabel(stateDir: string, line: RouteLine): Promise<vo
 
 const valid = (line: unknown): line is RouteLine => {
   if (!line || typeof line !== "object") return false;
-  const { date, run_id, root, attempt_at, backend, rung, work_class, domain, outcome } = line as Record<string, unknown>;
+  const { date, run_id, root, attempt_at, backend, rung, work_class, domain, model, effort, outcome } = line as Record<string, unknown>;
   return [date, run_id, root, attempt_at, backend, rung, work_class].every((value) => typeof value === "string")
-    && (domain === undefined || typeof domain === "string") && OUTCOMES.includes(outcome as RouteOutcome)
+    && [domain, model, effort].every((value) => value === undefined || typeof value === "string") && OUTCOMES.includes(outcome as RouteOutcome)
     && !Number.isNaN(Date.parse(date as string)) && !Number.isNaN(Date.parse(attempt_at as string));
 };
 

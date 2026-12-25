@@ -1740,6 +1740,7 @@ export class RunManager {
       date: new Date(now).toISOString(), run_id: meta.run_id, root: meta.root ?? meta.run_id,
       attempt_at: new Date(meta.created_at).toISOString(), backend: meta.request.backend as RoutingBackend,
       rung: meta.rung, work_class: meta.work_class, ...(meta.domain && { domain: meta.domain }), outcome,
+      model: meta.model, ...(meta.effort !== undefined && { effort: meta.effort }),
       ...(typeof tokens === "number" && { tokens }),
     });
     const label = { outcome, ...(cause && { cause }), at: now };

@@ -570,7 +570,8 @@ keeps its reviewer pair and inherits the parent's `tier` and domain; its refusal
 
 A `route` without `model` and `effort` picks a rung from route memory: the cheapest rung with at least two
 passes and more passes than model failures, one rung lower if that is untested, else the tier's start rung,
-always raised to the floor. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
+always raised to the floor. Only a rung's ten newest `pass` and `model-fail` labels of its current pair count;
+a label without a stored model, from an earlier version, always counts. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
 the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
 three failures or two model failures. Rungs whose model the role's `allowed_models` leaves out are skipped, and
 a dry run lists them in `reasons`; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is

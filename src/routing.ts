@@ -16,6 +16,9 @@ export type RouteEntry = {
   rung: string;
   work_class: string;
   domain?: string;
+  /** The run's pair; lines from earlier versions have neither. */
+  model?: string;
+  effort?: string;
   outcome: RouteOutcome;
 };
 export type RouteAttempt = Omit<RouteEntry, "date" | "outcome"> & Partial<Pick<RouteEntry, "date" | "outcome">>;
@@ -77,11 +80,16 @@ function resolveChoice(
   return { reason: exhausted, floor, ...(skipped.length && { reasons: skipped }) };
 }
 
+const RECENT_LABELS = 10;
+
 function historyChoice(ladder: Ladder, backend: RoutingBackend, entries: readonly RouteEntry[]) {
   const counts = ladder.map(() => ({ passes: 0, failures: 0 }));
-  for (const { rung, outcome } of entries) {
+  // File order is label order, so newest first is the reverse.
+  for (const { rung, outcome, model, effort } of entries.toReversed()) {
     const i = ladder.findIndex(({ id }) => id === rung);
-    if (!ladder[i]?.[backend]) continue;
+    const pair = ladder[i]?.[backend];
+    if (!pair || (model !== undefined && (model !== pair.model || effort !== pair.effort))) continue;
+    if (counts[i].passes + counts[i].failures >= RECENT_LABELS) continue;
     if (outcome === "pass") counts[i].passes++;
     if (outcome === "model-fail") counts[i].failures++;
   }

@@ -285,6 +285,7 @@ None yet.
 ## Evidence
 
 - 1: `node --test test/routing.test.ts` → 19 pass, 0 fail (the `rungOf` test already pins the rule; docs-only step, no red line)
+- 2: `node --test test/routing.test.ts test/route-memory.test.ts` → 29 pass, 0 fail; `--test-name-pattern "runs label" test/cli.test.ts` → 1 pass; with `test/runs.test.ts` and `test/cli.test.ts` whole, 416 of 417 pass, the one failure a wrong expectation in the new test, fixed and rerun above; lint and both `tsc` clean
 
 ## Review triage
 

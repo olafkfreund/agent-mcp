@@ -102,6 +102,27 @@ test("only matching class and backend outcomes count toward a pick", () => {
   assert.deepEqual(choice.reasons, ["cold start at standard"]);
 });
 
+test("only the ten newest passes and model failures of a rung count", () => {
+  const many = (n: number, outcome: RouteOutcome) => Array.from({ length: n }, () => entry("light", outcome));
+  selected(pick(routing, [...many(30, "pass"), ...many(10, "model-fail")], request, now), "standard");
+  selected(pick(routing, [...many(10, "pass"), ...many(2, "model-fail")], request, now), "light");
+  // brief and env failures do not use up the ten.
+  selected(pick(routing, [...many(2, "pass"), ...many(10, "brief-fail"), ...many(10, "env-fail")], request, now), "light");
+});
+
+test("a label counts only for the rung's current pair, and a line without a model always counts", () => {
+  const cold = (rung: string, fields: Partial<RouteEntry>) =>
+    selected(pick(routing, twice(rung, "pass", fields), request, now), "standard");
+  cold("top", { model: "older" });
+  cold("light", { model: "small", effort: "high" });
+  cold("top", { model: "largest", effort: "low" });
+  // Counted passes at the effort-less top rung probe the rung below it.
+  for (const fields of [{}, { model: "largest" }]) {
+    const choice = selected(pick(routing, twice("top", "pass", fields), request, now), "heavy");
+    assert.deepEqual(choice.reasons, ["implement: probe below top"]);
+  }
+});
+
 test("a domain uses its own history first and a floored domain stays at that level", () => {
   const db = { ...request, domain: "db", tier: "light" };
   const elsewhere = twice("repeat", "model-fail", { domain: "ui" });
