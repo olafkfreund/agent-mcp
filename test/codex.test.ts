@@ -1131,6 +1131,43 @@ test("Codex exec classifies only the final 401 turn failure (#89)", { timeout: 3
   assert.equal(unauthorized.error, "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header");
 });
 
+test("deep dive exec usage: total_tokens is the sum, and a missing count gives no usage", { timeout: 20_000 }, async (t) => {
+  const full = await harness(t, [], { mode: "exec", execEvents });
+  assert.deepEqual((await (await full.start()).done).usage, { input_tokens: 10, output_tokens: 2, total_tokens: 12 });
+  const partial = await harness(t, [], { mode: "exec",
+    execEvents: [...execEvents.slice(0, -1), { type: "turn.completed", usage: { input_tokens: 10 } }] });
+  assert.equal((await (await partial.start()).done).usage, undefined);
+  assert.ok(!partial.events.some((event) => event.type === "usage"));
+});
+
+test("deep dive retries: the app-server reports retried errors as one warning", { timeout: 20_000 }, async (t) => {
+  const completed = first[20].msg as Message & { params: { threadId: string; turn: { id: string } } };
+  const retry: RecordLine = { t: 0, dir: "in", msg: { method: "error", params: { threadId: completed.params.threadId,
+    turnId: completed.params.turn.id, willRetry: true,
+    error: { message: "SENTINEL_RETRY", codexErrorInfo: null, additionalDetails: null } } } as Message };
+  const fake = await harness(t, [...setup, ...first.slice(0, 8), retry, retry, ...first.slice(8)]);
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  assert.equal(fake.events.filter((event) => event.type === "warning" && event.text === "backend_retrying").length, 1);
+  assert.ok(!fake.events.some((event) => event.type === "error"));
+});
+
+test("deep dive retries: exec has an error event only when the run failed", { timeout: 20_000 }, async (t) => {
+  const reconnect = { type: "error", message: "Reconnecting... 1/5" };
+  const recovered = await harness(t, [], { mode: "exec", execEvents: [execEvents[0]!, reconnect, ...execEvents.slice(1)] });
+  assert.equal((await (await recovered.start()).done).status, "succeeded");
+  assert.ok(recovered.events.some((event) => event.type === "warning" && event.text === "backend_error_reported"));
+  assert.ok(!recovered.events.some((event) => event.type === "error"));
+
+  const failed = await harness(t, [], { mode: "exec", fakeFlags: ["--exit", "1"],
+    execEvents: [execEvents[0]!, reconnect, { type: "error", message: "gave up" }] });
+  const result = await (await failed.start()).done;
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "gave up");
+  const errors = failed.events.filter((event) => event.type === "error");
+  assert.deepEqual(errors.map((event) => event.type === "error" && event.text), ["gave up"]);
+  assert.equal(failed.events.at(-1), errors[0]);
+});
+
 test("Codex denies a symlinked credential path at its real target; bwrap can't mount on a symlink (#96)", { timeout: 20_000 },
   async (t) => {
     const fake = await harness(t, [], { mode: "exec", execEvents });

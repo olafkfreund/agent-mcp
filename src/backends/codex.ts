@@ -578,6 +578,7 @@ async function startAppServer(
   const ownTurns = new Set<string>();
   let pendingUsage: ThreadTokenUsageUpdatedNotification[] = [];
   let ownUsageSeen = false;
+  let retrying = false;
   // Thread totals only grow, so an older snapshot arriving late never lowers the baseline or rewinds usage.
   let ownLatest = -1;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
@@ -596,6 +597,13 @@ async function startAppServer(
     const files = pendingFiles;
     pendingFiles = undefined;
     if (files !== undefined && files !== lastFiles) sendDiff(files);
+  }
+
+  // Fixed text, once per turn: a retried error is not a failure, and its message stays out of the log.
+  function warnRetry() {
+    if (retrying) return;
+    retrying = true;
+    sink({ t: Date.now(), type: "warning", text: "backend_retrying" });
   }
 
   function finish(status: BackendOutcome["status"], error?: string, failure?: Failure) {
@@ -674,7 +682,8 @@ async function startAppServer(
         active.compact(turn);
       } else if (method === "error") {
         const { error, willRetry } = msg.params as ErrorNotification;
-        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
+        if (willRetry) warnRetry();
+        else finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
       }
       return;
     }
@@ -729,7 +738,8 @@ async function startAppServer(
       }
       case "error": {
         const { error, willRetry } = msg.params as ErrorNotification;
-        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
+        if (willRetry) warnRetry();
+        else finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
         break;
       }
       case "turn/completed": {
@@ -783,6 +793,7 @@ async function startAppServer(
   }
 
   function startTurn(turnInput: TurnStartParams["input"], review = false) {
+    retrying = false;
     if (terminal || cancelled || !sessionId) return;
     const turn: ActiveTurn = { review };
     active = turn;
@@ -926,10 +937,16 @@ async function startAppServer(
   };
 }
 
+function execUsage(raw: { input_tokens?: number; output_tokens?: number } | undefined): BackendOutcome["usage"] {
+  const { input_tokens, output_tokens } = raw ?? {};
+  if (!Number.isFinite(input_tokens) || !Number.isFinite(output_tokens)) return undefined;
+  return { input_tokens: input_tokens!, output_tokens: output_tokens!, total_tokens: input_tokens! + output_tokens! };
+}
+
 type ExecEvent =
   | { type: "thread.started"; thread_id: string }
   | { type: "item.started" | "item.completed"; item: { id?: string; type: string; text?: string; status?: string; server?: unknown; tool?: unknown } }
-  | { type: "turn.completed"; usage: BackendOutcome["usage"] }
+  | { type: "turn.completed"; usage?: { input_tokens?: number; output_tokens?: number } }
   | { type: "turn.failed"; error: { message: string } }
   | { type: "error"; message: string };
 
@@ -1004,14 +1021,16 @@ async function startExec(
       }
       case "turn.completed":
         completed = true;
-        usage = event.usage;
+        usage = execUsage(event.usage);
         if (usage) sink({ t, type: "usage", usage });
         break;
       case "turn.failed":
+        error = turnFailed = event.error?.message;
+        break;
       case "error":
-        error = event.type === "error" ? event.message : event.error?.message;
-        if (event.type === "turn.failed") turnFailed = event.error?.message;
-        if (error) sink({ t, type: "error", text: error });
+        // Reconnect attempts arrive as `error` events; whether one was final is known only at the end.
+        error = event.message;
+        sink({ t, type: "warning", text: "backend_error_reported" });
         break;
     }
   });
@@ -1019,7 +1038,8 @@ async function startExec(
   const done = outcomeOf(child, child.closed.then(async (exit): Promise<BackendOutcome> => {
     const status = cancelled ? "cancelled" : completed && exit.exit_code === 0 ? "succeeded" : "failed";
     if (status === "succeeded" && !finalText) finalText = await readFile(last, "utf8").catch(() => "");
-    // Reconnect attempts arrive as `error` events ("Reconnecting... (unexpected status 401 …)"); only the final failure counts.
+    if (status === "failed" && error) child.guarded(() => sink({ t: Date.now(), type: "error", text: error! }));
+    // Reconnect messages ("Reconnecting... (unexpected status 401 …)") don't classify; only the final failure counts.
     const failure = status === "failed" && typeof turnFailed === "string" && execUnauthorized.test(turnFailed)
       ? "auth_required" as const : undefined;
     return {
