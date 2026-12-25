@@ -5,6 +5,7 @@ import { copyFile, lstat, readdir, readFile, readlink, realpath, rename, stat, s
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { NESTED_ENV } from "./backends/codex.ts";
 import { expandHome, type Config } from "./config.ts";
 import { skillDirectory } from "./config.ts";
 
@@ -16,13 +17,15 @@ const olderBuild = /^\/nix\/store\/[^/]*agent-mcp[^/]*(\/|$)/;
 const agyTools = ["agents_list", "run_start", "run_status", "run_result", "run_send", "run_cancel"];
 // agy 1.5.29 drops an eager run_start, and reaches a lazy one through call_mcp_tool (#112).
 const eagerTools = agyTools.filter((tool) => tool !== "run_start");
+/** Codex passes no environment to MCP servers unless told to: the delegation depth, the overlay and the state must reach it. */
+export const codexEnvVars = ["AGENT_MCP_DEPTH", ...NESTED_ENV];
+const envVarsLine = (names: string[]) => `env_vars = [${names.map((name) => `"${name}"`).join(", ")}]`;
 export const codexBlock = [
   "[mcp_servers.agent_mcp]",
   'command = "agent-mcp"',
   'args = ["serve"]',
   "tool_timeout_sec = 60",
-  // Codex passes no environment to MCP servers unless told to; the delegation depth must reach it.
-  'env_vars = ["AGENT_MCP_DEPTH"]',
+  envVarsLine(codexEnvVars),
 ].join("\n");
 const agyEntry = {
   command: "agent-mcp", args: ["serve"], timeoutSeconds: 300,
@@ -70,7 +73,9 @@ function codexChange(text: string): string {
   const section = header[0] + rest.slice(0, next ? next.index : rest.length);
   const settings = (block: string) => block.split("\n").map((line) => line.trim())
     .filter((line) => line && !line.startsWith("#")).join("\n");
-  if (settings(section) !== settings(codexBlock)) {
+  // An older version wrote only the depth. That table is left alone too; doctor names what it lacks.
+  const older = codexBlock.replace(envVarsLine(codexEnvVars), envVarsLine(["AGENT_MCP_DEPTH"]));
+  if (![codexBlock, older].some((block) => settings(section) === settings(block))) {
     throw new Error("config.toml already has a different [mcp_servers.agent_mcp] table");
   }
   return text;

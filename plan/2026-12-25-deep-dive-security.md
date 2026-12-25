@@ -381,6 +381,10 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   breaks a guard that is a link to a multi-call program such as coreutils' `false`.
 - Step 3: `isAgentMcp()` matches the name `agent-mcp` or `agent_mcp` only on an entry with a command. The name test alone would also put
   `env` overrides on an HTTP server of that name, where `env` has no meaning; that Codex refuses such an entry was not measured.
+- Step 4: doctor lists Codex's MCP servers only when Codex has a ChatGPT login, not whenever its version was read. The existing test for
+  #150 in `test/cli.test.ts` pins that nothing but `login status` is started without one. `codexEnvVars` takes its last four names from
+  `NESTED_ENV` in `src/backends/codex.ts` (step 3), so that the two lists cannot differ. The fake Codex in `test/cli.test.ts` answers
+  `mcp list --json` with an empty list; without that each doctor call there would wait for the 5 s limit.
 
 ## Evidence
 
@@ -400,6 +404,12 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   overrides, and none for `agent_mcp` with `command: "node"`). The HTTP-entry test guards the new name match: it passes on the old src.
 - 3: `node --test` per file: policy 25 pass, codex 116 (1 skipped), config 23, doctor 4, configure 20, server 72, cli 67, offline-pins 5,
   runs 321, agy 31, agy-acp 149, claude 41; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
+- 4 red: `node --test --test-name-pattern "install codex" test/cli.test.ts` (old src) → 2 fail (the block and the inline form name only
+  `AGENT_MCP_DEPTH`); `node --test --test-name-pattern "names the variables" test/doctor.test.ts` (old src) → 1 fail (no `mcp-entry` line).
+  The old-block check cannot fail on the old src; it fails when the older block is taken out of `codexChange()`.
+- 4: `node --test` per file: cli 67 pass, doctor 5, codex 116 (1 skipped), package 8, configure 20, offline-pins 5; no failures.
+  `npm run lint` and both `npx tsc --noEmit` clean. codex-cli 0.180.0 lists `env_vars` under `transport`, as names or `{ name, source }`
+  (checked offline in an empty `CODEX_HOME`).
 
 ## Review triage
 

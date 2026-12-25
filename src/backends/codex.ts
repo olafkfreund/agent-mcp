@@ -1011,7 +1011,13 @@ async function startExec(
   };
 }
 
-type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[]; env?: Record<string, string> | null } };
+export type McpServer = {
+  name: string;
+  transport: {
+    type?: string; command?: string; args?: string[]; env?: Record<string, string> | null;
+    env_vars?: (string | { name: string })[] | null;
+  };
+};
 
 /** Whether an entry of `codex mcp list` starts agent-mcp. Only a stdio entry can: an HTTP one takes no `env`. */
 export function isAgentMcp({ name, transport: { command, args } }: McpServer): boolean {
@@ -1020,7 +1026,7 @@ export function isAgentMcp({ name, transport: { command, args } }: McpServer): b
 }
 
 /** What a nested server needs to find the owner's config, overlay and state: Codex passes MCP servers no environment. */
-const NESTED_ENV = ["AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
+export const NESTED_ENV = ["AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
 
 export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Adapter {
   const settings = config.backends.codex;

@@ -137,6 +137,7 @@ const fakeCodexCli = (version: string, status = "Logged in using ChatGPT", trace
 case "$*" in
   --version) echo "codex-cli ${version}" ;;
   "login status") ${log}echo "${status} SENTINEL@example.invalid" >&2 ;;
+  "mcp list --json") ${log}echo '[]' ;;
   *) ${log}echo "SENTINEL@example.invalid" >&2; read line; echo '{"id":1,"result":{}}'; read line; read line;
      echo '{"id":2,"result":{"data":[{"model":"m","supportedReasoningEfforts":[]}],"nextCursor":null}}'; cat >/dev/null ;;
 esac`;
@@ -961,7 +962,7 @@ test("install codex writes only with --yes, keeps a backup, is idempotent and pa
   await writeFile(path, before, { mode: 0o600 });
 
   const printed = await run("codex");
-  assert.match(printed, /env_vars = \["AGENT_MCP_DEPTH"\]/);
+  assert.match(printed, /env_vars = \["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"\]/);
   assert.match(printed, /\+\[mcp_servers\.agent_mcp\]/);
   assert.match(printed, /Nothing was written/);
   assert.ok(!printed.includes("SENTINEL"));
@@ -982,6 +983,13 @@ test("install codex writes only with --yes, keeps a backup, is idempotent and pa
   assert.match(again, /agent-mcp-review: not in this package yet/);
   assert.equal((await readdir(join(root, ".codex"))).filter((name) => name.endsWith(".bak")).length, 1);
   assert.ok(existsSync(skills));
+
+  // A table from an older version is still ours, and is left alone.
+  const older = `${codexBlock.replace(/^env_vars.*$/m, 'env_vars = ["AGENT_MCP_DEPTH"]')}\n\n[other]\nkey = 1\n`;
+  assert.ok(!older.includes("AGENT_MCP_CONFIG"));
+  await writeFile(path, older);
+  assert.match(await run("codex", { yes: true }), /already up to date/);
+  assert.equal(await readFile(path, "utf8"), older);
 
   // An existing table that differs, or another spelling of it, is never rewritten.
   for (const existing of [
@@ -1120,7 +1128,7 @@ test("install codex refuses a root inline mcp_servers and accepts what a table c
     const said: string[] = [];
     await assert.rejects(run("codex", { yes: true, out: (line: string) => said.push(line) }), /inside it by hand/);
     const text = said.join("\n");
-    assert.match(text, /left unchanged[^]*\nagent_mcp = \{ command = "agent-mcp", args = \["serve"\], tool_timeout_sec = 60, env_vars = \["AGENT_MCP_DEPTH"\] \}$/);
+    assert.match(text, /left unchanged[^]*\nagent_mcp = \{ command = "agent-mcp", args = \["serve"\], tool_timeout_sec = 60, env_vars = \["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"\] \}$/);
     assert.ok(!text.includes("[mcp_servers.agent_mcp]") && !text.includes("SENTINEL"));
     assert.equal(await readFile(path, "utf8"), existing);
   }

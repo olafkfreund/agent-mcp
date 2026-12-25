@@ -108,3 +108,38 @@ test("doctor's Claude lean report shows the web flags a run gets (#204)", { time
     }
   }
 });
+
+test("doctor names the variables Codex's agent-mcp entry does not pass on", { timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state") };
+  const binary = join(root, "codex");
+  await writeFile(binary, `#!/bin/sh
+case "$*" in
+  --version) echo "codex-cli 0.178.0" ;;
+  "login status") echo "Logged in using ChatGPT" ;;
+  "mcp list --json") cat '${join(root, "list")}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const config = configSchema.parse({ backends: { codex: { binary } } });
+  const entry = async (list: unknown) => {
+    await writeFile(join(root, "list"), typeof list === "string" ? list : JSON.stringify(list));
+    const checks = await doctor({ config, adapters: backendAdapters(config), stateDir: join(root, "state"), backend: "codex", env });
+    assert.ok(!JSON.stringify(checks).includes("SENTINEL"));
+    return checks.filter(({ check }) => check === "mcp-entry").map(({ status, message }) => [status, message]);
+  };
+  const server = (env_vars: unknown, vars: object | null = null, name = "agent_mcp", command = "agent-mcp") =>
+    ({ name, transport: { type: "stdio", command, args: ["serve"], env: vars, env_vars } });
+  const xdg = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
+  const lacks = (...names: string[]) => [["warn", `the agent-mcp entry in Codex's config lacks env_vars: ${names.join(", ")}`]];
+
+  assert.deepEqual(await entry([server(["AGENT_MCP_DEPTH", ...xdg])]), lacks("AGENT_MCP_CONFIG"));
+  assert.deepEqual(await entry([server(["AGENT_MCP_DEPTH"], { AGENT_MCP_CONFIG: "/SENTINEL" })]), lacks(...xdg));
+  assert.deepEqual(await entry([server(undefined)]), lacks("AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", ...xdg));
+  // Codex also takes { name, source } in env_vars.
+  assert.deepEqual(await entry([server(["AGENT_MCP_DEPTH", { name: "AGENT_MCP_CONFIG", source: "local" }, ...xdg])]),
+    [["ok", "the agent-mcp entry in Codex's config passes the variables a nested server needs"]]);
+  // No entry of ours, or a listing that cannot be read: nothing to say.
+  for (const list of [[], [server([], null, "docs", "other")], "SENTINEL broken", [{ name: "x" }]]) assert.deepEqual(await entry(list), []);
+});

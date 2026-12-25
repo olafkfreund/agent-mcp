@@ -9,9 +9,11 @@ import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
 import { leanParts } from "./backends/claude.ts";
+import { isAgentMcp, type McpServer } from "./backends/codex.ts";
 import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
 import { type Config, expandHome, skillDirectory } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
+import { codexEnvVars } from "./install.ts";
 import { childEnv, effectiveRules } from "./policy.ts";
 import { ACP_PROBE_KEY, gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, repairProbes, tryProbeLock, type BackendProbe } from "./probes.ts";
 import { RunManager } from "./runs.ts";
@@ -77,6 +79,19 @@ async function login(binary: () => string, backend: string, env: Record<string, 
     if (loggedIn && authMethod === "claude.ai") return ["ok", "subscription login"];
   } catch {}
   return ["warn", "login method unknown"];
+}
+
+/** What Codex's own agent-mcp entry does not pass to the server. Without an entry, or a list that can be read, nothing is said. */
+async function codexEntry(binary: () => string, env: Record<string, string>): Promise<[Check["status"], string] | undefined> {
+  try {
+    const { stdout } = await exec(binary(), ["mcp", "list", "--json"], { env, timeout: 5_000 });
+    const entries = (JSON.parse(stdout) as McpServer[]).filter(isAgentMcp);
+    if (!entries.length) return;
+    const missing = codexEnvVars.filter((name) => entries.some(({ transport }) => !Object.hasOwn(transport.env ?? {}, name)
+      && !transport.env_vars?.some((item) => (typeof item === "string" ? item : item.name) === name)));
+    return missing.length ? ["warn", `the agent-mcp entry in Codex's config lacks env_vars: ${missing.join(", ")}`]
+      : ["ok", "the agent-mcp entry in Codex's config passes the variables a nested server needs"];
+  } catch {}
 }
 
 /**
@@ -287,6 +302,11 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     else add("api-key", "ok", "no API-key variable is set");
     if (version) {
       add("login", ...(codexLogin ?? await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars)));
+    }
+    // Not without a ChatGPT login: only the login status may be asked then (#150).
+    if (backend === "codex" && version && !unforced) {
+      const entry = await codexEntry(pinnedBinary(config.backends[backend]?.binary ?? backend), childVars);
+      if (entry) add("mcp-entry", ...entry);
     }
     let credentials: Capabilities["credential_paths"] | undefined;
     try {
