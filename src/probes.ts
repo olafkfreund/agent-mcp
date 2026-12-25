@@ -4,7 +4,7 @@ import { lstatSync, readFileSync, rmdirSync } from "node:fs";
 import { mkdir, rename, rmdir, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { withReapLock } from "./policy.ts";
+import { withReapLock } from "./owner.ts";
 
 export type BackendProbe = {
   version: string;

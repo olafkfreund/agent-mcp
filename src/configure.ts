@@ -4,6 +4,7 @@ import { access, chmod, lstat, mkdir, readFile, stat, unlink, writeFile } from "
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { previewSchema } from "./cleanup.ts";
 import { codexHomes, ConfigError, configDir, configSchema, expandHome, loadRawBase, parseConfigJson, stateDir, type Config } from "./config.ts";
 import { apply, unifiedDiff, writable } from "./install.ts";
 import { escapeChar } from "./terminal.ts";
@@ -175,14 +176,6 @@ export async function isManaged(target: string, config: Config, env = process.en
   }
 }
 
-const json = z.json();
-export const previewSchema = z.strictObject({
-  // Keep the exact JSON patch, including keys Zod strips when parsing a record.
-  patch: z.unknown().refine((value) => json.safeParse(value).success, "expected a JSON value"),
-  sha256_of_base_bytes: z.string().regex(/^[0-9a-f]{64}$/),
-  loosening: z.array(z.string()),
-  created_at: z.iso.datetime(),
-});
 type Preview = z.infer<typeof previewSchema>;
 
 export async function savePreview(

@@ -6,10 +6,12 @@ import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
 import { safeRelative, worktreeRoot, type Config } from "./config.ts";
-import { acquireLock, checkProtected, git, lockHeld, ownerState, OFFLINE, OWN_GIT_DIR, PolicyError, selfOwner } from "./policy.ts";
+import { acquireLock, checkProtected, git, OFFLINE, OWN_GIT_DIR, PolicyError } from "./policy.ts";
+import { lockHeld, ownerState, selfOwner } from "./owner.ts";
 import { scanTree, scanTrees, type ScanTreeResult } from "./process-scan.ts";
 import { capture, compare, digest, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, readRestoreHead, refusals, resolvedParent, savedIndexMatches, untouched, writeRestoreMd, type Placed } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
+import { terminalSafe } from "./terminal.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
 export type WorktreeRecord = {
@@ -41,8 +43,8 @@ export const inside = (parent: string, child: string) => {
 
 const recordsDir = (stateDir: string) => join(stateDir, "worktrees");
 /** Patches and confirm journals for dirty removals (#182). `runs prune` never touches it. */
-export const patchesDir = (stateDir: string) => join(stateDir, "worktree-patches");
-export const journalName = /^confirm-[0-9a-f-]{36}$/;
+const patchesDir = (stateDir: string) => join(stateDir, "worktree-patches");
+const journalName = /^confirm-[0-9a-f-]{36}$/;
 
 async function exists(path: string): Promise<boolean> {
   try {
@@ -305,7 +307,7 @@ const recoverItemSchema = z.strictObject({
   unregisterRunIds: z.array(z.string().regex(validId)),
 });
 
-export const worktreeCleanItemSchema = z.discriminatedUnion("kind", [
+const worktreeCleanItemSchema = z.discriminatedUnion("kind", [
   removeItemSchema, dropItemSchema, removeDirtyItemSchema, recoverItemSchema,
 ]);
 export type WorktreeCleanItem = z.infer<typeof worktreeCleanItemSchema>;
@@ -677,13 +679,6 @@ async function previewDirty(
     await rm(out, { recursive: true, force: true });
   }
 }
-
-/** A child chooses these names: escape control and format characters so one can't drive the terminal or fake a line. */
-const terminalSafe = (text: string) =>
-  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => {
-    const code = char.codePointAt(0)!;
-    return code > 0xffff ? `\\u{${code.toString(16)}}` : "\\u" + code.toString(16).padStart(4, "0");
-  });
 
 /**
  * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the `placed` copies

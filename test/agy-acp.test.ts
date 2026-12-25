@@ -13,7 +13,8 @@ import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from ".
 import { configSchema } from "../src/config.ts";
 import { RunManager } from "../src/runs.ts";
 import type { RunResult } from "../src/run-schemas.ts";
-import { git, processIdentity, verdict } from "../src/policy.ts";
+import { git, verdict } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { stopGroup } from "../src/process-group.ts";
 import { doctor } from "../src/doctor.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";

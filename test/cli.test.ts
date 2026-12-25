@@ -15,7 +15,8 @@ import { configSchema } from "../src/config.ts";
 import { doctor, type Probed } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
-import { childEnv, PolicyError, processIdentity } from "../src/policy.ts";
+import { childEnv, PolicyError } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import { ACP_PROBE_KEY, guardFor, guardHash, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
@@ -1364,6 +1365,9 @@ test("runs list filters by backend, kind, age, project and missing label before 
   assert.deepEqual([damaged.code, damaged.stderr], [0, "agent-mcp runs list: left out made: its worktree record is unreadable\n"]);
   assert.deepEqual(damaged.stdout.trim().split("\n").map((line) => JSON.parse(line).run_id), ["inside", "chained", "retry"]);
   assert.deepEqual(await ids("--project", project, "--unlabelled"), ["retry"], "a run another filter leaves out is not named");
+  for (const other of [["--backend", "agy"], ["--kind", "review"], ["--state", "failed"], ["--since", "24h"]]) {
+    assert.deepEqual(await ids("--project", project, ...other), [], `not named either: ${other.join(" ")}`);
+  }
 });
 
 test("runs report takes an age for --since and --until", { timeout: 30_000 }, async (t) => {

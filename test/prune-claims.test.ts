@@ -4,7 +4,7 @@ import { chmod, link, lstat, mkdir, mkdtemp, readdir, rm, symlink, utimes, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { processIdentity, selfOwner } from "../src/policy.ts";
+import { processIdentity, selfOwner } from "../src/owner.ts";
 import { PRUNE_CLAIM_STORES, publishOwner, readOwner, sweepClaims } from "../src/prune-claims.ts";
 
 async function makeStateDir() {

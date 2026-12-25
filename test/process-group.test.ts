@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { processTable, stopGroup } from "../src/process-group.ts";
 
 const linux = process.platform === "linux";

@@ -7,7 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { readNewLines } from "./run-store.ts";
-import { ownerGone, type ProcessOwner } from "./policy.ts";
+import { ownerGone, type ProcessOwner } from "./owner.ts";
 import {
   BACKENDS, eventType, FINAL_STATES, KINDS, RUN_STATES, summary, toolName, UNFINISHED, validId, WAITING,
 } from "./states.ts";

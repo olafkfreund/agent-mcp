@@ -614,7 +614,7 @@ Setting or changing `on_finish` is **loosening** (it runs a program);
 ## `skills`
 
 `folders`: the trusted skill folders, absolute or starting with `~/`,
-searched in order for `<folder>/<name>/SKILL.md` (#110). Missing folders are skipped. Default, when
+searched in order for `<folder>/<name>/SKILL.md` (#110). Missing folders are skipped; an empty list is refused. Default, when
 unset: `~/.agents/skills`, then Claude's, Codex's and agy's own skill
 folders. Removing entries from the end is **safe**; adding, replacing,
 reordering or removing other entries, and removing the setting, are
@@ -675,12 +675,11 @@ rungs alone do not raise a pick.
 
 The lowest rung a run may use, by `roles` (`manager`, `reviewer`, `worker`,
 `explorer`), by `tiers` (tier label to rung id) and by `domains` (domain to
-rung id). Every reference must name a rung `id`. Lowering or removing a floor
-is **loosening**.
+rung id). Every reference must name a rung `id`. Every change under `routing` is **loosening**, raising a floor included.
 
 ### `memory_days`
 
-How far back route memory is read when picking a rung. Defaults to `90`.
+How far back route memory is read when picking a rung. Defaults to `90`; 1 to 3650.
 Within that window only a rung's ten newest `pass` and `model-fail` labels
 count, and only those of the rung's current pair.
 Retries count every label of their task whatever its age.

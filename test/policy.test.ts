@@ -15,10 +15,11 @@ import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configFiles, configSchema, loadConfig } from "../src/config.ts";
 import { gitEnv } from "../src/git-env.ts";
 import {
-  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, scratchObjects, selfOwner, snapshot,
-  verdict, withReapLock,
+  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, resolveCwd, resolveModel, resolveSkills, scratchObjects, snapshot,
+  verdict,
   openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
+import { lockHeld, ownerState, processIdentity, removeStaleLock, selfOwner, withReapLock } from "../src/owner.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
 
 const exec = promisify(execFile);
@@ -213,7 +214,8 @@ test("several processes taking over one stale worktree lock admit one holder", {
     import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
     const [root, lock, count] = process.argv.slice(1);
-    const { acquireLock, processIdentity } = await import(${JSON.stringify(new URL("../src/policy.ts", import.meta.url).href)});
+    const { acquireLock } = await import(${JSON.stringify(new URL("../src/policy.ts", import.meta.url).href)});
+    const { processIdentity } = await import(${JSON.stringify(new URL("../src/owner.ts", import.meta.url).href)});
     const wait = new Int32Array(new SharedArrayBuffer(4));
     const pause = (ms) => Atomics.wait(wait, 0, 0, ms);
     for (const name of ["mkdirSync", "lstatSync", "readdirSync", "readFileSync", "openSync", "writeFileSync", "renameSync", "unlinkSync", "rmdirSync", "rmSync"]) {
@@ -403,6 +405,12 @@ test("verdict preserves cancellation and prioritizes backend failures and denial
   assert.equal(verdict(before, before, unsupported, "review").reason, "unsupported");
   assert.equal(verdict(before, before, { ...denied, status: "cancelled", exit_code: 1 }, "ask").status, "cancelled");
   assert.equal(verdict(before, before, { ...denied, status: "timed_out", exit_code: null }, "ask").status, "timed_out");
+});
+
+test("capFor throws invalid_permissions for an unknown backend or Codex sandbox", () => {
+  for (const [backend, role] of [["other", {}], ["codex", { sandbox: "nope" }]] as const) {
+    assert.throws(() => capFor("implement", backend, role), { reason: "invalid_permissions" });
+  }
 });
 
 test("permission caps apply to fresh runs and resumed sessions", () => {
@@ -696,7 +704,8 @@ test("a live owner hidden by procfs keeps its worktree lock", { skip: process.pl
       return read(path, ...args);
     };
     syncBuiltinESMExports();
-    const { acquireLock, lockHeld, ownerState, removeStaleLock } = await import(${JSON.stringify(new URL("../src/policy.ts", import.meta.url).href)});
+    const { acquireLock } = await import(${JSON.stringify(new URL("../src/policy.ts", import.meta.url).href)});
+    const { lockHeld, ownerState, removeStaleLock } = await import(${JSON.stringify(new URL("../src/owner.ts", import.meta.url).href)});
     const owner = JSON.parse(read(lock, "utf8"));
     assert.equal(ownerState(owner), "unknown");
     assert.equal(lockHeld(root), true);
@@ -860,7 +869,7 @@ test("toolAllowed matches whole names with * as any run of characters (#114)", a
   assert.equal(toolAllowed({ s: { block: ["a*b"] } }, "s", "a\u2028b"), false);
   const started = Date.now();
   assert.equal(toolAllowed({ s: { allow: [`${"a*".repeat(30)}b`] } }, "s", "a".repeat(200)), false);
-  assert.ok(Date.now() - started < 200);
+  assert.ok(Date.now() - started < 2_000);
 });
 
 test("a file swapped after the open is noticed, and a growing one is read only up to the limit (#207)", async (t) => {

@@ -4,8 +4,8 @@ import { promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { Config } from "../config.ts";
 import { childEnv } from "../policy.ts";
-import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, parseServers, settingsChanges, settingsFingerprint, startAcp, workspaceServers } from "./agy-acp.ts";
-import { launch, outcomeOf, type Launch } from "./codex.ts";
+import { ACP_EFFORTS, ACP_IMPLEMENT_MODES, acpHandshake, acpTestedHandshake, parseFenced, parseServers, settingsChanges, settingsFingerprint, startAcp, workspaceServers } from "./agy-acp.ts";
+import { launch, outcomeOf, stderrTail, type Launch } from "./transport.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type QuotaLaunch, type QuotaWindow, type RunSpec, type Usage } from "./types.ts";
 
 export const agyTestedVersion = "1.5.18";
@@ -134,8 +134,7 @@ export function agyAdapter(config: Config): Adapter {
     let pending = false;
     let closing = false;
     let cancelled = false;
-    let stderr = "";
-    let transient: string | undefined;
+    const stderr = stderrTail(config.policy.transient_errors);
     const denied: string[] = [];
     const queued: string[] = [];
     const tools = new Set<number>();
@@ -144,11 +143,7 @@ export function agyAdapter(config: Config): Adapter {
     const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
 
     const options = { cwd: spec.cwd, env, run_id: spec.run_id, herdr: { config, label: "agy" } };
-    const child = await launch<AgyEvent>(spec.binary ?? binary(), argv, options, sink, receive, (text) => {
-      // Only the configured pattern is kept: stderr may name accounts or paths.
-      stderr = (stderr + text).slice(-4096);
-      transient ??= config.policy.transient_errors.find((pattern) => stderr.includes(pattern));
-    });
+    const child = await launch<AgyEvent>(spec.binary ?? binary(), argv, options, sink, receive, stderr.read);
 
     function write(content: string) {
       pending = true;
@@ -222,14 +217,13 @@ export function agyAdapter(config: Config): Adapter {
       let structured_output: unknown;
       if (spec.output_schema && status === "succeeded") {
         try {
-          // agy has no native schema output and often fences its JSON.
-          structured_output = JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(final_text)?.[1] ?? final_text);
+          structured_output = parseFenced(final_text);
         } catch {
           sink({ t: Date.now(), type: "warning", text: "agy final message is not valid JSON" });
         }
       }
       const error = status !== "failed" ? undefined
-        : transient ?? result?.error ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
+        : stderr.transient ?? result?.error ?? (answered ? "agy exited with an error" : "agy exited before the turn completed");
       if (error) sink({ t: Date.now(), type: "error", text: error });
       return {
         ...exit, exit_code, status, error, final_text, structured_output, denied_actions: denied,

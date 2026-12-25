@@ -14,7 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { configSchema } from "../src/config.ts";
 import { prepareConfigApply, previewConfig, writeConfigPreview } from "../src/configure.ts";
 import { doctor } from "../src/doctor.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { runRequestSchema } from "../src/run-schemas.ts";
 import { fallbackText, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
@@ -1761,8 +1761,11 @@ test("agents_list carries waiting_on on its failure reply too (#63)", { timeout:
   for (let i = 0; i < 100 && !(await started()); i++) await sleep(50);
   assert.ok(await started(), "the run has a handle");
   process.kill(server.pid()!, "SIGTERM");
-  await sleep(200);
-  const reply = await server.call("agents_list");
+  let reply = await server.call("agents_list");
+  for (let i = 1; i < 100 && reply.reason !== "server_exiting"; i++) {
+    await sleep(25);
+    reply = await server.call("agents_list");
+  }
   assert.equal(reply.reason, "server_exiting", JSON.stringify(reply));
   // The run is still being cancelled, so it still counts: the failure reply reads the live counts.
   assert.deepEqual(reply.server.waiting_on, { calls: 1, held: 0, runs: 1, preparing: 0 });

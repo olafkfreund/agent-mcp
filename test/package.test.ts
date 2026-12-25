@@ -61,6 +61,27 @@ test("each skill has plain frontmatter, no client syntax and only registered too
   }
 });
 
+test("the delegate skill names only run_start fields that exist, and says steer is Codex-only nowhere", { timeout: 20_000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "agent-mcp-skills-"));
+  const client = new Client({ name: "test", version: "0" });
+  t.after(async () => {
+    await client.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: [join(root, "src/cli.ts"), "serve"],
+    env: { PATH: process.env.PATH ?? "", HOME: home },
+  }));
+  const runStart = (await client.listTools()).tools.find(({ name }) => name === "run_start");
+  const fields = Object.keys(runStart?.inputSchema.properties ?? {});
+  const content = await text("skills/agent-mcp-delegate/SKILL.md");
+  for (const field of ["tier", "escalated_from", "dry_run", "fork", "compact"]) {
+    assert.ok(fields.includes(field), field);
+    assert.match(content, new RegExp(`\`${field}[\`:]`), field);
+  }
+  assert.ok(!content.includes("Only Codex supports"));
+});
+
 test("the plugin and the registry metadata agree with package.json", async () => {
   const pkg = await json("package.json");
   const plugin = await json("plugins/claude/.claude-plugin/plugin.json");
@@ -204,6 +225,30 @@ test("the config reference names every key in the schema", async () => {
   walk(await json("schema/config.schema.json"));
   keys.delete("$schema");
   assert.deepEqual([...keys].filter((key) => !reference.includes(`\`${key}\``) && !reference.includes(`.${key}\``)), []);
+});
+
+test("the modules of src import each other without a cycle", async () => {
+  const files = (await readdir(join(root, "src"), { recursive: true }))
+    .filter((file) => file.endsWith(".ts") && !file.includes("codex-protocol/"));
+  const imports = new Map<string, string[]>();
+  for (const file of files) {
+    const found = (await text(`src/${file}`)).matchAll(/^(?:import|export)\s+(?!type\b)(?:([\w\s,{}*$]*?)\s+from\s+)?"(\.[^"]+)";/gm);
+    // Types are gone at run time, so a list of only `type` names is no value import.
+    imports.set(file, [...found].filter(([, names]) => !/^\{(?:\s*type\s[^,}]+,?)+\s*\}$/.test(names ?? ""))
+      .map(([, , target]) => join(dirname(file), target!)));
+  }
+  assert.ok(imports.get("policy.ts")?.includes("git-env.ts") && imports.get("runs.ts")?.includes("policy.ts"), "the scan reads imports");
+  const cycles: string[] = [];
+  const done = new Set<string>();
+  const visit = (file: string, path: string[]) => {
+    if (path.includes(file)) cycles.push([...path.slice(path.indexOf(file)), file].join(" > "));
+    else if (!done.has(file)) {
+      for (const next of imports.get(file) ?? []) visit(next, [...path, file]);
+      done.add(file);
+    }
+  };
+  for (const file of files) visit(file, []);
+  assert.deepEqual(cycles, []);
 });
 
 test("the package holds the skills twice, as real files, and the repository keeps its symlink", { timeout: 60_000 }, async () => {

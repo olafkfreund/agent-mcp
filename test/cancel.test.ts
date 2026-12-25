@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { requestCancel, takeCancel } from "../src/cancel.ts";
 import { configSchema } from "../src/config.ts";
 import type { Fields } from "../src/notify.ts";
-import { processIdentity, type ProcessOwner } from "../src/policy.ts";
+import { processIdentity, type ProcessOwner } from "../src/owner.ts";
 import { RunManager, type RunRequest } from "../src/runs.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
 

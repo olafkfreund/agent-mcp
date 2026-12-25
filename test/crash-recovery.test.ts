@@ -13,7 +13,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { codexTestedVersion } from "../src/backends/codex.ts";
 import { configSchema } from "../src/config.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { RunManager } from "../src/runs.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
 

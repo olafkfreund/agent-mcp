@@ -24,6 +24,15 @@ export const cleanupTokenSchema = z.strictObject({
 });
 export type CleanupToken = z.infer<typeof cleanupTokenSchema>;
 
+/** A saved config preview, as configure.ts writes it and the prune reads it. */
+export const previewSchema = z.strictObject({
+  // Keep the exact JSON patch, including keys Zod strips when parsing a record.
+  patch: z.unknown().refine((value) => json.safeParse(value).success, "expected a JSON value"),
+  sha256_of_base_bytes: z.string().regex(/^[0-9a-f]{64}$/),
+  loosening: z.array(z.string()),
+  created_at: z.iso.datetime(),
+});
+
 /** Writes a token for these items and returns its id. */
 export async function saveCleanupToken(
   stateDir: string, kind: CleanupKind, items: Record<string, unknown>[], now = Date.now(),

@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { configSchema, stateDir as stateDirOf } from "../src/config.ts";
 import { herdrWrap, probeHerdr } from "../src/herdr.ts";
-import { checkGuards, processIdentity } from "../src/policy.ts";
+import { checkGuards } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { gateState, guardFor, guardHash, probeFor, ProbesError, readProbes, readProbesOrEmpty, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 
 async function stateDir(t: TestContext) {

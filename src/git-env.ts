@@ -1,4 +1,4 @@
-import { stripSecrets } from "./policy.ts";
+import { stripSecrets } from "./secrets.ts";
 
 export function gitEnv(): NodeJS.ProcessEnv {
   const env = stripSecrets(Object.fromEntries(Object.entries(process.env)

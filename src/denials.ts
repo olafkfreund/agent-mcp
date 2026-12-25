@@ -1,6 +1,5 @@
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { basename, relative, resolve } from "node:path";
-import { namesCredential } from "./backends/agy-acp.ts";
 
 /**
  * How a denied call is recorded (#123): every value is from a fixed list, a single token that passes a whole-value
@@ -59,6 +58,25 @@ export function workspacePath(path: unknown, ctx: DenialCtx): string | undefined
   if (whereOf(path, ctx) !== "workspace") return undefined;
   const rel = relative(resolve(ctx.cwd), absolute(path as string, ctx)) || ".";
   return WORKSPACE_PATH.test(rel) ? rel : undefined;
+}
+
+/**
+ * True when a command line names a credential path, written expanded or from home as ~, ~user, $HOME or ${HOME} (#88).
+ * shortcut: a substring match; a symlink or another variable that reaches the path is not caught.
+ */
+export function namesCredential(line: string, paths: string[], home: string): boolean {
+  const homes = [...tildes(home), "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'];
+  return paths.some((path) => {
+    const rest = path === home ? "" : path.startsWith(home + "/") ? path.slice(home.length) : undefined;
+    return [path, ...rest === undefined ? [] : homes.map((form) => form + rest)].some((form) => line.includes(form));
+  });
+}
+
+/** The home folder as a shell's tilde prefix: `~`, and `~user` for the folder's own name and the login name. */
+export function tildes(home: string): string[] {
+  const names = ["", basename(home)];
+  try { names.push(userInfo().username); } catch { /* no passwd entry for this uid */ }
+  return [...new Set(names.map((name) => "~" + name))];
 }
 
 /** `credential` when a command line names a credential path, as the ACP guard checks it (#88). */

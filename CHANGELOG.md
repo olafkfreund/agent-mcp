@@ -215,6 +215,11 @@
   local or remote-tracking branch, `agent/` branches aside, contains its commits. A squash merge is not detected.
 - Documented: a Codex review without an output schema, chained reviews included, records no token usage, so usage totals
   leave it out unless it took a follow-up. This rests on one recording, of Codex 0.172.
+- Fixed: a file in place of a run's folder now reads as an unknown run in `run_status`, `run_result`, `run_cancel` and the
+  run resources, instead of an internal error.
+- Documented: the delegate skill explains `tier`, `escalated_from`, `dry_run`, `fork` and `compact`, and that `steer` works
+  on Claude as well as Codex. `docs/config.md` states that every `routing` change is loosening and the limits of
+  `memory_days` and `skills.folders`.
 
 ## 0.2.0 — 2026-12-23
 

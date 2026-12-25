@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { putBackDir, putBackFile } from "./cleanup.ts";
-import { ownerState, selfOwner, type ProcessOwner } from "./policy.ts";
+import { ownerState, selfOwner, type ProcessOwner } from "./owner.ts";
 
 export const PRUNE_CLAIM_STORES = ["runs", "batches", "config-previews", "cleanup-previews"] as const;
 export type PruneClaimStore = (typeof PRUNE_CLAIM_STORES)[number];

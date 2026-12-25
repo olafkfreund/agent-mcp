@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import { processIdentity } from "./policy.ts";
+import { processIdentity } from "./owner.ts";
 
 type ProcessTable = ({ pid: number } & Partial<NonNullable<ReturnType<typeof processIdentity>>>)[];
 

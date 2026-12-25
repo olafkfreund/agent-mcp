@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { resolveOnPath } from "./binary.ts";
 import { stateDir, type Config } from "./config.ts";
-import { stripSecrets } from "./policy.ts";
+import { stripSecrets } from "./secrets.ts";
 import { readProbesOrEmpty } from "./probes.ts";
 
 const warned = new Set<string>();

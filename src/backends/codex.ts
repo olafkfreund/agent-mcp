@@ -1,19 +1,17 @@
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
+import { execFile } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
-import { herdrWarn, herdrWrap } from "../herdr.ts";
-import { childEnv, git, processIdentity, stripSecrets, toolAllowed } from "../policy.ts";
+import { childEnv, git, toolAllowed } from "../policy.ts";
+import { processIdentity } from "../owner.ts";
 import { stopGroup } from "../process-group.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
-import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
-import { sessionIdOf } from "../run-schemas.ts";
+import { launch, outcomeOf, type Launch } from "./transport.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
 import { safeToolName, toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
@@ -136,7 +134,7 @@ async function checkThreadTools(
  * Sign-in and quota failures, from Codex's structured error code only (#89). A signed-out app-server reports a 401 as
  * an object member, `{ httpConnectionFailed: { httpStatusCode: 401 } }` (live check, #89).
  */
-export function failureOf(info: CodexErrorInfo | null | undefined): Failure | undefined {
+function failureOf(info: CodexErrorInfo | null | undefined): Failure | undefined {
   if (info === "unauthorized") return "auth_required";
   if (info && typeof info === "object"
     && Object.values(info).some((value) => (value as { httpStatusCode?: unknown } | null)?.httpStatusCode === 401)) {
@@ -149,10 +147,8 @@ export function failureOf(info: CodexErrorInfo | null | undefined): Failure | un
 }
 
 /** The final `turn.failed` message of `codex exec --json` when the login is missing or rejected (#89). */
-export const execUnauthorized = /^unexpected status 401 Unauthorized\b/;
+const execUnauthorized = /^unexpected status 401 Unauthorized\b/;
 
-/** `herdr` is set for runs only: they may be spawned through the herdr wrapper. */
-export type Launch = { cwd?: string; env: Record<string, string>; run_id?: string; herdr?: { config: Config; label: string } };
 type RpcId = string | number;
 type RpcMessage = {
   id?: RpcId;
@@ -314,202 +310,8 @@ function parseStructured(text: string, schema: RunSpec["output_schema"], sink: E
   }
 }
 
-/** How long after a backend exits its output may stay open before launch stops reading it (#63). */
-const CLOSE_GRACE_MS = 2_000;
-
 /** Between SIGTERM and SIGKILL for what an inspection's app-server left in its process group. */
 const INSPECT_KILL_MS = 500;
-
-/** The longest output line kept in memory; a backend that never ends its line would otherwise exhaust it. */
-const MAX_LINE_CHARS = 64 * 1024 * 1024;
-
-/**
- * Lines end at \n only: readline also ends them at U+2028 and U+2029, which JSON allows inside a string (#221).
- * A line over `maxChars` is dropped with everything after it, and `onTooLong` is called once.
- */
-export function readLines(
-  input: Readable, onLine: (line: string) => void, onTooLong: () => void, maxChars = MAX_LINE_CHARS,
-): void {
-  // Parts of the open line, joined once: searching one growing string again would be quadratic on a long line.
-  let parts: string[] = [];
-  let length = 0;
-  let tooLong = false;
-  const emit = () => {
-    const line = parts.join("");
-    parts = [];
-    length = 0;
-    onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-  };
-  input.setEncoding("utf8").on("data", (chunk: string) => {
-    if (tooLong) return;
-    const pieces = chunk.split("\n");
-    for (const [index, piece] of pieces.entries()) {
-      length += piece.length;
-      if (length > maxChars) {
-        tooLong = true;
-        parts = [];
-        onTooLong();
-        return;
-      }
-      if (piece) parts.push(piece);
-      if (index < pieces.length - 1) emit();
-    }
-  }).once("end", () => { if (parts.length) emit(); });
-}
-
-/** A backend child in its own process group, speaking NDJSON on stdout. The agy adapter uses it too. */
-export async function launch<T>(
-  binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void,
-  onStderr?: (text: string) => void,
-) {
-  const { herdr, run_id, ...spawnOptions } = options;
-  async function spawned(command: string, args: string[], extra?: Record<string, string>) {
-    const child = spawn(command, args, {
-      // The exclusions apply to the final environment, whatever the wrapper's variables added.
-      // Recovery stops the whole session of a process with this id (stopTagged): only a detached child may carry it.
-      ...spawnOptions, env: stripSecrets({ ...spawnOptions.env, ...extra, ...(run_id && { AGENT_MCP_RUN_ID: run_id }) }), detached: true,
-      stdio: ["pipe", "pipe", onStderr ? "pipe" : "ignore"],
-    });
-    if (onStderr) child.stderr!.setEncoding("utf8").on("data", onStderr);
-    child.stdin!.on("error", () => {});
-    await once(child, "spawn");
-    return child;
-  }
-  const wrap = herdr && herdrWrap(herdr.config, herdr.label);
-  const child = wrap
-    ? await spawned(wrap.command, [...wrap.args, binary, ...argv], wrap.env).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      herdrWarn(herdr.label, "the wrapper was not found");
-      return spawned(binary, argv);
-    })
-    : await spawned(binary, argv);
-  let exited = false;
-  let exitTimer: NodeJS.Timeout | undefined;
-  let killTimer: NodeJS.Timeout | undefined;
-  let signalled = false;
-  const closed = new Promise<Pick<BackendOutcome, "exit_code" | "signal">>((resolve) => {
-    let graceTimer: NodeJS.Timeout | undefined;
-    child.on("error", () => {});
-    child.once("exit", (exit_code, signal) => {
-      exited = true;
-      clearTimeout(exitTimer);
-      clearTimeout(killTimer);
-      // A process the backend left behind can hold stdout open forever; stop waiting for it after a grace. The run's
-      // own cleanup stops that process; nothing here signals after exit (#63).
-      graceTimer = setTimeout(() => {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        sink({ t: Date.now(), type: "warning", text: "output_held_open" });
-        resolve({ exit_code, signal });
-      }, CLOSE_GRACE_MS).unref();
-    });
-    child.once("close", (exit_code, signal) => {
-      clearTimeout(graceTimer);
-      resolve({ exit_code, signal });
-    });
-  });
-  let unhandled: { error: unknown } | undefined;
-  // Also for the part of a record's handling that runs later, such as in a write callback.
-  function guarded(handle: () => void) {
-    if (unhandled) return;
-    try {
-      handle();
-    } catch (error) {
-      // Uncaught, it would end the server and every run in it (#224).
-      unhandled = { error };
-      sink({ t: Date.now(), type: "error", text: EVENT_UNHANDLED });
-      terminate();
-    }
-  }
-  readLines(child.stdout!, (line) => {
-    if (unhandled) return;
-    let message: T;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      // The line itself is not kept: it can carry anything, and events are persisted.
-      sink({ t: Date.now(), type: "warning", text: "ignored a non-JSON output line" });
-      return;
-    }
-    if (!message || typeof message !== "object") return;
-    guarded(() => receive(message));
-  }, () => guarded(() => { throw new Error("backend output line too long"); }));
-
-  // Whether the signal reached the group.
-  function signalGroup(signal: NodeJS.Signals) {
-    if (exited || !child.pid) return false;
-    try {
-      process.kill(-child.pid, signal);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      return false;
-    }
-  }
-
-  function terminate() {
-    if (exited || killTimer) return;
-    signalled = signalGroup("SIGTERM");
-    killTimer = setTimeout(() => signalGroup("SIGKILL"), 10_000).unref();
-  }
-
-  function shutdown() {
-    if (exited || exitTimer) return false;
-    child.stdin!.end();
-    exitTimer = setTimeout(terminate, 5_000).unref();
-    return true;
-  }
-
-  // Our SIGTERM ended it: by signal, or by the conventional 128+15 code a child that traps SIGTERM exits with (#158).
-  const stoppedByUs = (exit: Pick<BackendOutcome, "exit_code" | "signal">) =>
-    signalled && (exit.signal !== null || exit.exit_code === 143);
-  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs, guarded, unhandled: () => unhandled };
-}
-
-const deeper = (value: unknown, levels: number): boolean => typeof value === "object" && value !== null &&
-  (levels === 0 || Object.values(value).some((item) => deeper(item, levels - 1)));
-
-/** The outcome carries what a CLI sent: a wrong optional value is dropped, a wrong answer, error or denial list fails the run. */
-function checkOutcome(raw: BackendOutcome): [BackendOutcome, { error: string }?] {
-  const outcome = { ...raw };
-  const notes = raw.diagnostic ? [raw.diagnostic] : [];
-  if (raw.session_id !== undefined && !sessionIdOf(raw.session_id)) {
-    outcome.session_id = undefined;
-    notes.push("unusable session_id dropped");
-  }
-  // redactPrompt() recurses deeper than JSON.stringify, so the limit is well below both.
-  if (deeper(raw.structured_output, 200)) {
-    outcome.structured_output = undefined;
-    notes.push("structured_output nested deeper than 200 levels dropped");
-  }
-  const denials = Array.isArray(raw.denied_actions) && raw.denied_actions.every((item) => typeof item === "string");
-  const wrong = [
-    typeof raw.final_text !== "string" && "final_text",
-    raw.error != null && typeof raw.error !== "string" && "error",
-    !denials && "denied_actions",
-  ].filter(Boolean);
-  if (notes.length) outcome.diagnostic = notes.join("; ");
-  if (!wrong.length) return [outcome];
-  Object.assign(outcome, { final_text: "", structured_output: undefined }, !denials && { denied_actions: [] });
-  if (typeof outcome.error !== "string") outcome.error = undefined;
-  return [outcome, { error: [...notes, `unusable outcome fields: ${wrong.join(", ")}`].join("; ") }];
-}
-
-/** Wraps every adapter's `done`: a record that could not be handled fails the run, whatever was recorded before (#224). */
-export async function outcomeOf(
-  child: Pick<Awaited<ReturnType<typeof launch>>, "unhandled">, done: Promise<BackendOutcome>,
-): Promise<BackendOutcome> {
-  const [outcome, unusable] = checkOutcome(await done);
-  const unhandled = child.unhandled() ?? unusable;
-  if (!unhandled) return outcome;
-  return {
-    ...outcome, status: "failed", diagnostic: String(unhandled.error),
-    // Credentials left on disk outrank this too.
-    error: outcome.error === "cleanup_failed" ? outcome.error : EVENT_UNHANDLED,
-    // A classified failure's answer can carry account text (#89): dropped with the class.
-    ...(outcome.failure && { failure: undefined, final_text: "", structured_output: undefined }),
-  };
-}
 
 // A Codex that does not answer its first requests would hold the run until its own timeout. turn/start has no limit.
 const START_LIMITS = { initializeMs: 30_000, threadMs: 300_000 };
