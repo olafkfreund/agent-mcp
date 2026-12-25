@@ -346,8 +346,8 @@ type Context = {
    * a reply already showed as final, so a notice that arrives after it is not shown again (#40).
    */
   notices: { take(): Fields[]; reported(run_id: string): void };
-  /** Counts a tool call from entry until a final reply; `waiting` marks an input-required reply (#28). */
-  calls: { enter(id: unknown): void; leave(id: unknown, waiting: boolean): void };
+  /** Counts a tool call from entry until a final reply; `key` parks an input-required reply until released (#28). */
+  calls: { enter(id: unknown): void; leave(id: unknown, key?: unknown): void; release(key: unknown): void };
 };
 
 async function describeBackend(id: string, adapter: Adapter, enabled: boolean, at: number) {
@@ -396,6 +396,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       // A one-use nonce maps to the exact preview and overlay shown to the owner.
       const pending = confirmations.get(token);
       confirmations.delete(token);
+      calls.release(token);
       return pending ?? null;
     } },
   });
@@ -438,13 +439,17 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     const known = Object.keys(inputSchema.shape);
     server.registerTool(name, config, async (raw: Record<string, unknown>, ctx: ServerContext) => {
       calls.enter(ctx.mcpReq.id);
-      let waiting = false;
+      let key: unknown;
       try {
         const reply = await answer(raw, ctx);
-        waiting = isInputRequiredResult(reply);
+        // A modern client re-enters with a new id, so only the requestState it sends back names the parked call.
+        if (isInputRequiredResult(reply)) {
+          const envelope = ctx.mcpReq.envelope as { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined;
+          key = envelope?.[CLIENT_CAPABILITIES_META_KEY] ? reply.requestState : ctx.mcpReq.id;
+        }
         return reply;
       } finally {
-        calls.leave(ctx.mcpReq.id, waiting);
+        calls.leave(ctx.mcpReq.id, key);
       }
     });
 
@@ -752,7 +757,7 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       try {
         return await read(uri, variables, ctx);
       } finally {
-        calls.leave(id, false);
+        calls.leave(id);
       }
     };
   const json = (uri: URL, value: unknown) =>
@@ -1000,19 +1005,23 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const deadlineMs = options.deadlineMs ?? TOOL_BUDGET_MS;
   let stopping = false;
   let inFlight = 0;
-  /** Calls waiting for the client's input, by request id, until they re-enter or are abandoned. */
+  /** Calls waiting for the client's input, by request id or requestState, until answered or abandoned. */
   const held = new Map<unknown, NodeJS.Timeout>();
   const waitingOn = () => ({ calls: inFlight, held: held.size, ...manager.load() });
+  const release = (key: unknown) => {
+    clearTimeout(held.get(key));
+    held.delete(key);
+  };
   const calls: Context["calls"] = {
+    release,
     enter(id) {
-      clearTimeout(held.get(id));
-      held.delete(id);
+      release(id);
       inFlight++;
     },
-    leave(id, waiting) {
+    leave(id, key) {
       inFlight--;
       // The legacy shim re-enters with the same id within its round timeout (deadlineMs); the margin covers that hop.
-      if (waiting) held.set(id, setTimeout(() => held.delete(id), deadlineMs + 1_000).unref());
+      if (key !== undefined) held.set(key, setTimeout(() => held.delete(key), deadlineMs + 1_000).unref());
     },
   };
   const context: Context = {

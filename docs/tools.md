@@ -94,7 +94,8 @@ is `invalid_config` while the last change to the config files does not load.
 `waiting_on` says what the server is still busy with, which a reconnect would
 interrupt (#63): `calls` (tool calls and resource reads in progress, this
 `agents_list` included), `held` (calls waiting for the client to come back,
-such as a pending confirmation), `runs` (runs active) and `preparing` (runs
+such as a pending confirmation, until it is answered or times out; the newer
+protocol's guided setup form is not counted), `runs` (runs active) and `preparing` (runs
 being admitted).
 
 A stale server never exits by itself, under any client (#80). It keeps

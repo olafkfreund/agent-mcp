@@ -1648,6 +1648,31 @@ test("a stale server waiting on a confirmation counts it as held (#63)", { timeo
 });
 
 
+for (const mode of ["legacy", "auto"] as const) {
+  test(`held drops as soon as the form is answered with the ${mode} protocol`, { timeout: 15_000 }, async (t) => {
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
+    const server = await setup(t, {
+      mode, elicit: async (message): Promise<ElicitResult> => {
+        if (message.startsWith("Choose")) return { action: "accept", content: {} };
+        await answered;
+        return { action: "accept", content: { confirm: true } };
+      },
+    });
+    const held = async () => (await server.call("agents_list")).server.waiting_on.held;
+    const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":0}}' });
+    const applying = server.call("config_apply", { preview_id });
+    for (let i = 0; i < 100 && !server.forms.length; i++) await sleep(20);
+    assert.equal(await held(), 1);
+    answer();
+    assert.equal((await applying).reason, undefined);
+    assert.equal(await held(), 0);
+    await server.call("config_preview");
+    assert.equal(server.forms.length, 2);
+    assert.equal(await held(), 0);
+  });
+}
+
 test("a dry run_start is not an error and has no run_id (#65)", { timeout: 10_000 }, async (t) => {
   const server = await setup(t);
   const admitted = await server.call("run_start", { backend: "claude", kind: "ask", cwd: server.cwd, dry_run: true, model: "SENTINEL-model" });

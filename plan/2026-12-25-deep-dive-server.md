@@ -316,6 +316,10 @@ None yet.
   confirmation|failed once" test/server.test.ts` before the change: 6 fail, 1 pass (the bare capability on the legacy protocol
   already worked). On the modern protocol the safe patch was applied without a form (`undefined !== 'owner_action'`); broken files
   gave `internal_error`, or an uncaught `ConfigError` at the write; the second `run_start` still ran on the old policy.
+- 4: `node --test test/server.test.ts` 84 pass, 0 fail; lint and both tsc runs clean. `held` is 0 right after the answer and
+  after the guided form on both protocols.
+- 4 red: `node --test --test-name-pattern="held drops" test/server.test.ts` before the change: the `auto` case failed with
+  `1 !== 0` after the confirmed `config_apply`; the legacy case passed.
 
 ## Review triage
 
