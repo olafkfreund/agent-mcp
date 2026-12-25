@@ -41,7 +41,7 @@ import {
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
   type RouteLabels, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
-import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./run-store.ts";
+import { atomicMeta, clearActive, isMissing, markActive, missingFile, readJson, readNewLines } from "./run-store.ts";
 import {
   ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
 } from "./states.ts";
@@ -76,10 +76,6 @@ type PruneHooks = { afterClaim?: PruneHook; afterCheck?: PruneHook; afterCommit?
 
 export function nextDelay(previousMs: number, changed: boolean): number {
   return changed ? 25 : Math.min(previousMs * 2, 250);
-}
-
-function missingFile(error: NodeJS.ErrnoException): undefined {
-  if (error.code !== "ENOENT") throw error;
 }
 
 /** Where one reader of a run's event log has got to, and what it has counted so far. */
@@ -2290,7 +2286,7 @@ export class RunManager {
       const meta = await this.current(id);
       if (!meta || !terminal(meta.state)) return;
       const final_text = await readFile(join(this.dir(id), "final.md"), "utf8").catch((error) => {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (!isMissing(error)) throw error;
         return "";
       });
       return this.toResult(meta, final_text);
@@ -2315,15 +2311,12 @@ export class RunManager {
     try {
       if (!(await lstat(join(dir, "meta.json"))).isFile() || !(await lstat(join(dir, name))).isFile()) return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return;
+      if (isMissing(error)) return;
       throw error;
     }
     const meta = await this.meta(id);
     if (meta?.run_id !== id || !FINAL_STATES.has(meta.state)) return;
-    return readFile(join(dir, name), "utf8").catch((error) => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return undefined;
-    });
+    return readFile(join(dir, name), "utf8").catch(missingFile);
   }
 
   /**

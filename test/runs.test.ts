@@ -4068,6 +4068,37 @@ test("prune removes old finished batches and expired previews and keeps the rest
   assert.deepEqual(await left(), [["old-active.json", "old-gone.json", "recent.json"], ["fresh.json"]]);
 });
 
+test("a file in place of a run folder reads as an unknown run, and prune keeps a batch that names it", async (t) => {
+  const { stateDir, runs, at, manage, left } = await pruneStore(t);
+  const id = "filed";
+  await writeFile(join(runs, id), "not a folder");
+  const manager = manage();
+  const reads = {
+    get: () => manager.get(id), result: () => manager.result(id, deadline()), status: () => manager.status(id, deadline()),
+    events: () => manager.events(id, 0, 10), cancel: () => manager.cancel(id, deadline()),
+    finalText: () => manager.finalText(id), diffText: () => manager.diffText(id),
+  };
+  const answers = await Promise.all(Object.entries(reads).map(async ([name, read]) =>
+    [name, await read().catch((error: NodeJS.ErrnoException) => error.code)]));
+  assert.deepEqual(answers, Object.keys(reads).map((name) => [name, undefined]));
+  assert.deepEqual(await manager.list(deadline()), []);
+
+  // A final record held in memory only: its answer is empty when the folder is gone or replaced.
+  (manager as unknown as { unsaved: Map<string, unknown> }).unsaved
+    .set(id, { run_id: id, state: "succeeded", created_at: at(40), finished_at: at(40), request: {} });
+  assert.equal((await manager.result(id, deadline()))?.final_text, "");
+
+  const batches = join(stateDir, "batches");
+  await mkdir(batches);
+  await writeFile(join(batches, "old.json"), JSON.stringify({
+    batch_id: "old", created_at: at(40), admission_deadline: at(40), kind: "ask", members: [{ backend: "agy", run_id: id, state: "succeeded" }],
+  }));
+  assert.deepEqual(await manage().prune({ dryRun: true }), { runs: 0, batches: 0, previews: 0 });
+  assert.deepEqual(await manage().prune(), { runs: 0, batches: 0, previews: 0 });
+  assert.deepEqual(await readdir(batches), ["old.json"]);
+  assert.deepEqual(await left(), [id]);
+});
+
 test("the findings schema meets strict structured output: every object closed, every property required (#59)", () => {
   const check = (node: unknown, path: string): void => {
     if (!node || typeof node !== "object") return;

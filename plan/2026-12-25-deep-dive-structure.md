@@ -277,6 +277,7 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
   today with a 700 ms delay: its write is the stop's only work and fits in 1.5 s. It still gets `PATIENT_STOP`, as `:7540` in the list says.
 - Step 4: besides the imports, one line of a step 1 test changed, "a send() that rejects answers not_accepting_input" in `test/runs.test.ts`. It waited for the state `running`, but the record says so
   (`src/runs.ts:1280`) before the handle is set (`:1404`), so `send()` could answer `not_running`. It now repeats `send()` until the handle is there; the assertions are the same. It can move to the commit of step 1.
+- Step 6: `finishedFile()` had two such checks; the second, on its last `readFile`, now uses `missingFile` too. The new test also pins the `final.md` read of `result()`, with a record held in memory only.
 
 ## Evidence
 
@@ -287,6 +288,8 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
 - 4 red: no test of a move can fail first. Before it, the step's `grep` printed the import from `./codex.ts` in `claude.ts:13`, `agy.ts:8` and `agy-acp.ts:16`.
 - 4: that `grep` now has no hit. The `diff` of the moved lines shows two blank lines and the reworded comment; the rest of `codex.ts` differs only in its imports. One file at a time, 0 failures: `package` 9, `codex` 135 and 1 skipped, `claude` 57, `agy` 33, `agy-acp` 156, `crash-recovery` 4, `orphans` 9, `offline-pins` 5, `runs` 379. The first `runs` run had 1 failure, a race in a step 1 test that also failed 1 of 10 alone (see Deviations): with a delayed start the old test failed and the new one passes; with `send()` answering the raw error the new one fails; then 20 of 20 alone and the full rerun. Lint and both `tsc` clean.
 - 5: `test/small-rules.test.ts` (new) failed first: `agy-acp.ts` exported no `parseFenced`. Then `grep -c 'u2028'` on `cli.ts`, `worktrees.ts` and `project.ts` gave 0 each. One file at a time, 0 failures: `small-rules` 3, `package` 9, `follow` 21, `cli` 89, `configure` 22, `project` 9, `worktrees` 144, `claude` 57, `agy` 33, `agy-acp` 156, `codex` 135 and 1 skipped, `runs` 379. Lint and both `tsc` clean.
+- 6 red: `node --test --test-name-pattern="file in place of a run folder" test/runs.test.ts` failed with `ENOTDIR` for `get`, `result`, `status`, `events` and `cancel`; `finalText` and `diffText` were already undefined.
+- 6: the step's check 58/58. Broken by hand and restored: without the second read in `batchExpired()` the new test counts 1 batch to prune, not 0; with only ENOENT at the `final.md` read it throws `ENOTDIR`. One file at a time, 0 failures: `active` 16, `package` 9, `follow` 21, `project` 9, `prune-claims` 15, `crash-recovery` 4, `cli` 89, `runs` 380 (second run). The first `runs` run had 1 failure under load (average 20 to 25), "cancel lets the graceful cancel run before signalling the group". It is a race in the test, not from this step: alone it failed 1 of 20, and 1 of 60 in a copy with the old ENOENT-only check. The record says `running` (`src/runs.ts:1273`) before the backend starts (`:1396`), so an early cancel starts nothing and the test's `cancel` is never called. The test is unchanged. Lint and both `tsc` clean.
 
 ## Review triage
 
