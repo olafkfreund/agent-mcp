@@ -27,12 +27,14 @@ Commands:
           [--image F]... [--compact]
   run     --dry-run [--backend X] --kind K [the run options above]: admission
           only, no prompt needed; exit 0 admitted, 1 refused, 2 usage
-  runs    [list [--state S] [--limit N]] | show <id>
-  runs    --active [--short] | result <id> | news --project <dir>
+  runs    [list [--state S] [--limit N] [--backend B] [--kind K] [--project <dir>]
+          [--since T] [--unlabelled]] | show <id>
+  runs    --active [--short] | result <id> [--full] | diff <id> | news --project <dir>
   runs    --follow [<id> [--replay]]
   runs    wait <id>... [--any]: exit 0 succeeded, 1 ended otherwise, 2 usage, 3 gone or unknown
   runs    observe [--limit N | <id> [--after-event N]]: run and event metadata as JSON
   runs    report --since <UTC timestamp> [--until <UTC timestamp>] [--by route]
+          --since and --until also take an age: 30m, 24h or 7d
   runs    prune [--dry-run] | prune --confirm <token>: a preview prints a token,
           valid 10 minutes; only --confirm removes what it listed
   runs    why <id> | --last [n]

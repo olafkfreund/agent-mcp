@@ -642,18 +642,30 @@ follow-up command when applicable.
 ```sh
 agent-mcp runs
 agent-mcp runs list --state failed --limit 5
+agent-mcp runs list --project . --since 24h --unlabelled
 agent-mcp runs report --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
+agent-mcp runs report --since 7d
 agent-mcp runs prune
 agent-mcp runs prune --confirm <token>
 agent-mcp runs --active --short
 agent-mcp runs --follow [<id> [--replay]]
 agent-mcp runs observe [--limit N | <id> [--after-event N]]
-agent-mcp runs result <run id>
+agent-mcp runs result <run id> [--full]
+agent-mcp runs diff <run id> | git apply --check
 agent-mcp runs news --project "$PWD"
 agent-mcp worktree clean [--include-dirty]
 agent-mcp worktree clean --confirm <token>
 ```
 
+- `agent-mcp runs list` prints one JSON line per run, newest first: 50 by
+  default, at most 200 with `--limit`. Filters look at every run in the store
+  before the limit applies, and combine: `--state`, `--backend`, `--kind`,
+  `--since` (created at or after a UTC timestamp, or an age such as `30m`,
+  `24h` or `7d`), `--project <dir>` (its `cwd` is in that folder, or it ran in
+  a worktree agent-mcp created from that repository) and `--unlabelled`
+  (finished, routed runs that `runs label` accepts and that have no label yet).
+  With `--project`, a run whose worktree record cannot be read is left out and
+  named on stderr.
 - `agent-mcp runs --active` prints the active runs (queued, running,
   reviewing, cancelling) as `runs list` does, plus `idle_s`, the whole seconds
   since the run's event log last changed (not for a queued run, or without a
@@ -695,7 +707,18 @@ agent-mcp worktree clean --confirm <token>
 
 - `agent-mcp runs result <id>` prints a finished run's result as one JSON
   object, the same as the `run_result` tool, answer included. An unfinished
-  run prints `reason: not_finished`.
+  run prints `reason: not_finished`. When `policy.max_result_chars` cut the
+  answer, `--full` puts the whole of it in `final_text` and leaves out
+  `truncated` and `final`.
+- `agent-mcp runs diff <id>` prints the diff stored for a finished run, as it
+  is, so it can go to `git apply`. On a terminal, control and bidirectional
+  characters are escaped, because the text comes from the child; in a pipe or
+  a file it is raw. A stored diff is cut at 1 MiB, and then ends with a line
+  that says so. It names a changed binary file but does not hold its content,
+  and bytes that are not UTF-8 are replaced. Do not apply a cut diff, which is
+  incomplete; `git apply` refuses one with a binary change. Like the diff
+  resource, it can hold secrets. Without a stored diff it prints
+  `agent-mcp runs: no stored diff` on stderr and exits 1.
 - `agent-mcp runs why <id>` says why a run failed, for the owner only
   (#67). It prints the run's state, reason, error and hint, then every
   `error` and `warning` event with its time, then the run's entries from
@@ -832,7 +855,8 @@ agent-mcp worktree clean --confirm <token>
 
 `runs report` reads retained metadata, including runs outside the recent-list
 limit. Both bounds use ISO 8601 UTC timestamps ending in `Z`, with whole
-seconds or up to three fractional digits. `--since` must precede `--until`,
+seconds or up to three fractional digits, or an age counted back from now in
+minutes, hours or days, such as `30m`, `24h` or `7d`. `--since` must precede `--until`,
 which defaults to the time the command runs. The report includes succeeded,
 failed, cancelled and timed-out runs that finished at or after `--since`
 and before `--until`. Records that cannot be read

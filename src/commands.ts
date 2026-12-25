@@ -50,14 +50,20 @@ function integer(value: string | undefined, name: string): number | undefined {
   return Number(value);
 }
 
+const AGE_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/** A UTC timestamp, or an age such as 24h, counted back from now. */
 function utcTimestamp(value: string, option: string): number {
+  const past = /^(\d+)([mhd])$/.exec(value);
+  const at = past ? Date.now() - Number(past[1]) * AGE_MS[past[2]!]! : -1;
+  if (at >= 0) return at;
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
   if (match) {
     const normalized = `${match[1]}.${(match[2] ?? "").padEnd(3, "0")}Z`;
     const date = new Date(normalized);
     if (Number.isFinite(date.getTime()) && date.toISOString() === normalized) return date.getTime();
   }
-  throw new UsageError(`--${option} must be an ISO 8601 UTC timestamp ending in Z`);
+  throw new UsageError(`--${option} must be an ISO 8601 UTC timestamp ending in Z, or an age such as 24h`);
 }
 
 /** The same construction as `serve`. */
@@ -249,6 +255,21 @@ function newsLine(meta: Meta, now: number): string {
     + ` ${pick(meta.state, [...FINAL_STATES] as string[])}${review}, ${age(now - meta.finished_at!)} ago`;
 }
 
+/** Whether a run worked in this project: its folder is inside it, or is a worktree agent-mcp made from it (#37). */
+const inProject = (project: string) => async (meta: Meta): Promise<boolean> => {
+  const cwd: unknown = meta.request?.cwd;
+  if (typeof cwd === "string" && isAbsolute(cwd)) {
+    const rel = relative(project, resolve(cwd));
+    if (rel === "" || (rel.split(sep)[0] !== ".." && !isAbsolute(rel))) return true;
+  }
+  if (!meta.worktree || !validId.test(meta.run_id)) return false;
+  const text = await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch((error) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "{}";
+    throw error;
+  });
+  return JSON.parse(text).common_dir === join(project, ".git");
+};
+
 /** `runs news --project <dir>`: what finished in this project since the last session started here (#37). */
 async function news(args: string[]): Promise<number> {
   const { values } = parse(args, { project: { type: "string" } });
@@ -286,22 +307,10 @@ async function news(args: string[]): Promise<number> {
     const now = Date.now();
     const { manager } = manage({ reconcileOnStart: false, createStore: false });
     const records = await manager.newsRecords(since ?? now);
-    const inside = (path: unknown) => {
-      if (typeof path !== "string" || !isAbsolute(path)) return false;
-      const rel = relative(project, resolve(path));
-      return rel === "" || (rel.split(sep)[0] !== ".." && !isAbsolute(rel));
-    };
-    const madeHere = async (meta: Meta) => {
-      if (!meta.worktree || !validId.test(meta.run_id)) return false;
-      const text = await readFile(join(stateDir(), "worktrees", `${meta.run_id}.json`), "utf8").catch((error) => {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "{}";
-        throw error;
-      });
-      return JSON.parse(text).common_dir === join(project, ".git");
-    };
+    const isHere = inProject(project);
     const here = async (list: Meta[]) => {
       const kept: Meta[] = [];
-      for (const meta of list) if (inside(meta.request?.cwd) || await madeHere(meta)) kept.push(meta);
+      for (const meta of list) if (await isHere(meta)) kept.push(meta);
       return kept;
     };
     const done = await here(records.finished);
@@ -378,21 +387,55 @@ async function runsWhy(args: string[]): Promise<number> {
   return 0;
 }
 
+/** The record filter of `runs list`, or undefined when no filter is given. */
+async function listFilter(values: { backend?: string; kind?: string; since?: string; project?: string; unlabelled?: boolean }) {
+  const { backend, kind, unlabelled } = values;
+  if (backend !== undefined && !(BACKENDS as readonly string[]).includes(backend)) throw new UsageError("--backend is not a backend");
+  if (kind !== undefined && !(KINDS as readonly string[]).includes(kind)) throw new UsageError("--kind is not a run kind");
+  const since = values.since === undefined ? undefined : utcTimestamp(values.since, "since");
+  let here: ReturnType<typeof inProject> | undefined;
+  if (values.project !== undefined) {
+    const project = await realpath(values.project).catch(() => undefined);
+    if (!project || !(await stat(project)).isDirectory()) throw new UsageError("--project must be an existing directory");
+    here = inProject(project);
+  }
+  if (backend === undefined && kind === undefined && since === undefined && !here && !unlabelled) return;
+  return async (meta: Meta): Promise<boolean> => {
+    if (backend !== undefined && meta.request?.backend !== backend) return false;
+    if (kind !== undefined && meta.request?.kind !== kind) return false;
+    if (since !== undefined && !(meta.created_at >= since)) return false;
+    // What `runs label` accepts and has not had yet.
+    if (unlabelled && !(meta.rung && meta.work_class && !meta.label && !meta.refused && FINAL_STATES.has(meta.state))) return false;
+    if (!here) return true;
+    try {
+      return await here(meta);
+    } catch {
+      process.stderr.write(`agent-mcp runs list: left out ${meta.run_id}: its worktree record is unreadable\n`);
+      return false;
+    }
+  };
+}
+
 async function runsCommand(args: string[]): Promise<number> {
   const [action = "list", ...rest] = args[0]?.startsWith("-") ? ["list", ...args] : args;
   if (action === "list") {
-    const { values } = parse(rest, { state: { type: "string" }, limit: { type: "string" } });
+    const { values } = parse(rest, {
+      state: { type: "string" }, limit: { type: "string" }, backend: { type: "string" }, kind: { type: "string" },
+      since: { type: "string" }, project: { type: "string" }, unlabelled: { type: "boolean" },
+    });
     const limit = integer(values.limit, "limit");
     if (limit !== undefined && (limit < 1 || limit > 200)) throw new UsageError("--limit must be 1 to 200");
     if (values.state !== undefined && !(RUN_STATES as readonly string[]).includes(values.state)) {
       throw new UsageError(`--state must be one of ${RUN_STATES.join(", ")}`);
     }
+    const where = await listFilter(values);
     let runs;
     try {
       const { manager } = manage({ reconcileOnStart: false });
       // Awaited, so this first read already shows orphans as ended.
       await manager.reconcile().catch(() => {});
-      runs = await manager.list({ state: values.state as RunState | undefined, limit });
+      const options = { state: values.state as RunState | undefined, limit };
+      runs = await (where ? manager.select(where, options) : manager.list(options));
     } catch (error) {
       if (!(error instanceof PolicyError)) throw error;
       process.stderr.write(`agent-mcp runs list: ${error.reason}\n`);
@@ -516,8 +559,20 @@ async function runsCommand(args: string[]): Promise<number> {
       return 1;
     }
   }
-  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, label, pick, next, news, report, prune or why");
-  const [id] = parse(rest, {}, 1).positionals;
+  if (action === "diff") {
+    const [id] = parse(rest, {}, 1).positionals;
+    if (!id) throw new UsageError("runs diff needs a run id");
+    const diff = await manage({ reconcileOnStart: false }).manager.diffText(id);
+    if (diff === undefined) {
+      process.stderr.write("agent-mcp runs: no stored diff\n");
+      return 1;
+    }
+    // A child wrote this text: a terminal must not act on it. printable() would escape tabs too, which every diff may hold.
+    process.stdout.write(process.stdout.isTTY ? diff.split("\t").map(printable).join("\t") : diff);
+    return 0;
+  }
+  if (action !== "show" && action !== "result") throw new UsageError("runs takes list, show, result, diff, label, pick, next, news, report, prune or why");
+  const { values, positionals: [id] } = parse(rest, action === "result" ? { full: { type: "boolean" } } : {}, 1);
   if (!id) throw new UsageError(`runs ${action} needs a run id`);
   if (action === "result") {
     // The answer text, on request: show leaves it out (#37). Same shape as the run_result tool.
@@ -529,6 +584,12 @@ async function runsCommand(args: string[]): Promise<number> {
     }
     const result = await manager.result(id);
     if (result) {
+      const whole = values.full && result.truncated ? await manager.finalText(id) : undefined;
+      if (whole !== undefined) {
+        result.final_text = whole;
+        delete result.truncated;
+        delete result.final;
+      }
       print(resultWire(run, id, result));
       return 0;
     }

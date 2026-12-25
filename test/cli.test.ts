@@ -42,6 +42,7 @@ test("--help prints usage; unknown commands and bad arguments exit 2", async (t)
   assert.match(usage, /^Usage: agent-mcp/);
   assert.match(usage, /config +show \| preview <patch\.json> \| apply <preview_id> \[--yes\]/);
   assert.match(usage, /runs +report --since <UTC timestamp> \[--until <UTC timestamp>\]/);
+  assert.match(usage, /result <id> \[--full\] \| diff <id>/);
   assert.match(usage, /runs +why <id> \| --last \[n\]/);
   assert.match(usage, /runs +pick --backend B --work-class C \[--domain D\] \[--tier T\] \[--role R\] \[--kind K\] \| next <id>/);
   assert.match(usage, /\[--by route\]/);
@@ -1214,6 +1215,159 @@ test("runs list refuses a state or a limit it does not know (#223)", async (t) =
   assert.match(state.stderr, /--state must be one of .*succeeded/);
   assert.match(zero.stderr + above.stderr, /--limit must be 1 to 200[^]*--limit must be 1 to 200/);
   assert.deepEqual([one.code, most.code], [0, 0], one.stderr + most.stderr);
+});
+
+/** Finished runs planted straight into the store, for the views that read it. */
+async function planted(t: TestContext) {
+  const made = await home(t);
+  const plant = async (id: string, meta: object = {}, files: Record<string, string> = {}) => {
+    const dir = join(made.stateDir, "runs", id);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "meta.json"), JSON.stringify({
+      run_id: id, request: { backend: "codex", kind: "ask", cwd: "/elsewhere" }, state: "succeeded", created_at: 1, finished_at: 2, ...meta,
+    }));
+    for (const [name, text] of Object.entries(files)) await writeFile(join(dir, name), text);
+  };
+  const runs = (...args: string[]) => exec([cli, "runs", ...args], made.env, made.root);
+  await mkdir(join(made.env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(made.env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ policy: { max_result_chars: 2 } }));
+  return { ...made, plant, runs };
+}
+
+test("runs result without --full stays byte for byte the same when it cuts the full answer", { timeout: 30_000 }, async (t) => {
+  const { plant, runs } = await planted(t);
+  await plant("long", {}, { "final.md": "LONG\n" });
+  assert.deepEqual(await runs("result", "long"), {
+    code: 0, stderr: "",
+    stdout: '{"run_id":"long","state":"succeeded","final_text":"LO","changed_files":[],"truncated":true,'
+      + '"final":"agent-mcp://runs/long/final","log":"agent-mcp://runs/long/events"}\n',
+  });
+});
+
+test("runs result --full prints the full answer and drops the cut marks", { timeout: 30_000 }, async (t) => {
+  const { plant, runs } = await planted(t);
+  await plant("long", {}, { "final.md": "LONG\n" });
+  await plant("short", {}, { "final.md": "OK" });
+  const full = await runs("result", "long", "--full");
+  assert.equal(full.code, 0, full.stderr);
+  assert.deepEqual(JSON.parse(full.stdout), {
+    run_id: "long", state: "succeeded", final_text: "LONG\n", changed_files: [], log: "agent-mcp://runs/long/events",
+  });
+  assert.equal((await runs("result", "short", "--full")).stdout, (await runs("result", "short")).stdout);
+  assert.equal((await runs("show", "long", "--full")).code, 2);
+});
+
+test("runs diff prints a stored diff that git apply takes, and says when there is none", { timeout: 30_000 }, async (t) => {
+  const { root, env, plant, runs } = await planted(t);
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  const git = async (args: string[], input?: string) => {
+    const result = await exec(["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], env, repo, input, "git");
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout;
+  };
+  await git(["init", "-q"]);
+  await writeFile(join(repo, "a.txt"), "one\n\ttwo\n");
+  await git(["add", "."]);
+  await git(["commit", "-qm", "x"]);
+  await writeFile(join(repo, "a.txt"), "one\n\ttwo \u00e6\u001b[31m\r\n");
+  const diff = await git(["diff"]);
+  await git(["checkout", "-q", "."]);
+  await plant("changed", {}, { "diff.patch": diff });
+  await plant("same");
+  const printed = await runs("diff", "changed");
+  assert.deepEqual(printed, { code: 0, stdout: diff, stderr: "" });
+  await git(["apply", "--check"], printed.stdout);
+  for (const id of ["same", "absent", "../changed"]) {
+    assert.deepEqual(await runs("diff", id), { code: 1, stdout: "", stderr: "agent-mcp runs: no stored diff\n" }, id);
+  }
+  assert.equal((await runs("diff")).code, 2);
+});
+
+test("a stored diff is escaped on a terminal and raw in a pipe", { timeout: 30_000 }, async (t) => {
+  const { root, env, plant, runs } = await planted(t);
+  const diff = "--- a/x\t\n+\u001b]0;title\u0007\tkept\u202e\u009b2J\u007f\r\n+\u00e6\n";
+  await plant("hostile", {}, { "diff.patch": diff });
+  assert.equal((await runs("diff", "hostile")).stdout, diff);
+  const terminal = await exec(["--import=data:text/javascript,process.stdout.isTTY=true", cli, "runs", "diff", "hostile"], env, root);
+  assert.deepEqual(terminal, {
+    code: 0, stderr: "",
+    stdout: "--- a/x\t\n+\\u001b]0;title\\u0007\tkept\\u202e\\u009b2J\\u007f\\u000d\n+\u00e6\n",
+  });
+});
+
+test("runs list filters by backend, kind, age, project and missing label before the limit", { timeout: 60_000 }, async (t) => {
+  const { root, stateDir, plant, runs } = await planted(t);
+  const now = Date.now();
+  const project = join(root, "project");
+  await mkdir(join(project, "sub"), { recursive: true });
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  const real = await realpath(project);
+  const routed = { rung: "r1", work_class: "bugfix", created_at: now - 3 * 3_600_000 };
+  const at = (cwd: string) => ({ request: { backend: "codex", kind: "ask", cwd } });
+  // Newer than every match below, and more than the largest --limit.
+  await Promise.all(Array.from({ length: 201 }, (_, i) => plant(`new-${i}`, { created_at: now - i })));
+  await plant("old", { ...routed, created_at: now - 10 * 86_400_000, request: { backend: "agy", kind: "review", cwd: "/elsewhere" } });
+  await plant("open", routed);
+  await plant("labelled", { ...routed, label: { outcome: "pass", at: now } });
+  await plant("refused", { ...routed, state: "failed", refused: true });
+  await plant("running", { ...routed, state: "running", finished_at: undefined, owner: { pid: process.pid, ...processIdentity(process.pid) } });
+  await plant("inside", { created_at: now - 5 * 86_400_000, ...at(join(real, "sub")) });
+  await plant("beside", { created_at: now - 5 * 86_400_000, ...at(`${real}-other`) });
+  await plant("made", { created_at: now - 6 * 86_400_000, worktree: { path: "/wt", branch: "b" }, ...at("/wt") });
+  await writeFile(join(stateDir, "worktrees", "made.json"), JSON.stringify({ common_dir: join(real, ".git") }));
+
+  const ids = async (...args: string[]) => {
+    const result = await runs("list", ...args);
+    assert.deepEqual([result.code, result.stderr], [0, ""], args.join(" "));
+    return result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line).run_id as string);
+  };
+  assert.deepEqual(await ids("--backend", "agy"), ["old"], "older than the newest 200");
+  assert.deepEqual(await ids("--kind", "review"), ["old"]);
+  assert.deepEqual(await ids("--project", project), ["inside", "made"]);
+  assert.deepEqual(await ids("--project", "project"), ["inside", "made"], "relative to the current folder");
+  assert.deepEqual(await ids("--unlabelled"), ["open", "old"]);
+  assert.deepEqual(await ids("--unlabelled", "--limit", "1"), ["open"]);
+  assert.deepEqual(await ids("--unlabelled", "--since", "24h"), ["open"]);
+  assert.deepEqual(await ids("--unlabelled", "--since", new Date(now - 11 * 86_400_000).toISOString()), ["open", "old"]);
+  assert.deepEqual(await ids("--since", "7d", "--state", "failed"), ["refused"]);
+  assert.equal((await ids("--since", "60m", "--limit", "200")).length, 200);
+
+  for (const [args, message] of [
+    [["--backend", "nope"], /--backend is not a backend/], [["--kind", "nope"], /--kind is not a run kind/],
+    [["--since", "24x"], /--since must be an ISO 8601 UTC timestamp ending in Z, or an age such as 24h/],
+    [["--project", join(root, "absent")], /--project must be an existing directory/],
+  ] as const) {
+    const refused = await runs("list", ...args);
+    assert.deepEqual([refused.code, refused.stdout], [2, ""], args.join(" "));
+    assert.match(refused.stderr, message);
+  }
+
+  // One damaged worktree record leaves out its own run only, and says so.
+  await writeFile(join(stateDir, "worktrees", "made.json"), "{SENTINEL");
+  const damaged = await runs("list", "--project", project);
+  assert.deepEqual([damaged.code, damaged.stderr], [0, "agent-mcp runs list: left out made: its worktree record is unreadable\n"]);
+  assert.deepEqual(damaged.stdout.trim().split("\n").map((line) => JSON.parse(line).run_id), ["inside"]);
+});
+
+test("runs report takes an age for --since and --until", { timeout: 30_000 }, async (t) => {
+  const { plant, runs } = await planted(t);
+  const now = Date.now();
+  await plant("recent", { model: "m", finished_at: now - 3_600_000 });
+  await plant("older", { model: "m", finished_at: now - 3 * 86_400_000 });
+  const count = async (...args: string[]) => {
+    const { code, stdout, stderr } = await runs("report", ...args);
+    assert.equal(code, 0, stderr);
+    return JSON.parse(stdout).groups.reduce((sum: number, group: { runs: number }) => sum + group.runs, 0);
+  };
+  assert.equal(await count("--since", "24h"), 1);
+  assert.equal(await count("--since", "7d"), 2);
+  assert.equal(await count("--since", "7d", "--until", "1d"), 1);
+  for (const bad of ["24x", "h", "-1h", "1.5h", "99999999999d"]) {
+    const refused = await runs("report", `--since=${bad}`);
+    assert.equal(refused.code, 2, bad);
+    assert.match(refused.stderr, /--since must be an ISO 8601 UTC timestamp ending in Z, or an age such as 24h/);
+  }
 });
 
 test("config preview blames an invalid configuration, not the patch (#223)", async (t) => {

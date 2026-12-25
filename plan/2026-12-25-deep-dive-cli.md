@@ -362,6 +362,7 @@ file before the first import to undo one.
 ## Deviations
 
 - Step 3: the vanished-record test passes `--wait-s 0`. Without it `manager.start` itself waits `defaults.wait_s` (20 s) before the wait loop, so a record removed early is reported only after that; `src/runs.ts` is outside this step.
+- Step 9, not in the plan: with `--project`, a run whose worktree record cannot be read is left out and named on stderr, so one damaged file does not fail the whole list. `news` still fails silently on it, as before.
 
 ## Evidence
 
@@ -375,6 +376,8 @@ file before the first import to undo one.
 - 7 red: `node --test test/follow.test.ts test/active.test.ts` before the change: 28 pass, 3 fail (two `message` lines where one was expected; `--replay` exit 2; no `idle_s`).
 - 7: after the change `follow` 16/16, `active` 15/15 (31/31 together), `cli` and `package` 85/85; lint and both `tsc` runs clean.
 - 8: the wait tests failed first (`src/active.ts` does not provide an export named `waitCommand`); after the change `--test-name-pattern="wait" test/follow.test.ts` 6/6, `follow`, `active`, `cli` and `package` tests 121/121; lint and both `tsc` runs clean.
+- 9 red: `node --test --test-name-pattern="full answer|stored diff|runs list filters|takes an age" test/cli.test.ts` with everything in place but the escaping: 4 pass, 2 fail. One was the new report test, whose planted records had no `model` (fixture completed). The escape test got the raw bytes on the fake terminal (`+\x1B]0;title\x07`, U+202E, `\x9B2J`, `\x7F`, `\r`) where it expects `\u001b` and so on.
+- 9: the "byte for byte" test is a pin and passed before the change; the five others failed first (unknown options `--full` and `--backend`, unknown action `diff`, `--since 24h` refused). After the change the step's two checks 14/14 and 5/5, `cli` 83/83, `active` 15/15, `package` 8/8, `follow` 21/21; `runs` 320/321, where the `no_diff (#222)` test hit a deadline under load (about 29) and passed three times alone; lint and both `tsc` runs clean.
 
 ## Review triage
 

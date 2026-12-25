@@ -2092,6 +2092,19 @@ export class RunManager {
     return this.bounded(read(), options);
   }
 
+  /** As list(), for the records `where` keeps: it sees every record, before the sort and the limit. */
+  async select(where: (meta: Meta) => boolean | Promise<boolean>, options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
+    const read = async () => {
+      await this.ready;
+      const kept: Meta[] = [];
+      for (const meta of (await this.records()).records) {
+        if ((!options.state || meta.state === options.state) && await where(meta)) kept.push(meta);
+      }
+      return kept.sort((a, b) => b.created_at - a.created_at).slice(0, Math.max(0, options.limit ?? 50)).map(summary);
+    };
+    return this.bounded(read(), options);
+  }
+
   async report(options: Partial<Deadline> & { since: number; until: number }) {
     const deadlineAt = this.deadline(options);
     const read = async () => {
