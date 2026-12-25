@@ -9,7 +9,7 @@ import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { fileIdentity, pinnedBinary } from "./binary.ts";
 import { leanParts } from "./backends/claude.ts";
-import type { Adapter, Capabilities, RunKind } from "./backends/types.ts";
+import type { Adapter, Capabilities, QuotaWindow, RunKind } from "./backends/types.ts";
 import { type Config, expandHome, skillDirectory } from "./config.ts";
 import { probeHerdr } from "./herdr.ts";
 import { childEnv, effectiveRules } from "./policy.ts";
@@ -25,6 +25,9 @@ export type Probed = {
   result: "probed" | "not_run" | "skipped";
   probes: { kind: "guard" | "acp" | "model"; result: "ok" | "failed" | "not_run" | "recorded" }[];
 };
+/** SIGINT, SIGTERM or SIGHUP arrived during a model probe: nothing is recorded. */
+export class ProbeInterrupted extends Error {}
+
 // A probe that ended like this says nothing about the version, so --probe-if-changed records nothing (#124).
 const cannotRun = (result: { reason?: string; error?: string }) => result.error === "quota_exhausted"
   || result.error === "auth_required" || ["backend_failed", "backend_unavailable", "timed_out"].includes(result.reason ?? "");
@@ -125,6 +128,18 @@ async function modelProbe(
   const manager = new RunManager({ config: lenient, adapters: new Map([[backend, bound]]), stateDir, acpProbe: true });
   // The manager's waits use unref'd timers: without a ref'd handle the CLI exits mid-await once the child is gone (#7).
   const keepAlive = setInterval(() => {}, 60_000);
+  // The child runs in its own process group, so a signal to doctor does not reach it: the run is stopped here.
+  let interrupted = false;
+  const interrupt = () => {
+    interrupted = true;
+    void manager.shutdown({ deadlineAt: Date.now() + 1_500 });
+  };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const signal of signals) process.on(signal, interrupt);
+  // Thrown, never returned: a returned failure would be recorded against the version.
+  const stopIfInterrupted = () => {
+    if (interrupted) throw new ProbeInterrupted();
+  };
   try {
     const started = await manager.start(
       {
@@ -138,29 +153,61 @@ async function modelProbe(
       },
       { deadlineAt: Date.now() + 50_000 },
     );
+    stopIfInterrupted();
     // A policy refusal is persisted with a run_id and `refused`: it says nothing about the version (#62).
     if ("refused" in started && started.refused) return { passed: false, refused: true, reason: started.reason, read: false };
     // No run started (a deadline or preflight failure): no model turn was spent, so there is no result to record.
     if (!("run_id" in started)) return { passed: false, unstarted: true, reason: started.reason, read: false };
     let { state, reason } = started;
     while (state === "queued" || state === "running" || state === "cancelling" || state === "reviewing") {
+      if (interrupted) break;
       const status = await manager.status(started.run_id, { deadlineAt: Date.now() + 50_000, wait_s: 5 });
       if (!status) break;
       ({ state, reason } = status);
     }
     // Only compared, never printed: the reply is child output.
     const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
+    stopIfInterrupted();
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };
     if (denial) {
       const denied = reason === "denied_actions" && shellDenied;
       return { passed: denied, reason: denied ? undefined : reason ?? "not_denied", error: result?.error, read: false };
     }
     return { passed: state === "succeeded", reason, error: result?.error, read: result?.final_text.includes(nonce) === true };
+  } catch (error) {
+    // A start that the shutdown refused is the interrupt, not a probe failure.
+    stopIfInterrupted();
+    throw error;
   } finally {
+    for (const signal of signals) process.off(signal, interrupt);
     clearInterval(keepAlive);
     await manager.shutdown({ deadlineAt: Date.now() + 1_500 });
     await rm(cwd, { recursive: true, force: true });
   }
+}
+
+/** Plain window names only; `checked` false means admission ignores quota, so nothing here is a warning. */
+function quotaLine(windows: QuotaWindow[] | undefined, checked: boolean): [Check["status"], string] | undefined {
+  const kept = windows?.filter((window) => /^[\w.:@/-]+$/.test(window.name) && Number.isFinite(window.used_percent)) ?? [];
+  if (!kept.length) return checked ? ["warn", "quota cannot be read"] : undefined;
+  const text = kept.map(({ name, used_percent, resets_at }) => {
+    const reset = new Date(resets_at ?? NaN);
+    const when = Number.isNaN(reset.getTime()) ? "" : ` (resets ${reset.toISOString().slice(0, 16)}Z)`;
+    return `${name} ${used_percent}% used${when}`;
+  }).join(", ");
+  const usedUp = kept.some(({ used_percent, resets_at }) => used_percent >= 100 && (resets_at === undefined || resets_at > Date.now()));
+  return [checked && usedUp ? "warn" : "ok", text];
+}
+
+/** The config paths that name a model the CLI does not list: never the rung's id or the model. */
+function unlistedModels(config: Config, backend: "codex" | "agy", listed: string[]): string[] {
+  const named: [string, string | undefined][] = [
+    ...Object.entries(config.roles).map(([role, settings]): [string, string | undefined] =>
+      [`roles.${role}.${backend}.model`, settings?.[backend]?.model]),
+    ...(config.routing?.ladder ?? []).map((rung, i): [string, string | undefined] =>
+      [`routing.ladder[${i}].${backend}.model`, rung[backend]?.model]),
+  ];
+  return named.flatMap(([path, model]) => model !== undefined && !listed.includes(model) ? [path] : []);
 }
 
 export interface DoctorOptions {
@@ -202,8 +249,9 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     }
   }
 
-  const unreadable = await new RunManager({ config, adapters, stateDir, reconcileOnStart: false, createStore: false })
-    .unreadableRecords().catch(() => undefined);
+  // Reads only: unreadable records here, quota windows below.
+  const reader = new RunManager({ config, adapters, stateDir, reconcileOnStart: false, createStore: false });
+  const unreadable = await reader.unreadableRecords().catch(() => undefined);
   if (unreadable === undefined) {
     checks.push({ backend: "-", check: "run-records", status: "fail", message: `cannot list ${join(stateDir, "runs")}; check its permissions` });
   } else if (unreadable) {
@@ -224,6 +272,16 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
   if (ruled && config.backends.agy.transport === "print") {
     checks.push({ backend: "-", check: "tool-rules", status: "warn",
       message: "agy print cannot enforce child_mcp_tools; agy runs of these roles are refused" });
+  }
+
+  // The rule of resolveModel(): without one such entry, every run is refused.
+  const enabled = Object.keys(config.backends).filter((id) => config.backends[id]?.enabled !== false);
+  if (!Object.values(config.roles).some((role) => role && enabled.some((id) => {
+    const entry = (role as Record<string, unknown>)[id];
+    return typeof entry === "object" && entry !== null && "model" in entry;
+  }))) {
+    checks.push({ backend: "-", check: "roles", status: "fail",
+      message: "no role is configured: every run is refused; start from examples/config.example.json" });
   }
 
   // --probe wins when both are given: it probes everything.
@@ -277,6 +335,14 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         const info = await adapter.describe().catch(() => undefined);
         if (!info) add("models", "fail", "model listing failed");
         else add("models", info.models.length ? "ok" : "warn", `${info.models.length} listed`);
+        // Not under --probe-if-changed, which reports probes only; an unforced Codex never gets here.
+        if (adapter.quota && !auto) {
+          const line = quotaLine(await reader.quota(adapter), config.policy.quota_check);
+          if (line) add("quota", ...line);
+        }
+        if ((backend === "codex" || backend === "agy") && info?.models.length) {
+          for (const path of unlistedModels(config, backend, info.models)) add("role-models", "warn", `${path} is not listed by the backend`);
+        }
       }
     }
 

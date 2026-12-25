@@ -42,11 +42,23 @@ agent-mcp doctor --backend codex --json
 `doctor` prints one line per check (`ok`, `warn` or `fail`) and exits nonzero
 if any check fails. It checks the binary and its version, a handshake, the
 model list, API-key variables, the login method, the vendor terms (`terms`),
-guards, herdr when enabled, the skill directory and the version gate.
+guards, herdr when enabled, the skill directory, the version gate, quota
+windows, whether any role is usable and whether configured models are listed.
 
 - An API-key variable in your environment is a warning, because children never
   receive it. A CLI that is logged in with an API key is a failure.
 - agy has no status command, so its login is always a warning.
+- `quota` shows each window of a backend that can report one (Codex, agy):
+  `weekly 14% used (resets 2026-12-28T06:00Z), 5h 3% used`. It warns when a
+  window is used up or the quota cannot be read. With
+  `policy.quota_check: false` it is never a warning, and an unreadable quota
+  prints nothing. `--probe-if-changed` and a Codex without a ChatGPT login read
+  no quota.
+- `roles` fails when no role names a model for any enabled backend, since every
+  run would be refused. Start from `examples/config.example.json`.
+- `role-models` warns about each `roles.<role>.<backend>.model` or
+  `routing.ladder[<index>].<backend>.model` of Codex and agy that the CLI does
+  not list.
 - A backend whose CLI is not installed is a failure. Turn it off with
   `backends.<name>.enabled: false`.
 - `agent-mcp doctor --probe` also runs your configured `guard_probe` commands
@@ -70,6 +82,8 @@ guards, herdr when enabled, the skill directory and the version gate.
   `--json` the reply adds `probed`: per backend its `version`, a `result`
   (`probed`, `not_run` or `skipped`) and each probe's result (`ok`, `failed`,
   `not_run` or `recorded`). The exit status is as for `--probe` (#124).
+- Ctrl-C (or SIGTERM, SIGHUP) during a model probe stops its run, removes the
+  temporary directory, records nothing for that probe and exits 130.
 
 ## Register with a client
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
@@ -138,7 +138,11 @@ case "$*" in
   --version) echo "codex-cli ${version}" ;;
   "login status") ${log}echo "${status} SENTINEL@example.invalid" >&2 ;;
   *) ${log}echo "SENTINEL@example.invalid" >&2; read line; echo '{"id":1,"result":{}}'; read line; read line;
-     echo '{"id":2,"result":{"data":[{"model":"m","supportedReasoningEfforts":[]}],"nextCursor":null}}'; cat >/dev/null ;;
+     case "$line" in
+       *rateLimits*) echo '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":3,"windowDurationMins":300,"resetsAt":0}}}}' ;;
+       *) echo '{"id":2,"result":{"data":[{"model":"m","supportedReasoningEfforts":[]}],"nextCursor":null}}' ;;
+     esac
+     cat >/dev/null ;;
 esac`;
 };
 
@@ -148,7 +152,7 @@ test("doctor passes a tested version and fails on an API key, a missing guard an
   await mkdir(join(root, ".codex", "skills"), { recursive: true });
   const guard = await script("guard", "exit 0");
   const run = async (config: object, extra: Record<string, string> = {}, codex = binary, probe = false) => {
-    const parsed = configSchema.parse({ backends: { codex: { binary: codex } }, ...config });
+    const parsed = configSchema.parse({ backends: { codex: { binary: codex } }, roles: { explorer: { codex: { model: "m" } } }, ...config });
     const checks = await doctor({
       config: parsed, adapters: backendAdapters(parsed), stateDir, backend: "codex", env: { ...env, ...extra }, probe,
     });
@@ -336,6 +340,40 @@ test("doctor's probe compares the whole reply and records nothing when the binar
   await assert.rejects(readFile(join(stateDir, "probes.json")), "nothing was recorded");
 });
 
+test("an interrupted doctor --probe stops its run, removes its folder and records nothing", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const hanging = join(root, "hanging.ndjson");
+  await writeFile(hanging, JSON.stringify({ note: "SIGINT" }));
+  const capture = join(root, "capture");
+  const temp = join(root, "tmp");
+  await mkdir(capture);
+  await mkdir(temp);
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", hanging, "--capture", capture]))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  const path = join(root, "config.json");
+  await writeFile(path, JSON.stringify({
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "fake-model", sandbox: false } } },
+  }));
+  const child = spawn(process.execPath, [cli, "doctor", "--probe", "--backend", "agy"],
+    { cwd: root, env: { ...env, AGENT_MCP_CONFIG: path, TMPDIR: temp }, stdio: "ignore" });
+  const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve(code ?? signal)));
+  t.after(() => child.kill("SIGKILL"));
+  // The prompt on stdin: the probe's turn is under way.
+  while (!existsSync(join(capture, "stdin.ndjson"))) {
+    assert.equal(child.exitCode, null, "doctor ended before its probe");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  child.kill("SIGINT");
+  assert.equal(await exited, 130);
+  assert.deepEqual((await readdir(temp)).filter((name) => name.startsWith("agent-mcp-doctor-")), []);
+  assert.deepEqual(await readdir(join(stateDir, "active")).catch(() => []), []);
+  assert.equal(readProbes(stateDir).agy, undefined);
+  const release = await tryProbeLock(stateDir, "agy");
+  assert.ok(release, "no probe lock is left");
+  await release();
+});
+
 test("doctor's probe stays within the owner's policy, and a policy refusal records nothing (#62)", { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const probing = () => {
@@ -426,7 +464,7 @@ test("doctor clears a version only when every other check passed, in a single at
     { event: "result", result: { status: "ERROR", response: "", error: "connecting to sandbox server" } }));
   const turns = join(root, "turns");
   const binary = await script("agy", `[ "$1" = --version ] && { echo 9.9.9; exit 0; }
-case "$1" in models|agents) ;; *) echo turn >> ${quote(turns)} ;; esac
+case "$1" in models|agents|usage) ;; *) echo turn >> ${quote(turns)} ;; esac
 export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--agy", failing]))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   const gate = async (policy: object) => {
@@ -567,7 +605,9 @@ test("doctor exits 0 with the claude terms warning and no failure, and agy terms
   auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
 esac`);
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
-  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({ backends: { claude: { binary: claude } } }));
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { claude: { binary: claude } }, roles: { explorer: { claude: { model: "m" } } },
+  }));
   const result = await exec([cli, "doctor", "--backend", "claude", "--json"], env, root);
   const checks: { check: string; status: string }[] = JSON.parse(result.stdout).checks;
   assert.equal(checks.find(({ check }) => check === "terms")?.status, "warn");
@@ -2100,7 +2140,9 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
   await writeFile(fixture, JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok\n" } }));
   const turns = { n: 0 };
   const settings = (guard = options.guard) => configSchema.parse({
-    backends: { agy: { enabled: options.enabled ?? true } }, roles: { explorer: { agy: { model: "fake-model" } } },
+    // The Claude entry keeps a usable role while agy is disabled.
+    backends: { agy: { enabled: options.enabled ?? true } },
+    roles: { explorer: { agy: { model: "fake-model" }, claude: { model: "fake-model" } } },
     ...(guard && { policy: { guard_probe: { agy: guard } } }),
   });
   const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[] } = {}) => {

@@ -370,6 +370,7 @@ file before the first import to undo one.
 - 2: `test/tool-gate.test.ts` 3/3; `--test-name-pattern="tool-gate" test/cli.test.ts` 1/1; `cli`, `claude`, `package`, `policy` tests 139/139; lint and both `tsc` runs clean.
 - 3: the four new tests failed first (`Error: write EPIPE` on stderr; `run` still running after 10 s; `mcp_config.json` written before the refusal; the skill link refusal aborting `install codex`); after the change `--test-name-pattern="closed pipe|vanished|install" test/cli.test.ts` 13/13, `cli` 72/72, `follow` 14/14, `active` 13/13, `package` 8/8, `tool-gate` 3/3; lint and both `tsc` runs clean.
 - 4: the two new tests failed first (`-h`: unknown command, exit 2; `Unknown option '--worktree'`); after the change `--test-name-pattern="help|worktree and review" test/cli.test.ts` 3/3, `cli` 74/74, `package` 8/8, `follow` 14/14, `active` 13/13; lint and both `tsc` runs clean. The stdin hint was checked by hand under `script`.
+- 5: the new tests failed first (no `quota` line; SIGINT ended `doctor --probe` by signal instead of 130); after the change `test/doctor.test.ts`, `cli`, `agy-acp`, `server`, `package`, `offline-e2e` and `offline-pins` tests 327/327, `--test-name-pattern="doctor" test/cli.test.ts` 23/23; lint and both `tsc` runs clean. Fixtures got a role and the fake Codex a quota answer; no assertion changed.
 
 ## Review triage
 

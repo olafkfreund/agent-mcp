@@ -70,7 +70,8 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `version?`, `problems`, `models`, `efforts`, `model_efforts` (each model's
 `supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `quota?` (one entry per quota window: `name`,
 `used_percent`, `resets_at?` in Unix milliseconds, and `models?`, the model name
-prefixes it covers; absent when the backend cannot tell) (#201), `modes`, `agents`,
+prefixes it covers; absent when the backend cannot tell) (#201; `agent-mcp doctor`
+shows the same windows), `modes`, `agents`,
 `capabilities` (`steer`, `follow_up`, `resume`, `fork`, `images`, `compact`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and

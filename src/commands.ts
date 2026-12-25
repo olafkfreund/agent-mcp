@@ -7,7 +7,7 @@ import { parseArgs, type ParseArgsConfig } from "node:util";
 import { ConfigError, loadConfig, stateDir } from "./config.ts";
 import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, redact, writeConfigPreview } from "./configure.ts";
 import { readDebugLog, type DebugEntry } from "./debuglog.ts";
-import { doctor, type Probed } from "./doctor.ts";
+import { doctor, ProbeInterrupted, type Check, type Probed } from "./doctor.ts";
 import { displayText, inspectProject } from "./project.ts";
 import { clients, install, type Client } from "./install.ts";
 import { PolicyError } from "./policy.ts";
@@ -72,10 +72,16 @@ async function doctorCommand(args: string[]): Promise<number> {
   const changed = values["probe-if-changed"];
   if (values.probe && changed) throw new UsageError("--probe and --probe-if-changed exclude each other");
   const probed: Probed[] = [];
-  const checks = await doctor({
-    config, adapters: backendAdapters(config), stateDir: stateDir(), backend: values.backend, probe: values.probe,
-    probeIfChanged: changed, probed, cwd: process.cwd(),
-  });
+  let checks: Check[];
+  try {
+    checks = await doctor({
+      config, adapters: backendAdapters(config), stateDir: stateDir(), backend: values.backend, probe: values.probe,
+      probeIfChanged: changed, probed, cwd: process.cwd(),
+    });
+  } catch (error) {
+    if (error instanceof ProbeInterrupted) return 130;
+    throw error;
+  }
   if (values.json) print(changed ? { checks, probed } : { checks });
   else {
     for (const { status, backend, check, message } of checks) {

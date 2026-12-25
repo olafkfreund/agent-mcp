@@ -88,6 +88,12 @@ ok    -  project-policy  no .agent-mcp.json
 A `warn` for `api-key` is fine: it says the key is in your environment and
 is stripped before any child starts.
 
+A `fail` for `roles` means no role names a model for an enabled backend, so
+every run would be refused: start from
+[`examples/config.example.json`](../examples/config.example.json). A
+`role-models` warning names a configured model the CLI does not list, and
+`quota` shows how much of each window is used.
+
 **If it goes wrong:** a `version-gate` that isn't `ok` usually means the CLI
 updated itself to a version agent-mcp hasn't verified, or its last probe
 failed. Run one probe, which spends one model turn:
