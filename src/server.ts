@@ -18,6 +18,7 @@ import { baseConfig, isManaged, looseningLines, prepareConfigApply, previewConfi
 import { PolicyError } from "./policy.ts";
 import { ACP_PROBE_KEY, gateState, guardFor, probeFor, readProbes, type BackendProbe, type Probes } from "./probes.ts";
 import type { Fields } from "./notify.ts";
+import { dropUnknownKeys } from "./reply-fit.ts";
 import { RunManager, batchRequestSchema, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
@@ -421,6 +422,8 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     return Boolean(elicitation && (elicitation.form || !elicitation.url));
   };
   let configWrite = Promise.resolve();
+  /** The tools whose dropped reply fields have been logged (once each per server process). */
+  const fitted = new Set<string>();
 
   /** Registers a tool whose every answer, failures included, matches its output schema. */
   function tool<Name extends keyof typeof outputSchemas, Input extends z.ZodObject>(
@@ -481,6 +484,18 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       if (isInputRequiredResult(output)) return output;
       // Drops undefined fields, so the wire form is what the schema describes.
       const structuredContent = JSON.parse(JSON.stringify(output)) as Record<string, unknown>;
+      // No key names in the log: they are stored data.
+      if (dropUnknownKeys(outputSchema, structuredContent) && !fitted.has(name)) {
+        fitted.add(name);
+        log(`${name}: dropped reply fields this version does not declare`);
+      }
+      if (name === "runs_list") {
+        // A record this version cannot show (an unknown state, a missing field) must not fail the whole list.
+        const rows = structuredContent.runs as unknown[];
+        const shown = rows.filter((row) => outputSchemas.runs_list.shape.runs.element.safeParse(row).success);
+        if (shown.length < rows.length) log(`runs_list left out ${rows.length - shown.length} runs this version cannot show`);
+        structuredContent.runs = shown;
+      }
       if (ignored) structuredContent.ignored_input = true;
       const isBatch = name === "run_batch" || name === "batch_status";
       // A dry run_start (#65) has neither `refused` nor `state`: its answer, admitted or refused, is not an error.

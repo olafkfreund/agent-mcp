@@ -34,7 +34,8 @@ async function setup(
     shutdownMs = undefined as number | undefined, serve = {} as Output,
     elicit = undefined as ((message: string) => ElicitResult | Promise<ElicitResult>) | undefined,
     advertiseForm = Boolean(elicit), /** The declared capability; `{}` means form support too. */ elicitation = { form: {} } as Output,
-    clientName = "test" } = {},
+    clientName = "test",
+    /** The test seeds records a newer server wrote, so the server may drop or leave out what it cannot show. */ drops = false } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-server-"));
   const cwd = join(root, "workspace");
@@ -75,6 +76,8 @@ async function setup(
   t.after(async () => {
     await client.close();
     await rm(root, { recursive: true, force: true });
+    // Outside such a test, a dropped key is a reply field that is missing from its output schema.
+    if (!drops) assert.doesNotMatch(stderr, /dropped reply fields|runs_list left out/);
   });
   let exited = false;
   /** Resolves when the server process has gone away. */
@@ -1000,6 +1003,45 @@ test("a finished run read from disk names the model that answered on run_result 
   await writeFile(join(dir, "final.md"), "done");
   assert.equal((await call("run_result", { run_id: "fell-back" })).model_used, "other-model");
   assert.equal((await call("run_status", { run_id: "fell-back" })).result.model_used, "other-model");
+});
+
+test("replies drop the keys a newer server wrote, and runs_list leaves out records it cannot show", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { drops: true });
+  const { call, root } = server;
+  const extra = { zz_newer: "x" };
+  const seed = async (run_id: string, over: Output = {}) => {
+    const dir = join(root, "state", "agent-mcp", "runs", run_id);
+    await mkdir(dir, { recursive: true });
+    // Recent, so the server's start-up prune leaves it.
+    await writeFile(join(dir, "meta.json"), JSON.stringify({
+      run_id, state: "succeeded", created_at: Date.now(), finished_at: Date.now(), model: "m",
+      request: { backend: "claude", kind: "ask", cwd: "/x", timeout_s: 60 }, result: { changed_files: [] }, ...over,
+    }));
+    await writeFile(join(dir, "final.md"), "done");
+  };
+  await seed("newer", {
+    request: { backend: "claude", kind: "ask", cwd: "/x", timeout_s: 60, ...extra },
+    label: { outcome: "pass", at: 1, ...extra },
+    result: { changed_files: [{ status: "A", path: "a", ...extra }], usage: { total_tokens: 1, ...extra }, ...extra },
+    verdict: { status: "succeeded", workspace_unverified: false, ...extra },
+    worktree: { path: "/w", branch: "b", ...extra },
+    review: { state: "skipped", ...extra },
+  });
+  await seed("odd-state", { state: "zz_state" });
+  await seed("no-model", { model: undefined });
+
+  const listed = await call("runs_list");
+  assert.deepEqual(listed.runs.map((run: Output) => run.run_id), ["newer"]);
+  const status = await call("run_status", { run_id: "newer", wait_s: 0, until: "terminal" });
+  const result = await call("run_result", { run_id: "newer" });
+  assert.deepEqual([status.result.usage, result.usage], [{ total_tokens: 1 }, { total_tokens: 1 }]);
+  assert.deepEqual(result.changed_files, [{ status: "A", path: "a" }]);
+  await call("run_result", { run_id: "newer" });
+  assert.doesNotMatch(server.seen.join(), /zz_/);
+  assert.doesNotMatch(server.stderr(), /zz_/);
+  // One line per tool and server process.
+  assert.equal(server.stderr().match(/run_result: dropped reply fields/g)?.length, 1);
+  assert.match(server.stderr(), /runs_list left out 2 /);
 });
 
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 60_000 }, async (t) => {

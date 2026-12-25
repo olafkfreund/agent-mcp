@@ -431,7 +431,9 @@ first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 `escalated_from?` and `retried?`. The retry flag refers to an internal
 backend retry. A refusal is listed with `refused: true`. A read that runs past
 the tool deadline replies `runs: []` with `reason: "deadline_exceeded"`
-rather than an empty list that looks like no runs.
+rather than an empty list that looks like no runs. Records this version cannot
+show (a state it does not know, a missing field) are left out, and the server
+log gives their number.
 
 ### config_preview
 

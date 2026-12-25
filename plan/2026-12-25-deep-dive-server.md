@@ -300,7 +300,7 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
 
 ## Deviations
 
-None yet.
+- 5: the `setup()` check also fails a test on the `runs_list left out` line, so a row hidden by a schema gap is caught too.
 
 ## Evidence
 
@@ -320,6 +320,9 @@ None yet.
   after the guided form on both protocols.
 - 4 red: `node --test --test-name-pattern="held drops" test/server.test.ts` before the change: the `auto` case failed with
   `1 !== 0` after the confirmed `config_apply`; the legacy case passed.
+- 5: `node --test test/server.test.ts` 85 pass, 0 fail; `node --test test/cli.test.ts test/doctor.test.ts` 70 pass, 0 fail; lint
+  and both tsc runs clean. The new test failed first with `Output validation error` for `runs_list` (unrecognized key, unknown
+  state, missing `model`).
 
 ## Review triage
 
