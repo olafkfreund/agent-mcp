@@ -1,14 +1,14 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { ClaudeLean, Config } from "../config.ts";
 import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
-import { childEnv, toolAllowed } from "../policy.ts";
+import { childEnv, git, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
 import { launch, outcomeOf } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage } from "./types.ts";
@@ -136,8 +136,21 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const own = (value: unknown, key: string): unknown => isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
 
+/** The checkout's top folder, and the folder Claude keys local scope by; both are the cwd outside git. */
+async function checkout(cwd: string): Promise<{ top: string; main: string }> {
+  const real = await realpath(cwd);
+  const lines = await git(real, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
+    .then((out) => out.split("\n"), () => []);
+  const [top, gitDir, common] = lines;
+  if (lines.length !== 3 || !top || !gitDir || !common) return { top: real, main: real };
+  // A submodule or a separate git directory is its own checkout; a linked worktree of a bare repository is keyed by that repository.
+  if (gitDir === common) return { top, main: top };
+  return { top, main: basename(common) === ".git" ? dirname(common) : common };
+}
+
 /**
  * The allowlisted entries from Claude's user and local scope; nothing else leaves this function.
+ * Local scope is the main checkout's, also from a subfolder or a linked worktree (checked offline on 2.1.358).
  * `claude mcp get` prints definitions as lossy text, and project `.mcp.json` servers are left to Claude's own approval.
  */
 async function mcpServers(spec: RunSpec, allowed: string[]): Promise<Record<string, object>> {
@@ -146,7 +159,7 @@ async function mcpServers(spec: RunSpec, allowed: string[]): Promise<Record<stri
     const directory = spec.env.CLAUDE_CONFIG_DIR || spec.env.HOME;
     if (!directory) throw new Error("no config directory");
     const file: unknown = JSON.parse(await readFile(join(directory, ".claude.json"), "utf8"));
-    const local = own(own(own(file, "projects"), await realpath(spec.cwd)), "mcpServers");
+    const local = own(own(own(file, "projects"), (await checkout(spec.cwd)).main), "mcpServers");
     return Object.fromEntries(allowed.map((name) => {
       // A local entry wins by presence: an invalid one must not fall back to user scope.
       const server = isObject(local) && Object.hasOwn(local, name) ? local[name] : own(own(file, "mcpServers"), name);

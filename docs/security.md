@@ -307,7 +307,7 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 | Codex (exec mode, or a profile) | the overrides only: exec has no thread, so the configured list is what is checked, not what Codex connects to |
 | agy (ACP, default) | each `call_mcp_tool` permission request is allowed only when its server is on the list (any server for `"inherit"`); every other request is denied. An eager tool (`mcp_<server>_<tool>`) is resolved against the server names `agy mcp list` reports at start and must match exactly one, then is checked the same way; otherwise it is denied (#144). agy reads MCP resources (`list_resources`, `read_resource`) without asking: a read of a server not on the list is detected, recorded as a denial and the turn is stopped, so the run fails, but the read itself is not prevented (#144) |
 | agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
-| Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
+| Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`; local scope wins. Local scope is looked up where Claude does: under the main checkout, also from a subfolder or a linked worktree (for a worktree of a bare repository, under that repository), and outside Git under the exact folder. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
 
 #### Per-tool rules (`child_mcp_tools`, #114)
 
@@ -641,9 +641,8 @@ Assigned skills are instructions, not code, and only come from trusted folders (
   can have gaps.
 - **Network.** agent-mcp restricts no network access.
 - **Open questions.** Whether agy loads plugin MCP servers that it doesn't
-  list (a non-empty allowlist would miss them; an empty one is covered); how
-  Claude keys local-scope servers in linked worktrees (a miss refuses the
-  run); whether headless Claude denies allowlisted MCP tools.
+  list (a non-empty allowlist would miss them; an empty one is covered);
+  whether headless Claude denies allowlisted MCP tools.
 - **The debug log** holds exception messages, which can name accounts or
   paths. It is private to your user and read only through the CLI.
 - **Event logs** hold transcript and backend error text, which may include

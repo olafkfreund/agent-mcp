@@ -387,6 +387,11 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   `mcp list --json` with an empty list; without that each doctor call there would wait for the 5 s limit.
 - Step 5: `docs/tools.md` (`runs prune`) also says that a nested server does not prune; its "a running server also prunes" was no longer true
   for every server. No other prune test needed `AGENT_MCP_DEPTH` cleared: the servers in `test/server.test.ts` do not inherit it.
+- Step 6: `checkout()` also asks git for `--git-dir`, and `main` differs from the step's rule in two cases, because Claude 2.1.358 does
+  (measured offline with `claude mcp add --scope local` in an empty home without network). A linked worktree of a bare `repo.git` is keyed
+  by `repo.git` itself, not by the worktree's top; a checkout with a separate git directory named `.git` is keyed by its top, not by that
+  directory's parent. One difference is left: in a plain copy of a linked worktree's folder Claude uses the copy, agent-mcp the main
+  checkout that the copied `.git` file names.
 
 ## Evidence
 
@@ -416,6 +421,11 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   also fails when only the log line is taken out, and when the guard accepts a depth that is not a number ("depth x pruned the store").
 - 5: `node --test` per file: server 73 pass, cli 67, doctor 5, package 8, cleanup 13; no failures. The two prune tests in
   `test/server.test.ts` also pass with `AGENT_MCP_DEPTH=1` in the shell. `npm run lint` and both `npx tsc --noEmit` clean.
+- 6 red: `node --test --test-name-pattern "local scope is looked up" test/claude.test.ts` (old src) → 1 fail (`main/sub` got the
+  subfolder's own entry, not the main checkout's). With the new src it also fails when the `--git-dir` comparison is taken out
+  (`separate/sub`) and when a bare repository's worktree is keyed by its top (`bare-linked/sub`).
+- 6: `node --test` per file: claude 42 pass, runs 321, doctor 5, offline-pins 5; no failures. `npm run lint` and both `npx tsc --noEmit`
+  clean.
 
 ## Review triage
 

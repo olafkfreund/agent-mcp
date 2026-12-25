@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeAdapter, claudeDenial, leanParts } from "../src/backends/claude.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
-import { capFor } from "../src/policy.ts";
+import { capFor, git } from "../src/policy.ts";
 import { fakeBackend } from "./fake-adapter.ts";
 
 const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -301,6 +301,44 @@ test("Claude copies only the allowlisted definitions, local over user scope", { 
     assert.ok(!text.includes(sentinel) && !text.includes("oauthAccount"));
   }
   assert.ok(!(await fake.read("argv.ndjson")).includes("/bin/server"));
+});
+
+test("Claude's local scope is looked up under the main checkout in git, and under the exact folder outside it", { timeout: 30_000 }, async (t) => {
+  const fake = await harness(t);
+  const root = await realpath(fake.cwd);
+  const at = (...parts: string[]) => join(root, ...parts);
+  const commit = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "a"];
+  await git(root, ["init", "-q", "main"]);
+  await git(at("main"), commit);
+  await git(at("main"), ["worktree", "add", "-q", at("linked"), "-b", "linked"]);
+  await git(root, ["clone", "-q", "--bare", "main", "bare.git"]);
+  await git(at("main"), ["--git-dir", at("bare.git"), "worktree", "add", "-q", at("bare-linked"), "-b", "bare-linked"]);
+  await mkdir(at("store"));
+  await git(root, ["init", "-q", "--separate-git-dir", at("store", ".git"), "separate"]);
+  for (const folder of ["main/sub", "linked/sub", "bare-linked/sub", "separate/sub", "plain/sub"]) await mkdir(at(folder), { recursive: true });
+
+  // Each folder's own entry is one Claude Code 2.1.358 does not use there.
+  const cases: [cwd: string, key: string, unused: string[]][] = [
+    ["main", "main", []],
+    ["main/sub", "main", ["main/sub"]],
+    ["linked", "main", ["linked"]],
+    ["linked/sub", "main", ["linked", "linked/sub"]],
+    ["bare-linked/sub", "bare.git", ["bare-linked", "bare-linked/sub"]],
+    ["separate/sub", "separate", ["store", "store/.git", "separate/sub"]],
+    ["plain/sub", "plain/sub", ["plain"]],
+  ];
+  for (const [cwd, key, unused] of cases) {
+    const entry = (name: string) => ({ mcpServers: { db: server(name) } });
+    await writeFile(at(".claude.json"), JSON.stringify({
+      ...entry("user"),
+      projects: Object.fromEntries([...unused.map((name) => [at(name), entry("unused")]), [at(key), entry("local")]]),
+    }));
+    assert.equal((await (await fake.start({ cwd: at(cwd), child_mcp: ["db"] })).done).status, "succeeded", cwd);
+    assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: { db: server("local") } }, cwd);
+  }
+
+  await writeFile(at(".claude.json"), JSON.stringify({ projects: { [at("plain")]: { mcpServers: { db: server("parent") } } } }));
+  await assert.rejects(fake.start({ cwd: at("plain/sub"), child_mcp: ["db"] }), /the allowlist cannot be enforced/);
 });
 
 test("Claude reads CLAUDE_CONFIG_DIR instead of HOME when it is set", { timeout: 20_000 }, async (t) => {
