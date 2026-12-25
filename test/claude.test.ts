@@ -520,6 +520,23 @@ test("Claude closes the run when a steer is never echoed", { timeout: 20_000 }, 
   assert.deepEqual(warnings(fake.events), ["Claude did not take a steer"]);
 });
 
+test("Claude ends at once when cancelled in the wait for a steer's echo", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [
+    { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
+  ]);
+  const init1 = gate(isInit);
+  const result1 = gate(isUsage);
+  const handle = await fake.start({}, (event) => { init1.on(event); result1.on(event); });
+  await init1.seen;
+  await handle.send("steer", "steer");
+  await result1.seen;
+  const from = Date.now();
+  await handle.cancel();
+  assert.ok(Date.now() - from < 2_000);
+  assert.equal((await handle.done).status, "cancelled");
+  assert.equal((await fake.input()).at(-1).request.subtype, "interrupt");
+});
+
 test("Claude ends the run at the echo timeout without writing a queued follow-up", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [
     { note: { send: 1 } }, { note: { echo: 0 } }, init(), { note: { send: 2 } }, answer("one", used),
@@ -721,6 +738,52 @@ test("Claude withholds a classified reply even when cleanup also fails, and only
   assert.equal((await (await later.start()).done).failure, undefined);
   const last = await harness(t, [init(), assistant("server_error"), assistant("rate_limit"), answer("x", { is_error: true }), { note: { exit: 1 } }]);
   assert.equal((await (await last.start()).done).failure, "quota_exhausted");
+});
+
+test("Claude withholds a classified reply from a cancelled run too", { timeout: 20_000 }, async (t) => {
+  const signedOut = ndjson<any>(readFileSync(new URL("fixtures/claude/signed-out.ndjson", import.meta.url), "utf8"));
+  const fake = await harness(t, signedOut, { fakeFlags: ["--term-exit", "143"] });
+  const text = gate((event) => event.type === "message_delta");
+  const handle = await fake.start({}, text.on);
+  await text.seen;
+  await handle.cancel();
+  const out = await handle.done;
+  assert.equal(out.status, "cancelled");
+  assert.equal(out.final_text, "");
+  assert.equal(out.failure, undefined);
+  assert.ok(!JSON.stringify(out).includes("SENTINEL_ACCOUNT"));
+});
+
+test("Claude names an API failure by its class and status only", { timeout: 30_000 }, async (t) => {
+  const assistant = (error?: unknown, extra: object = {}) =>
+    ({ type: "assistant", ...(error !== undefined && { error }), message: { content: [{ type: "text", text: "x" }] }, ...extra });
+  const cases: [object[], unknown, string][] = [
+    [[assistant("server_error")], 529, "claude api error: server_error 529"],
+    [[assistant("server_error")], null, "claude api error: server_error"],
+    [[assistant("Overloaded SENTINEL@example")], 529, "claude api error: 529"],
+    [[assistant("Overloaded SENTINEL@example")], "529 SENTINEL", "claude result: success"],
+    [[assistant({ type: "server_error" })], 200, "claude result: success"],
+    // A later message without a class clears it; a subagent's message does not count.
+    [[assistant("server_error"), assistant()], undefined, "claude result: success"],
+    [[assistant("server_error"), assistant("unknown", { parent_tool_use_id: "t1" })], 500, "claude api error: server_error 500"],
+    // A sign-in or quota class keeps its own path.
+    [[assistant("rate_limit")], 429, "claude result: success"],
+  ];
+  for (const [messages, api_error_status, error] of cases) {
+    const fake = await harness(t, [init(), ...messages, answer("x", { is_error: true, api_error_status }), { note: { exit: 1 } }]);
+    const out = await (await fake.start()).done;
+    assert.equal(out.error, error);
+    assert.ok(!JSON.stringify([out, fake.events]).includes("SENTINEL"));
+  }
+});
+
+test("Claude's own turn limit wins over a transient stderr match", { timeout: 20_000 }, async (t) => {
+  for (const [subtype, error] of [["error_max_turns", "claude result: error_max_turns"], ["error_during_execution", "socket hang up"]]) {
+    const fake = await harness(t, [
+      { note: { stderr: "socket hang up\n" } }, init(), answer("", { subtype, is_error: true }), { note: { exit: 1 } },
+    ], { policy: { transient_errors: ["socket hang up"] } });
+    assert.equal((await (await fake.start()).done).error, error);
+  }
 });
 
 test("Claude gets no subagent tool unless the role allows delegation; review and ask never (#106)", () => {

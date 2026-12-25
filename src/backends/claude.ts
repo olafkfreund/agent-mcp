@@ -68,6 +68,7 @@ type Block = { type: string; text?: string; content?: unknown; id?: string; name
 type Result = {
   subtype: string;
   is_error: boolean;
+  api_error_status?: unknown;
   result?: string;
   structured_output?: unknown;
   usage?: {
@@ -261,6 +262,8 @@ export function claudeAdapter(config: Config): Adapter {
     let transient: string | undefined;
     let usage: Usage | undefined;
     let apiError: Failure | undefined;
+    /** The main thread's last API error class: a fixed word of the CLI, never free text. */
+    let apiClass: string | undefined;
     let interruptTimer: NodeJS.Timeout | undefined;
     let echoTimer: NodeJS.Timeout | undefined;
     // A steer is accepted only once the CLI has echoed the first prompt: an echo is how a late steer is noticed (#205).
@@ -311,6 +314,7 @@ export function claudeAdapter(config: Config): Adapter {
       result = undefined;
       modelUsed = undefined;
       apiError = undefined;
+      apiClass = undefined;
     }
 
     function write(content: string, uuid?: string) {
@@ -353,6 +357,9 @@ export function claudeAdapter(config: Config): Adapter {
       } else if (event.type === "assistant") {
         // The last assistant message decides: a later one without a recognised class clears it (#89).
         apiError = claudeFailure(event.error);
+        if (!event.parent_tool_use_id) {
+          apiClass = typeof event.error === "string" && /^[a-z_]{1,40}$/.test(event.error) ? event.error : undefined;
+        }
         // The main thread's last named model answered; a subagent's or a synthetic one is not it (#208).
         const named = event.message?.model;
         if (!event.parent_tool_use_id && typeof named === "string" && toolName.test(named)) modelUsed = named;
@@ -456,8 +463,8 @@ export function claudeAdapter(config: Config): Adapter {
       // Our signal, or the 143 a child that traps it exits with, counts; any other code the child chose is kept.
       const exit_code = answered && running.stoppedByUs(exit) ? 0 : exit.exit_code;
       const status = cancelled ? "cancelled" : removed && answered && exit_code === 0 ? "succeeded" : "failed";
-      // A signed-out or out-of-quota reply may carry account text: never returned, even when cleanup also failed (#89).
-      const withheld = status === "failed" && apiError !== undefined;
+      // A signed-out or out-of-quota reply may carry account text: never returned, whatever ended the run (#89).
+      const withheld = status !== "succeeded" && apiError !== undefined;
       const final_text = withheld ? "" : result?.result ?? "";
       let structured_output = withheld ? undefined : result?.structured_output;
       if (spec.output_schema && structured_output === undefined && status === "succeeded") {
@@ -467,12 +474,18 @@ export function claudeAdapter(config: Config): Adapter {
           sink({ t: Date.now(), type: "warning", text: "Claude final message is not valid JSON" });
         }
       }
+      const httpStatus = result?.api_error_status;
+      const api = !result?.is_error || apiError ? "" : [
+        apiClass, Number.isInteger(httpStatus) && Number(httpStatus) >= 400 && Number(httpStatus) <= 599 && httpStatus,
+      ].filter(Boolean).join(" ");
+      // A limit the run reached would be reached again, so a stderr match must not get it retried.
+      const limited = String(result?.subtype).startsWith("error_max_");
       // Credentials left on disk outrank every other failure, and are never retried.
-      const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? transient
+      const error = !removed ? "cleanup_failed" : status !== "failed" ? undefined : fatal ?? (limited ? undefined : transient)
         ?? (answered ? "claude exited with an error"
           : !result ? "claude exited before the turn completed"
           : queued.length && result.subtype === "success" && !result.is_error ? "claude ended before a queued follow-up ran"
-          : `claude result: ${result.subtype}`);
+          : api ? `claude api error: ${api}` : `claude result: ${result.subtype}`);
       if (error) sink({ t: Date.now(), type: "error", text: error });
       // cleanup_failed and our own aborts outrank the backend's class.
       const failure = status === "failed" && removed && !fatal ? apiError : undefined;
@@ -504,7 +517,9 @@ export function claudeAdapter(config: Config): Adapter {
           clearTimeout(echoTimer);
           if (!closing) {
             send({ type: "control_request", request_id: randomUUID(), request: { subtype: "interrupt" } });
-            interruptTimer = setTimeout(() => {
+            // Between turns (a steer's echo is awaited) no result will answer the interrupt.
+            if (!pending) next(false);
+            else interruptTimer = setTimeout(() => {
               running.signalGroup("SIGINT");
               interruptTimer = setTimeout(running.terminate, 2_000).unref();
             }, 5_000).unref();

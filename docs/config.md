@@ -450,6 +450,13 @@ previews and logs name the setting without its value.
 Error text patterns that get one retry. Defaults to
 `["connecting to sandbox server"]`. Changes are **loosening**.
 
+For a failed Claude API call the text is `claude api error: <class> <status>`,
+for example `claude api error: server_error 529`; a part Claude Code did not
+report is left out. No default pattern matches it. A match in stderr does not
+retry a Claude run that reached a limit of its own (`error_max_*`), nor an agy
+ACP run that ended with one of agent-mcp's fixed failures (`unsupported: …`,
+`agy acp turn ended: …`).
+
 ### `coder_markers`
 
 Per-backend environment variables set for `implement` children so hooks
