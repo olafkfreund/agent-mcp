@@ -1894,9 +1894,9 @@ test("runs label appends to route memory first, refuses unfinished, refused and 
     const first = await label("routed", "--outcome", "model-fail", "--cause", "SENTINEL-CAUSE");
     assert.equal(first.code, 0, first.stderr);
     const lines = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((raw) => JSON.parse(raw));
-    assert.deepEqual(lines().map(({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend }) =>
-      ({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend })),
-    [{ run_id: "routed", root: "first", rung: "r3", work_class: "implement-step", domain: "security", outcome: "model-fail", tokens: 7, backend: "codex" }]);
+    assert.deepEqual(lines().map(({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend, model }) =>
+      ({ run_id, root: r, rung, work_class, domain, outcome, tokens, backend, model })),
+    [{ run_id: "routed", root: "first", rung: "r3", work_class: "implement-step", domain: "security", outcome: "model-fail", tokens: 7, backend: "codex", model: "sol" }]);
     assert.ok(!readFileSync(log, "utf8").includes("SENTINEL"), "no cause text in the log");
     assert.deepEqual([(await meta("routed")).label.outcome, (await meta("routed")).label.cause], ["model-fail", "SENTINEL-CAUSE"]);
 
@@ -1957,12 +1957,12 @@ test("runs pick, runs next and runs report --by route read route memory and reta
   line("t2", "t2", 1, "r0", "model-fail");
   line("t2b", "t2", 12, "r1", "pass");
   // T4: a retained unlabelled first attempt at r0, then a labelled pass at r3.
-  await plant("t4", 13, "r0");
+  await plant("t4", 13, "r0", { result: { usage: { total_tokens: 100 } } });
   line("t4b", "t4", 14, "r3", "pass");
   // T5: the unlabelled first attempt was pruned; the pass B names it as root.
   line("t5b", "t5", 15, "r3", "pass");
   // T3: a routed run with no label.
-  await plant("t3", 16, "r0");
+  await plant("t3", 16, "r0", { result: { usage: { total_tokens: 30 } } });
   await writeFile(join(stateDir, "route-memory.ndjson"), lines.map((l) => `\n${JSON.stringify(l)}\n`).join(""), { mode: 0o600 });
 
   const report = await run("report", "--since", "2026-12-05T00:00:00Z", "--until", "2026-12-31T00:00:00Z", "--by", "route");
@@ -1971,6 +1971,9 @@ test("runs pick, runs next and runs report --by route read route memory and reta
     `${g.start_rung}>${String(g.pass_rung)}:${g.tasks}t ${g.passes}p ${g.model_failures}m ${g.escalations}e ${g.unlabelled}u`);
   assert.deepEqual(rows, ["r0>null:1t 0p 0m 0e 1u", "r0>r1:2t 2p 2m 2e 0u", "r0>r3:1t 1p 0m 1e 1u", "unknown>r3:1t 1p 0m 0e 0u"]);
   assert.deepEqual(report.json.groups[1].tokens, { sum: 12, observed_attempts: 2 });
+  // An unlabelled attempt brings the tokens of its retained run.
+  assert.deepEqual([report.json.groups[0].tokens, report.json.groups[2].tokens],
+    [{ sum: 30, observed_attempts: 1 }, { sum: 100, observed_attempts: 1 }]);
   assert.equal((await run("report", "--since", "2026-12-05T00:00:00Z", "--by", "model")).code, 2);
 
   // r1 has two passes for w; r0 below it has two model failures, too weak to probe, so the pick is r1.
@@ -1989,6 +1992,12 @@ test("runs pick, runs next and runs report --by route read route memory and reta
   const climbed = await run("next", "t3");
   assert.deepEqual([climbed.code, climbed.json.rung], [0, "r1"]);
   assert.equal((await run("next", "absent")).stderr, "agent-mcp runs next: run_not_found\n");
+
+  // Labelling an unlabelled attempt does not count its tokens twice.
+  const labelled = await run("label", "t4", "--outcome", "model-fail");
+  assert.equal(labelled.code, 0, labelled.stderr);
+  const after = await run("report", "--since", "2026-12-05T00:00:00Z", "--until", "2026-12-31T00:00:00Z", "--by", "route");
+  assert.deepEqual(after.json.groups[2].tokens, { sum: 100, observed_attempts: 1 });
 });
 
 test("a failed isolated ACP probe is refused with the doctor hint, in run and run --dry-run (#126)", { timeout: 30_000 }, async (t) => {

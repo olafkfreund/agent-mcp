@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { z } from "zod";
-import type { Adapter, BackendInfo, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
+import type { Adapter, BackendInfo, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { EVENT_UNHANDLED, UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
@@ -31,8 +31,9 @@ import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
 import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
+import { addUsage, loggedUsage } from "./usage.ts";
 import {
-  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
+  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
   type RouteLabels, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
@@ -190,6 +191,10 @@ type Run = {
   adapter: Adapter;
   transientErrors: string[];
   toolCalls: number;
+  /** The current attempt's newest usage event. */
+  lastUsage?: Usage;
+  /** The sum of the attempts that were retried. */
+  carriedUsage?: Usage;
   /** Denials whose event reached events.ndjson, the first MAX_DENIALS (#123). */
   denials: Denial[];
   /** How many waiting_on writes advise() has queued (#66). */
@@ -413,6 +418,8 @@ export class RunManager {
   private imageRoom = 0;
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
+  /** Tasks (by root) with an automatic retry in admission; one server only, two on one state directory do not see each other. */
+  private readonly retrying = new Set<string>();
   private readonly stateDir: string;
   private readonly quotas = new WeakMap<Adapter, Map<string, { until: number; value: Promise<QuotaWindow[] | undefined> }>>();
   private readonly versions = new WeakMap<Adapter, { key?: string; until: number; value: Promise<string | undefined> }>();
@@ -693,6 +700,7 @@ export class RunManager {
     let gate: Refusal["gate"];
     let floor: RouteLabels["floor"];
     let routed: { root?: string; rung?: string; picked?: string; reasons?: string[] } = {};
+    let claimed: string | undefined;
     let reason: string;
     let release: Run["release"];
     let made: Created | undefined;
@@ -839,8 +847,14 @@ export class RunManager {
       let picked: { rung: string; model: string; effort?: string; reasons: string[] } | undefined;
       if (routing) {
         floor = floorOf(routing, { role, kind, tier: request.tier, domain: labels?.domain });
-        routed.root = await this.rootOf(request.escalated_from, run_id);
+        routed.root = await this.rootOf(request.escalated_from, run_id, labels !== undefined);
         if (auto) {
+          // Claimed before the attempts are read and until this retry is on record: a second one would read the same chain.
+          if (request.escalated_from !== undefined && !dry) {
+            if (this.retrying.has(routed.root)) throw new PolicyError("retry_in_progress", "another retry of this task is being admitted");
+            claimed = routed.root;
+            this.retrying.add(claimed);
+          }
           const target = backend as RoutingBackend;
           const allowed = config.roles[role]?.allowed_models;
           const now = this.now();
@@ -981,6 +995,7 @@ export class RunManager {
       reason = error.reason;
       floor = error.detail?.floor;
     } finally {
+      if (claimed) this.retrying.delete(claimed);
       this.imageRoom -= imageRoom;
       if (!accepted) {
         if (marked) await clearActive(this.stateDir, run_id).catch(() => {});
@@ -1179,6 +1194,7 @@ export class RunManager {
         if (text) append({ t: streamedAt, type: "message_delta", text });
       };
       run.releaseText = () => logText(stream.flush());
+      const unanswered = () => ({ ...emptyOutcome(run.stop!), usage: run.lastUsage });
       const record = (event: RunEvent) => {
         if (run.finishing) return;
         if (event.type === "message_delta") {
@@ -1200,6 +1216,7 @@ export class RunManager {
         event = maskEvent(event);
         if ((event.type === "error" || event.type === "warning") && echoesImage(run.spec, event.text)) event = { ...event, text: IMAGE_ECHO };
         if (event.type === "tool_call") run.toolCalls++;
+        if (event.type === "usage") run.lastUsage = event.usage;
         append(event);
       };
       const append = (event: RunEvent) => {
@@ -1283,9 +1300,9 @@ export class RunManager {
           // A handle that arrives after shutdown gave up on the run is killed at once.
           if (this.closed && run.finishing) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
           if (run.stop) this.stopHandle(run);
-          outcome = await (run.stop ? run.stopping!.then(() => emptyOutcome(run.stop!)) : Promise.race([
+          outcome = await (run.stop ? run.stopping!.then(unanswered) : Promise.race([
             done,
-            run.stopStarted.then(() => run.stopping!).then(() => emptyOutcome(run.stop!)),
+            run.stopStarted.then(() => run.stopping!).then(unanswered),
           ]));
         } catch (error) {
           // Chained into the run's writes, which finish awaits: a slow log must not run into the run's timeout.
@@ -1293,6 +1310,7 @@ export class RunManager {
           run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", logged, run.meta.run_id, run.originalPrompt));
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
             ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
+          outcome.usage = run.lastUsage;
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
         }
         // A stopped backend may still send the rest of a secret: finish() releases its text.
@@ -1329,6 +1347,10 @@ export class RunManager {
         }
         run.settled = false;
         run.outcome = undefined;
+        // Moved, not copied: a stop before the next launch hands this same outcome to finish().
+        run.carriedUsage = addUsage(run.carriedUsage, outcome.usage);
+        outcome = { ...outcome, usage: undefined };
+        run.lastUsage = undefined;
       }
       clearTimeout(timer);
       if (!run.stop) {
@@ -1481,11 +1503,7 @@ export class RunManager {
       // A short prompt is common text: redacting it would mangle answers that merely contain it (#59).
       // oxlint-disable-next-line typescript/no-misused-spread -- the threshold counts Unicode code points
       structured_output: [...prompt].length >= 32 ? redactPrompt(outcome.structured_output, prompt) : outcome.structured_output,
-      usage: outcome.usage && Object.fromEntries(
-        tokenFields
-          .filter((key) => Number.isFinite(outcome.usage?.[key]))
-          .map((key) => [key, outcome.usage?.[key]]),
-      ),
+      usage: addUsage(run.carriedUsage, outcome.usage),
       changed_files,
       tool_calls: run.toolCalls,
       ...(run.denials.length && { denials: run.denials }),
@@ -1669,10 +1687,12 @@ export class RunManager {
 
   /** Undefined means there is no such run; a read that is too slow throws instead. */
   /** A run's task root (#118): its parent's root, from the parent's record or its last log line, else the parent. */
-  private async rootOf(escalated_from: string | undefined, run_id: string): Promise<string> {
+  private async rootOf(escalated_from: string | undefined, run_id: string, routed: boolean): Promise<string> {
     if (escalated_from === undefined) return run_id;
     const unreadable: string[] = [];
     const parent = await this.readRecord(escalated_from, unreadable);
+    // A refused run never started, so it is no attempt; a run without a route is in no task and keeps its plain link.
+    if (routed && parent?.refused) throw new PolicyError("escalated_from_refused", "escalated_from names a refused run; name the attempt itself");
     if (parent) return parent.root ?? parent.run_id;
     const line = (await readAll(this.stateDir)).find(({ run_id: id }) => id === escalated_from);
     if (!line && unreadable.length) throw historyUnreadable();
@@ -1692,7 +1712,7 @@ export class RunManager {
 
   /** `hidden`: an unreadable record without a log line, which may be an attempt of any task (#224). */
   private async routeAttempts(): Promise<{ attempts: RouteAttempt[]; hidden: boolean }> {
-    const lines: RouteAttempt[] = await readAll(this.stateDir);
+    const lines: (RouteAttempt & { tokens?: number })[] = await readAll(this.stateDir);
     const logged = new Set(lines.map(({ run_id }) => run_id));
     await this.ready;
     // A dry run never creates the store, so it may not exist yet.
@@ -1703,6 +1723,7 @@ export class RunManager {
         run_id: meta.run_id, root: meta.root ?? meta.run_id, attempt_at: new Date(meta.created_at).toISOString(),
         backend: meta.request.backend as RoutingBackend, rung: meta.rung, work_class: meta.work_class,
         ...(meta.domain && { domain: meta.domain }),
+        ...(typeof meta.result?.usage?.total_tokens === "number" && { tokens: meta.result.usage.total_tokens }),
       });
     }
     return { attempts: lines, hidden: unreadable.some((id) => !logged.has(id)) };
@@ -1731,6 +1752,7 @@ export class RunManager {
     const routing = this.routing();
     const meta = await this.meta(id);
     if (!meta) throw new PolicyError("run_not_found", "unknown run id");
+    if (meta.refused) throw new PolicyError("run_refused", "a refused run is no attempt");
     const { kind } = meta.request;
     const role = (meta.request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer")) as Role;
     const floor = floorOf(routing, { role, kind, tier: meta.tier, domain: meta.domain });
@@ -1753,12 +1775,17 @@ export class RunManager {
     if (!terminal(meta.state)) throw new PolicyError("run_not_finished", "only a finished run can be labelled");
     if (meta.refused) throw new PolicyError("run_refused", "a refused run cannot be labelled");
     if (!meta.rung || !meta.work_class) throw new PolicyError("not_routed", "the run has no rung or work class");
+    // meta.reason is backend_failed on such a run; the classified code is on the result.
+    if (outcome === "model-fail" && (meta.result?.error === "quota_exhausted" || meta.result?.error === "auth_required")) {
+      throw new PolicyError("label_conflicts_with_failure", "the run ended for quota or sign-in, not the model; label it env-fail");
+    }
     const now = this.now();
     const tokens = meta.result?.usage?.total_tokens;
     await appendLabel(this.stateDir, {
       date: new Date(now).toISOString(), run_id: meta.run_id, root: meta.root ?? meta.run_id,
       attempt_at: new Date(meta.created_at).toISOString(), backend: meta.request.backend as RoutingBackend,
       rung: meta.rung, work_class: meta.work_class, ...(meta.domain && { domain: meta.domain }), outcome,
+      model: meta.model, ...(meta.effort !== undefined && { effort: meta.effort }),
       ...(typeof tokens === "number" && { tokens }),
     });
     const label = { outcome, ...(cause && { cause }), at: now };
@@ -1855,8 +1882,10 @@ export class RunManager {
       const decision: Verdict = decided?.verdict ?? { status: "cancelled", reason: "cancelled", workspace_unverified: true };
       const backend = run.meta.request.review_by;
       answer = outcome?.final_text;
+      const usage = outcome ? undefined : addUsage(run.carriedUsage, run.lastUsage);
       changes = {
         state: decision.status, reason: decision.reason, verdict: decision,
+        ...(usage && { result: { changed_files: [], usage } }),
         ...(outcome && {
           session_id: outcome.session_id ?? run.handle?.sessionId(), result: this.resultFields(run, outcome, decided!.files),
           ...(backend && {
@@ -2683,8 +2712,10 @@ export class RunManager {
       return;
     }
     const decision: Verdict = { status: "failed", reason: "server_exited", workspace_unverified: true };
+    const usage = await loggedUsage(join(this.dir(run_id), "events.ndjson"));
     await atomicMeta(this.dir(run_id), {
       ...current, waiting_on: undefined, state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
+      ...(usage && { result: { changed_files: [], ...current.result, usage } }),
     });
   }
 }

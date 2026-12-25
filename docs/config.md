@@ -578,13 +578,17 @@ no route memory, and runs behave as before.
 
 2 to 16 rungs, cheapest first. Each rung has a unique `id` and a pair
 `{ "model", "effort" }` for at least one of `claude`, `codex` and `agy`.
-`effort` is optional (agy puts the effort in the model name); a rung without
-it matches its model at any effort. Rung order is the cost order.
+`effort` is optional (agy puts the effort in the model name). A pair is on the
+ladder only when its effort matches the rung's exactly, so a rung without an
+effort matches only a run without one, and a role's default `effort` counts as
+the run's. Rung order is the cost order.
 
 ### `start`
 
 The cold-start rung per tier: `light`, `standard` and `heavy`. A run with
-no tier, or a tier without an entry, starts at `standard`.
+no tier, or a tier without an entry, starts at `standard`. History picks below
+the start rung freely, but above it only on model failures: passes on dearer
+rungs alone do not raise a pick.
 
 ### `floors`
 
@@ -596,6 +600,8 @@ is **loosening**.
 ### `memory_days`
 
 How far back route memory is read when picking a rung. Defaults to `90`.
+Within that window only a rung's ten newest `pass` and `model-fail` labels
+count, and only those of the rung's current pair.
 Retries count every label of their task whatever its age.
 
 A worked example: the managed role table as a ladder. Every model the roles
@@ -626,8 +632,10 @@ use is on it, so no current role pair is `off_ladder`.
 ```
 
 Labels go to `route-memory.ndjson` in the state directory (mode 0600), one line
-per `agent-mcp runs label`, with no prompt, path or cause text. Run pruning
-never touches it. See [routing](tools.md#routing).
+per `agent-mcp runs label`, with the run's model and effort and no prompt, path
+or cause text. Changing a rung's pair retires its labels; a line from an earlier
+version names no model and always counts. Run pruning never touches it. See
+[routing](tools.md#routing).
 
 ## Per-project policy (`.agent-mcp.json`)
 

@@ -119,7 +119,7 @@ Listing entries that aren't plain names are dropped.
 | `service_tier` | no | Codex only. `default` or `priority` overrides the role's tier. If neither the run nor the role sets a tier, Codex uses its configured tier |
 | `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
 | `route` | no | `"<work_class>"` or `"<work_class>/<domain>"`, each part like `tier`. Without `model` and `effort` it asks for the [automatic pick](#routing); with either it only labels the run and sets its floors |
-| `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names |
+| `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names. A run with a `route` names the attempt itself, never a refused run (`escalated_from_refused`) |
 | `mode` | no | can only lower the role's permissions |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
@@ -366,7 +366,8 @@ review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`), `skills?` (`[{ name, path, bytes, sha256 }]`, never the skill text), `tool_calls?` (how many tool calls the backend reported; `0` means
 the child used none: a run that had to read files and reports `0` didn't
 look, so rerun it or use a higher effort), `denials?` and `log` (the
-events resource). The prompt is redacted from `structured_output` when it is
+events resource). `usage` includes the attempt before a transient retry; a
+run stopped without an answer from the backend keeps what it last reported. The prompt is redacted from `structured_output` when it is
 at least 32 characters; paths and `session_id` are never redacted. A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
 a verdict, `reason` is the stored reason, so a run that failed before it
@@ -476,7 +477,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
-`no_rung`, `routing_blocked`, `label_missing`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
 
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
@@ -577,17 +578,30 @@ keeps its reviewer pair and inherits the parent's `tier` and domain; its refusal
 (`reason` and `run_id`), and `run_result` on that `run_id` gives the floor.
 
 A `route` without `model` and `effort` picks a rung from route memory: the cheapest rung with at least two
-passes and more passes than model failures, one rung lower if that is untested, else the tier's start rung,
-always raised to the floor. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
+passes and more passes than model failures, one rung lower if that is untested. Without one it climbs above
+the highest rung that is too weak (two or more model failures and no more passes than failures), else it takes
+the tier's start rung, always raised to the floor. History goes below the start rung freely, but above it (or
+above a higher floor) only when a rung in between is too weak. When the top rung is too weak the pick stays
+there if it is the start rung (or a higher floor), or if a rung from there up is too weak as well, else it takes
+the start rung (raised to the floor); model failures never make it `no_rung`,
+which means only that no rung from there up has a pair for this backend that the role allows. Only a rung's ten newest `pass` and `model-fail` labels of its current pair count;
+a label without a stored model, from an earlier version, always counts. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
 the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
 three failures or two model failures. Rungs whose model the role's `allowed_models` leaves out are skipped, and
 a dry run lists them in `reasons`; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is
 `label_missing`. A retry is refused with `routing_history_unreadable` while an unreadable run record without a label may
-be one of its attempts. Without a routing block
+be one of its attempts. A refused run is no attempt:
+a retry with a `route` that names one in `escalated_from` is refused with `escalated_from_refused`, so name the
+attempt itself; `runs next` on one is `run_refused`. One automatic retry of a task is admitted at a time: a second
+one meanwhile is refused at once with `retry_in_progress`, so wait for the first and label it. This holds within one
+server only; two servers on one state directory can still both start a retry. A run without a `route` is in no task and keeps the plain
+link. Without a routing block
 the pick is `routing_unconfigured`.
 
 Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
-A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
+`model-fail` is refused with
+`label_conflicts_with_failure` on a run that ended with `quota_exhausted` or `auth_required`;
+label such a run `env-fail`. A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
 `picked`, and a labelled run its `label`, on `run_result` and `runs_list`.
 
 ## Tool errors
@@ -829,12 +843,23 @@ has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
 integers separately, including recorded zeroes. A field with no observations
 has a `null` sum. A native Codex review records no usage (one recording, Codex 0.172), so it is not counted here unless
 it took a follow-up, which is an ordinary turn with usage. Usage reported on a Codex sub-agent's own thread is not added
-to the run; whether the parent's total includes it was not checked against a live Codex. An empty window returns `groups: []`. A scan error or
+to the run; whether the parent's total includes it was not checked against a live Codex.
+
+A run's figures include the attempt before a transient
+retry, and a run stopped without an answer from the backend counts with what it
+last reported, also when its server closed or died before it ended. For Claude
+and agy that is their last finished turn. After a transient retry, a dead
+server's run has only the figures of the last attempt that reported any.
+
+A group's `model` is the requested one. `models_used` counts its runs by the
+model that answered, for runs that recorded one; a group with none has no such
+field. A group's tokens are not split by answering model. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
 
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`
 (#118). A task is one `root` and is in the window when its newest attempt is. Its start rung is the root
 attempt's own, or `unknown` once that attempt is neither retained nor labelled. Columns: `tasks`, `passes`,
 `model_failures`, `escalations`, `unlabelled` (attempts with no label) and `tokens` (`sum`, `observed_attempts`).
+`tokens` covers unlabelled attempts too, chained reviews included, while their run is retained.
 `runs pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K]` prints the pick with its
 floor and reasons; `runs next <id>` prints the rung a retry of that run's task would get, or why it stops.

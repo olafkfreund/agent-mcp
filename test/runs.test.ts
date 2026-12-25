@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
+import { readAll } from "../src/route-memory.ts";
+import { aggregate } from "../src/report.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
@@ -41,7 +43,7 @@ const live = (pid: number) => {
 };
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
-  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta"
+  ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta" | "killAfterMs"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -982,6 +984,23 @@ test("terminal status waits a second through a queued run's start and first even
   assert.deepEqual(status.events, [{ t: 1, type: "message_delta" }]);
 });
 
+test("usage report counts the models that answered, and only names that pass the stored test", () => {
+  const record = (model_used?: string) => ({
+    state: "succeeded", finished_at: 1, model: "opus", request: { backend: "claude" }, result: { model_used },
+  }) as unknown as Meta;
+  const [group, ...rest] = aggregate(
+    [record("claude-opus-a"), record("claude-opus-b"), record("not a name")], 0, 2,
+  ).groups;
+  assert.deepEqual([rest.length, group?.model, group?.runs, group?.models_used],
+    [0, "opus", 3, Object.assign(Object.create(null), { "claude-opus-a": 1, "claude-opus-b": 1 })]);
+  // Names every object inherits pass the stored test too.
+  for (const name of ["constructor", "__proto__"]) {
+    const used = aggregate([record(name), record(name)], 0, 2).groups[0]?.models_used;
+    assert.equal(JSON.stringify(used), `{"${name}":2}`);
+  }
+  assert.ok(!("models_used" in aggregate([record()], 0, 2).groups[0]!));
+});
+
 test("usage report aggregates the whole retained window by backend, model and tier", async (t) => {
   const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
   const started = await manager.start(
@@ -1293,6 +1312,88 @@ test("only transient failures retry, at most once", async (t) => {
     assert.ok(!Object.hasOwn(meta, "escalated_from"));
     assert.equal((await readFile(join(root, "spawns"), "utf8")).trim().split("\n").length, expected);
   }
+});
+
+function usageAdapter(attempts: { tokens?: number; event?: number; error?: string; hang?: boolean; throws?: boolean }[]) {
+  const adapter = fakeAdapter();
+  const calls = { count: 0 };
+  adapter.start = async (_spec, sink) => {
+    const attempt = attempts[Math.min(calls.count++, attempts.length - 1)];
+    const reported = attempt.event ?? attempt.tokens;
+    if (reported !== undefined) sink({ t: 1, type: "usage", usage: { total_tokens: reported } });
+    const done = deferred<BackendOutcome>();
+    if (!attempt.hang) {
+      done.resolve({
+        status: attempt.error ? "failed" : "succeeded", exit_code: attempt.error ? 1 : 0, signal: null, final_text: "done",
+        denied_actions: [], error: attempt.error, usage: attempt.tokens === undefined ? undefined : { total_tokens: attempt.tokens },
+      });
+    }
+    return {
+      pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: attempt.throws ? Promise.reject(new Error("adapter broke")) : done.promise,
+    };
+  };
+  return { adapter, calls };
+}
+
+test("a run's usage covers the attempt before a transient retry, and only what an outcome reported", async (t) => {
+  const failed = { tokens: 1200, error: "connecting to sandbox server" };
+  for (const [attempts, total, state = "succeeded"] of [
+    [[failed, { tokens: 15 }], 1215],
+    [[failed, {}], 1200],
+    // An adapter that throws returns no outcome, so its last report stands.
+    [[{ event: 900, throws: true }], 900, "failed"],
+    // Codex drops wrong figures on purpose: the event log never patches an outcome the adapter returned.
+    [[{ event: 900 }], undefined],
+  ] as const) {
+    const { manager, request, stateDir } = await setup(t, usageAdapter([...attempts]).adapter);
+    const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    assert.equal(meta.state, state);
+    assert.equal(meta.result.usage?.total_tokens, total);
+  }
+});
+
+test("a cancelled run the backend did not answer keeps its last reported usage", async (t) => {
+  for (const [attempts, total] of [
+    [[{ event: 900, hang: true }], 900],
+    // A retry that reported nothing yet: the first attempt counts once.
+    [[{ tokens: 1200, error: "connecting to sandbox server" }, { hang: true }], 1200],
+  ] as const) {
+    const { adapter, calls } = usageAdapter([...attempts]);
+    const { manager, request, stateDir } = await setup(t, adapter);
+    const id = idOf(await manager.start(request, deadline()));
+    await until(async () => calls.count, (count) => count === attempts.length);
+    await manager.cancel(id, deadline());
+    const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+    assert.deepEqual(meta.result.usage, { total_tokens: total });
+  }
+});
+
+test("a stop before the retry launches counts the failed attempt's usage once", async (t) => {
+  const { adapter, calls } = usageAdapter([{ tokens: 1200, error: "connecting to sandbox server" }]);
+  const version = adapter.version;
+  const entered = deferred<void>();
+  const released = deferred<void>();
+  adapter.version = async (binary) => {
+    if (calls.count === 1) {
+      entered.resolve();
+      await released.promise;
+    }
+    return version(binary);
+  };
+  const { root, cwd, manager, request, stateDir } = await setup(t, adapter);
+  const linked = join(root, "worker");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await entered.promise;
+  await manager.cancel(id, deadline(500));
+  released.resolve();
+  const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+  assert.equal(calls.count, 1);
+  assert.deepEqual(meta.result.usage, { total_tokens: 1200 });
 });
 
 test("a fork that got its session is not retried, one that never did is (#202), a compacting run never is (#209)", async (t) => {
@@ -4332,6 +4433,25 @@ test("index reconcile reaps indexed orphans, skips mismatched run_ids and symlin
   assert.equal(await stateOf("mismatched"), "running");
 });
 
+test("a reaped orphan keeps the last usage its log reported", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const orphan = {
+    state: "running", owner: { pid: 2 ** 22 - 3, start_time: "1" }, created_at: 1,
+    request: { backend: "agy", kind: "ask", cwd: "/" },
+  };
+  await plant("counted", orphan);
+  await plant("uncounted", orphan);
+  const used = (total_tokens: number) => `${JSON.stringify({ t: 0, type: "usage", usage: { total_tokens } })}\n`;
+  await writeFile(join(runs, "counted", "events.ndjson"), `${used(400)}${used(900)}{"t":0,"type":"usa`);
+
+  await new RunManager({ config, adapters: new Map(), stateDir, reconcileOnStart: false }).reconcile(deadline());
+  const counted = await readJson<Meta>(join(runs, "counted", "meta.json"));
+  const uncounted = await readJson<Meta>(join(runs, "uncounted", "meta.json"));
+  assert.deepEqual([counted?.reason, counted?.result?.usage], ["server_exited", { total_tokens: 900 }]);
+  assert.deepEqual([uncounted?.reason, uncounted?.result], ["server_exited", undefined]);
+});
+
 test("a failed review rescan leaves the reviewing parent's lock in place", { skip: !linux }, async (t) => {
   const { runs, plant } = await pruneStore(t);
   const stateDir = join(runs, "..");
@@ -4938,6 +5058,46 @@ test("routing: an automatic run records route, root, rung and picked, and runs l
   assert.deepEqual([listed.rung, listed.label?.outcome], ["r0", "pass"]);
 });
 
+test("routing: a run that ended for quota or sign-in refuses model-fail and takes the other labels", async (t) => {
+  const { manager, request, adapters, stateDir } = await routed(t);
+  const base = adapters.get("agy")!;
+  for (const failure of ["quota_exhausted", "auth_required"] as const) {
+    adapters.set("agy", { ...base, start: async (spec, sink) => {
+      const handle = await base.start(spec, sink);
+      return { ...handle, done: handle.done.then((outcome) => ({ ...outcome, status: "failed" as const, failure })) };
+    } });
+    const id = idOf(await manager.start({ ...request, route: "ask", tier: "light" }, deadline()));
+    await statusIs(manager, id, "failed");
+    assert.equal((await manager.result(id, deadline()))?.error, failure);
+    const before = await readAll(stateDir);
+    await assert.rejects(manager.label(id, "model-fail"), { reason: "label_conflicts_with_failure" }, failure);
+    assert.deepEqual(await readAll(stateDir), before, failure);
+    assert.equal((await manager.label(id, "env-fail")).outcome, "env-fail");
+    assert.equal((await manager.label(id, "pass")).outcome, "pass");
+  }
+});
+
+test("routing: a refused run is no attempt: a routed retry cannot name it and runs next refuses it", async (t) => {
+  const { manager, request, starts } = await routed(t, { floors: { roles: { explorer: "r2" } } });
+  const first = idOf(await manager.start({ ...request, route: "ask" }, deadline()));
+  await statusIs(manager, first, "succeeded");
+  await manager.label(first, "brief-fail");
+  const refused = wire(await manager.start({ ...request, route: "ask", model: "cheap", escalated_from: first }, deadline()));
+  assert.equal(refused.reason, "below_floor");
+  const retry = { ...request, route: "ask", escalated_from: refused.run_id as string };
+  for (const pair of [{}, { model: "big" }]) {
+    assert.equal((await dryStart(manager, { ...retry, ...pair })).reason, "escalated_from_refused");
+    const real = wire(await manager.start({ ...retry, ...pair }, deadline()));
+    assert.deepEqual([real.reason, real.refused], ["escalated_from_refused", true]);
+  }
+  assert.equal(starts(), 1, "no retry started");
+  // Without a route a run is in no task, so its link stays a plain link.
+  const unrouted = await dryStart(manager, { ...request, tier: "light", model: "big", escalated_from: refused.run_id as string });
+  assert.equal(unrouted.admitted, true);
+  await assert.rejects(manager.routeNext(refused.run_id as string), { reason: "run_refused" });
+  assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: first })).admitted, true);
+});
+
 test("routing: retries follow the chain by root, rise to a raised floor and stop after model failures", async (t) => {
   const { manager, request, stateDir } = await routed(t, { floors: { tiers: { heavy: "r3" } } });
   const plant = async (id: string, meta: Partial<Meta>) => {
@@ -4965,6 +5125,47 @@ test("routing: retries follow the chain by root, rise to a raised floor and stop
   assert.deepEqual([raised.model, raised.rung], ["big", "r3"]);
   await remember(stateDir, "gone-c", { root: "gone-a", outcome: "model-fail", rung: "r1" });
   assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: "gone-c" })).reason, "routing_blocked");
+});
+
+test("routing: one automatic retry of a task is admitted at a time", async (t) => {
+  const { manager, adapters, request, stateDir, starts } = await routed(t);
+  const adapter = adapters.get("agy")!;
+  const reading = deferred<void>();
+  const quota = deferred<[]>();
+  let checked = 0;
+  adapters.set("agy", {
+    ...adapter,
+    capabilities: (spec) => { checked++; return adapter.capabilities(spec); },
+    quota: () => { reading.resolve(); return quota.promise; },
+  });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await remember(stateDir, "gone-a", { outcome: "brief-fail" });
+  await remember(stateDir, "gone-b", { outcome: "brief-fail" });
+  const retry = { ...request, route: "ask", escalated_from: "gone-a" };
+  const first = manager.start(retry, deadline(20_000));
+  await reading.promise;
+  // The quota read is still held, so this answer did not wait for the first retry.
+  assert.equal(wire(await manager.start(retry, deadline(20_000))).reason, "retry_in_progress");
+  assert.equal(wire(await manager.start(retry, deadline(20_000))).reason, "retry_in_progress", "a refused retry frees no claim");
+  // Both wait on the same cached quota read, past the routing step.
+  const dry = dryStart(manager, retry, deadline(20_000));
+  const other = manager.start({ ...retry, escalated_from: "gone-b" }, deadline(20_000));
+  await until(() => checked, (count) => count === 3);
+  quota.resolve([]);
+  await statusIs(manager, idOf(await first), "succeeded");
+  assert.equal((await dry).admitted, true);
+  await statusIs(manager, idOf(await other), "succeeded");
+  assert.equal(wire(await manager.start(retry, deadline())).reason, "label_missing");
+  assert.equal(starts(), 2);
+});
+
+test("routing: a retry refused after its claim leaves the task free for the next one", async (t) => {
+  const { manager, adapters, request, stateDir } = await routed(t);
+  adapters.set("agy", { ...adapters.get("agy")!, quota: async () => [{ name: "weekly", used_percent: 100 }] });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await remember(stateDir, "gone-a", { outcome: "brief-fail" });
+  const retry = { ...request, route: "ask", escalated_from: "gone-a" };
+  for (let i = 0; i < 2; i++) assert.equal(wire(await manager.start(retry, deadline())).reason, "quota_exhausted");
 });
 
 test("routing: batch members, routed or tier-only, meet the floor", async (t) => {
@@ -5139,6 +5340,26 @@ test("an abandoned run keeps its logged denials (#123)", { skip: !linux }, async
   const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
   assert.equal(meta.state, "cancelled");
   assert.deepEqual(meta.result.denials, [{ name: "tool0", kind: "command", program: "git" }]);
+});
+
+test("an abandoned run keeps its last reported usage", { skip: !linux }, async (t) => {
+  for (const [attempts, total] of [
+    [[{ event: 900, hang: true }], 900],
+    // The attempt before a transient retry counts too.
+    [[{ tokens: 1200, error: "connecting to sandbox server" }, { event: 300, hang: true }], 1500],
+  ] as const) {
+    const { adapter, calls } = usageAdapter([...attempts]);
+    const start = adapter.start;
+    // A backend that never answers the stop either: nothing is decided when shutdown gives up.
+    adapter.start = async (spec, sink) => ({ ...await start(spec, sink), cancel: () => new Promise<void>(() => {}) });
+    const { manager, request, stateDir } = await setup(t, adapter, { killAfterMs: 2000 });
+    const id = idOf(await manager.start(request, deadline()));
+    await until(async () => calls.count, (count) => count === attempts.length);
+    await manager.shutdown({ deadlineAt: Date.now() + 100 });
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    assert.equal(meta.state, "cancelled");
+    assert.deepEqual(meta.result?.usage, { total_tokens: total });
+  }
 });
 
 test("a denial whose event append fails is not listed (#123)", async (t) => {

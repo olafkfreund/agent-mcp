@@ -77,8 +77,11 @@ A tiered handoff passes `tier` and `route: "<work class>[/<domain>]"`, with no
 
 > A `route` without `model` and `effort` picks a rung from route memory: the
 > cheapest rung with at least two passes and more passes than model failures,
-> one rung lower if that is untested, else the tier's start rung, always raised
-> to the floor.
+> one rung lower if that is untested. Without one it climbs above the highest
+> rung that is too weak (two or more model failures and no more passes than
+> failures), else it takes the tier's start rung, always raised to the floor.
+> History goes below the start rung freely, but above it (or above a higher
+> floor) only when a rung in between is too weak.
 
 Floors stop a run from going too low. Set domain floors, in
 `routing.floors.domains`, for risky work such as security, secrets and deploys.
@@ -105,7 +108,9 @@ A failed attempt is triaged first. The class decides the label.
 |---|---|
 | Capability: the model could not do it | `model-fail` |
 | Plan gap: the brief was wrong or incomplete | `brief-fail` |
-| Environment or flaky check | `env-fail` |
+| Environment or flaky check, out of quota or signed out | `env-fail` |
+
+`model-fail` is refused on a run that ended out of quota or signed out.
 
 Before a retry, ask for the next rung:
 
@@ -174,6 +179,8 @@ agent-mcp runs report --since 2026-11-14T00:00:00Z --until 2026-12-14T15:51:26Z
 
 Token sums cover only runs that reported usage. Each token field has an
 `observed_runs` count, so compare it with `runs` before you read a sum.
+Runs from this version on include the attempt before a transient retry in their
+totals; older records do not.
 [Tools](tools.md#usage-reports) lists every column.
 
 ## Onboarding a teammate
