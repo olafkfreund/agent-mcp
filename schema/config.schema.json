@@ -176,6 +176,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -489,6 +492,9 @@
                   "additionalProperties": false
                 },
                 "web": {
+                  "type": "boolean"
+                },
+                "project_settings": {
                   "type": "boolean"
                 },
                 "fallback_models": {
@@ -806,6 +812,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -1119,6 +1128,9 @@
                   "additionalProperties": false
                 },
                 "web": {
+                  "type": "boolean"
+                },
+                "project_settings": {
                   "type": "boolean"
                 },
                 "fallback_models": {

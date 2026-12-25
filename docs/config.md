@@ -252,6 +252,34 @@ a caller picks the role. A chained review uses the `reviewer` role's setting.
 Any change is **loosening**. See
 [security.md](security.md) before turning it on.
 
+#### `project_settings`
+
+Claude only: whether a run loads the settings of the checkout it runs in.
+Default `false`. Those settings hold hooks and `env`, which run outside every
+sandbox, on `review` and `ask` runs too. A role with `true` runs the hooks of
+**any** checkout it is pointed at.
+
+Left out or `false` (`--setting-sources user`), a run
+
+- **drops** the checkout's `.claude/settings.json` and
+  `.claude/settings.local.json` with their hooks, `env`, permission rules and
+  plugins, its `.mcp.json` servers, its agents, skills and commands, and
+  `CLAUDE.local.md`. Permission rules you saved in
+  `.claude/settings.local.json` yourself are dropped too, and an `agent`
+  defined by the project needs `true`;
+- **keeps** the checkout's `CLAUDE.md` with its `@` imports,
+  `.claude/CLAUDE.md` and `.claude/rules/`, your own user settings, agents,
+  skills and `CLAUDE.md`, and managed settings in `/etc/claude-code`.
+
+A `review` or `ask` run in a subfolder also loads the `CLAUDE.md` files from
+the checkout's top down. An `implement` run in a subfolder loads only its own
+folder's and logs a warning: Claude may edit an added folder without asking.
+`CLAUDE.md` files above the checkout are not loaded. With
+`child_mcp: "inherit"` your local-scope MCP servers are still passed on.
+
+Config only: neither a run request nor a project file can set it. Turning it
+on is **loosening**; turning it off or removing it is **safe**.
+
 #### `fallback_models`
 
 Claude only: 1 to 3 models Claude Code tries in order when the role's model

@@ -418,3 +418,11 @@ test("a Claude role's fallback models: 1 to 3 plain names, each in allowed_model
   assert.equal(parse(["sonnet", "haiku"], ["opus", "sonnet"]), false);
   assert.equal(configSchema.safeParse({ roles: { worker: { codex: { model: "m", fallback_models: ["a"] } } } }).success, false);
 });
+
+test("project_settings is a boolean of a Claude binding only", () => {
+  const parse = (backend: string, project_settings: unknown) =>
+    configSchema.safeParse({ roles: { worker: { [backend]: { model: "m", project_settings } } } }).success;
+  assert.deepEqual([true, false, "yes"].map((value) => parse("claude", value)), [true, true, false]);
+  assert.equal(parse("codex", true), false);
+  assert.equal(parse("agy", true), false);
+});

@@ -74,6 +74,7 @@ const used = { usage: { input_tokens: 1, output_tokens: 1 } };
 const isUsage = (event: RunEvent) => event.type === "usage";
 const warnings = (events: RunEvent[]) => events.flatMap((event) => event.type === "warning" ? [event.text] : []);
 const valueOf = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
+const valuesOf = (argv: string[], flag: string) => argv.filter((_, at) => argv[at - 1] === flag);
 
 const readTools = "Bash,Read,Glob,Grep,ToolSearch";
 const writeTools = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,LSP";
@@ -155,7 +156,7 @@ test("Claude ask maps argv and stdin, writes private files and closes stdin", { 
   assert.deepEqual((await fake.runs())[0], [
     "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--model", "claude-haiku-5-5",
     "--permission-mode", "plan", "--settings", join(fake.cwd, "settings.json"), "--replay-user-messages",
-    "--strict-mcp-config", "--mcp-config", join(fake.cwd, "mcp.json"), "--effort", "low",
+    "--setting-sources", "user", "--add-dir", await realpath(fake.cwd), "--strict-mcp-config", "--mcp-config", join(fake.cwd, "mcp.json"), "--effort", "low",
     "--append-system-prompt", "Answer only.", "--system-prompt-snapshot", "off",
     "--exclude-dynamic-system-prompt-sections", "--tools", readTools, "--disable-slash-commands",
   ]);
@@ -272,7 +273,7 @@ test("Claude may read assigned skill directories but never edit them, beside cre
     deny: ["Read(//tmp/cred)", "Edit(//tmp/cred)", "Edit(//skills/a)", "Edit(//skills/b)"],
   });
   const [argv] = await fake.runs();
-  assert.ok(!argv.includes("--add-dir"));
+  assert.deepEqual(valuesOf(argv, "--add-dir"), [await realpath(fake.cwd)]);
 });
 
 const sentinel = "SENTINEL-account@example.invalid";
@@ -339,6 +340,84 @@ test("Claude's local scope is looked up under the main checkout in git, and unde
 
   await writeFile(at(".claude.json"), JSON.stringify({ projects: { [at("plain")]: { mcpServers: { db: server("parent") } } } }));
   await assert.rejects(fake.start({ cwd: at("plain/sub"), child_mcp: ["db"] }), /the allowlist cannot be enforced/);
+});
+
+const claudeMdVar = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
+
+test("Claude loads no project settings but keeps CLAUDE.md, unless the role opts in", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  for (const kind of ["ask", "review", "implement"] as const) {
+    await (await fake.start({ kind })).done;
+    const argv = (await fake.runs()).at(-1)!;
+    assert.deepEqual(valuesOf(argv, "--setting-sources"), ["user"], kind);
+    assert.deepEqual(valuesOf(argv, "--add-dir"), [await realpath(fake.cwd)], kind);
+    // --add-dir takes every word up to the next flag.
+    assert.match(argv[argv.lastIndexOf("--add-dir") + 2], /^--/, kind);
+    assert.ok(JSON.parse(await fake.read("env.json")).includes(claudeMdVar), kind);
+
+    await (await fake.start({ kind, project_settings: true })).done;
+    const opted = (await fake.runs()).at(-1)!;
+    assert.ok(!opted.includes("--setting-sources") && !opted.includes("--add-dir"), kind);
+    assert.ok(!JSON.parse(await fake.read("env.json")).includes(claudeMdVar), kind);
+  }
+  assert.deepEqual(warnings(fake.events), []);
+});
+
+test("Claude below the checkout's top: a read-only run adds the folders above it, an implement run only warns", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  const top = join(await realpath(fake.cwd), "repo");
+  const cwd = join(top, "a", "b");
+  await mkdir(cwd, { recursive: true });
+  await git(top, ["init", "-q"]);
+  const folders = async (overrides: Partial<RunSpec>) => {
+    fake.events.length = 0;
+    await (await fake.start({ cwd, ...overrides })).done;
+    return valuesOf((await fake.runs()).at(-1)!, "--add-dir");
+  };
+  for (const kind of ["ask", "review"] as const) {
+    assert.deepEqual(await folders({ kind }), [top, join(top, "a"), cwd], kind);
+    assert.deepEqual(warnings(fake.events), [], kind);
+  }
+  assert.deepEqual(await folders({ kind: "implement" }), [cwd]);
+  assert.deepEqual(warnings(fake.events), ["CLAUDE.md files above the run's folder are not loaded"]);
+  assert.deepEqual(await folders({ kind: "implement", cwd: top }), [top]);
+  assert.deepEqual(warnings(fake.events), []);
+  assert.deepEqual(await folders({ kind: "implement", project_settings: true }), []);
+  assert.deepEqual(warnings(fake.events), []);
+
+  // A git config that puts the work tree somewhere else adds nothing but the run's folder.
+  await git(top, ["config", "core.worktree", await realpath(tmpdir()) + "/elsewhere"]);
+  assert.deepEqual(await folders({ kind: "ask" }), [cwd]);
+});
+
+test("Claude with child_mcp inherit gets every local-scope server, which user-only sources would drop", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  const start = async (overrides: Partial<RunSpec> = {}) => {
+    await rm(join(fake.cwd, "mcp-seen"), { force: true });
+    assert.equal((await (await fake.start({ child_mcp: "inherit", ...overrides })).done).status, "succeeded");
+    assert.ok(!fake.exists("mcp.json"));
+    const argv = (await fake.runs()).at(-1)!;
+    assert.ok(!argv.includes("--strict-mcp-config"));
+    return valuesOf(argv, "--mcp-config");
+  };
+  assert.deepEqual(await start(), [], "no .claude.json");
+  await claudeJson(fake.cwd, fake.cwd, { mcpServers: { user: server("u") } });
+  assert.deepEqual(await start(), [], "no local servers");
+
+  const local = { one: server("1"), two: server("2") };
+  await claudeJson(fake.cwd, fake.cwd, { mcpServers: { user: server("u") }, local });
+  assert.deepEqual(await start(), [join(fake.cwd, "mcp.json")]);
+  assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: local });
+  assert.equal(await fake.read("mcp-seen-mode"), "600\n");
+  assert.deepEqual(await start({ project_settings: true }), [], "Claude loads local scope itself");
+
+  const broken = claudeAdapter(configSchema.parse({ backends: { claude: { binary: join(fake.cwd, "missing") } } }));
+  await assert.rejects(broken.start({ ...fake.spec, child_mcp: "inherit" }, () => {}));
+  assert.ok(!fake.exists("mcp.json"));
+
+  await writeFile(join(fake.cwd, ".claude.json"), `{"oauthAccount": "${sentinel}`);
+  await assert.rejects(fake.start({ child_mcp: "inherit" }),
+    { message: "Claude MCP server definitions cannot be read; the allowlist cannot be enforced" });
 });
 
 test("Claude reads CLAUDE_CONFIG_DIR instead of HOME when it is set", { timeout: 20_000 }, async (t) => {

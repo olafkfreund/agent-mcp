@@ -68,6 +68,8 @@ const role = z
       sandbox: z.never().optional(),
       lean: claudeLean.optional(),
       web: z.boolean().optional(),
+      // Off, a run ignores the checkout's settings, hooks and .mcp.json and keeps its CLAUDE.md.
+      project_settings: z.boolean().optional(),
       // Tried in order when the model is overloaded, on unrouted runs only (#208). Claude Code splits the flag on commas.
       fallback_models: z.array(z.string().regex(/^\w[\w.:@/-]{0,63}$/)).min(1).max(3).optional(),
     }).optional(),

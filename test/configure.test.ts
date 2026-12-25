@@ -72,6 +72,7 @@ test("the loosening table covers every config schema path", () => {
     add(`${lean}.slash_commands`, false, true);
     add(`${prefix}.claude.fallback_models`, ["a", "b"], ["a"]);
     add(`${prefix}.claude.web`, false, true);
+    add(`${prefix}.claude.project_settings`, false, true);
     add(`${prefix}.codex.web`, false, true);
   }
   add("skills", { folders: ["/a"] }, undefined);
@@ -471,6 +472,16 @@ test("concurrency caps: a first or lower cap is safe, a raised or removed one is
   assert.deepEqual(loosening({}, caps({ claude: 1 })), []);
   assert.deepEqual(loosening(caps({ claude: 2 }), caps({ claude: 3 })), ["policy.max_concurrent_per_backend.claude"]);
   assert.deepEqual(loosening(caps({ claude: 2, codex: 2 }), caps({ claude: 1 })), ["policy.max_concurrent_per_backend.codex"]);
+});
+
+test("a Claude role's project settings: on is loosening, off and removal are safe", () => {
+  const role = (project_settings?: boolean) => ({ roles: { worker: { claude: { model: "m", project_settings } } } });
+  const path = ["roles.worker.claude.project_settings"];
+  assert.deepEqual(loosening(role(), role(true)), path);
+  assert.deepEqual(loosening(role(false), role(true)), path);
+  assert.deepEqual(loosening(role(true), role(false)), []);
+  assert.deepEqual(loosening(role(true), { roles: { worker: { claude: { model: "m" } } } }), []);
+  assert.deepEqual(loosening(role(), role(false)), []);
 });
 
 test("skill lists narrow only by removal, and folders only by deletion in order (#110)", () => {

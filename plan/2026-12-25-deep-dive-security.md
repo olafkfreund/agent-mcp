@@ -392,6 +392,11 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   by `repo.git` itself, not by the worktree's top; a checkout with a separate git directory named `.git` is keyed by its top, not by that
   directory's parent. One difference is left: in a plain copy of a linked worktree's folder Claude uses the copy, agent-mcp the main
   checkout that the copied `.git` file names.
+- Step 7: the Claude role in `scripts/offline-e2e.ts` gets `lean: { slash_commands: true, skill_budget: 0, tools: [… , "Skill"] }`. Without it
+  the skill check could not fail: an `ask` passes `--disable-slash-commands`, and the default budget of 1500 drops the description from
+  the skills list (measured, below). The end-to-end run therefore no longer covers an `ask` with the default lean settings.
+- Step 7: the skill-folder test in `test/claude.test.ts` asserted that there is no `--add-dir`; it now asserts that the run's own folder is the
+  only one, so a skill folder still never gets there. `test/runs.test.ts` also checks that the key reaches the run's spec.
 
 ## Evidence
 
@@ -426,6 +431,16 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   (`separate/sub`) and when a bare repository's worktree is keyed by its top (`bare-linked/sub`).
 - 6: `node --test` per file: claude 42 pass, runs 321, doctor 5, offline-pins 5; no failures. `npm run lint` and both `npx tsc --noEmit`
   clean.
+- 7 red: `node --test <file>` (old src) → `test/claude.test.ts` 5 fail (no `--setting-sources` or `--add-dir` in the argv, no local servers for
+  `inherit`), `test/configure.test.ts` 2 (no such path in the schema; off and removal reported as loosening), `test/config.test.ts` 1 (the key is
+  refused under `claude`), `test/offline-e2e.test.ts` 4 (no `note` or `skill`; the three new assertions do not throw);
+  `node --test --test-name-pattern "lean config" test/runs.test.ts` → 1 fail (the config is refused).
+- 7: `node --test` per file: claude 45 pass, configure 21, config 24, offline-e2e 17, runs 321, cli 67, doctor 5, package 8, project 8,
+  offline-pins 5, schema-check 3; no failures. `npm run schema` leaves the schema as it is. `npm run lint` and both `npx tsc --noEmit` clean.
+- 7, real CLI: the adapter with Claude Code 2.1.358 and `test/offline/fake-provider.ts`, in a namespace without network, with an empty home and
+  a fake token. Without the opt-in `checkClaudeResult()` passes; with it the skill's text is in the request and the hook ran, so both checks
+  can fail. An `ask` in a subfolder got the top's `CLAUDE.md`; an `implement` there did not, and warned. `sh scripts/offline-e2e.sh --backend
+  claude normal` (Docker, the pinned 2.1.357) was not run: that is the manager's.
 
 ## Review triage
 

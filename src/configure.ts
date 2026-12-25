@@ -88,6 +88,7 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
     }
     if (path.length === 4 && !["allow_delegate", "allowed_models", "child_mcp", "skills"].includes(field)) {
       if (leaf === "effort") return after === undefined || isString(after);
+      if (field === "claude" && leaf === "project_settings") return after !== true;
       // A model is safe only when the role's resulting list admits it; no list admits nothing.
       if (leaf === "model") {
         const roles = isObject(resulting) ? own(resulting, "roles") : undefined;
