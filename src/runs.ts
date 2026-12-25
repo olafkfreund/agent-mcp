@@ -33,7 +33,7 @@ import { stopTagged } from "./orphans.ts";
 import { processTable, stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
 import {
-  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
+  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, sessionIdOf, tokenFields, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
   type RouteLabels, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
@@ -1181,6 +1181,8 @@ export class RunManager {
       run.releaseText = () => logText(stream.flush());
       const record = (event: RunEvent) => {
         if (run.finishing) return;
+        // Text comes from a CLI's JSON, and everything below reads it as a string.
+        if ("text" in event && typeof event.text !== "string") event = { ...event, text: "[not text]" };
         if (event.type === "message_delta") {
           if (event.first) run.releaseText?.();
           streamedAt = event.t;
@@ -1441,7 +1443,7 @@ export class RunManager {
     outcome = withoutPrivateAnswer(outcome);
     const decision = verdict(before, after, outcome, run.spec.kind, schema);
     run.decided = { verdict: decision, outcome, files };
-    const session = outcome.session_id ?? run.handle?.sessionId();
+    const session = sessionIdOf(outcome.session_id ?? run.handle?.sessionId());
     const prompt = run.originalPrompt;
     if (outcome.diagnostic) {
       const diagnostic = echoesImage(run.spec, outcome.diagnostic) ? IMAGE_ECHO : outcome.diagnostic;
@@ -1912,7 +1914,7 @@ export class RunManager {
       changes = {
         state: decision.status, reason: decision.reason, verdict: decision,
         ...(outcome && {
-          session_id: outcome.session_id ?? run.handle?.sessionId(), result: this.resultFields(run, outcome, decided!.files),
+          session_id: sessionIdOf(outcome.session_id ?? run.handle?.sessionId()), result: this.resultFields(run, outcome, decided!.files),
           ...(backend && {
             review: decision.status === "succeeded" ? { backend, state: "cancelled", reason: "cancelled" }
               : { state: "skipped", reason: "implement_not_succeeded" },

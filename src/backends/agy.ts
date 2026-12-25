@@ -35,7 +35,7 @@ type AgyEvent = {
 };
 
 async function run(binary: () => string, argv: string[], options: Launch, timeout = 30_000): Promise<string> {
-  const { stdout } = await exec(binary(), argv, { ...options, timeout });
+  const { stdout } = await exec(binary(), argv, { ...options, timeout, killSignal: "SIGKILL" });
   return stdout;
 }
 
@@ -181,7 +181,10 @@ export function agyAdapter(config: Config): Adapter {
       } else if (message.event === "result" && message.result) {
         result = message.result;
         pending = false;
-        for (const action of result.denied_actions ?? []) {
+        const actions = result.denied_actions ?? [];
+        // A string would be walked character by character; other non-arrays already throw here.
+        if (typeof actions === "string") throw new TypeError("denied_actions is not a list");
+        for (const action of actions) {
           denied.push(typeof action === "string" ? action : JSON.stringify(action));
           // The print transport's entries are opaque: recorded as fixed values only (#123).
           sink({ t, type: "permission_denied", name: "unknown", kind: "other" });

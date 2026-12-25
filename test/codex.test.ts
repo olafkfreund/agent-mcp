@@ -7,9 +7,10 @@ import { join, relative } from "node:path";
 import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { codexAdapter, codexTestedVersion, launch, readLines } from "../src/backends/codex.ts";
-import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
+import { codexAdapter, codexTestedVersion, launch, outcomeOf, readLines } from "../src/backends/codex.ts";
+import { UnsupportedError, type Adapter, type BackendOutcome, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
+import { RunManager } from "../src/runs.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
 type Message = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message: string } };
@@ -2006,4 +2007,77 @@ test("Codex records safe effective model and provider in an init status event (#
     assert.deepEqual(statuses, [{ status: "init", provider: "openai" }]);
     assert.equal(Object.hasOwn(statuses[0], "model"), false);
   });
+});
+
+test("outcomeOf checks what the backend reported", async () => {
+  const good: BackendOutcome = {
+    status: "succeeded", exit_code: 0, signal: null, final_text: "answer", denied_actions: ["x"], session_id: "s-1",
+    structured_output: { a: 1 }, usage: { total_tokens: 1 },
+  };
+  const check = (fields: object) =>
+    outcomeOf({ unhandled: () => undefined }, Promise.resolve({ ...good, ...fields } as BackendOutcome));
+  assert.deepEqual(await check({}), good);
+  assert.deepEqual(await check({ session_id: undefined, error: undefined }), { ...good, session_id: undefined, error: undefined });
+
+  for (const [name, value] of [["final_text", 1], ["error", {}], ["denied_actions", "rm"], ["denied_actions", [1]]] as const) {
+    const out = await check({ [name]: value });
+    assert.deepEqual([out.status, out.error, out.final_text, out.structured_output, out.session_id, out.usage],
+      ["failed", "backend_event_unhandled", "", undefined, "s-1", good.usage], name);
+    assert.ok(Array.isArray(out.denied_actions) && out.denied_actions.every((item) => typeof item === "string"), name);
+    assert.match(out.diagnostic!, new RegExp(name));
+  }
+  assert.equal((await check({ final_text: 1, error: "cleanup_failed" })).error, "cleanup_failed");
+
+  for (const session_id of [123, "-x", ""]) {
+    const out = await check({ session_id });
+    assert.deepEqual([out.status, out.session_id, out.final_text], ["succeeded", undefined, "answer"]);
+    assert.match(out.diagnostic!, /session_id/);
+  }
+
+  const nested = (levels: number) => JSON.parse("[".repeat(levels) + "]".repeat(levels));
+  assert.ok((await check({ structured_output: nested(200) })).structured_output);
+  const deep = await check({ structured_output: nested(201) });
+  assert.deepEqual([deep.status, deep.structured_output], ["succeeded", undefined]);
+  assert.match(deep.diagnostic!, /structured_output/);
+});
+
+test("Codex exec outcomes that are too deep or carry a numeric thread id keep the rest", { timeout: 30_000 }, async (t) => {
+  const run = async (thread_id: unknown, text: string, output_schema?: Record<string, unknown>) => {
+    const fake = await harness(t, [], { mode: "exec", execEvents: [
+      { type: "thread.started", thread_id },
+      { type: "error", message: 5 },
+      { type: "item.completed", item: { id: "m1", type: "agent_message", text } },
+      { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 2 } },
+    ] });
+    const adapter: Adapter = {
+      ...fake.adapter, start: (spec, sink) => fake.adapter.start({ ...spec, env: { ...spec.env, ...fake.spec.env } }, sink),
+    };
+    const manager = new RunManager({
+      config: configSchema.parse({
+        backends: { codex: { enabled: true, profile_mode: "exec" } }, roles: { explorer: { codex: { model: "fake-model" } } },
+      }),
+      adapters: new Map([["codex", adapter]]), stateDir: join(fake.cwd, "manager"), reconcileOnStart: false,
+    });
+    const done = await manager.start(
+      { backend: "codex", kind: "ask", prompt: "test", cwd: fake.cwd, wait_s: 15, ...(output_schema && { output_schema }) },
+      { deadlineAt: Date.now() + 20_000 });
+    assert.ok("result" in done && done.result, JSON.stringify(done));
+    return { state: done.state, result: done.result, reason: done.reason };
+  };
+
+  const deep = await run("thread-1", "[".repeat(6000) + "]".repeat(6000), { type: "array" });
+  assert.deepEqual([deep.state, deep.reason, deep.result.session_id], ["failed", "schema_mismatch", "thread-1"]);
+  assert.equal(deep.result.usage?.output_tokens, 2);
+
+  const numbered = await run(123, "done");
+  assert.deepEqual([numbered.state, numbered.result.session_id], ["succeeded", undefined]);
+});
+
+test("A helper command that ignores SIGTERM is killed at its time limit", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  const stubborn = join(fake.cwd, "stubborn");
+  await writeFile(stubborn, "#!/bin/sh\ntrap '' TERM\nexec sleep 60\n", { mode: 0o700 });
+  const began = Date.now();
+  await fake.start({ binary: stubborn }).catch(() => {});
+  assert.ok(Date.now() - began < 15_000, `start() took ${Date.now() - began} ms`);
 });

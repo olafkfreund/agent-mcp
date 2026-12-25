@@ -378,7 +378,10 @@ export function claudeAdapter(config: Config): Adapter {
         pending = false;
         sessionId = event.session_id ?? sessionId;
         const ctx = { cwd: spec.cwd, credentialPaths: spec.credential_paths ?? [], home: homedir() };
-        for (const denial of result.permission_denials ?? []) {
+        const denials = result.permission_denials ?? [];
+        // A string would be walked character by character; other non-arrays already throw here.
+        if (typeof denials === "string") throw new TypeError("permission_denials is not a list");
+        for (const denial of denials) {
           denied.push(denial.tool_name ?? "unknown");
           // Named by the call this run already logged, never by tool_name (#123).
           const logged = typeof denial.tool_use_id === "string" ? tools.get(denial.tool_use_id) : undefined;
@@ -488,7 +491,7 @@ export function claudeAdapter(config: Config): Adapter {
 
   async function version(path?: string) {
     const env = childEnv(process.env, "claude", config, 0);
-    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env, timeout: 30_000 }))
+    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env, timeout: 30_000, killSignal: "SIGKILL" }))
       .then(({ stdout }) => /^(\d+\.\d+\.\d+\S*) \(Claude Code\)/.exec(stdout.trim())?.[1], () => undefined);
   }
 

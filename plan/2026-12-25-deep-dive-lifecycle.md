@@ -419,6 +419,9 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - Step 6: three checks more than named: a run, and a review, whose process cannot be stopped keep record and lock until it is gone
   (`test/runs.test.ts`), and a server inside the run's own session stops nothing (`test/orphans.test.ts`). The comment on
   `KeptRuns` in `src/policy.ts` follows the wider meaning.
+- Step 7: claude and agy print throw on a denial list that is a string; any other value that is not an array already throws in
+  the loop, with the message the #224 test reads. `outcomeOf()` also counts a denial entry that is not a string as a wrong list.
+- Step 7: one check more than named: the Codex exec test sends a numeric error message, for the `[not text]` replacement.
 
 ## Evidence
 
@@ -434,6 +437,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 5: `process-group` and `runs` test files → 9 and 335 pass, 0 fail, none skipped; `--test-name-pattern="stubborn"` → 1 pass, three times in a row; `agy-acp`, `server`, `follow` and `notify` → 149, 72, 14 and 5 pass, 0 fail; lint and both `tsc --noEmit` clean
 - 6 red: `node --test test/crash-recovery.test.ts` and `node --test --test-name-pattern="owner.boot|cannot be stopped" test/runs.test.ts`, old sources → 1 and 2 failed: "the agent was still at work when its record ended" for the held handle, and a second implement run admitted instead of `worktree_locked` for the run and for the review; with `stopTagged()` but without the parent's check, the review test still fails. The running, live-server and `owner.boot` tests guard unchanged behaviour and passed; `test/orphans.test.ts` has no old code to fail on
 - 6: `node --test test/crash-recovery.test.ts test/orphans.test.ts` → 7 pass, 0 fail, three times in a row; `--test-name-pattern="owner.boot"` → 1 pass; `runs` → 338 pass, 0 fail, none skipped (a first pass at load 52 had 4 timing failures, `deadline_exceeded` and a wait that ran out; the 4 pass alone and in the full repeat); `policy`, `process-group`, `server`, `follow`, `package`, `active`, `prune-claims` and `worktrees` → 30, 9, 72, 14, 8, 13, 15 and 108 pass, 0 fail; lint and both `tsc --noEmit` clean
+- 7 red: `node --test test/codex.test.ts test/claude.test.ts test/agy.test.ts`, old sources → 4 new tests failed (185 pass): a numeric `final_text` kept, the 6,000-deep answer ends `run_store_failed`, a string denial list is not refused (both backends); the helper test ran into its 20 s limit
+- 7: `codex`, `claude` and `agy` test files → 190 pass, 0 fail, 1 skipped (real binary) over the last full pass and the repeat of `codex` alone (116); `runs`, `agy-acp`, `server`, `follow`, `notify` and `crash-recovery` → 338, 149, 72, 14, 5 and 3 pass, 0 fail; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

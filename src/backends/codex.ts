@@ -12,6 +12,7 @@ import { herdrWarn, herdrWrap } from "../herdr.ts";
 import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
+import { sessionIdOf } from "../run-schemas.ts";
 import { toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
@@ -436,12 +437,41 @@ export async function launch<T>(
   return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs, unhandled: () => unhandled };
 }
 
+const deeper = (value: unknown, levels: number): boolean => typeof value === "object" && value !== null &&
+  (levels === 0 || Object.values(value).some((item) => deeper(item, levels - 1)));
+
+/** The outcome carries what a CLI sent: a wrong optional value is dropped, a wrong answer, error or denial list fails the run. */
+function checkOutcome(raw: BackendOutcome): [BackendOutcome, { error: string }?] {
+  const outcome = { ...raw };
+  const notes = raw.diagnostic ? [raw.diagnostic] : [];
+  if (raw.session_id !== undefined && !sessionIdOf(raw.session_id)) {
+    outcome.session_id = undefined;
+    notes.push("unusable session_id dropped");
+  }
+  // redactPrompt() recurses deeper than JSON.stringify, so the limit is well below both.
+  if (deeper(raw.structured_output, 200)) {
+    outcome.structured_output = undefined;
+    notes.push("structured_output nested deeper than 200 levels dropped");
+  }
+  const denials = Array.isArray(raw.denied_actions) && raw.denied_actions.every((item) => typeof item === "string");
+  const wrong = [
+    typeof raw.final_text !== "string" && "final_text",
+    raw.error != null && typeof raw.error !== "string" && "error",
+    !denials && "denied_actions",
+  ].filter(Boolean);
+  if (notes.length) outcome.diagnostic = notes.join("; ");
+  if (!wrong.length) return [outcome];
+  Object.assign(outcome, { final_text: "", structured_output: undefined }, !denials && { denied_actions: [] });
+  if (typeof outcome.error !== "string") outcome.error = undefined;
+  return [outcome, { error: [...notes, `unusable outcome fields: ${wrong.join(", ")}`].join("; ") }];
+}
+
 /** Wraps every adapter's `done`: a record that could not be handled fails the run, whatever was recorded before (#224). */
 export async function outcomeOf(
   child: Pick<Awaited<ReturnType<typeof launch>>, "unhandled">, done: Promise<BackendOutcome>,
 ): Promise<BackendOutcome> {
-  const outcome = await done;
-  const unhandled = child.unhandled();
+  const [outcome, unusable] = checkOutcome(await done);
+  const unhandled = child.unhandled() ?? unusable;
   if (!unhandled) return outcome;
   return {
     ...outcome, status: "failed", diagnostic: String(unhandled.error),
@@ -464,7 +494,7 @@ async function connect(
     } else if (msg.id !== undefined) {
       const request = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) request?.reject(new Error(msg.error.message));
+      if (msg.error) request?.reject(new Error(typeof msg.error.message === "string" ? msg.error.message : "Codex request failed"));
       else request?.resolve(msg.result);
     }
   });
@@ -910,7 +940,7 @@ async function startExec(
 ): Promise<RunHandle> {
   const native = spec.kind === "review" && !spec.output_schema;
   const launchOptions = { cwd: spec.cwd, env: spec.env };
-  const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], launchOptions)
+  const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], { ...launchOptions, timeout: 5_000, killSignal: "SIGKILL" })
     .then(({ stdout }) => stdout.trim() === "true", () => false);
   const last = join(spec.runDir, "last.md");
   const schema = join(spec.runDir, "schema.json");
@@ -1025,7 +1055,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     const rules = spec.child_mcp_tools ?? {};
     const ruled = Object.keys(rules);
     const servers = exec(spec.binary ?? binary(), [...login, ...profile, "mcp", "list", "--json"], {
-        cwd: spec.cwd, env: spec.env, timeout: 5_000,
+        cwd: spec.cwd, env: spec.env, timeout: 5_000, killSignal: "SIGKILL",
       }).then(({ stdout }) => {
         const entries = JSON.parse(stdout) as McpServer[];
         if (!Array.isArray(entries) || entries.some((entry) => !entry || typeof entry.name !== "string"
@@ -1097,7 +1127,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   }
 
   async function version(path?: string) {
-    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env: probeEnv(), timeout: 5_000 }))
+    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env: probeEnv(), timeout: 5_000, killSignal: "SIGKILL" }))
       .then(({ stdout }) => /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1], () => undefined);
   }
 

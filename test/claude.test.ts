@@ -896,3 +896,10 @@ test("Claude web tools follow the role's setting: allowed, denied by name, or un
     assert.equal(argv!.includes("--disallowedTools"), setting === false);
   }
 });
+
+test("Claude: a denial list that is not a list is a record that cannot be handled", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [init(), answer("done", { permission_denials: "Bash" })]);
+  const outcome = await (await fake.start()).done;
+  assert.deepEqual([outcome.status, outcome.error, outcome.denied_actions], ["failed", "backend_event_unhandled", []]);
+  assert.ok(!fake.events.some((event) => event.type === "permission_denied"));
+});
