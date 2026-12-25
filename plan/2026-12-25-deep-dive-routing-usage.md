@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: none (owner-approved deep dive 2026-12-25)
 spec: spec/2026-12-25-deep-dive-routing-usage.md
 tiers:
@@ -287,6 +287,8 @@ None yet.
 None yet.
 
 ## Review triage
+
+- codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
 
 - skeptic-plan r1: 6 findings
 - skeptic-plan r1 F1 [blocker] step 7 copied the failed attempt's usage into the carry and left it on the local outcome; a stop before the second launch (`src/runs.ts:1242`) then stored it twice => fixed (step 7: the usage moves, with a test)
