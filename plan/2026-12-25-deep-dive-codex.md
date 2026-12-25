@@ -276,6 +276,9 @@ Revert the merge. No stored format changes: older versions read the new records,
   121 pass, 0 fail, 1 skipped. `npm run lint` and both type checks → exit 0.
 - 5: `node --test --test-name-pattern='deep dive start' test/codex.test.ts` → 1 pass, 0 fail. `node --test test/codex.test.ts` → 123 tests,
   122 pass, 0 fail, 1 skipped; `test/runs.test.ts` 321 pass, 0 fail. `npm run lint` and both type checks → exit 0.
+- 6: `node --test --test-name-pattern='deep dive (steer|refusal)' test/codex.test.ts test/runs.test.ts` → 3 pass, 0 fail (0 pass, 3 fail before the
+  change). `node --test test/codex.test.ts` → 125 tests, 122 pass, 0 fail, 2 cancelled by their time limit at load 33, 1 skipped; those two
+  run alone → 2 pass. `test/runs.test.ts` 322 pass, 0 fail. `npm run lint` and both type checks → exit 0.
 
 ## Review triage
 

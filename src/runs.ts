@@ -904,6 +904,8 @@ export class RunManager {
       if (images && !able.images) throw new PolicyError("images_unsupported", "this backend, mode or kind takes no images");
       if (spec.compact && !able.compact) throw new PolicyError("compact_unsupported", "this backend or mode cannot compact a session");
       if (spec.fork && !able.fork) throw new PolicyError("fork_unsupported", "this backend or mode cannot fork a session");
+      if (spec.output_schema && !able.output_schema) throw new PolicyError("output_schema_unsupported", "this backend, mode or run takes no output schema");
+      if (spec.resume_session && !able.resume) throw new PolicyError("resume_unsupported", "this backend, mode or run cannot resume a session");
       spec.child_mcp = childMcp(roleSettings, kind, able.mcp_allowlist, rules);
       await checkGuards(backend, kind, config, { version: installed, guard: probeFor(probes, installed)?.guard });
       spec.env = childEnv(process.env, backend, config, depth, kind);

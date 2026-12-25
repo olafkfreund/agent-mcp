@@ -157,7 +157,7 @@ server; a check that doesn't finish in time is `failed` / `schema_timeout`,
 and the output is kept (#82).
 
 `review_target` on Codex starts its native review, which ignores `prompt` and
-doesn't accept `output_schema`; its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
+doesn't accept `output_schema` (refused as `output_schema_unsupported`); its result says `prompt_ignored: true`. Leave it out when the reviewer must follow your
 instructions. On agy and Claude the target is added to the prompt. On agy (ACP), `review_target` makes agent-mcp
 put the target's diff in the prompt, which agy follows (#139).
 
@@ -402,7 +402,8 @@ within 30 s of the turn's result, the run ends with that result and a
 `failed`. A run that ends for any other reason except a cancel, with a steer
 unconfirmed, gets the same warning. A steer is `unsupported` when no turn is active, or when the
 installed Claude Code does not echo input messages. agy and Claude queue a
-`follow_up` as the next turn. Codex in exec mode supports neither.
+`follow_up` as the next turn. Codex in exec mode supports neither. A Codex native review (a `review` without
+`output_schema`) takes no steer: it is `unsupported` for the whole run, including its later follow-up turns.
 
 ### run_cancel
 
@@ -464,6 +465,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `protected_branch`, `staged_changes`, `worktree_locked`,
 `worktree_unsupported`, `invalid_base`, `worktree_create_failed`,
 `review_unsupported`, `review_same_backend`, `review_backend_unavailable`, `backend_required`, `service_tier_unsupported`, `fork_unsupported`, `images_unsupported`, `images_busy`, `compact_unsupported`,
+`output_schema_unsupported`, `resume_unsupported` (a Codex exec review without `output_schema` cannot resume),
 `project_policy_invalid`,
 `role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
 [`quota_check`](config.md#quota_check)), `delegation_unenforced`,

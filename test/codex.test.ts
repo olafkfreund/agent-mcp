@@ -317,6 +317,36 @@ test("Codex advertises images for app-server turns that accept them", async (t) 
   assert.equal(exec.adapter.capabilities(exec.spec).images, false);
 });
 
+test("deep dive refusal: Codex capability answers follow the run's shape", async (t) => {
+  for (const mode of ["app-server", "exec"] as const) {
+    const { adapter, spec } = await harness(t, [], { mode });
+    const app = mode === "app-server";
+    const answer = (extra: Partial<RunSpec>) => {
+      const { steer, resume, output_schema, images } = adapter.capabilities({ ...spec, ...extra });
+      return { steer, resume, output_schema, images };
+    };
+    const turn = { steer: app, resume: true, output_schema: true, images: app };
+    const native = { steer: false, resume: app, output_schema: true, images: false };
+    assert.deepEqual(answer({}), turn);
+    assert.deepEqual(answer({ output_schema: schema }), turn);
+    assert.deepEqual(answer({ kind: "review" }), native);
+    assert.deepEqual(answer({ kind: "review", output_schema: schema }), turn);
+    assert.deepEqual(answer({ kind: "review", review_target: "uncommitted" }), { ...native, output_schema: false });
+    assert.deepEqual(adapter.capabilities(), adapter.capabilities(spec));
+  }
+});
+
+test("deep dive steer: a Codex native review refuses a steer and sends none", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [...setup, ...recorded.slice(review)]);
+  let steer: Promise<unknown> | undefined;
+  const handle = await fake.start({ kind: "review" }, (event) => {
+    if (event.type === "message") steer ??= handle.send("Steer", "steer").catch((error: unknown) => error);
+  });
+  assert.equal((await handle.done).status, "succeeded");
+  assert.ok((await steer) instanceof UnsupportedError);
+  assert.ok((await fake.messages()).every(({ method }) => method !== "turn/steer"));
+});
+
 test("Codex requests a service tier and warns once if the thread uses another tier", { timeout: 20_000 }, async (t) => {
   for (const serviceTier of ["priority", "default"]) {
     const fake = await harness(t, [...setup, ...first], { reply: async () => ({ serviceTier }) });

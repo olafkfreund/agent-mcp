@@ -5783,6 +5783,25 @@ test("fork needs a session and a backend that can, and reaches the adapter and t
   assert.equal((wire(await manager.start(fork, deadline()))).reason, "fork_unsupported");
 });
 
+test("deep dive refusal: an output schema or a resume the run cannot have is refused at admission", async (t) => {
+  const adapter = fakeAdapter({ capabilities: { output_schema: false, resume: false, fork: false } });
+  let starts = 0;
+  adapter.start = async () => { starts++; throw new Error("must not start"); };
+  const { manager, request } = await setup(t, adapter);
+  const schema = { type: "object" };
+  for (const [extra, reason] of [
+    [{ output_schema: schema }, "output_schema_unsupported"],
+    [{ resume_session: "source-1" }, "resume_unsupported"],
+    [{ resume_session: "source-1", fork: true }, "fork_unsupported"],
+  ] as const) {
+    const dry = await manager.start({ ...request, ...extra, dry_run: true }, deadline());
+    assert.ok("admitted" in dry);
+    assert.deepEqual([dry.admitted, dry.reason], [false, reason]);
+    assert.equal((wire(await manager.start({ ...request, ...extra }, deadline()))).reason, reason);
+  }
+  assert.equal(starts, 0);
+});
+
 const PNG = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(600, 7)]);
 
 test("images are read once, checked, sent and never stored (#207)", async (t) => {

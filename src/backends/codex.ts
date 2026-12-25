@@ -930,7 +930,7 @@ async function startAppServer(
         queued.push(message);
         return;
       }
-      if (!active?.id || active.compact || !sessionId || completedTurn) {
+      if (!active?.id || active.compact || active.review || !sessionId || completedTurn) {
         throw new UnsupportedError("steer requires an active Codex turn");
       }
       const params: TurnSteerParams = { threadId: sessionId, expectedTurnId: active.id, input: input(message) };
@@ -1186,9 +1186,12 @@ export function codexAdapter(config: Config, options: {
     version,
     capabilities(spec) {
       const app = !useExec(spec);
+      const native = spec?.kind === "review" && !spec.output_schema;
       return {
-        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, compact: app, native_review: true, output_schema: true,
-        images: app && !(spec?.kind === "review" && !spec.output_schema),
+        // A native review turn takes no steer, and exec cannot resume one.
+        steer: app && !native, interrupt: app, follow_up: app, resume: app || !native, fork: app, compact: app,
+        native_review: true, output_schema: !spec?.review_target,
+        images: app && !native,
         // Exec mode has no thread to check, so it cannot enforce tool rules (#114).
         mcp_allowlist: !app && Object.keys(spec?.child_mcp_tools ?? {}).length ? "unenforced" : "enforced",
         // Full access can't carry the deny profile; every other run is blocked but unsignalled.
