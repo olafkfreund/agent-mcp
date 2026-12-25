@@ -662,8 +662,9 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         let reason: DenialReason | undefined;
         if ((name === "list_resources" || name === "read_resource") && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
           reason = "server_not_allowed";
-        } else if (spec.allow_delegate !== true && DELEGATION.includes(name) && !isImageCall(spec.kind, call)) {
-          reason = "delegation";
+        } else if ((spec.allow_delegate !== true || (implement && mode === "plan")) && DELEGATION.includes(name)
+          && !isImageCall(spec.kind, call)) {
+          reason = spec.allow_delegate === true ? "read_only" : "delegation";
         }
         if (reason) {
           policyStopped = true;

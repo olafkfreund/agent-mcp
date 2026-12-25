@@ -417,6 +417,10 @@ Whether a run is refused with `quota_exhausted` when its backend reports that
 the quota for its model is used up (#201). Codex and agy report it without a
 model turn. Claude does not: its windows come from its last run, at most an
 hour old, and are unknown before the first run and after a server restart.
+So after a used-up window, signing in to another account or raising the limit
+does not help at once: Claude runs can be refused for up to an hour more, or
+until the window resets if that is sooner. Restart the server, or set
+`quota_check: false`, to run before that.
 The answer is reused for 60 seconds, and a quota that cannot be read within
 5 seconds lets the run through. A run already in the queue is not checked
 again.

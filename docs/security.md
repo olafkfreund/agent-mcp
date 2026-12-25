@@ -303,8 +303,10 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 A Claude run with a list `child_mcp` and lean connectors off warns
 `mcp_inventory_unexpected: <names>` when Claude Code's init event names a
 server the list does not. The run is not refused. Find where that server is
-configured (for example a plugin or managed settings) and remove it, or add it
-to `child_mcp` if the role should have it.
+configured (for example a plugin or managed settings) and remove it there. If
+the role should have it, define it in your user or local scope in `.claude.json`
+and then add it to `child_mcp`: a listed name without a definition there refuses
+every run of the role.
 
 An agy ACP run whose `child_mcp` is not empty warns `mcp_discovery_failed`
 when `agy mcp list` or a workspace `.agents/mcp_config.json` can't be read at
@@ -493,6 +495,8 @@ and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugin
   `unsupported` and `agy settings too large to verify: <name>`. Remove or move
   entries out of that folder (or shrink that file) until it is within the bound. A
   folder that grows past it during the run fails with `agy_settings_changed`.
+  A doctor probe refused this way says `agy_settings_too_large` and is not recorded;
+  run it again after the fix.
   Symlinked folders are followed and their entries count, so a re-pointed link or an
   edit inside a linked skill is seen.
 - The comparison runs again after agent-mcp has stopped the run's process group,

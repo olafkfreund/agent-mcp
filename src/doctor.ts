@@ -99,11 +99,16 @@ async function modelProbe(
   if (await adapter.version(path).catch(() => undefined) !== version) return { passed: false, reason: "binary_changed", read: false };
   // The ACP probe needs to see its shell command denied, not just any denial (#87).
   let shellDenied = false;
+  // agy's settings check refused the start: no agy turn ran, so the version is not to blame.
+  let settingsRefused = false;
   const bound: Adapter = {
     ...adapter, binary: () => path,
     start: (spec, sink) => adapter.start(spec, (event) => {
       if (event.type === "warning" && event.text === "denied run_command") shellDenied = true;
       sink(event);
+    }).catch((error: unknown) => {
+      settingsRefused = error instanceof Error && error.message.startsWith("unsupported: agy settings too large");
+      throw error;
     }),
   };
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
@@ -150,6 +155,7 @@ async function modelProbe(
       if (!status) break;
       ({ state, reason } = status);
     }
+    if (settingsRefused) return { passed: false, unstarted: true, reason: "agy_settings_too_large", read: false };
     // Only compared, never printed: the reply is child output.
     const result = await manager.result(started.run_id, { deadlineAt: Date.now() + 5_000 }).catch(() => undefined);
     if (fileIdentity(path) !== identity) return { passed: false, reason: "binary_changed", read: false };

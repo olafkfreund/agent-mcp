@@ -447,8 +447,17 @@ test("agy acp implement in plan mode is read-only: no shell and no delegation, M
   // Not even a role that may delegate does so in plan mode.
   const delegating = await harness(t, { turns: [{ permissions: [{ name: "invoke_subagent", kind: "other" }] }] });
   const delegated = await (await delegating.start({ kind: "implement", mode: "plan", allow_delegate: true })).done;
-  assert.deepEqual(delegated.denied_actions, ["invoke_subagent"]);
-  assert.deepEqual(delegating.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["read_only"]);
+  // Stopped when agy announces the call; its request after that is cancelled, which counts as a second denial.
+  assert.deepEqual(delegated.denied_actions, ["invoke_subagent", "invoke_subagent"]);
+  assert.deepEqual(delegating.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["read_only", undefined]);
+  assert.deepEqual((await delegating.transcript()).find(line => line.permission).reply.result.outcome, { outcome: "cancelled" });
+
+  // agy starts a subagent without asking: the turn is stopped.
+  const unasked = await harness(t, { turns: [{ frames: [{ typeName: "research" }] }] });
+  const stopped = await (await unasked.start({ kind: "implement", mode: "plan", allow_delegate: true })).done;
+  assert.deepEqual(stopped.denied_actions, ["invoke_subagent"]);
+  assert.deepEqual(unasked.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["read_only"]);
+  assert.equal((await unasked.transcript()).filter(line => line.method === "session/cancel").length, 1);
 });
 
 for (const [kind, sessionModes, resume_session] of [

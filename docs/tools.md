@@ -116,7 +116,7 @@ Listing entries that aren't plain names are dropped.
 | `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
 | `route` | no | `"<work_class>"` or `"<work_class>/<domain>"`, each part like `tier`. Without `model` and `effort` it asks for the [automatic pick](#routing); with either it only labels the run and sets its floors |
 | `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names |
-| `mode` | no | can only lower the role's permissions. On agy ACP, `plan` works for `implement` too and is read-only there: a shell command or a delegation is denied, and a denied request fails the run |
+| `mode` | no | can only lower the role's permissions. On agy ACP, `plan` works for `implement` too and is read-only there: a shell command or a delegation is denied, and a denied request fails the run. agent-mcp does not block workspace edits in that mode, and an `implement` run that changes nothing still ends `failed` with `empty_diff`, with its text in `final_text`; use `ask` for a read-only answer |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output`; Claude takes at most 128 KiB of it as JSON and refuses a larger one before the run starts |
 | `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). |
@@ -821,6 +821,8 @@ Under `tokens`, each of `input_tokens`, `output_tokens`, `total_tokens` and
 `cached_input_tokens` has a `sum` and an `observed_runs` count.
 `cached_input_tokens` is the part of `input_tokens` read from the provider's
 cache, not an addition to it, and is absent from a run that gave no figure.
+agy `print` runs never have it: agy counts their cache reads outside
+`input_tokens`, so agent-mcp leaves them out of every column.
 Each field counts finite nonnegative integers separately, including recorded
 zeroes. A field with no observations has a `null` sum. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.

@@ -2009,6 +2009,26 @@ test("a failed isolated ACP probe is refused with the doctor hint, in run and ru
   }
 });
 
+test("doctor records no ACP probe that agy settings over the bound kept from starting", { timeout: 60_000 }, async (t) => {
+  const { root, env, script, stateDir } = await home(t);
+  await writeFile(join(root, "scenario.json"), "{}");
+  const binary = await script("agy", `exec ${quote(process.execPath)} ${quote(new URL("fixtures/agy/fake-acp.mjs", import.meta.url).pathname)} ${quote(join(root, "scenario.json"))} ${quote(join(root, "t.ndjson"))} "$@"`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "acp", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  const skills = join(env.HOME, ".gemini/config/skills");
+  await mkdir(skills, { recursive: true });
+  for (let i = 0; i < 2001; i++) await writeFile(join(skills, String(i)), "");
+  for (const flag of ["--probe", "--probe-if-changed"]) {
+    const ran = await exec([cli, "doctor", "--backend", "agy", "--json", flag], env, root);
+    const { checks } = JSON.parse(ran.stdout) as { checks: { check: string; message: string }[] };
+    assert.equal(checks.find(({ check }) => check === "acp-probe")?.message,
+      "not probed: the probe did not start (agy_settings_too_large)", flag);
+    assert.equal(readProbes(stateDir)[ACP_PROBE_KEY("agy")], undefined, flag);
+  }
+});
+
 /** An untested fake backend that counts its turns; `quota` ends every turn out of quota (#124). */
 async function changing(t: TestContext, options: { quota?: boolean; startDelayMs?: number; guard?: string[]; enabled?: boolean } = {}) {
   const { root, env, stateDir } = await home(t);

@@ -418,6 +418,17 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 
 - Step 2: the check's name pattern skips the agy ACP cache test and the server schema test, so both files were run whole.
 - Step 10: `docs/security.md` also says that `plan` implement has no shell on ACP and gets the no-shell note, since its text said every implement run has commands allowed.
+- Step 10, after review: a delegation that agy starts without asking also stops a `plan` implement run, whatever
+  `allow_delegate` says (reason `read_only`). `docs/tools.md` says that such a run ends with `empty_diff` when it changes
+  nothing and that edits are not blocked. The verdict is unchanged.
+- Step 11, after review: `src/doctor.ts` does not record a probe that the settings bound refused, in both probe modes and for
+  both transports; it reports `not probed: the probe did not start (agy_settings_too_large)`. This is the one exception to
+  "the ACP probe branch is not changed". `docs/install.md` and `docs/security.md` say so.
+- Step 6, after review: the trap "it cannot refuse a run by mistake" is wrong after a change of account or limit: a recorded
+  used-up window still refuses for up to an hour. The code is unchanged; `docs/config.md` says how to clear it.
+- Step 2, after review: agy print's `cache_read_tokens` is not mapped, because its `input_tokens` leaves cache reads out
+  (`test/fixtures/agy/mcp-allowed.ndjson`: 2,318 input beside 25,880 cache reads). `docs/tools.md` says so.
+- Step 5, after review: `docs/security.md` says that a server must be defined in `.claude.json` before it goes in `child_mcp`.
 
 ## Evidence
 
@@ -440,7 +451,18 @@ the field; an older server's `run_result` refuses them until they are pruned, un
 - 11: `node --test --test-name-pattern="settings|2000 entries|#159" test/agy-acp.test.ts` (34 tests, 34 pass), `node --test test/agy-acp.test.ts` (155 tests, 155 pass), `node --test test/agy.test.ts` (31 tests, 31 pass), `npm run lint` and both `tsc` runs pass
 - 11 red: `node --test --test-name-pattern="settings|2000 entries|#159" test/agy-acp.test.ts` before the change: 2 of 34 fail (both `linked` cases: `Missing expected rejection`, the run was launched); the new growth test passes on the old code
 - 12: `node --test test/agy.test.ts` (32 tests, 32 pass), `npm run lint` and both `tsc` runs pass
+- after review: `node --test` on `test/agy-acp.test.ts` (155 pass), `test/cli.test.ts` (69 pass), `test/agy.test.ts` (32 pass) and `test/doctor.test.ts` (3 pass), `npm run lint` and both `tsc` runs pass
+- after review, red: the unasked delegation in `plan` gave `denied_actions` `[]`; doctor said `probe failed: unsupported` instead of `not probed: …`
 
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
+- claude-diff r1: 6 findings
+- claude-diff r1 F1 The new text says `cached_input_tokens` "is absent from a run that gave no figure". That is untrue for the agy print transport. agy print does report a cache-read figure, but under the name `cache_read_tokens`, and the adapter drops it silently. A reader of `r => fixed (review fixes commit)
+- claude-diff r1 F2 The new `mcp_inventory_unexpected` advice says to find the server ("for example a plugin or managed settings") and remove it, "or add it to `child_mcp` if the role should have it". For the plugin and managed servers it names, the second option breaks the role. => fixed (review fixes commit)
+- claude-diff r1 F3 A recorded `rejected` window can keep refusing Claude runs after the account can work again, and nothing but time or a restart clears it. The entry is keyed by config directory, not by account, and only a run's `rate_limit_event` replaces it. With `quota_check => fixed (review fixes commit)
+- claude-diff r1 F4 Step 10 denies a delegation in an implement run with mode "plan" only when agy sends a permission request. The other check, on the live `tool_call` update, still skips every run whose role has `allow_delegate: true`. agy runs `invoke_subagent` without asking ( => fixed (review fixes commit)
+- claude-diff r1 F5 The new text says `plan` "works for `implement` too and is read-only there". It leaves out the verdict. An implement run that changes nothing fails with `empty_diff`, so a plan run that obeys always ends `failed`. If agy does edit the worktree, which it does w => fixed (review fixes commit)
+- claude-diff r1 F6 The documented remedy for step 11's refusal is not always enough. When `doctor --probe` or `--probe-if-changed` runs while a settings folder is over the bound, the probe is now refused before agy's model turn starts, with reason `unsupported`. Doctor still rec => fixed (review fixes commit)
+- claude-diff r2: 0 findings
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)
