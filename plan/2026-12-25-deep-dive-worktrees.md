@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: none (owner-approved deep dive 2026-12-25)
 spec: spec/2026-12-25-deep-dive-worktrees.md
 tiers:
@@ -335,3 +335,5 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
