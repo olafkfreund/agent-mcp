@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { followCommand } from "../src/active.ts";
+import { followCommand, waitCommand } from "../src/active.ts";
 import { processIdentity } from "../src/policy.ts";
 
 process.env.TZ = "UTC";
@@ -58,6 +58,26 @@ async function store(t: TestContext) {
     return { lines, done, until };
   };
   return { env, index, stateDir, dir, events, meta, plant, run, follow };
+}
+
+/** A preload that fails any import of zod, Ajv, the config or the run manager. */
+async function importGuard(dir: string) {
+  const hook = join(dir, "preload.mjs");
+  await mkdir(dir, { recursive: true });
+  await writeFile(hook, [
+    'import { registerHooks } from "node:module";',
+    'registerHooks({ resolve(specifier, context, next) {',
+    '  const result = next(specifier, context);',
+    '  if (specifier === "zod" || result.url.includes("/node_modules/zod/") || /\\/(config|runs)\\.[jt]s$/.test(result.url)) {',
+    '    throw new Error("unexpected import");',
+    '  }',
+    '  return result;',
+    '}, load(url, context, next) {',
+    '  if (url.includes("/node_modules/ajv/")) throw new Error("unexpected import");',
+    '  return next(url, context);',
+    '} });',
+  ].join("\n"));
+  return hook;
 }
 
 const event = (type: string, fields: Record<string, unknown> = {}, t = eventTime) =>
@@ -234,20 +254,7 @@ test("the follow CLI skips config and the run manager and leaves all state bytes
   const configDir = join(env.XDG_CONFIG_HOME, "agent-mcp");
   await mkdir(configDir, { recursive: true });
   await writeFile(join(configDir, "config.json"), "{ invalid JSON");
-  const hook = join(env.XDG_CONFIG_HOME, "preload.mjs");
-  await writeFile(hook, [
-    'import { registerHooks } from "node:module";',
-    'registerHooks({ resolve(specifier, context, next) {',
-    '  const result = next(specifier, context);',
-    '  if (specifier === "zod" || result.url.includes("/node_modules/zod/") || /\\/(config|runs)\\.[jt]s$/.test(result.url)) {',
-    '    throw new Error("unexpected import");',
-    '  }',
-    '  return result;',
-    '}, load(url, context, next) {',
-    '  if (url.includes("/node_modules/ajv/")) throw new Error("unexpected import");',
-    '  return next(url, context);',
-    '} });',
-  ].join("\n"));
+  const hook = await importGuard(env.XDG_CONFIG_HOME);
   await plant("orphan", { state: "running", owner: { pid: process.pid, start_time: "0" } });
   const snapshot = async () => {
     const entries = await readdir(stateDir, { recursive: true, withFileTypes: true });
@@ -356,4 +363,80 @@ test("--replay prints a finished run's events then its summary, with or without 
   assert.equal(await bare.done, 0);
   assert.deepEqual(bare.lines, [tick + "bare succeeded in 1m58s"]);
   await assert.rejects(run(["--follow", "--replay"]), (error: { code: number }) => error.code === 2);
+});
+
+function waiting(stateDir: string, args: string[]) {
+  const lines: string[] = [];
+  const done = waitCommand(args, { stateDir, tickMs: 20, out: (line) => lines.push(line.trimEnd().replace(/^\d\d:\d\d:\d\d /, "")) });
+  return { lines, done };
+}
+const dead = { pid: process.pid, start_time: "0" };
+
+test("wait returns once every run has ended: 0 for success, 1 for another end", { timeout }, async (t) => {
+  const { stateDir, plant, meta } = await store(t);
+  await plant("first", { state: "succeeded", started_at, finished_at }, { indexed: false });
+  await plant("later", { state: "running", started_at });
+  const view = waiting(stateDir, ["first", "later"]);
+  assert.equal(await Promise.race([view.done, sleep(100, "waiting")]), "waiting");
+  await meta("later", { state: "succeeded", started_at, finished_at });
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, ["first succeeded in 1m58s", "later succeeded in 1m58s"]);
+  for (const state of ["failed", "cancelled", "timed_out"]) {
+    await plant("other", { state, started_at, finished_at });
+    assert.equal(await waiting(stateDir, ["first", "other"]).done, 1, state);
+  }
+});
+
+test("wait --any returns after the first run that ends", { timeout }, async (t) => {
+  const { stateDir, plant, meta } = await store(t);
+  await plant("slow", { state: "running", started_at });
+  await plant("quick", { state: "queued" });
+  const view = waiting(stateDir, ["slow", "quick", "--any"]);
+  assert.equal(await Promise.race([view.done, sleep(100, "waiting")]), "waiting");
+  await meta("quick", { state: "failed", started_at, finished_at });
+  assert.equal(await view.done, 1);
+  assert.deepEqual(view.lines, ["quick failed in 1m58s"]);
+});
+
+test("wait gives 3 for an unknown id, an unknown state and a dead owner, over any 1", { timeout }, async (t) => {
+  const { stateDir, plant } = await store(t);
+  await plant("failed", { state: "failed", started_at, finished_at });
+  await plant("orphan", { state: "running", owner: dead });
+  await plant("newer", { state: "paused" });
+  for (const id of ["nowhere", "orphan", "newer"]) {
+    const view = waiting(stateDir, [id, "failed"]);
+    assert.equal(await view.done, 3, id);
+    assert.deepEqual(view.lines, [`${id} gone`, "failed failed in 1m58s"]);
+  }
+});
+
+test("wait reads a record again before it calls the run gone", { timeout }, async (t) => {
+  const { stateDir, dir, plant } = await store(t);
+  await plant("late", { state: "running", owner: dead });
+  const path = join(dir("late"), "meta.json");
+  const final = await readFile(path, "utf8").then((text) => JSON.stringify({ ...JSON.parse(text), state: "succeeded", started_at, finished_at }));
+  // A pipe holds the first read open while the final record takes its place.
+  await rm(path);
+  await exec("mkfifo", [path]);
+  const view = waiting(stateDir, ["late"]);
+  const pipe = await open(path, "w");
+  await writeFile(path + ".final", final);
+  await rename(path + ".final", path);
+  await pipe.writeFile(JSON.stringify({ run_id: "late", state: "running", owner: dead, created_at }));
+  await pipe.close();
+  assert.equal(await view.done, 0);
+  assert.deepEqual(view.lines, ["late succeeded in 1m58s"]);
+});
+
+test("the wait CLI takes ids and --any, refuses anything else, and loads no config", { timeout: 2 * timeout }, async (t) => {
+  const { env, plant, run } = await store(t);
+  const hook = await importGuard(env.XDG_CONFIG_HOME);
+  await plant("done", { state: "succeeded", started_at, finished_at });
+  const { stdout, stderr } = await run(["wait", "done", "--any"], ["--import", hook]);
+  assert.match(stdout, /^\d\d:\d\d:\d\d done succeeded in 1m58s\n$/);
+  assert.equal(stderr, "");
+  await assert.rejects(run(["wait", "nowhere"]), { code: 3 });
+  for (const args of [[], ["--any"], ["../escape"], ["done", "--all"], ["-x"]]) {
+    await assert.rejects(run(["wait", ...args]), { code: 2, stdout: "", stderr: "agent-mcp runs wait: usage: runs wait <id>... [--any]\n" }, args.join(" "));
+  }
 });

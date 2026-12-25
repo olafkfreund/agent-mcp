@@ -230,6 +230,57 @@ export async function followCommand(args: string[], {
   }
 }
 
+/**
+ * `agent-mcp runs wait <id>... [--any]`: one final line per run, then 0 when all succeeded, 1 when one ended otherwise,
+ * 3 when one is gone or unknown. Reads the published records only.
+ */
+export async function waitCommand(args: string[], {
+  tickMs = 500, out = (line) => process.stdout.write(line), stateDir = activeStateDir(),
+}: Omit<FollowOptions, "now"> = {}): Promise<number> {
+  let ids: string[] = [];
+  let any: boolean | undefined;
+  try {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { any: { type: "boolean" } } });
+    ids = positionals;
+    any = values.any;
+  } catch {
+    // An unknown option: the usage line below.
+  }
+  if (!ids.length || !ids.every((id) => validId.test(id))) {
+    process.stderr.write("agent-mcp runs wait: usage: runs wait <id>... [--any]\n");
+    return 2;
+  }
+
+  const gone = { body: "gone", code: 3 };
+  /** How the run ended, or undefined while it is still going. */
+  const read = async (id: string) => {
+    try {
+      const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as FollowMeta;
+      if (meta.run_id !== id) return gone;
+      if (FINAL_STATES.has(meta.state)) return { body: finalLine(meta), code: meta.state === "succeeded" ? 0 : 1 };
+      return states.has(meta.state) && !ownerGone(meta.owner) ? undefined : gone;
+    } catch {
+      return gone;
+    }
+  };
+
+  const waiting = new Set(ids);
+  let status = 0;
+  while (true) {
+    for (const id of waiting) {
+      let end = await read(id);
+      // Its server may write the end and exit between the read and the owner check.
+      if (end === gone) end = await read(id);
+      if (!end) continue;
+      out(`${clockTime(Date.now())} ${id.slice(0, 8)} ${end.body}\n`);
+      status = Math.max(status, end.code); // 3 wins over 1.
+      waiting.delete(id);
+    }
+    if (!waiting.size || (any && waiting.size < new Set(ids).size)) return status;
+    await sleep(tickMs);
+  }
+}
+
 /** A store file's text, or undefined when it is gone, a link or no regular file. */
 async function storeFile(path: string): Promise<string | undefined> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {

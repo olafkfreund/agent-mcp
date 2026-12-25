@@ -374,6 +374,7 @@ file before the first import to undo one.
 - 6: the orphan test and the `--limit` test failed first (`running` on the first `runs show`; `--limit` refused with exit 2); the line-1200 `runs why` test is a pin and passed before. After the change `--test-name-pattern="runs why|first runs show" test/cli.test.ts` 5/5, `--test-name-pattern="observe" test/active.test.ts` 4/4, `cli` 77/77, `active` 14/14, `follow` 14/14, `package` 8/8, `server` 72/72; lint and both `tsc` runs clean. One earlier `cli` run under load (about 28) timed out two `doctor` tests and hung; the whole file passed when repeated alone.
 - 7 red: `node --test test/follow.test.ts test/active.test.ts` before the change: 28 pass, 3 fail (two `message` lines where one was expected; `--replay` exit 2; no `idle_s`).
 - 7: after the change `follow` 16/16, `active` 15/15 (31/31 together), `cli` and `package` 85/85; lint and both `tsc` runs clean.
+- 8: the wait tests failed first (`src/active.ts` does not provide an export named `waitCommand`); after the change `--test-name-pattern="wait" test/follow.test.ts` 6/6, `follow`, `active`, `cli` and `package` tests 121/121; lint and both `tsc` runs clean.
 
 ## Review triage
 

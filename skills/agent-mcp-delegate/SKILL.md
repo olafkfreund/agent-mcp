@@ -90,7 +90,7 @@ Poll with `run_status`, the `run_id` and `until: "terminal"`. It waits up to
 `failed`, `cancelled` or `timed_out`. `queued`, `running`, `cancelling` and
 `reviewing` are not final.
 
-`runs_list` finds earlier runs if you lost a `run_id`.
+`runs_list` finds a lost `run_id`. Shell: `agent-mcp runs wait <run_id>` in background.
 
 ## 5. Send a message or cancel
 

@@ -681,6 +681,18 @@ agent-mcp worktree clean --confirm <token>
   `--after-event` for the next one. An unknown ID prints `[]`. It never
   loads the configuration, reconciles or writes, and passes over damaged
   records. It never shows prompts, paths, event text or answers.
+- `agent-mcp runs wait <id>...` waits until every run named has ended and
+  prints one final line per run, in the follow view's format. With `--any` it
+  returns after the first run or runs that end. It only reads the store and
+  never loads the configuration or reconciles. Its exit status:
+
+  | Status | Meaning |
+  |---|---|
+  | 0 | every awaited run succeeded |
+  | 1 | a run ended otherwise (failed, cancelled or timed out) |
+  | 2 | usage error |
+  | 3 | a run has no record, an unknown state, or its server died; wins over 1 |
+
 - `agent-mcp runs result <id>` prints a finished run's result as one JSON
   object, the same as the `run_result` tool, answer included. An unfinished
   run prints `reason: not_finished`.
