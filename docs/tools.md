@@ -723,12 +723,15 @@ agent-mcp worktree clean --confirm <token>
   that exists), a live lock, or no longer matching its record. A stale lock (its process is
   gone) does not keep it. It also keeps a worktree whose path cannot be read
   (`path unreadable`), and one git would refuse to remove: locked with
-  `git worktree lock` (`locked`) or holding a populated submodule (`submodules`). With `--confirm <token>`, it:
+  `git worktree lock` (`locked`) or holding a populated submodule (`submodules`).
+  A worktree that holds another worktree of the same repository, for example in an
+  ignored `.claude/worktrees/`, is kept too (`nested repository`). With `--confirm <token>`, it:
   - takes the listed worktrees' locks;
   - checks each one's identity, `HEAD` and clean state again, and moves its
     record aside;
   - right before each removal, checks its identity, `HEAD` and clean state once
-    more, and that no other process is using it, such as a shell or an editor;
+    more, that it holds no other worktree, and that no other process is using it,
+    such as a shell or an editor;
   - runs `git worktree remove` and `git branch -d`, never with force.
 
   It prints `removed`, `dropped` and a total. If one removal fails, the others

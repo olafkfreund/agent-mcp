@@ -1826,3 +1826,49 @@ test("cleanup confirm: a failed removal shows git's reason", { skip: !linux }, a
   assert.deepEqual(result.removed, []);
   assert.match(result.failures[0].reason, /^git worktree remove failed: .*locked/);
 });
+
+/** `.claude/` is ignored, as in a repository where an agent makes its own worktrees there. */
+async function nesting(t: TestContext) {
+  const context = await cleaning(t);
+  await writeFile(join(context.source, ".gitignore"), ".claude/\n");
+  await git(context.source, "commit", "-qam", "ignore .claude");
+  const wt = await context.create();
+  const sub = join(wt.path, ".claude", "worktrees", "sub");
+  const unsaved = join(sub, "unsaved.txt");
+  const nest = async () => {
+    await git(wt.path, "worktree", "add", "-q", "--detach", sub);
+    await writeFile(unsaved, "work\n");
+  };
+  return { ...context, wt, sub, unsaved, nest, args: { stateDir: context.stateDir, config: context.config, now: Date.now() + 30 * DAY } };
+}
+
+test("cleanup preview: a worktree holding another one is kept until that one is gone", { skip: !linux }, async (t) => {
+  const { wt, sub, nest, args } = await nesting(t);
+  await nest();
+  const { entries, items } = await cleanWorktrees(args);
+  assert.deepEqual(entries, [{ path: wt.path, outcome: "kept", why: "nested repository" }]);
+  assert.deepEqual(items, []);
+  // Still registered, but nothing is left to lose.
+  await rm(sub, { recursive: true });
+  assert.equal((await cleanWorktrees(args)).entries[0].outcome, "would remove");
+});
+
+test("cleanup preview: a nested worktree is found when the root became a symlink", { skip: !linux }, async (t) => {
+  const { trees, nest, args } = await nesting(t);
+  await rename(trees, `${trees}-moved`);
+  await symlink(`${trees}-moved`, trees);
+  await nest();
+  const { entries, items } = await cleanWorktrees(args);
+  assert.deepEqual([entries[0].why, items], ["nested repository", []]);
+});
+
+test("cleanup confirm: a worktree added inside after the check is kept with its record", { skip: !linux }, async (t) => {
+  const { wt, unsaved, nest, records, args } = await nesting(t);
+  const { items } = await cleanWorktrees(args);
+  assert.equal(items.length, 1);
+  const before = await records();
+  const result = await cleanConfirmed({ ...args, token: items, hooks: { afterCheck: nest } });
+  assert.deepEqual([result.removed, result.failures], [[], [{ path: wt.path, reason: "nested repository" }]]);
+  assert.equal(await readFile(unsaved, "utf8"), "work\n");
+  assert.deepEqual(await records(), before);
+});

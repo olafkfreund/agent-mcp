@@ -198,7 +198,10 @@ owner-only directory. Treat each answer as advice that needs verification.
   worktree with ignored files, submodules, nested repositories or special files
   is refused, not saved. A worktree whose only extra files are ignored counts as
   clean and is removed with them, with or without `--include-dirty`
-  ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)). The patches
+  ([#190](https://github.com/olafkfreund/agent-mcp/issues/190)), unless another
+  worktree of the same repository lies in it: then it is kept. An independent
+  clone, or a worktree of another repository, in an ignored folder is not
+  detected and is deleted with it. The patches
   restore file contents, git modes and the index, but not ownership,
   timestamps, empty directories or permission bits beyond the executable bit.
 - `runs prune --confirm` and the server's own prune move an item aside, check

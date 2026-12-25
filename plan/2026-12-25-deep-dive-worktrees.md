@@ -330,7 +330,7 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 
 ## Deviations
 
-None yet.
+- Step 3: `holdsWorktree()` also resolves the outer path, so a root that became a symlink does not hide a nested worktree, and a registered name that is not UTF-8 counts as existing.
 
 ## Evidence
 
@@ -340,6 +340,8 @@ None yet.
 - 1: `node --test test/cli.test.ts` → pass 68, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 2 red: `node --test --test-name-pattern='cleanup preview: |shows git' test/worktrees.test.ts` (before step 2) → fail 4: ENOTDIR from `lstat` for the unreadable path, no `locked` or `submodules` reason in the preview, and `git worktree remove failed` without git's line
 - 2: `node --test test/worktrees.test.ts` → pass 117, fail 0; `test/cli.test.ts` → pass 68; `test/worktree-patches.test.ts` → pass 13; `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 3 red: `node --test --test-name-pattern='holding another one|root became a symlink|added inside after' test/worktrees.test.ts` (before step 3) → fail 3: the preview offered the outer worktree (`would remove`, `1 ignored: .claude/`), and the confirm removed it with the nested one
+- 3: `node --test test/worktrees.test.ts` → pass 120, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

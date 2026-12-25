@@ -407,6 +407,26 @@ async function isWorktreeClean(path: string): Promise<boolean> {
   return (await probe(path, [...showUntracked, "status", "--porcelain"])) === "";
 }
 
+/**
+ * Whether another worktree of the repository lies in this one: in an ignored folder git does not count it as
+ * work, and would delete it with the tree. Any error is thrown, so that the caller keeps the worktree.
+ */
+async function holdsWorktree(path: string, commonDir: string): Promise<boolean> {
+  const root = await realpath(path);
+  for (const line of (await probe(commonDir, ["worktree", "list", "--porcelain", "-z"])).split("\0")) {
+    if (!line.startsWith("worktree ")) continue;
+    const other = line.slice("worktree ".length);
+    const real = await realpath(other).catch((error) => {
+      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code!)) return undefined;
+      throw error;
+    });
+    // Gone, unless git could not give the name as UTF-8: then it can't be looked up, and counts as there.
+    if (real === undefined && !other.includes("\uFFFD")) continue;
+    if (inside(path, other) || inside(root, real ?? other)) return true;
+  }
+  return false;
+}
+
 async function recheck(
   record: Pick<WorktreeRecord, "path" | "branch" | "common_dir" | "marker">,
   expected: { gitDir: string; head: string },
@@ -426,6 +446,7 @@ async function recheck(
     } else {
       if (hiddenIndexEdits(path, identity.gitDir, common_dir)) return "index flags";
       if (!await isWorktreeClean(path)) return "uncommitted changes";
+      if (await holdsWorktree(path, common_dir)) return "nested repository";
     }
   } catch {
     return "could not recheck worktree";
@@ -641,6 +662,7 @@ async function previewOne(
     if (holdsState) return kept("state directory inside a worktree");
     const refused = gitRefuses(path, gitDir, common_dir);
     if (refused) return kept(refused);
+    if (await holdsWorktree(path, common_dir)) return kept("nested repository");
     const why = await ignoredWhy(path, [...config.worktrees.copy, ...config.worktrees.symlink]);
     return {
       entry: { path, outcome: "would remove", ...(why && { why }) },
