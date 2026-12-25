@@ -578,8 +578,10 @@ no route memory, and runs behave as before.
 
 2 to 16 rungs, cheapest first. Each rung has a unique `id` and a pair
 `{ "model", "effort" }` for at least one of `claude`, `codex` and `agy`.
-`effort` is optional (agy puts the effort in the model name); a rung without
-it matches its model at any effort. Rung order is the cost order.
+`effort` is optional (agy puts the effort in the model name). A pair is on the
+ladder only when its effort matches the rung's exactly, so a rung without an
+effort matches only a run without one, and a role's default `effort` counts as
+the run's. Rung order is the cost order.
 
 ### `start`
 

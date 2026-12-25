@@ -284,7 +284,7 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1: `node --test test/routing.test.ts` → 19 pass, 0 fail (the `rungOf` test already pins the rule; docs-only step, no red line)
 
 ## Review triage
 
