@@ -649,7 +649,7 @@ agent-mcp runs --follow [<id>]
 agent-mcp runs observe [<id> [--after-event N]]
 agent-mcp runs result <run id>
 agent-mcp runs news --project "$PWD"
-agent-mcp worktree clean [--include-dirty]
+agent-mcp worktree clean [--include-dirty] [--json]
 agent-mcp worktree clean --confirm <token>
 ```
 
@@ -756,6 +756,13 @@ agent-mcp worktree clean --confirm <token>
   moved with plain `git`, in the moment between the last check and the removal
   is not caught. Close your editors first.
 
+- `agent-mcp worktree clean --json` prints the same preview as one line,
+  `{"entries":[…],"token":<id or null>}`, and the token works with `--confirm`
+  as usual (`--json` with `--confirm` is a usage error). Each entry has `path`,
+  `outcome` and, when there is one, `why`; a worktree with a record also has
+  `run_id`, `branch` and `created_at` (milliseconds). Control and format
+  characters and line separators are written as `\uXXXX`. `token` is `null`
+  when there is nothing to confirm.
 - `agent-mcp worktree clean --include-dirty` is a preview-only flag (passing it
   with `--confirm` is a usage error). It also previews dirty worktrees that
   are eligible for removal, printing

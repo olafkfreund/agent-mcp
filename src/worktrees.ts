@@ -270,6 +270,9 @@ export type CleanEntry = {
   path: string;
   outcome: "removed" | "would remove" | "would remove (dirty)" | "would recover" | "kept" | "dropped" | "would drop";
   why?: string;
+  run_id?: string;
+  branch?: string;
+  created_at?: number;
 };
 
 const removeItemSchema = z.strictObject({
@@ -585,8 +588,8 @@ async function unrecorded(stateDir: string, config: Config, entries: CleanEntry[
  * Returns display entries and bound items for `--confirm`.
  */
 export async function cleanWorktrees(
-  { stateDir, config, now = Date.now(), includeDirty = false, scan = scanTrees }:
-  { stateDir: string; config: Config; now?: number; includeDirty?: boolean; scan?: typeof scanTrees },
+  { stateDir, config, now = Date.now(), includeDirty = false, detail = false, scan = scanTrees }:
+  { stateDir: string; config: Config; now?: number; includeDirty?: boolean; detail?: boolean; scan?: typeof scanTrees },
 ): Promise<CleanPreviewResult> {
   const { entries, items, journalRuns } = await previewRecoveries(stateDir, await openJournals(stateDir));
   const dir = recordsDir(stateDir);
@@ -611,7 +614,8 @@ export async function cleanWorktrees(
   for (const { record, sha256: hash } of loaded) {
     const dirtyState = !includeDirty ? undefined : holdsState.size ? false : stateDir;
     const preview = await previewOne(record, hash, config, now, holdsState.has(record.run_id), scanOnce, dirtyState);
-    entries.push(preview.entry);
+    const { run_id, branch, created_at } = record;
+    entries.push({ ...preview.entry, ...(detail && { run_id, branch, created_at }) });
     if (preview.item) items.push(preview.item);
   }
   entries.push(...await unrecorded(stateDir, config, entries));

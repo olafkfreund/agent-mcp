@@ -334,6 +334,7 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - Step 7: `run()` now ignores git's standard error for every call. Node counts it towards `maxBuffer`, so a line-ending warning would have refused a patch of exactly the cap; nothing read it.
 - Step 8: the test of an invalid `placed` list now expects the `no record` line, since such a record names nothing. Only worktree names that start with a dot are skipped; a repository folder may start with one, as `createWorktree()` allows it.
 - Step 9: the listing also prints `%(symref)`, so `origin/HEAD` does not count when it points at an `agent/` branch, and only git's exit code 1 means that the base is gone; any other failure is `kept (git error)`.
+- Step 10: the `worktree clean` usage line in `src/cli.ts` and in the synopsis of `docs/tools.md` also names `--json`; `src/cli.ts` was not in `files`.
 
 ## Evidence
 
@@ -356,6 +357,7 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 8: `node --test test/worktrees.test.ts test/cli.test.ts` → pass 204, fail 0 (before the change, `--test-name-pattern='lists unrecorded'` failed: the manual worktree had no line); `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 9 red: `node --test --test-name-pattern='without its base|another branch does not count' test/worktrees.test.ts` (before step 9) → fail 1: `kept (unmerged commits)` instead of `would remove` with the commits in `feature`; the test of the kept cases passed before and after, and fails when any one of its conditions is taken out
 - 9: `node --test test/worktrees.test.ts` → pass 138, fail 0; `test/cli.test.ts` → pass 68 (a first run under load hit the 30 s limit of the herdr probe test, which then passed alone and in the full file); `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 10: `node --test test/cli.test.ts test/worktrees.test.ts` → pass 207, fail 0 (before the change, `--test-name-pattern='worktree clean --json'` failed: `--json` printed nothing); `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

@@ -22,6 +22,10 @@ export class UsageError extends Error {}
 
 const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
+// JSON.stringify leaves DEL, C1, format characters and the line separators raw (bidi overrides reach a terminal).
+const jsonLine = (value: unknown) => `${JSON.stringify(value).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) =>
+  Array.from({ length: char.length }, (_, i) => `\\u${char.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""))}\n`;
+
 /** Writes the confirm token for a non-empty preview and prints how to use it (#178). */
 async function printToken(kind: CleanupKind, items: Record<string, unknown>[], command: string): Promise<void> {
   if (!items.length) return;
@@ -575,15 +579,24 @@ async function configCommand([action, ...args]: string[]): Promise<number> {
 async function worktreeCommand(args: string[]): Promise<number> {
   const [action, ...rest] = args;
   if (action !== "clean") throw new UsageError("worktree takes clean");
-  const { values } = parse(rest, { "dry-run": { type: "boolean" }, confirm: { type: "string" }, "include-dirty": { type: "boolean" } });
+  const { values } = parse(rest, {
+    "dry-run": { type: "boolean" }, confirm: { type: "string" }, "include-dirty": { type: "boolean" }, json: { type: "boolean" },
+  });
   const confirm = values.confirm;
   if (confirm !== undefined && values["dry-run"]) throw new UsageError("--confirm and --dry-run can't be used together");
   // The token already says which trees are dirty: the flag belongs to the preview only (#182).
   if (confirm !== undefined && values["include-dirty"]) throw new UsageError("--include-dirty belongs to the preview, not --confirm");
+  if (confirm !== undefined && values.json) throw new UsageError("--json belongs to the preview, not --confirm");
   const config = loadConfig();
   try {
     if (confirm === undefined) {
-      const { entries, items } = await cleanWorktrees({ stateDir: stateDir(), config, includeDirty: values["include-dirty"] });
+      const { entries, items } = await cleanWorktrees(
+        { stateDir: stateDir(), config, includeDirty: values["include-dirty"], detail: values.json });
+      if (values.json) {
+        const token = items.length ? await saveCleanupToken(stateDir(), "worktree-clean", items) : null;
+        process.stdout.write(jsonLine({ entries, token }));
+        return 0;
+      }
       for (const { path, outcome, why } of entries) {
         process.stdout.write(`${outcome} ${printable(path)}${why ? ` (${printable(why)})` : ""}\n`);
       }
