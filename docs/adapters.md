@@ -34,7 +34,11 @@ export interface RunHandle {
 - `pid` is the leader of a new process group, so cancel and reaping reach every
   child process. Use `launch` from `src/backends/codex.ts`: it creates the
   group, parses NDJSON, applies the environment exclusions and the herdr
-  wrapper, and shuts the child down.
+  wrapper, and shuts the child down. A record whose handling throws fails that
+  run only, as `backend_event_unhandled`; handling that runs later than the
+  record, such as in a write callback, goes through the returned `guarded`.
+  One output line may hold 64 MiB (counted in characters); a longer one fails
+  the run the same way.
 - `send` rejects with `UnsupportedError` for a `how` the backend lacks.
 - Emit common `RunEvent`s to the sink. Their text is stored in the event log.
 - `BackendOutcome.error` is mapped to a fixed code for callers. Match

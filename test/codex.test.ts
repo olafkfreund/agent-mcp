@@ -653,6 +653,60 @@ test("launch handles no record after one it could not handle, and stops the chil
   assert.deepEqual(events.map((event) => "text" in event && event.text), ["backend_event_unhandled"]);
 });
 
+test("deep dive guard: a completion deferred behind an approval reply fails that run only", { timeout: 20_000 }, async (t) => {
+  const request = approvals[8].msg as Message;
+  const fake = await harness(t, [
+    ...approvals.slice(0, 8),
+    { t: 8, dir: "note", msg: "pause stdin" },
+    // Larger than the pipe, so the reply's write is still pending when the turn completes.
+    { t: 8, dir: "in", msg: { ...request, id: "x".repeat(1024 * 1024) } },
+    { t: 9, dir: "in", msg: { method: "turn/completed", params: { threadId: "approval-thread", turn: {
+      id: "approval-turn", items: [], status: "failed", error: { message: "boom", codexErrorInfo: null, additionalDetails: null } } } } },
+  ]);
+  let thrown = false;
+  const handle = await fake.start({}, (event) => {
+    if (event.type !== "error" || thrown) return;
+    thrown = true;
+    throw new Error("SENTINEL deferred");
+  });
+  // Unguarded, the run would never end.
+  const stop = setTimeout(() => process.kill(-handle.pid!, "SIGKILL"), 5_000);
+  const outcome = await handle.done.finally(() => clearTimeout(stop));
+  assert.deepEqual([outcome.status, outcome.error, outcome.diagnostic],
+    ["failed", "backend_event_unhandled", "Error: SENTINEL deferred"]);
+  assert.deepEqual(outcome.denied_actions, ["item/commandExecution/requestApproval"]);
+});
+
+test("deep dive guard: readLines gives up on a line over the limit and reads nothing after it", async () => {
+  const read = async (...chunks: string[]) => {
+    const seen: string[] = [];
+    let tooLong = 0;
+    const stream = Readable.from(chunks.map((chunk) => Buffer.from(chunk)), { objectMode: false });
+    readLines(stream, (line) => seen.push(line), () => { tooLong++; }, 5);
+    await new Promise((resolve) => stream.once("close", resolve));
+    return { seen, tooLong };
+  };
+  // The limit is per line, and a line of exactly the limit passes.
+  assert.deepEqual(await read("12345\n123", "45\n1"), { seen: ["12345", "12345", "1"], tooLong: 0 });
+  assert.deepEqual(await read("ok\n123", "456", "789\nlater\n", "1234567\nlast"), { seen: ["ok"], tooLong: 1 });
+  assert.deepEqual(await read("ok\n123456\nlater\n"), { seen: ["ok"], tooLong: 1 });
+});
+
+test("deep dive guard: launch stops a child whose output line never ends", { timeout: 40_000 }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const events: RunEvent[] = [];
+  const seen: unknown[] = [];
+  const child = await launch<unknown>("/bin/sh", ["-c", "head -c 70000000 /dev/zero | tr '\\0' x; exec sleep 60"],
+    { cwd, env: { PATH: process.env.PATH ?? "" } }, (event) => { events.push(event); }, (message) => seen.push(message));
+  t.after(() => child.signalGroup("SIGKILL"));
+  const closed = await Promise.race([child.closed, sleep(20_000, "still open" as const, { ref: false })]);
+  assert.deepEqual(closed, { exit_code: null, signal: "SIGTERM" });
+  assert.deepEqual(seen, []);
+  assert.deepEqual(events.map((event) => "text" in event && event.text), ["backend_event_unhandled"]);
+  assert.match(String(child.unhandled()?.error), /output line too long/);
+});
+
 test("Codex exec passes the credential profile instead of --sandbox; full access and an empty list keep it (#88)",
   { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents });
@@ -960,7 +1014,7 @@ test("backend output is split on \\n only, whatever the chunks (#221)", async ()
   const lines = async (...chunks: (string | Uint8Array)[]) => {
     const seen: string[] = [];
     const stream = Readable.from(chunks.map((chunk) => Buffer.from(chunk)), { objectMode: false });
-    readLines(stream, (line) => seen.push(line));
+    readLines(stream, (line) => seen.push(line), () => assert.fail("no line is too long"));
     await new Promise((resolve) => stream.once("close", resolve));
     return seen;
   };

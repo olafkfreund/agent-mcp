@@ -315,18 +315,37 @@ function parseStructured(text: string, schema: RunSpec["output_schema"], sink: E
 /** How long after a backend exits its output may stay open before launch stops reading it (#63). */
 const CLOSE_GRACE_MS = 2_000;
 
-/** Lines end at \n only: readline also ends them at U+2028 and U+2029, which JSON allows inside a string (#221). */
-export function readLines(input: Readable, onLine: (line: string) => void): void {
+/** The longest output line kept in memory; a backend that never ends its line would otherwise exhaust it. */
+const MAX_LINE_CHARS = 64 * 1024 * 1024;
+
+/**
+ * Lines end at \n only: readline also ends them at U+2028 and U+2029, which JSON allows inside a string (#221).
+ * A line over `maxChars` is dropped with everything after it, and `onTooLong` is called once.
+ */
+export function readLines(
+  input: Readable, onLine: (line: string) => void, onTooLong: () => void, maxChars = MAX_LINE_CHARS,
+): void {
   // Parts of the open line, joined once: searching one growing string again would be quadratic on a long line.
   let parts: string[] = [];
+  let length = 0;
+  let tooLong = false;
   const emit = () => {
     const line = parts.join("");
     parts = [];
+    length = 0;
     onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
   };
   input.setEncoding("utf8").on("data", (chunk: string) => {
+    if (tooLong) return;
     const pieces = chunk.split("\n");
     for (const [index, piece] of pieces.entries()) {
+      length += piece.length;
+      if (length > maxChars) {
+        tooLong = true;
+        parts = [];
+        onTooLong();
+        return;
+      }
       if (piece) parts.push(piece);
       if (index < pieces.length - 1) emit();
     }
@@ -384,6 +403,18 @@ export async function launch<T>(
     });
   });
   let unhandled: { error: unknown } | undefined;
+  // Also for the part of a record's handling that runs later, such as in a write callback.
+  function guarded(handle: () => void) {
+    if (unhandled) return;
+    try {
+      handle();
+    } catch (error) {
+      // Uncaught, it would end the server and every run in it (#224).
+      unhandled = { error };
+      sink({ t: Date.now(), type: "error", text: EVENT_UNHANDLED });
+      terminate();
+    }
+  }
   readLines(child.stdout!, (line) => {
     if (unhandled) return;
     let message: T;
@@ -395,15 +426,8 @@ export async function launch<T>(
       return;
     }
     if (!message || typeof message !== "object") return;
-    try {
-      receive(message);
-    } catch (error) {
-      // Uncaught, it would end the server and every run in it (#224).
-      unhandled = { error };
-      sink({ t: Date.now(), type: "error", text: EVENT_UNHANDLED });
-      terminate();
-    }
-  });
+    guarded(() => receive(message));
+  }, () => guarded(() => { throw new Error("backend output line too long"); }));
 
   // Whether the signal reached the group.
   function signalGroup(signal: NodeJS.Signals) {
@@ -433,7 +457,7 @@ export async function launch<T>(
   // Our SIGTERM ended it: by signal, or by the conventional 128+15 code a child that traps SIGTERM exits with (#158).
   const stoppedByUs = (exit: Pick<BackendOutcome, "exit_code" | "signal">) =>
     signalled && (exit.signal !== null || exit.exit_code === 143);
-  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs, unhandled: () => unhandled };
+  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs, guarded, unhandled: () => unhandled };
 }
 
 /** Wraps every adapter's `done`: a record that could not be handled fails the run, whatever was recorded before (#224). */
@@ -597,7 +621,7 @@ async function startAppServer(
       if (error) return; // Failed writes leave the request unanswered.
       clearTimeout(timer);
       approvalTimers.delete(timer);
-      if (!terminal && !approvalTimers.size && completedTurn) completeTurn(completedTurn);
+      rpc.guarded(() => { if (!terminal && !approvalTimers.size && completedTurn) completeTurn(completedTurn); });
     });
   }
 

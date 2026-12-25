@@ -258,7 +258,12 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1: `node --test --test-name-pattern='deep dive guard' test/codex.test.ts` → 3 pass, 0 fail. `node --test test/codex.test.ts` → 117 tests,
+  116 pass, 0 fail, 1 skipped; `test/claude.test.ts` 41 pass, `test/agy.test.ts` 31 pass, `test/agy-acp.test.ts` 149 pass, 0 fail each.
+  `npm run lint` and both type checks → exit 0.
+- 1 red: the same check on the old code → 0 pass, 3 fail: (a) uncaught `Error: SENTINEL deferred`, the run ended only by the test's 5 s
+  SIGKILL; (b) `seen: ['ok', '123456789', 'later', '1234567', 'last'], tooLong: 0`, expected `seen: ['ok'], tooLong: 1`; (c) `'still open'`
+  after 20 s, expected `signal: 'SIGTERM'`.
 
 ## Review triage
 
