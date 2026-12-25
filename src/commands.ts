@@ -443,17 +443,18 @@ export async function cancelCommand(args: string[], { tickMs = 200, pickupMs = 1
     }
     if (!meta) return refuse("no such run");
     const { state } = meta;
-    const final = FINAL_STATES.has(state);
-    if (final || orphan) {
-      // The run may have ended before its server saw the request.
-      if (askedAt !== undefined) await takeCancel(stateDir(), id);
-      print({ run_id: id, state });
-      return final ? 0 : 1;
-    }
     const failed = (reason: string) => {
       print({ run_id: id, state, reason });
       return 1;
     };
+    const final = FINAL_STATES.has(state);
+    if (final || orphan) {
+      // The run may have ended before its server saw the request.
+      if (askedAt !== undefined) await takeCancel(stateDir(), id);
+      if (!final) return failed("not_recovered");
+      print({ run_id: id, state });
+      return 0;
+    }
     if (pickup === "withdrawn") return failed("not_picked_up");
     if (askedAt === undefined) {
       if (!await requestCancel(stateDir(), id)) return failed("request_failed");

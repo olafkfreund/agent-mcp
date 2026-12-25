@@ -112,6 +112,10 @@ test("doctor reports quota windows, a config without a usable role and unlisted 
   assert.deepEqual(lines(await run({ roles }, used), "quota"), [["warn", usedLine]]);
   assert.deepEqual(lines(await run({ roles }, half), "quota"),
     [["ok", "weekly 50% used, 5h 100% used (resets 1970-01-01T00:00Z)"]]);
+  // What agy's (1 - remaining) * 100 gives; a window that is not used up never reads as 100%.
+  const fractions = [0.86, 0.93].map((left, i) => ({ name: `w${i}`, used_percent: (1 - left) * 100 }));
+  assert.deepEqual(lines(await run({ roles }, [...fractions, { name: "w2", used_percent: 99.99 }]), "quota"),
+    [["ok", "w0 14% used, w1 7% used, w2 99% used"]]);
   assert.deepEqual(lines(await run({ roles }, unreadable), "quota"), [["warn", "quota cannot be read"]]);
   assert.deepEqual(lines(await run({ roles }, used, { probeIfChanged: true }), "quota"), []);
   const unchecked = { roles, policy: { quota_check: false } };

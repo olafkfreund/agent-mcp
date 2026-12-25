@@ -365,6 +365,9 @@ file before the first import to undo one.
 - Step 9, not in the plan: with `--project`, a run whose worktree record cannot be read is left out and named on stderr, so one damaged file does not fail the whole list. `news` still fails silently on it, as before.
 - Step 10, not in the plan: the one-day limit also covers `attempt_at`, because a future attempt would sort last in its task and distort `runs report --by route`; and `import` creates a missing state directory (0700), so it works on a host that has run nothing yet.
 - 12: the copy for the build is under `scratchpad/code-cli/hm`, not `plan-cli/hm`. The invalid variant asserts the message "config file is invalid": `config show` does not name the unknown key.
+- Code review, step 5: the `quota` line prints whole percentages, rounded down (agy's own arithmetic gives `14.000000000000002`); the used-up check keeps the raw value.
+- Code review, step 6: the usage error of `runs observe` names `--limit N`, and the pinned test string changed with it.
+- Code review, step 11, not in the plan: `runs cancel` answers `reason: "not_recovered"` (exit 1) when the run's server is dead and reconcile could not finish the record; before, it printed the state with no reason.
 
 ## Evidence
 
@@ -391,3 +394,11 @@ file before the first import to undo one.
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
 
 None yet.
+- claude-diff r1: 5 findings
+- claude-diff r1 F1 Step 4 inserted HELPABLE between the existing doc comment of `printable` and `printable` itself. The comment about parse errors now sits above the help table, and `printable`, which decides whether an error's own message or the fixed one is printed, has lost i => fixed (review fixes commit)
+- claude-diff r1 F2 The new `quota` line of `doctor` prints `used_percent` without rounding. agy's adapter computes it as `(1 - remaining_fraction) * 100` (src/backends/agy.ts, parseQuota), so ordinary values show floating-point noise. docs/install.md and the plan promise `weekly => fixed (review fixes commit)
+- claude-diff r1 F3 Step 6 added `runs observe --limit N`, but the command's own usage error still leaves the option out. Someone who types `runs observe --limit 0` or `runs observe <id> --limit 5` is told the usage is `runs observe [<id> [--after-event N]]`, as if `--limit` did  => fixed (review fixes commit)
+- claude-diff r1 F4 When a run's server is dead and reconcile cannot finish the record, `runs cancel` prints `{"run_id","state"}` and exits 1 with no reason. Any error from reconcile is swallowed as well. This is the only exit 1 on stdout without a `reason`, and the answer table  => fixed (review fixes commit)
+- claude-diff r1 F5 The new `HELPABLE` constant (step 4) was inserted between the doc comment of `printable` and `printable` itself. The comment "A parse error's own message can quote the file; such errors carry a fixed one to print instead." now sits on `HELPABLE`, where it is w => fixed (review fixes commit)
+- claude-diff r2: 0 findings
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)

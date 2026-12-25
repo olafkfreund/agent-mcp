@@ -370,7 +370,7 @@ export async function observeCommand(args: string[]): Promise<number> {
       if (id !== undefined || !/^\d+$/.test(values.limit) || !Number.isSafeInteger(limit) || limit < 1) throw new Error("usage");
     }
   } catch {
-    return fail(2, "usage: runs observe [<id> [--after-event N]]");
+    return fail(2, "usage: runs observe [--limit N | <id> [--after-event N]]");
   }
   try {
     process.stdout.write(`${JSON.stringify(await observe(activeStateDir(), id, after, limit))}\n`);

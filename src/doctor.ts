@@ -193,7 +193,8 @@ function quotaLine(windows: QuotaWindow[] | undefined, checked: boolean): [Check
   const text = kept.map(({ name, used_percent, resets_at }) => {
     const reset = new Date(resets_at ?? NaN);
     const when = Number.isNaN(reset.getTime()) ? "" : ` (resets ${reset.toISOString().slice(0, 16)}Z)`;
-    return `${name} ${used_percent}% used${when}`;
+    // Rounded down, so a window with something left never reads as 100%; the 1e-6 absorbs floating-point noise.
+    return `${name} ${Math.floor(used_percent + 1e-6)}% used${when}`;
   }).join(", ");
   const usedUp = kept.some(({ used_percent, resets_at }) => used_percent >= 100 && (resets_at === undefined || resets_at > Date.now()));
   return [checked && usedUp ? "warn" : "ok", text];

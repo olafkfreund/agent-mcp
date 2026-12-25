@@ -738,6 +738,7 @@ agent-mcp worktree clean --confirm <token>
   | `reason: "not_picked_up"` | after 10 s the server had not taken the request (an older version, or it hangs); the request is withdrawn |
   | `reason: "still_stopping"` | the request was taken, but the run had not ended after 50 s |
   | `reason: "request_failed"` | the request could not be written |
+  | `reason: "not_recovered"` | the run's server died and its record could not be finished, for example a run under review while another record in the store is unreadable |
   | `no such run` on stderr | the store has no such run |
   | `delegated` on stderr | `AGENT_MCP_DEPTH` is set and not `0`: a delegated agent may not ask |
 

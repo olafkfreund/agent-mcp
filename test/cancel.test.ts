@@ -180,6 +180,17 @@ test("a finished run, a dead owner and an unknown id need no request", { skip: !
   assert.equal(existsSync(join(made.stateDir, "x", "cancel")), false);
 });
 
+test("a dead owner's run that reconcile has to keep: not_recovered", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const made = await store(t);
+  // An unreadable record may be this parent's review, so the parent stays as it is (#224).
+  await made.plant("reviewing", { pid: 2 ** 22 - 3, start_time: "1" });
+  await mkdir(join(made.stateDir, "runs", "bad"));
+  await writeFile(join(made.stateDir, "runs", "bad", "meta.json"), "{");
+  const { code, stdout } = await made.cancel(ID);
+  assert.deepEqual([code, JSON.parse(stdout)], [1, { run_id: ID, state: "reviewing", reason: "not_recovered" }]);
+  assert.equal(existsSync(made.request(ID)), false);
+});
+
 test("a delegated agent may not ask", { skip: !linux, timeout: 30_000 }, async (t) => {
   const made = await store(t);
   await made.plant("running", foreign());

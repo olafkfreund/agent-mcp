@@ -368,9 +368,9 @@ test("runs observe reads nothing but valid values and changes nothing (#234)", a
 test("runs observe refuses bad arguments and reports a store it can't read (#234)", async (t) => {
   const { stateDir, run } = await store(t);
   for (const args of [["../x"], ["a", "b"], ["--after-event", "1"], ["a", "--after-event", "-1"], ["a", "--after-event", "1.5"],
-    ["a", "--after-event", "9007199254740993"], ["a", "--after-event"], ["a", "--SENTINEL"]]) {
+    ["a", "--after-event", "9007199254740993"], ["a", "--after-event"], ["a", "--SENTINEL"], ["--limit", "0"], ["a", "--limit", "5"]]) {
     const { code, stdout, stderr } = await failed(run(["runs", "observe", ...args]));
-    assert.deepEqual([code, stdout, stderr], [2, "", "agent-mcp runs observe: usage: runs observe [<id> [--after-event N]]\n"], args.join(" "));
+    assert.deepEqual([code, stdout, stderr], [2, "", "agent-mcp runs observe: usage: runs observe [--limit N | <id> [--after-event N]]\n"], args.join(" "));
   }
   await mkdir(stateDir, { recursive: true });
   await writeFile(join(stateDir, "runs"), "");
