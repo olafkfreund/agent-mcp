@@ -33,7 +33,7 @@ const agyEntry = {
 };
 const claudeCommand = "claude mcp add --scope user agent-mcp -- agent-mcp serve";
 
-type Change = { path: string; before: string; after: string; snippet: string };
+type Change = { path: string; before: string; after: string; snippet: string; note?: string };
 
 async function readText(path: string): Promise<string> {
   return readFile(path, "utf8").catch((error) => {
@@ -47,7 +47,7 @@ const codexInline = `agent_mcp = { ${codexBlock.split("\n").slice(1).join(", ")}
 class InlineServersError extends Error {}
 
 /** Appends the table when it is absent. An existing one is never rewritten: TOML is edited by hand then. */
-function codexChange(text: string): string {
+function codexChange(text: string): Pick<Change, "after" | "note"> {
   const header = /^[ \t]*\[mcp_servers\.agent_mcp\][ \t]*(#.*)?$/m.exec(text);
   if (!header) {
     // A root `mcp_servers = { … }` is closed: a table added after it makes the whole file invalid (#223).
@@ -66,7 +66,7 @@ function codexChange(text: string): string {
     const after = `${text}${gap}${codexBlock}\n`;
     // Nothing but our block, at the end.
     if (!after.startsWith(text) || after.slice(text.length).trim() !== codexBlock) throw new Error("the edit is not an append");
-    return after;
+    return { after };
   }
   const rest = text.slice(header.index + header[0].length);
   const next = /^[ \t]*\[/m.exec(rest);
@@ -75,10 +75,9 @@ function codexChange(text: string): string {
     .filter((line) => line && !line.startsWith("#")).join("\n");
   // An older version wrote only the depth. That table is left alone too; doctor names what it lacks.
   const older = codexBlock.replace(envVarsLine(codexEnvVars), envVarsLine(["AGENT_MCP_DEPTH"]));
-  if (![codexBlock, older].some((block) => settings(section) === settings(block))) {
-    throw new Error("config.toml already has a different [mcp_servers.agent_mcp] table");
-  }
-  return text;
+  if (settings(section) === settings(codexBlock)) return { after: text };
+  if (settings(section) !== settings(older)) throw new Error("config.toml already has a different [mcp_servers.agent_mcp] table");
+  return { after: text, note: "(table from an older version left unchanged; replace its env_vars line by hand with the one above)" };
 }
 
 type Json = Record<string, any>;
@@ -221,7 +220,7 @@ export async function install(options: InstallOptions): Promise<void> {
     const path = join(env.CODEX_HOME || join(home, ".codex"), "config.toml");
     const before = await readText(path);
     try {
-      changes.push({ path, before, after: codexChange(before), snippet: `${codexBlock}\n` });
+      changes.push({ path, before, ...codexChange(before), snippet: `${codexBlock}\n` });
     } catch (error) {
       out(error instanceof InlineServersError
         ? `${path} was left unchanged. Add this inside the existing mcp_servers value:\n\n${codexInline}`
@@ -274,7 +273,7 @@ export async function install(options: InstallOptions): Promise<void> {
     out(change.snippet.replace(/\n$/, ""));
     const target = targets.get(change.path);
     if (!target) {
-      out("(already up to date)");
+      out(change.note ?? "(already up to date)");
       continue;
     }
     out("");

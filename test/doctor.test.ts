@@ -140,6 +140,14 @@ esac
   // Codex also takes { name, source } in env_vars.
   assert.deepEqual(await entry([server(["AGENT_MCP_DEPTH", { name: "AGENT_MCP_CONFIG", source: "local" }, ...xdg])]),
     [["ok", "the agent-mcp entry in Codex's config passes the variables a nested server needs"]]);
+  // An entry under another name counts by what it starts, not by a path that holds the text; a disabled one is not used.
+  const started = (command: string, ...args: string[]) => ({ name: "other", transport: { type: "stdio", command, args, env: null, env_vars: [] } });
+  for (const other of [started("node", "/src/agent-mcp/src/cli.ts", "serve"), started("npx", "-y", "agent-mcp", "serve"), started("nix", "run", "github:o/agent-mcp", "--", "serve")]) {
+    assert.deepEqual(await entry([other]), lacks("AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", ...xdg));
+  }
+  const files = started("mcp-server-filesystem", "/src/GitHub/agent-mcp");
+  assert.equal((await entry([server(["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", ...xdg]), files]))[0]![0], "ok");
+  for (const list of [[files], [{ ...server([]), enabled: false }]]) assert.deepEqual(await entry(list), []);
   // No entry of ours, or a listing that cannot be read: nothing to say.
   for (const list of [[], [server([], null, "docs", "other")], "SENTINEL broken", [{ name: "x" }]]) assert.deepEqual(await entry(list), []);
 });

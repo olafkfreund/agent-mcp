@@ -12,7 +12,7 @@ const age = "AGE-SECRET-" + "KEY-1" + "Q".repeat(58);
 const vendor: [string, string][] = [
   ["age", age], ["age", "AGE-SECRET-" + "KEY-PQ-1" + "Q".repeat(58)], ["gitlab", "gl" + "pat-" + body], ["npm", "np" + "m_" + "a".repeat(36)],
   ["huggingface", "h" + "f_" + "a".repeat(30)], ["stripe", "sk" + "_live_" + body], ["stripe", "rk" + "_live_" + body],
-  ["onepassword", "op" + "s_ey" + "J" + body], ["google_oauth", "ya" + "29." + body],
+  ["onepassword", "op" + "s_ey" + "J" + body], ["google_oauth", "ya" + "29." + body], ["google_oauth", "ya" + "29.c." + body.slice(2)],
 ];
 
 test("each secret kind masks its value and respects word starts", () => {
@@ -33,6 +33,9 @@ test("each secret kind masks its value and respects word starts", () => {
   }
   for (const text of [github.slice(0, -1), "token = getToken(request)", "sk-" + body.slice(1), "Basic internationalization support",
     "Authorization: Basic auth", "http://host:8080/x", "http://host:8080/x@y", "https://user:short@host", "git@host:owner/repository",
+    '{"url":"http://localhost:3000","email":"a@b.com"}', '{"registry":"http://localhost:4873","deps":["@scope/x"]}',
+    "GET http://localhost:8080?owner=bob@example.com", '{"url":"http://localhost","email":"somebody@example.com"}',
+    "{'url':'http://localhost:3000','email':'a@b.com'}", JSON.stringify('{"url":"http://localhost:3000","email":"a@b.com"}'),
     "-----BEGIN " + "PGP PUBLIC KEY BLOCK-----", ...vendor.map(([, secret]) => secret.slice(0, secret.startsWith("sk") || secret.startsWith("rk") ? 23 : -1))]) {
     assert.deepEqual(maskSecrets(text), { text, kinds: [] });
   }
@@ -44,7 +47,16 @@ test("a password in a URL, a quoted Basic header and a JWT after a hyphen are ma
   for (const [before, after] of [["https://user:", "@host/path"], ["postgres://:", "@host:5432/db"], ["see https://a.b:", "@c, then https://host:8080/x"]]) {
     assert.deepEqual(maskSecrets(before + body + after), { text: before + "[redacted:url_password]" + after, kinds: ["url_password"] });
   }
-  for (const before of ["x-", "a-b_c-", "-", "w".repeat(64) + "-"]) {
+  // Characters a URL should escape, but that database clients accept as they are.
+  for (const password of ["pa?ss#word", "it's<secret>", "12345678", "123!secret"]) {
+    assert.equal(maskSecrets(`postgres://user:${password}@host/db`).text, "postgres://user:[redacted:url_password]@host/db");
+  }
+  // The limits docs/security.md states: a start like a port, and a double quote.
+  for (const password of ["2024#Winter!pw", "1234?abcdefgh", "99,abcdefghij", 'abcdefgh"ij']) {
+    const text = `postgres://user:${password}@host/db`;
+    assert.deepEqual(maskSecrets(text), { text, kinds: [] });
+  }
+  for (const before of ["x-", "a-b_c-", "-", "-".repeat(70), "w".repeat(512) + "-"]) {
     assert.deepEqual(maskSecrets(before + jwt), { text: before + "[redacted:jwt]", kinds: ["jwt"] });
   }
 });
@@ -130,7 +142,7 @@ const secrets: [string, string][] = [
   ["openai", "sk-" + "proj-" + body], ["google", "AI" + "za" + "x".repeat(35)], ["aws", "AK" + "IA" + "A".repeat(16)],
   ["slack", "xo" + "xb-" + body], ["jwt", jwt], ["bearer", "Bearer " + body], ["assignment", "DB_PASSWORD=" + body],
   ["assignment", '"access_token"\n :\n\n "' + body + '"'], ["assignment+github", "token:\n" + github], ["private_key", pem], ["private_key", pgp],
-  ["jwt", "x-" + jwt], ["basic", "Authorization: Basic " + body], ["url_password", "https://user:" + body + "@host"], ...vendor,
+  ["jwt", "x-" + jwt], ["jwt", "w".repeat(512) + "-" + jwt], ["basic", "Authorization: Basic " + body], ["url_password", "https://user:" + body + "@host"], ...vendor,
 ];
 
 for (const [kind, secret] of secrets) {

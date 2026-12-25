@@ -1013,6 +1013,7 @@ async function startExec(
 
 export type McpServer = {
   name: string;
+  enabled?: boolean;
   transport: {
     type?: string; command?: string; args?: string[]; env?: Record<string, string> | null;
     env_vars?: (string | { name: string })[] | null;

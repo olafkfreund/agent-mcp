@@ -988,7 +988,9 @@ test("install codex writes only with --yes, keeps a backup, is idempotent and pa
   const older = `${codexBlock.replace(/^env_vars.*$/m, 'env_vars = ["AGENT_MCP_DEPTH"]')}\n\n[other]\nkey = 1\n`;
   assert.ok(!older.includes("AGENT_MCP_CONFIG"));
   await writeFile(path, older);
-  assert.match(await run("codex", { yes: true }), /already up to date/);
+  const said = await run("codex", { yes: true });
+  assert.match(said, /table from an older version left unchanged; replace its env_vars line by hand/);
+  assert.doesNotMatch(said, /already up to date/);
   assert.equal(await readFile(path, "utf8"), older);
 
   // An existing table that differs, or another spelling of it, is never rewritten.

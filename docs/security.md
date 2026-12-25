@@ -157,8 +157,9 @@ owner-only directory. Treat each answer as advice that needs verification.
   hooks (such as husky's) never run, and drops `GIT_*` and API keys from its
   environment. It also has `safe.bareRepository=explicit` (see section 1),
   except where it runs in the git directory a worktree's record names. `git`
-  itself is looked up only in the absolute entries of `PATH`, so a `git` in
-  the checkout never runs. Your own git config (global and the checkout's `.git/config`)
+  itself is looked up only in the absolute entries of `PATH`, so an empty or
+  relative entry cannot pick one from the checkout. An absolute entry that points
+  into a checkout (`PATH_add node_modules/.bin`) is trusted. Your own git config (global and the checkout's `.git/config`)
   is trusted, as for any `implement` run: filters and other drivers it
   configures still run.
 - `worktrees.copy` and `worktrees.symlink` come only from your config. A
@@ -680,12 +681,15 @@ Assigned skills are instructions, not code, and only come from trusted folders (
   written, agent-mcp replaces text that looks like a secret with
   `[redacted:<kind>]`: private keys (PEM, PGP and age), GitHub, GitLab, npm,
   Hugging Face, Stripe, Anthropic, OpenAI, Google (API keys and OAuth access
-  tokens), AWS and Slack tokens, 1Password service account tokens, JWTs,
+  tokens), AWS and Slack tokens, 1Password service account tokens, JWTs (after a
+  hyphen, only if at most 512 letters, digits, `_` and `-` come before it),
   `Bearer` values, `Basic` values after `Authorization`, passwords in URLs
-  (`https://user:password@host`, from 8 to 255 characters), and values assigned
-  to keys such as `api_key`, `token`, `secret` or `password`, also with a prefix
-  (`DB_PASSWORD`). An assigned value is recognised from 16 characters on, so a
-  short password stays, and at most its first 4,096 characters are replaced.
+  (`https://user:password@host`, from 8 to 255 characters without a space, `"`,
+  `/` or `@`, and not if it starts like a port: one to five digits and then `'`,
+  `<`, `>`, `?`, `#` or `,`), and values assigned to keys such as `api_key`,
+  `token`, `secret` or `password`, also with a prefix (`DB_PASSWORD`). An
+  assigned value is recognised from 16 characters on, so a short password stays,
+  and at most its first 4,096 characters are replaced.
   Streamed text is held back at least until a line is complete, at most 32,768
   characters, so a secret split over the pieces of one message is found; one
   split over two messages, or by a tool call between them, is not. A server that

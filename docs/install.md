@@ -139,8 +139,8 @@ Without these names, an agent-mcp that Codex starts begins at delegation depth
 0, does not load your `AGENT_MCP_CONFIG` overlay (its guards, protected paths
 and `retain_days`), and looks for its config and state in the default folders.
 
-Older versions wrote only `AGENT_MCP_DEPTH`. Install leaves such a table alone,
-so replace its `env_vars` line by hand with the one above. `agent-mcp doctor`
+Older versions wrote only `AGENT_MCP_DEPTH`. Install leaves such a table alone
+and says so; replace its `env_vars` line by hand with the one above. `agent-mcp doctor`
 warns (`mcp-entry`) and names the missing variables; it checks this only when
 Codex has a ChatGPT login.
 

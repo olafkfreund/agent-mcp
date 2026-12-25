@@ -81,11 +81,15 @@ async function login(binary: () => string, backend: string, env: Record<string, 
   return ["warn", "login method unknown"];
 }
 
+/** Stricter than isAgentMcp(): an argument that only names a folder called agent-mcp does not start the server. */
+const startsAgentMcp = (server: McpServer) => isAgentMcp({ ...server, transport: { command: server.transport.command } })
+  || /agent-mcp\S*( --)? serve( |$)/.test(server.transport.args?.join(" ") ?? "");
+
 /** What Codex's own agent-mcp entry does not pass to the server. Without an entry, or a list that can be read, nothing is said. */
 async function codexEntry(binary: () => string, env: Record<string, string>): Promise<[Check["status"], string] | undefined> {
   try {
     const { stdout } = await exec(binary(), ["mcp", "list", "--json"], { env, timeout: 5_000 });
-    const entries = (JSON.parse(stdout) as McpServer[]).filter(isAgentMcp);
+    const entries = (JSON.parse(stdout) as McpServer[]).filter((server) => server.enabled !== false && startsAgentMcp(server));
     if (!entries.length) return;
     const missing = codexEnvVars.filter((name) => entries.some(({ transport }) => !Object.hasOwn(transport.env ?? {}, name)
       && !transport.env_vars?.some((item) => (typeof item === "string" ? item : item.name) === name)));

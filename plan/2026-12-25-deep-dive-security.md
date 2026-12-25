@@ -401,6 +401,17 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   matched as whole words only (measured). `test/denials.test.ts` gained two assertions for `~user`.
 - Step 11: `docs/security.md` names `/run/secrets` as an example for `extra_credential_paths`, not `/run/agenix`: `test/package.test.ts` refuses
   that path in the docs. The example overlay, which that test does not read, has both; `test/config.test.ts` checks them.
+- Step 1 (review): `docs/security.md` no longer says that a `git` in the checkout never runs. An absolute `PATH` entry that points into a
+  checkout is kept and trusted, as the step decided.
+- Step 4 (review): for a table from an older version `install codex` prints "(table from an older version left unchanged; replace its env_vars
+  line by hand with the one above)", not "(already up to date)". The file is still left alone and the exit code is still 0.
+- Step 4 (review): `mcp-entry` does not use `isAgentMcp()` as it is, because that accepts any path holding `agent-mcp`. An entry counts by its
+  name, its command's name, or arguments that run `agent-mcp… serve`, and not when it has `enabled: false`. The depth override in `codex.ts` keeps the
+  loose match.
+- Step 10 (review): three patterns differ from the step. `jwt` allows 512 characters before the hyphen, not 64; a JWT after a longer run is
+  not masked, which the pattern before this plan did (`docs/security.md` says so). `url_password` stops the user name at `"'<>?#\` and the
+  password at `"`, and takes no value that begins with a port and one of `'<>?#,`; other `?` and `#` stay allowed, since database clients accept
+  them unescaped. So a password such as `2024#…` stays in the log (`docs/security.md` says so). `google_oauth` allows dots, for `ya29.c.…`.
 
 ## Evidence
 
@@ -472,7 +483,22 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   admitted). With the new src the last one also fails when the old pattern is put back in `server.ts` or in `run-schemas.ts` alone.
 - 12: `node --test` per file: configure 22 pass, project 9, server 74, cli 67, runs 321, config 25, package 8, agy-acp 150, codex 116 (1 skipped),
   diff 10, doctor 5; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
+- Review fixes red (the fixes taken out of a copy of `src`): `test/secrets.test.ts` 4 fail (kinds, URL and JWT, and the split tests of `ya29.c.` and
+  of a JWT after 512 characters), `test/cli.test.ts` "install codex writes" 1, `test/doctor.test.ts` "names the variables" 1.
+- Review fixes: `node --test` per file: secrets 55 pass, doctor 5, cli 67, codex 116 (1 skipped), package 8, runs 321; no failures. `npm run
+  lint` and both `npx tsc --noEmit` clean. Densest `-eyJ` runs, 1 MiB on a loaded machine: 777 ms with 512, 112 ms with 64, 2,829 ms with
+  the pattern before this plan.
 
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
+- claude-diff r1: 6 findings
+- claude-diff r1 F1 For a Codex table written by an older version (only AGENT_MCP_DEPTH), `agent-mcp install codex` prints the new five-variable block followed by "(already up to date)". The file on disk does not have that block. An owner who re-runs install after upgrading is to => fixed (review fixes commit)
+- claude-diff r1 F2 The new `mcp-entry` check gives false warnings. isAgentMcp() accepts any stdio server with "agent-mcp" anywhere in an argument, so a filesystem or docs server pointed at a checkout called agent-mcp counts as "the agent-mcp entry". Because `missing` uses `entri => fixed (review fixes commit)
+- claude-diff r1 F3 The new sentence says git is looked up only in absolute PATH entries, "so a `git` in the checkout never runs". The conclusion is false. An absolute entry that points inside the checkout is kept, and its git is run by the server, unsandboxed. Such entries are c => fixed (review fixes commit)
+- claude-diff r1 F4 The url_password pattern takes a port plus the text after it as a password whenever an "@" follows on the same line without white space or a slash. Compact JSON and query strings with a local URL and an email address or scoped package name lose real log text.  => fixed (review fixes commit)
+- claude-diff r1 F5 The google_oauth pattern allows no dot after `ya29.`, so access tokens of the form `ya29.c.<token>` (the shape Google gives service accounts and the metadata server) stay in the log in plain text. docs/security.md:682 says Google OAuth access tokens are masked => fixed (review fixes commit)
+- claude-diff r1 F6 The new jwt pattern no longer masks a JWT that follows a run of more than 64 token characters ending in a hyphen, which the old pattern masked. Examples are a JWT after a long dashed separator or after an id made of two joined UUIDs. This weakens an existing k => fixed (review fixes commit)
+- claude-diff r2: 1 findings
+- claude-diff r2 F1 The url_password fix added a limit that the security document does not state. A password that starts with one to five digits followed by one of ' < > ? # , is now taken as a port and stays in the log in plain text. docs/security.md still says that passwords in => fixed (review fixes commit)
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)
