@@ -60,7 +60,7 @@ test("a created worktree branches from HEAD under the root and is recorded", { s
   assert.match(record.marker, /^[0-9a-f-]{36}$/);
   assert.deepEqual({ ...record, created_at: 0, marker: "" }, {
     run_id: "1a2b3c4d-rest", path: made.path, branch: made.branch, common_dir: join(source, ".git"),
-    base_commit: head, base_ref: "refs/heads/main", created_at: 0, marker: "",
+    base_commit: head, base_ref: "refs/heads/main", created_at: 0, marker: "", placed: [],
   });
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   assert.equal((await stat(join(stateDir, "worktrees"))).mode & 0o777, 0o700);
@@ -986,12 +986,14 @@ test("#182 O1: without --include-dirty the preview is what #186 printed", { skip
   assert.deepEqual(mask(preview), O1_EXPECTED);
 });
 
-/** One removable tree with extra ignore rules and the given files, previewed alone (#190). */
+/** One removable tree with extra ignore rules and the given files, previewed alone (#190). Its record is an old one, without `placed`. */
 async function ignoredPreview(t: TestContext, files: string[],
   { exclude = [] as string[], worktrees = {}, arm = () => {} } = {}) {
   const context = await cleaning(t, worktrees);
   await writeFile(join(context.source, ".git", "info", "exclude"), exclude.join("\n") + "\n");
-  const made = await context.create();
+  const made = await context.create("HEAD", "ignored0-1");
+  const record = join(context.stateDir, "worktrees", "ignored0-1.json");
+  await writeFile(record, JSON.stringify({ ...JSON.parse(await readFile(record, "utf8")), placed: undefined }));
   const preview = () => cleanWorktrees({ stateDir: context.stateDir, config: context.config, now: Date.now() + 30 * DAY });
   const { items: before } = await preview();
   for (const file of files) {
@@ -1047,6 +1049,69 @@ test("#190 O3: a failed listing keeps the tree removable and says the list is mi
 
 test("#190: a character above U+FFFF is escaped whole", { skip: !linux }, async (t) => {
   assert.equal(await ignoredPreview(t, ["\u{e0001}.log"], { exclude: ["*.log"] }), "1 ignored: \\u{e0001}.log");
+});
+
+/** One removable tree with a placed copy, a copy in an ignored folder and a link, and a config that no longer names them. */
+async function placedTree(t: TestContext) {
+  const context = await cleaning(t, { copy: [".env", "build/local.env", "missing.env"], symlink: ["node_modules"] });
+  const { root, source, stateDir, create } = context;
+  await writeFile(join(source, ".env"), "SECRET=1\n");
+  await mkdir(join(source, "build"));
+  await writeFile(join(source, "build", "local.env"), "SECRET=2\n");
+  await mkdir(join(source, "node_modules"));
+  const made = await create("HEAD", "placed00-1");
+  const file = join(stateDir, "worktrees", "placed00-1.json");
+  const config = configSchema.parse({ worktrees: { root: join(root, "trees") } });
+  const preview = async () => (await cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY })).entries
+    .map(({ outcome, why }) => `${outcome}${why ? ` (${why})` : ""}`);
+  return { ...context, made, file, preview };
+}
+
+test("the record says what was placed, and the preview leaves out only what is still untouched", { skip: !linux }, async (t) => {
+  const { source, made, file, preview } = await placedTree(t);
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+  assert.deepEqual((JSON.parse(await readFile(file, "utf8")) as WorktreeRecord).placed, [
+    { path: ".env", sha256: digest("SECRET=1\n") },
+    { path: "build/local.env", sha256: digest("SECRET=2\n") },
+    { path: "node_modules", link: join(source, "node_modules") },
+  ]);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(await preview(), ["would remove"], "the config no longer names them, the record does");
+
+  await writeFile(join(source, ".env"), "SECRET=changed in the source\n");
+  assert.deepEqual(await preview(), ["would remove"], "only the worktree's own copy counts");
+  await writeFile(join(made.path, ".env"), "SECRET=edited by the child\n");
+  assert.deepEqual(await preview(), ["would remove (1 ignored: .env)"]);
+  await rm(join(made.path, "node_modules"));
+  await symlink(join(source, "build"), join(made.path, "node_modules"));
+  assert.deepEqual(await preview(), ["would remove (2 ignored: .env, node_modules)"]);
+});
+
+test("a record without placed files uses the config lists as before", { skip: !linux }, async (t) => {
+  const { config, stateDir, made, file, preview } = await placedTree(t);
+  await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), placed: undefined }));
+  await writeFile(join(made.path, ".env"), "SECRET=edited by the child\n");
+  assert.deepEqual(await preview(), ["would remove (3 ignored: .env, build/, node_modules)"]);
+  const { entries } = await cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY });
+  assert.deepEqual(entries, [{ path: made.path, outcome: "would remove" }]);
+});
+
+test("a record with an invalid placed list is ignored, and its worktree stays", { skip: !linux }, async (t) => {
+  const { outcome, made, file, preview } = await placedTree(t);
+  const record = JSON.parse(await readFile(file, "utf8")) as WorktreeRecord;
+  const hash = "0".repeat(64);
+  const bad: unknown[] = [
+    null, {}, "x", [null], [{ path: ".env" }], [{ path: ".env", link: "/x", sha256: hash }], [{ sha256: hash }],
+    ...["../x", "a/../../x", "/x", "", ".git", ".git/config", "a\0b", 1].map((path) => [{ path, sha256: hash }]),
+    ...["relative", "/a\0b", "", null].map((link) => [{ path: ".env", link }]),
+    ...["0", hash.slice(1), `${hash}\n`, "g".repeat(64), 1].map((sha256) => [{ path: ".env", sha256 }]),
+  ];
+  for (const placed of bad) {
+    await writeFile(file, JSON.stringify({ ...record, placed }));
+    assert.deepEqual(await preview(), [], JSON.stringify(placed));
+  }
+  assert.equal(await outcome(made.path, { days: 30 }), undefined);
+  assert.ok(existsSync(join(made.path, ".env")));
 });
 
 test("#182 O1: a clean-tree token refuses once the tree became dirty, and the work stays", { skip: !linux }, async (t) => {

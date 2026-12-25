@@ -1,4 +1,4 @@
-import { capture, compare, refusals } from "../src/worktree-patches.ts";
+import { capture, compare, digest, refusals, untouched } from "../src/worktree-patches.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -195,4 +195,27 @@ test("refuses patch and scratch locations resolving inside the tree", async t =>
   await assert.rejects(capture(...dirs, path), { message: "state directory inside a worktree" });
   assert.deepEqual(await compare(...dirs, path), { ok: false, reason: "state directory inside a worktree" });
   assert.equal(lstatSync(join(tree, "missing"), { throwIfNoEntry: false }), undefined);
+});
+
+test("untouched: a placed entry counts only below real folders, with the same target or hash", async t => {
+  const root = mkdtempSync(join(tmpdir(), "placed-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const tree = join(root, "tree");
+  mkdirSync(join(tree, "sub"), { recursive: true });
+  writeFileSync(join(tree, "sub", "copy"), "secret");
+  symlinkSync("/target", join(tree, "sub", "link"));
+  const sha256 = await digest(join(tree, "sub", "copy"));
+  const copy = { path: "sub/copy", sha256 };
+  const link = { path: "sub/link", link: "/target" };
+  assert.deepEqual(await untouched(tree, [copy, { path: "sub/gone", sha256 }, link]), ["sub/copy", "sub/link"]);
+  assert.deepEqual(await untouched(tree, [{ ...copy, sha256: "0".repeat(64) }, { ...link, link: "/other" }]), []);
+  assert.deepEqual(await untouched(tree, [{ path: "sub/link", sha256 }, { path: "sub/copy", link: "/target" }, { path: "sub", sha256 }]), []);
+
+  // The same copy behind a link: neither a linked file nor a linked parent folder is the entry that was placed.
+  symlinkSync(join(tree, "sub", "copy"), join(tree, "alias"));
+  symlinkSync(join(tree, "sub"), join(tree, "folder"));
+  assert.deepEqual(await untouched(tree, [{ path: "alias", sha256 }, { path: "folder/copy", sha256 }, { path: "folder/link", link: "/target" }]), []);
+  // A FIFO must not make the check wait for a writer.
+  execFileSync("mkfifo", [join(tree, "pipe")]);
+  assert.deepEqual(await untouched(tree, [{ path: "pipe", sha256 }]), []);
 });

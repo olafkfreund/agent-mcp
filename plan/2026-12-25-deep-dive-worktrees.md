@@ -342,6 +342,8 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 2: `node --test test/worktrees.test.ts` → pass 117, fail 0; `test/cli.test.ts` → pass 68; `test/worktree-patches.test.ts` → pass 13; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 3 red: `node --test --test-name-pattern='holding another one|root became a symlink|added inside after' test/worktrees.test.ts` (before step 3) → fail 3: the preview offered the outer worktree (`would remove`, `1 ignored: .claude/`), and the confirm removed it with the nested one
 - 3: `node --test test/worktrees.test.ts` → pass 120, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 4 red: `node --test --test-name-pattern='placed|is recorded' test/worktrees.test.ts` (before step 4) → fail 3: the record had no `placed`, and records with an invalid list were still previewed as `would remove (3 ignored: .env, build/, node_modules)`
+- 4: `node --test test/worktrees.test.ts` → pass 123, fail 0; `test/worktree-patches.test.ts` → pass 14; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

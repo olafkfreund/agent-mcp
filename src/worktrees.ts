@@ -1,14 +1,14 @@
 import { constants, existsSync } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
-import { worktreeRoot, type Config } from "./config.ts";
+import { safeRelative, worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
 import { scanTree } from "./process-scan.ts";
-import { capture, compare, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, readRestoreHead, refusals, resolvedParent, savedIndexMatches, writeRestoreMd } from "./worktree-patches.ts";
+import { capture, compare, digest, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, readRestoreHead, refusals, resolvedParent, savedIndexMatches, untouched, writeRestoreMd, type Placed } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
 
 /** What agent-mcp remembers about a worktree it created; `clean` acts only on these (#34). */
@@ -22,6 +22,8 @@ export type WorktreeRecord = {
   /** Written to the worktree's git dir at creation: a worktree re-added at the same path lacks it. */
   marker: string;
   created_at: number;
+  /** What agent-mcp copied or linked in, as it was then. Older records lack it. */
+  placed?: Placed[];
 };
 
 /** `placed`: the entries agent-mcp copied or linked in. */
@@ -243,11 +245,20 @@ export async function createWorktree(
     const marker = randomUUID();
     const gitDir = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     await writeFile(join(gitDir, MARKER), marker, { mode: 0o600, flag: "wx" });
-    record = await writeRecord(stateDir, {
-      run_id: runId, path, branch, common_dir: common, base_commit, ...(base_ref && { base_ref }), marker, created_at: Date.now(),
-    });
+    // The list stays empty until everything is there: after a crash in between, the files count as foreign.
+    const made: WorktreeRecord = {
+      run_id: runId, path, branch, common_dir: common, base_commit, ...(base_ref && { base_ref }), marker, created_at: Date.now(), placed: [],
+    };
+    record = await writeRecord(stateDir, made);
     for (const entry of config.worktrees.copy) await copyInto(top, common, path, entry, "copy", config, placed);
     for (const entry of config.worktrees.symlink) await copyInto(top, common, path, entry, "symlink", config, placed);
+    if (placed.length) {
+      const recorded = await Promise.all(placed.map(async (entry): Promise<Placed> => {
+        const at = join(path, entry);
+        return (await lstat(at)).isSymbolicLink() ? { path: entry, link: await readlink(at) } : { path: entry, sha256: await digest(at) };
+      }));
+      await writeRecord(stateDir, { ...made, placed: recorded });
+    }
   } catch (error) {
     await rollback();
     throw error instanceof PolicyError ? error : failed();
@@ -329,6 +340,14 @@ export type CleanConfirmResult = {
 
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
+function validPlaced(placed: unknown): boolean {
+  return Array.isArray(placed) && placed.every((entry: Placed | null) => typeof entry?.path === "string"
+    && safeRelative(entry.path) && !entry.path.includes("\0")
+    && (entry.link === undefined
+      ? typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/.test(entry.sha256)
+      : entry.sha256 === undefined && typeof entry.link === "string" && isAbsolute(entry.link) && !entry.link.includes("\0")));
+}
+
 function parseRecordBytes(id: string, bytes: Buffer): WorktreeRecord | undefined {
   try {
     const record = JSON.parse(bytes.toString("utf8")) as WorktreeRecord;
@@ -337,7 +356,8 @@ function parseRecordBytes(id: string, bytes: Buffer): WorktreeRecord | undefined
       || !text(record.branch) || !record.branch.startsWith("agent/") || !/^[0-9a-f]{40,64}$/.test(record.base_commit)
       || (record.base_ref !== undefined && !/^refs\/(heads|remotes)\//.test(record.base_ref))
       || typeof record.marker !== "string" || !/^[0-9a-f-]{36}$/.test(record.marker)
-      || typeof record.created_at !== "number" || !Number.isFinite(record.created_at)) return;
+      || typeof record.created_at !== "number" || !Number.isFinite(record.created_at)
+      || (record.placed !== undefined && !validPlaced(record.placed))) return;
     return record;
   } catch {
     return;
@@ -570,15 +590,15 @@ const terminalSafe = (text: string) =>
   });
 
 /**
- * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the configured copies
+ * What a removal would delete beyond git's view (#190): the tree's ignored entries, less the `placed` copies
  * and links, which come from the source checkout. Removal never depends on it: a failed listing says so instead.
  */
-async function ignoredWhy(path: string, configured: string[]): Promise<string | undefined> {
-  const wanted = configured.map((entry) => entry.replace(/\/+$/, ""));
+async function ignoredWhy(path: string, placed: string[]): Promise<string | undefined> {
+  const wanted = placed.map((entry) => entry.replace(/\/+$/, ""));
   // git collapses a folder only when nothing in it is tracked, so everything below such a folder is ignored.
   const keep = async (name: string): Promise<string[]> => {
     const bare = name.replace(/\/$/, "");
-    // A name git could not give as UTF-8 never matches a configured path, so it is shown, not hidden.
+    // A name git could not give as UTF-8 never matches a placed path, so it is shown, not hidden.
     if (wanted.includes(bare) && !bare.includes("\uFFFD")) return [];
     if (!name.endsWith("/") || !wanted.some((entry) => entry.startsWith(name))) return [name];
     // Read only a real folder of the tree, the same one before and after: a swap for a link fails the listing.
@@ -663,7 +683,8 @@ async function previewOne(
     const refused = gitRefuses(path, gitDir, common_dir);
     if (refused) return kept(refused);
     if (await holdsWorktree(path, common_dir)) return kept("nested repository");
-    const why = await ignoredWhy(path, [...config.worktrees.copy, ...config.worktrees.symlink]);
+    const why = await ignoredWhy(path, record.placed
+      ? await untouched(path, record.placed) : [...config.worktrees.copy, ...config.worktrees.symlink]);
     return {
       entry: { path, outcome: "would remove", ...(why && { why }) },
       item: {

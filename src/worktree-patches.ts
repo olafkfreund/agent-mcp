@@ -39,10 +39,27 @@ export function fsyncPublish(path: string, bytes: string | Uint8Array) {
   return publish(path, file => file.writeFile(bytes));
 }
 
-async function digest(path: string | Buffer) {
+export async function digest(path: string | Buffer) {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return hash.digest("hex");
+}
+
+/** An entry agent-mcp put into a worktree: a link with its target, or a copy with its hash, never both. */
+export type Placed = { path: string; link?: string; sha256?: string };
+
+/** The paths of the entries that are still as agent-mcp placed them. Any error means an entry is not. */
+export async function untouched(tree: string, placed: Placed[]): Promise<string[]> {
+  const same = async ({ path, link, sha256 }: Placed) => {
+    const at = join(tree, path);
+    // A parent swapped for a link would show a file outside the worktree.
+    if (await realpath(dirname(at)) !== join(await realpath(tree), dirname(path))) return false;
+    if (link !== undefined) return await readlink(at) === link;
+    return (await lstat(at)).isFile() && await digest(at) === sha256;
+  };
+  const paths: string[] = [];
+  for (const entry of placed) if (await same(entry).catch(() => false)) paths.push(entry.path);
+  return paths;
 }
 
 // Keep raw pathname bytes, including names that do not decode as UTF-8.

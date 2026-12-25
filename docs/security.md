@@ -170,7 +170,11 @@ owner-only directory. Treat each answer as advice that needs verification.
   so `clean` never removes a worktree re-added at a recorded path.
 - The record of a created worktree is in
   `$XDG_STATE_HOME/agent-mcp/worktrees/`, outside the worktree and the run
-  store. Like the run store, any process of your user can edit it.
+  store. Like the run store, any process of your user can edit it. It lists
+  what agent-mcp placed in the worktree: the target of each link, and a
+  SHA-256 hash of each copied file, never its content. The hash of a short or
+  guessable secret can be guessed from the record, which is a 0600 file. A
+  record with an invalid list is ignored, and its worktree stays.
 - `agent-mcp worktree clean` and `agent-mcp runs prune` only preview. They
   remove nothing without `--confirm <token>` (#178). A token is a random UUID
   in a 0600 file under `$XDG_STATE_HOME/agent-mcp/cleanup-previews/` (0700).
@@ -184,8 +188,11 @@ owner-only directory. Treat each answer as advice that needs verification.
   no longer matches the record. It uses `git worktree remove` and
   `git branch -d` without force, so git refuses anything dirty or unmerged too.
   Ignored files are deleted with the tree; the preview names them (#190), but
-  leaves out the configured `copy` and `symlink` entries, which come from the
-  source checkout. The lock is agent-mcp's own, so a
+  leaves out the copies and links that agent-mcp placed there, which come from
+  the source checkout, while they are unchanged. A copy the child edited, or a
+  link it replaced, is named like any other ignored file, and is deleted too.
+  For a worktree created before the record had that list, the preview leaves
+  out the configured `copy` and `symlink` entries, changed or not. The lock is agent-mcp's own, so a
   file saved, or a worktree moved with plain `git`, between the last check and
   the removal is not caught.
 - `worktree clean` scans `/proc` for processes holding a worktree before
