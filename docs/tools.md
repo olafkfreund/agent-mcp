@@ -756,7 +756,9 @@ agent-mcp worktree clean --confirm <token>
   `submodules`, a `nested repository`, a `special file`, `ignored files`, is
   `too large to save` (64 MiB per patch), `work can't be saved exactly`, is
   `in use by a process`, `cannot check processes`, or has the
-  `state directory inside a worktree`. The copies and links that agent-mcp placed
+  `state directory inside a worktree`. The preview looks for such processes once,
+  for all worktrees together; the confirm looks again right before each removal.
+  The copies and links that agent-mcp placed
   there do not count as `ignored files` while they are unchanged, if the
   worktree's record lists them: they are not in the patches, and go with the
   worktree. An edited copy or a replaced link keeps it.

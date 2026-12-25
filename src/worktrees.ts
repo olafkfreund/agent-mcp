@@ -7,7 +7,7 @@ import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
 import { safeRelative, worktreeRoot, type Config } from "./config.ts";
 import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
-import { scanTree } from "./process-scan.ts";
+import { scanTree, scanTrees, type ScanTreeResult } from "./process-scan.ts";
 import { capture, compare, digest, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, readRestoreHead, refusals, resolvedParent, savedIndexMatches, untouched, writeRestoreMd, type Placed } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
 
@@ -523,8 +523,8 @@ async function dropEligible(path: string, commonDir: string): Promise<boolean> {
  * Returns display entries and bound items for `--confirm`.
  */
 export async function cleanWorktrees(
-  { stateDir, config, now = Date.now(), includeDirty = false }:
-  { stateDir: string; config: Config; now?: number; includeDirty?: boolean },
+  { stateDir, config, now = Date.now(), includeDirty = false, scan = scanTrees }:
+  { stateDir: string; config: Config; now?: number; includeDirty?: boolean; scan?: typeof scanTrees },
 ): Promise<CleanPreviewResult> {
   const { entries, items, journalRuns } = await previewRecoveries(stateDir, await openJournals(stateDir));
   const dir = recordsDir(stateDir);
@@ -543,9 +543,12 @@ export async function cleanWorktrees(
     const real = await realpath(record.path).catch(() => undefined);
     if (real !== undefined && (target === real || target.startsWith(real + sep))) holdsState.add(record.run_id);
   }
+  // One walk of /proc answers for every tree; the confirm scans again before each removal.
+  let scanned: ReturnType<typeof scanTrees> | undefined;
+  const scanOnce = async (path: string) => (await (scanned ??= scan(loaded.map(({ record }) => record.path)))).get(path)!;
   for (const { record, sha256: hash } of loaded) {
     const dirtyState = !includeDirty ? undefined : holdsState.size ? false : stateDir;
-    const preview = await previewOne(record, hash, config, now, holdsState.has(record.run_id), dirtyState);
+    const preview = await previewOne(record, hash, config, now, holdsState.has(record.run_id), scanOnce, dirtyState);
     entries.push(preview.entry);
     if (preview.item) items.push(preview.item);
   }
@@ -578,11 +581,12 @@ async function openJournals(stateDir: string) {
 
 /** Refusals, the process scan, then a capture and comparison in a scratch folder that is deleted afterwards (#182). */
 async function previewDirty(
-  path: string, gitDir: string, commonDir: string, stateDir: string, placed?: Placed[],
+  path: string, gitDir: string, commonDir: string, stateDir: string,
+  scanOnce: (path: string) => Promise<ScanTreeResult>, placed?: Placed[],
 ): Promise<{ kept: string } | { counts: { staged: number; unstaged: number; untracked: number }; staged: string; worktree: string }> {
   const refused = await refusals(path, gitDir, commonDir, placed);
   if (refused) return { kept: refused };
-  const scan = await scanTree(path);
+  const scan = await scanOnce(path);
   if ("refuse" in scan) return { kept: scan.refuse };
   const out = join(patchesDir(stateDir), `.preview-${randomUUID()}`);
   try {
@@ -637,7 +641,8 @@ async function ignoredWhy(path: string, placed: string[]): Promise<string | unde
 }
 
 async function previewOne(
-  record: WorktreeRecord, hash: string, config: Config, now: number, holdsState: boolean, dirtyStateDir?: string | false,
+  record: WorktreeRecord, hash: string, config: Config, now: number, holdsState: boolean,
+  scanOnce: (path: string) => Promise<ScanTreeResult>, dirtyStateDir?: string | false,
 ): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
   const { path, common_dir } = record;
   const kept = (why: string): { entry: CleanEntry } => ({ entry: { path, outcome: "kept", why } });
@@ -682,7 +687,7 @@ async function previewOne(
       if (dirtyStateDir === false) return kept("state directory inside a worktree");
       // Submodules are previewDirty()'s own refusal.
       if (gitRefuses(path, gitDir, common_dir) === "locked") return kept("locked");
-      const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir, record.placed);
+      const dirty = await previewDirty(path, gitDir, common_dir, dirtyStateDir, scanOnce, record.placed);
       if ("kept" in dirty) return kept(dirty.kept);
       const { staged, unstaged, untracked } = dirty.counts;
       return {

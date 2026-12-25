@@ -16,7 +16,7 @@ function fixture(t: TestContext) {
   const gitBinary = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const bin = join(root, "bin");
   mkdirSync(bin);
-  writeFileSync(join(bin, "git"), '#!/bin/sh\nexport GIT_CONFIG_NOSYSTEM=1\nexec "$PATCH_TEST_GIT" "$@"\n', { mode: 0o700 });
+  writeFileSync(join(bin, "git"), '#!/bin/sh\nexport GIT_CONFIG_NOSYSTEM=1\n[ -f /dev/stdout ] && echo "$*" >> "$HOME/to-file.log"\nexec "$PATCH_TEST_GIT" "$@"\n', { mode: 0o700 });
   const env = { ...gitEnv(), HOME: root, XDG_CONFIG_HOME: root, GIT_CONFIG_NOSYSTEM: "1",
     PATCH_TEST_GIT: gitBinary, PATH: bin + ":" + process.env.PATH };
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env });
@@ -246,4 +246,22 @@ test("placed: only an untouched entry that git ignores is left out, by its raw n
   writeFileSync(Buffer.concat([Buffer.from(join(tree, "odd")), Buffer.from([0xff])]), "work");
   assert.equal(await refusals(...dirs, placed), "ignored files");
   assert.deepEqual(await compare(...dirs, out, undefined, placed), inexact);
+});
+
+test("capture stops a patch at the cap, and git never writes one to a file", async t => {
+  const { root, tree, repo, out, dirs, git } = fixture(t);
+  const log = () => readFileSync(join(root, "to-file.log"), { encoding: "utf8", flag: "a+" });
+  writeFileSync(join(tree, "big"), randomBytes(100_000));
+  await assert.rejects(capture(...dirs, out, 1_000), { message: "too large to save" });
+  assert.equal(log(), "");
+  assert.deepEqual(readdirSync(out), ["staged.patch"]);
+
+  // Git warns about the line endings: only the patch counts towards the cap.
+  git(repo, "config", "core.autocrlf", "input");
+  writeFileSync(join(tree, "tracked"), "crlf\r\n");
+  const size = statSync((await capture(...dirs, out)).worktree).size;
+  await capture(...dirs, out, size);
+  assert.equal(statSync(join(out, "worktree.patch")).size, size);
+  await assert.rejects(capture(...dirs, out, size - 1), { message: "too large to save" });
+  assert.equal(log(), "");
 });

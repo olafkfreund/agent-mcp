@@ -331,6 +331,7 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 ## Deviations
 
 - Step 3: `holdsWorktree()` also resolves the outer path, so a root that became a symlink does not hide a nested worktree, and a registered name that is not UTF-8 counts as existing.
+- Step 7: `run()` now ignores git's standard error for every call. Node counts it towards `maxBuffer`, so a line-ending warning would have refused a patch of exactly the cap; nothing read it.
 
 ## Evidence
 
@@ -348,6 +349,8 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 5: `node --test test/worktrees.test.ts` → pass 128, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 6 red: `node --test --test-name-pattern='include-dirty (leaves|keeps|saves)|edited after the move|recovery of a dirty|placed: only' test/worktrees.test.ts test/worktree-patches.test.ts` (before step 6) → fail 7: the untouched copy and link gave `kept (ignored files)`, so no item, no move and no kill at `afterRemoving`; the test of a link that git does not ignore passed before and after
 - 6: `node --test test/worktrees.test.ts` → pass 135, fail 0; `test/worktree-patches.test.ts` → pass 15; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 7 red: `node --test --test-name-pattern='stops a patch at the cap' test/worktree-patches.test.ts` (before step 7) → fail 1: the log had two lines, git wrote both patches to a file; `--test-name-pattern='once for all' test/worktrees.test.ts` (with `scanTrees()`, before `cleanWorktrees()` used `scan`) → fail 1: no call; `test/process-scan.test.ts` → fail 1: no export `scanTrees`
+- 7: `node --test test/worktree-patches.test.ts` → pass 16, fail 0; `test/process-scan.test.ts` → pass 15, fail 0; `test/worktrees.test.ts` → pass 136, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

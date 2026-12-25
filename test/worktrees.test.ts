@@ -12,6 +12,7 @@ import { saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
 import { configSchema, type Config } from "../src/config.ts";
 import { checkWorktreeBase, cleanConfirmed, cleanWorktrees, createWorktree, type CleanEntry, type WorktreeRecord } from "../src/worktrees.ts";
 import { acquireLock, processIdentity, snapshot } from "../src/policy.ts";
+import { scanTrees } from "../src/process-scan.ts";
 import { capture, writeRestoreMd } from "../src/worktree-patches.ts";
 
 const exec = promisify(execFile);
@@ -2129,3 +2130,21 @@ for (const change of ["nothing", "an edited copy", "an old journal"]) {
     if (!removes) assert.equal(await readFile(join(path, ".env"), "utf8"), change === "an old journal" ? "SECRET=1\n" : "SECRET=edited\n");
   });
 }
+
+test("the --include-dirty preview scans the processes once for all worktrees", { skip: !linux }, async (t) => {
+  const { stateDir, config, create } = await cleaning(t);
+  const paths: string[] = [];
+  for (const id of ["scan-1", "scan-2"]) {
+    const { path } = await create("HEAD", id);
+    await writeFile(join(path, "new.txt"), "work\n");
+    paths.push(path);
+  }
+  const calls: string[][] = [];
+  const scan: typeof scanTrees = (asked, opts) => { calls.push([...asked].sort()); return scanTrees(asked, opts); };
+  const args = { stateDir, config, now: Date.now() + 30 * DAY, scan };
+  await cleanWorktrees(args);
+  assert.deepEqual(calls, []);
+  const { entries } = await cleanWorktrees({ ...args, includeDirty: true });
+  assert.deepEqual(calls, [paths.sort()]);
+  assert.deepEqual(entries.map(entry => entry.outcome), ["would remove (dirty)", "would remove (dirty)"]);
+});

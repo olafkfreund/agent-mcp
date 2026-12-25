@@ -10,12 +10,14 @@ const inexact = "work can't be saved exactly";
 const diff = ["--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
 const nulCount = (bytes: Buffer) => bytes.reduce((count, byte) => count + Number(byte === 0), 0);
 
-function run(cwd: string, env: NodeJS.ProcessEnv, args: string[], fd?: number, input?: Buffer): Buffer {
+function run(cwd: string, env: NodeJS.ProcessEnv, args: string[], input?: Buffer, limit?: number): Buffer {
   const result = spawnSync("git", ["-C", cwd, ...GIT_SAFE, "-c", "core.quotePath=false", "-c", "diff.noprefix=false",
     "-c", "diff.mnemonicPrefix=false", "-c", "color.ui=false", "-c", "diff.external=", ...args], {
     env: { ...gitEnv(), LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", ...OFFLINE, ...env },
-    stdio: ["pipe", fd ?? "pipe", "pipe"], input, maxBuffer: 64 * 1024 ** 2,
+    // Node counts stderr towards maxBuffer too, and nothing reads it.
+    stdio: ["pipe", "pipe", "ignore"], input, maxBuffer: limit ?? 64 * 1024 ** 2,
   });
+  if (limit !== undefined && (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") throw new Error("too large to save");
   if (result.status !== 0 || result.error) throw new Error(inexact);
   return result.stdout;
 }
@@ -25,18 +27,14 @@ export async function fsyncDir(path: string) {
   try { await dir.sync(); } finally { await dir.close(); }
 }
 
-async function publish(path: string, write: (file: Awaited<ReturnType<typeof open>>) => Promise<void>) {
+export async function fsyncPublish(path: string, bytes: string | Uint8Array) {
   const tmp = join(dirname(path), `.tmp-${randomUUID()}`);
   const file = await open(tmp, "wx", 0o600);
   try {
-    try { await write(file); await file.sync(); } finally { await file.close(); }
+    try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
     await rename(tmp, path);
     await fsyncDir(dirname(path));
   } finally { await rm(tmp, { force: true }); }
-}
-
-export function fsyncPublish(path: string, bytes: string | Uint8Array) {
-  return publish(path, file => file.writeFile(bytes));
 }
 
 export async function digest(path: string | Buffer) {
@@ -166,15 +164,12 @@ export async function capture(tree: string, gitDir: string, commonDir: string, o
   return scratch(tree, gitDir, commonDir, outDir, async (_dir, env) => {
     const staged = join(outDir, "staged.patch");
     const worktree = join(outDir, "worktree.patch");
-    const save = (path: string, args: string[]) => publish(path, async file => {
-      run(tree, env, args, file.fd);
-      if ((await file.stat()).size > cap) throw new Error("too large to save");
-    });
+    const save = (path: string, args: string[]) => fsyncPublish(path, run(tree, env, args, undefined, cap));
     const names = (args: string[]) => nulCount(run(tree, env, ["diff", "--no-renames", "--name-only", "-z", ...args]));
     const untracked = run(tree, env, ["ls-files", "-z", "-o", "--exclude-standard"]);
     const counts = { staged: names(["--cached", "HEAD"]), unstaged: names([]), untracked: nulCount(untracked) };
     await save(staged, ["diff", "--cached", ...diff, "HEAD", "--"]);
-    if (untracked.length) run(tree, env, ["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], undefined, untracked);
+    if (untracked.length) run(tree, env, ["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], untracked);
     await save(worktree, ["diff", ...diff, "--"]);
     return { staged, worktree, stagedSha256: await digest(staged), worktreeSha256: await digest(worktree), counts };
   });
