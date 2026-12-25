@@ -304,7 +304,7 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1: `node --test test/server.test.ts` 73 pass, 0 fail; lint and both tsc runs clean. The new test failed first (0 !== 1 notices).
 
 ## Review triage
 

@@ -34,6 +34,9 @@ queued → running → succeeded | failed | cancelled | timed_out
   the server cancels them and kills whatever hasn't stopped within 1.5 s. A
   server that is killed outright leaves its runs to the next start, which
   marks them `failed: server_exited` and ends their processes (Linux).
+- Cancelling a tool call (not `run_cancel`) does not cancel its run: a
+  cancelled `run_start` keeps the run going, and its finish notice still
+  arrives ([Finished runs in replies](#finished-runs-in-replies)).
 
 ## Tools
 
@@ -621,7 +624,9 @@ anything else is `?`), with one text line per run:
 `agent-mcp: run <id> <state> (<backend> <kind>)`. A run appears once, never
 on the reply that already reports it as final, and at most 20 wait for the
 next reply. A reply that asks for input (`config_apply` waiting for the
-owner) leaves them for the next one (#40).
+owner) leaves them for the next one (#40). So does a call the client
+cancelled, whose reply is never delivered: its notices, including one for the
+run it was waiting on, go out with the next delivered reply.
 
 ## Text fallback
 

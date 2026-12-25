@@ -1294,6 +1294,37 @@ test("the next reply announces a finished run once, and never one a reply alread
   assert.ok(!seenIn(await call("agents_list"), second.run_id), "only once");
 });
 
+test("a cancelled call keeps its finish notices, and a cancelled run_start keeps its run", { timeout: 20_000 }, async (t) => {
+  const { client, call, request } = await setup(t, { fakes: [fake("claude", { startDelayMs: 800 })] });
+  const cancelled = async (name: string, args: Output) => {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 200);
+    await assert.rejects(client.callTool({ name, arguments: args }, { signal: abort.signal }));
+  };
+  const announcedOnce = async (id?: string) => {
+    const seen: Output[] = [];
+    let run: Output | undefined;
+    for (let i = 0, after = 0; i < 400 && after < 5; i++) {
+      await sleep(25);
+      const listed = await call("runs_list");
+      run = listed.runs.find((entry: Output) => !id || entry.run_id === id);
+      seen.push(...(listed.finished ?? []).filter((entry: Output) => entry.run_id === run?.run_id));
+      if (run?.state === "succeeded") after++;
+    }
+    assert.equal(run?.state, "succeeded");
+    assert.equal(seen.length, 1, "one reply carries it, once");
+    return run.run_id as string;
+  };
+
+  await cancelled("run_start", request("claude", { wait_s: 20 }));
+  const first = await announcedOnce();
+
+  const second = await call("run_start", request("claude", { wait_s: 0 }));
+  assert.notEqual(second.run_id, first);
+  await cancelled("run_status", { run_id: second.run_id, wait_s: 20, until: "terminal" });
+  await announcedOnce(second.run_id);
+});
+
 test("on_finish runs once for a run the server ends on exit, and its deadline outlives the server (#40)", { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
   const box = await mkdtemp(join(tmpdir(), "agent-mcp-finish-"));
   t.after(() => rm(box, { recursive: true, force: true }));

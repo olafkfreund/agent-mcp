@@ -483,6 +483,8 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
           && structuredContent.reason === "not_found";
       const backend = name === "run_start" && typeof input.backend === "string" ? input.backend : undefined;
       // A final reply takes every queued notice; one about the run this reply already reports is dropped.
+      // The SDK drops a cancelled call's reply, so that one takes and reports nothing.
+      const dropped = ctx.mcpReq.signal.aborted;
       // The runs this reply reports: its own run, or a batch's members (#36).
       const reports = [structuredContent, ...(Array.isArray(structuredContent.members) ? structuredContent.members : [])]
         .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && typeof entry.run_id === "string");
@@ -491,11 +493,11 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         // A real final report carries the verdict or result; a tool error that names the run (a read past its
         // deadline) does not, and must not hide the run's own notice later.
         const final = entry.verdict !== undefined || entry.result !== undefined || entry.refused === true;
-        if (final && FINAL_STATES.has(String(entry.state))) {
+        if (!dropped && final && FINAL_STATES.has(String(entry.state))) {
           notices.reported(entry.run_id as string);
         }
       }
-      const finished = notices.take().filter((run) => !own.has(run.run_id));
+      const finished = (dropped ? [] : notices.take()).filter((run) => !own.has(run.run_id));
       if (finished.length) structuredContent.finished = finished;
       const text = fallbackText(name, structuredContent, backend)
         + finished.map((run) => `\nagent-mcp: run ${run.run_id} ${run.state} (${run.backend} ${run.kind})`).join("")
