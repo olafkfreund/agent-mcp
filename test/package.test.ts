@@ -61,6 +61,27 @@ test("each skill has plain frontmatter, no client syntax and only registered too
   }
 });
 
+test("the delegate skill names only run_start fields that exist, and says steer is Codex-only nowhere", { timeout: 20_000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "agent-mcp-skills-"));
+  const client = new Client({ name: "test", version: "0" });
+  t.after(async () => {
+    await client.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: [join(root, "src/cli.ts"), "serve"],
+    env: { PATH: process.env.PATH ?? "", HOME: home },
+  }));
+  const runStart = (await client.listTools()).tools.find(({ name }) => name === "run_start");
+  const fields = Object.keys(runStart?.inputSchema.properties ?? {});
+  const content = await text("skills/agent-mcp-delegate/SKILL.md");
+  for (const field of ["tier", "escalated_from", "dry_run", "fork", "compact"]) {
+    assert.ok(fields.includes(field), field);
+    assert.match(content, new RegExp(`\`${field}[\`:]`), field);
+  }
+  assert.ok(!content.includes("Only Codex supports"));
+});
+
 test("the plugin and the registry metadata agree with package.json", async () => {
   const pkg = await json("package.json");
   const plugin = await json("plugins/claude/.claude-plugin/plugin.json");

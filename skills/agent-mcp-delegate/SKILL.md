@@ -61,9 +61,7 @@ against the diff before acting.
 
 Call `run_start` with `backend`, `kind`, `prompt` and `cwd` (absolute). `backend` may be left out when the owner's config sets `defaults`; a refusal `backend_required` means it doesn't. To read another repository, keep `cwd` at the one under work and pass the other folder in `read_dirs` (agy ask and review only); never widen `cwd` to a parent of many repositories (#152).
 
-Write a prompt that stands on its own, because the child doesn't see your
-conversation: the goal, the files involved, the constraints, how to check the
-work, and what to report back.
+Write a prompt that stands on its own, because the child doesn't see your conversation: the goal, the files involved, the constraints, how to check the work, and what to report back.
 
 Useful options:
 
@@ -72,7 +70,9 @@ Useful options:
 - `output_schema`: a JSON Schema for a structured answer.
 - `resume_session`: continue an earlier session (see below).
 - `skills`: 1–8 skill names from the plan step (names only, allowed by the role).
-- `route`: `"bugfix"` or `"bugfix/security"`. Without `model` and `effort` agent-mcp picks the cheapest rung that worked for this work; `below_floor` names the floor to meet.
+- `route`: `"bugfix"` or `"bugfix/security"`. Without `model` and `effort` agent-mcp picks the cheapest rung that worked for this work; `below_floor` names the floor to meet. `tier` (`light`, `standard` or `heavy`) says where the pick starts. To retry a failed routed run, label it first, then send the same `route` with `escalated_from: "<its run_id>"`: after a `model-fail` label the retry climbs to the next rung.
+- `dry_run: true`: run the admission checks and start nothing; no `prompt` needed.
+- `fork: true` or `compact: true`, with `resume_session`: work in a copy of that session, or shorten its history first.
 
 A reply with `ignored_input: true` dropped a field it doesn't know: usually a misspelling, unless you are knowingly calling an older server.
 
@@ -97,8 +97,7 @@ Poll with `run_status`, the `run_id` and `until: "terminal"`. It waits up to
 `run_send` talks to a run that is still going:
 
 - `how: follow_up` queues another turn after the current one.
-- `how: steer` changes the turn in progress. Only Codex supports it; the
-  others answer `unsupported`.
+- `how: steer` changes the turn in progress: Codex at once, Claude at its next tool result. agy, a native Codex review or a run with no turn in progress answers `unsupported`.
 
 Call `run_cancel` to stop a run. It may answer `cancelling`; poll
 `run_status` until the state is final.

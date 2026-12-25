@@ -304,6 +304,7 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
 
 - 10 red: `node --test --test-name-pattern="not exported" test/small-rules.test.ts` before the change failed: `../src/backends/agy-acp.ts still exports ACP_PROTOCOL` (0 pass, 1 fail)
 - 10: `npm run lint`, `npx tsc --noEmit` and `npx tsc --noEmit -p tsconfig.test.json` exit 0; one file at a time: agy-acp 156 pass, claude 57, codex 135, policy 36, worktrees 144, small-rules 4; 0 fail in all
+- 11: red first: the new test in `test/package.test.ts` ("the delegate skill names only run_start fields that exist, ...") failed on `` `tier[`:]`` `` (the skill named no such field). Then the skill's route, dry_run, fork and compact lines, the steer line, and the three `docs/config.md` sentences (`folders`, floors, `memory_days`) were changed as the step says; the field names are in the `run_start` input schema. `SKILL.md` is 148 lines (limit 150). The step's check: `test/package.test.ts` 10 of 10, `test/config.test.ts` 25 of 25, one file at a time; lint and both `tsc` exit 0.
 
 ## Review triage
 
