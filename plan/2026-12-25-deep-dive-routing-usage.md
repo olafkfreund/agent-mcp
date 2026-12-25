@@ -290,6 +290,8 @@ stay valid.
 - 3: `node --test test/routing.test.ts` → 23 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 388 pass, 0 fail; `npm run lint` and both `tsc` clean
 - 4 red: `node --test --test-name-pattern "routing: a run that ended" test/runs.test.ts` before the change → 0 pass, 1 fail (`Missing expected rejection: quota_exhausted`)
 - 4: `--test-name-pattern "routing:" test/runs.test.ts` → 10 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 389 pass, 0 fail; `npm run lint` and both `tsc` clean
+- 5 red: `node --test --test-name-pattern "routing: a refused run is no attempt" test/runs.test.ts` before the change → 0 pass, 1 fail (`label_missing` where `escalated_from_refused` was expected)
+- 5: `--test-name-pattern "routing:" test/runs.test.ts` → 11 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 390 pass, 0 fail; `npm run lint` and both `tsc` clean
 
 ## Review triage
 

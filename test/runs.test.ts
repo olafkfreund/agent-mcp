@@ -4957,6 +4957,27 @@ test("routing: a run that ended for quota or sign-in refuses model-fail and take
   }
 });
 
+test("routing: a refused run is no attempt: a routed retry cannot name it and runs next refuses it", async (t) => {
+  const { manager, request, starts } = await routed(t, { floors: { roles: { explorer: "r2" } } });
+  const first = idOf(await manager.start({ ...request, route: "ask" }, deadline()));
+  await statusIs(manager, first, "succeeded");
+  await manager.label(first, "brief-fail");
+  const refused = wire(await manager.start({ ...request, route: "ask", model: "cheap", escalated_from: first }, deadline()));
+  assert.equal(refused.reason, "below_floor");
+  const retry = { ...request, route: "ask", escalated_from: refused.run_id as string };
+  for (const pair of [{}, { model: "big" }]) {
+    assert.equal((await dryStart(manager, { ...retry, ...pair })).reason, "escalated_from_refused");
+    const real = wire(await manager.start({ ...retry, ...pair }, deadline()));
+    assert.deepEqual([real.reason, real.refused], ["escalated_from_refused", true]);
+  }
+  assert.equal(starts(), 1, "no retry started");
+  // Without a route a run is in no task, so its link stays a plain link.
+  const unrouted = await dryStart(manager, { ...request, tier: "light", model: "big", escalated_from: refused.run_id as string });
+  assert.equal(unrouted.admitted, true);
+  await assert.rejects(manager.routeNext(refused.run_id as string), { reason: "run_refused" });
+  assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: first })).admitted, true);
+});
+
 test("routing: retries follow the chain by root, rise to a raised floor and stop after model failures", async (t) => {
   const { manager, request, stateDir } = await routed(t, { floors: { tiers: { heavy: "r3" } } });
   const plant = async (id: string, meta: Partial<Meta>) => {

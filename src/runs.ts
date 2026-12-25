@@ -837,7 +837,7 @@ export class RunManager {
       let picked: { rung: string; model: string; effort?: string; reasons: string[] } | undefined;
       if (routing) {
         floor = floorOf(routing, { role, kind, tier: request.tier, domain: labels?.domain });
-        routed.root = await this.rootOf(request.escalated_from, run_id);
+        routed.root = await this.rootOf(request.escalated_from, run_id, labels !== undefined);
         if (auto) {
           const target = backend as RoutingBackend;
           const allowed = config.roles[role]?.allowed_models;
@@ -1650,10 +1650,12 @@ export class RunManager {
 
   /** Undefined means there is no such run; a read that is too slow throws instead. */
   /** A run's task root (#118): its parent's root, from the parent's record or its last log line, else the parent. */
-  private async rootOf(escalated_from: string | undefined, run_id: string): Promise<string> {
+  private async rootOf(escalated_from: string | undefined, run_id: string, routed: boolean): Promise<string> {
     if (escalated_from === undefined) return run_id;
     const unreadable: string[] = [];
     const parent = await this.readRecord(escalated_from, unreadable);
+    // A refused run never started, so it is no attempt; a run without a route is in no task and keeps its plain link.
+    if (routed && parent?.refused) throw new PolicyError("escalated_from_refused", "escalated_from names a refused run; name the attempt itself");
     if (parent) return parent.root ?? parent.run_id;
     const line = (await readAll(this.stateDir)).find(({ run_id: id }) => id === escalated_from);
     if (!line && unreadable.length) throw historyUnreadable();
@@ -1712,6 +1714,7 @@ export class RunManager {
     const routing = this.routing();
     const meta = await this.meta(id);
     if (!meta) throw new PolicyError("run_not_found", "unknown run id");
+    if (meta.refused) throw new PolicyError("run_refused", "a refused run is no attempt");
     const { kind } = meta.request;
     const role = (meta.request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer")) as Role;
     const floor = floorOf(routing, { role, kind, tier: meta.tier, domain: meta.domain });

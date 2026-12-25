@@ -115,7 +115,7 @@ Listing entries that aren't plain names are dropped.
 | `service_tier` | no | Codex only. `default` or `priority` overrides the role's tier. If neither the run nor the role sets a tier, Codex uses its configured tier |
 | `tier` | no | reporting label of 1–64 letters, digits, dots, underscores or hyphens |
 | `route` | no | `"<work_class>"` or `"<work_class>/<domain>"`, each part like `tier`. Without `model` and `effort` it asks for the [automatic pick](#routing); with either it only labels the run and sets its floors |
-| `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names |
+| `escalated_from` | no | run ID of an earlier attempt, even if it is no longer retained; with routing, the run joins that attempt's task (its `root`), whichever attempt it names. A run with a `route` names the attempt itself, never a refused run (`escalated_from_refused`) |
 | `mode` | no | can only lower the role's permissions |
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output` |
@@ -470,7 +470,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
-`no_rung`, `routing_blocked`, `label_missing`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
 
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
@@ -580,7 +580,10 @@ the next different pair, a brief or environment failure stays, and the task stop
 three failures or two model failures. Rungs whose model the role's `allowed_models` leaves out are skipped, and
 a dry run lists them in `reasons`; when only those are left, the refusal is `no_rung`. An unlabelled newest attempt is
 `label_missing`. A retry is refused with `routing_history_unreadable` while an unreadable run record without a label may
-be one of its attempts. Without a routing block
+be one of its attempts. A refused run is no attempt:
+a retry with a `route` that names one in `escalated_from` is refused with `escalated_from_refused`, so name the
+attempt itself; `runs next` on one is `run_refused`. A run without a `route` is in no task and keeps the plain
+link. Without a routing block
 the pick is `routing_unconfigured`.
 
 Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
