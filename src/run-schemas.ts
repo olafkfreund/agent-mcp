@@ -162,6 +162,8 @@ export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refu
   child_mcp: RunSpec["child_mcp"]; child_mcp_tools?: RunSpec["child_mcp_tools"];
   rung?: string; floor?: RouteLabels["floor"]; reasons?: string[];
 } | { admitted: false; reason: string; reasons?: string[]; gate?: Refusal["gate"]; floor?: RouteLabels["floor"] });
+/** Lines added and deleted by the whole change; bytes of the stored diff, `cut` when it was truncated. */
+export type DiffSize = { added: number; deleted: number; bytes: number; cut?: true };
 /** The review chained to an implement run (#35). */
 export type Review = {
   run_id?: string; backend?: string; state: RunState | "skipped"; reason?: string;
@@ -179,6 +181,7 @@ export type RunResult = ResultFields & RunLabels & Refusal & {
   truncated?: true;
   final?: string;
   diff?: string;
+  diff_size?: DiffSize;
   /** The skills the run was given (#110): never their text. */
   skills?: SkillRecord[];
   final_text: string; verdict?: Verdict; reason?: string; session_id?: string; log: string;
@@ -209,6 +212,7 @@ export type Meta = RunLabels & Refusal & {
   review_of?: string;
   /** diff.patch holds this run's change (#33). */
   has_diff?: true;
+  diff_size?: DiffSize;
   run_id: string;
   request: Pick<RunSpec, "cwd" | "kind" | "timeout_s" | "role"> & { backend: string; review_by?: string };
   model: string;

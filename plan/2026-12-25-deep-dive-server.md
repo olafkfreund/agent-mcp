@@ -341,6 +341,10 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
 - 10: `node --test test/runs.test.ts test/server.test.ts test/cli.test.ts`: 482 of 484 pass; the two #224 stop tests timed
   out at load average 63 and pass when run alone. lint and both tsc runs clean. Before the change the new filter test got every
   run back and the relative `cwd` call was not refused.
+- 11: `node --test test/runs.test.ts test/server.test.ts test/diff.test.ts` at load average 69: 422 pass, six tests failed or
+  timed out (#63, two #224 stop tests, #40, the batch tools test, the #126 ACP hint test); all six pass when run alone.
+  lint and both tsc runs clean. Before the change the run_result test failed on the missing `diff_size` and the new test on the
+  missing `diffSize` export.
 
 ## Review triage
 

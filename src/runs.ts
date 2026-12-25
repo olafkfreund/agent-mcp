@@ -29,7 +29,7 @@ import { within } from "./deadline.ts";
 import { inProject } from "./project-filter.ts";
 import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
 import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
-import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
+import { captureDiff, changedFiles, diffSize, WHOLE_TREE } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
 import {
@@ -1420,6 +1420,7 @@ export class RunManager {
     const changed = comparable && before.tree !== after.tree;
     const has_diff = changed && await captureDiff(["git", "-C", run.spec.cwd, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv",
       "--no-color", ...WHOLE_TREE, "-M", before.tree, after.tree, "--"], join(run.spec.runDir, "diff.patch"));
+    const diff_size = has_diff ? await diffSize(run.spec.cwd, before, after, join(run.spec.runDir, "diff.patch")) : undefined;
     const warnings = [...(listed ? [] : ["changed_files_unavailable"]), ...(changed && !has_diff ? ["diff_unavailable"] : [])];
     if (warnings.length) {
       const text = warnings.map((text) => JSON.stringify({ t: this.now(), type: "warning", text } satisfies RunEvent) + "\n").join("");
@@ -1436,7 +1437,7 @@ export class RunManager {
       ...run.meta,
       state: chained ? "reviewing" : decision.status, reason: decision.reason, verdict: decision,
       ...(!chained && { finished_at: this.now() }),
-      session_id: session, result: this.resultFields(run, outcome, files), ...(has_diff && { has_diff: true as const }),
+      session_id: session, result: this.resultFields(run, outcome, files), ...(has_diff && { has_diff: true as const }), ...(diff_size && { diff_size }),
       ...(review_by !== undefined && !chained && {
         review: { state: "skipped" as const, reason: decision.status !== "succeeded" ? "implement_not_succeeded"
           : comparable && !changed ? "no_diff" : "diff_unavailable" },
@@ -2023,17 +2024,17 @@ export class RunManager {
     }
   }
 
-  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, result, worktree, review, project_policy, skills,
+  private toResult({ run_id, verdict, reason, refused, gate, session_id, tier, escalated_from, prompt_ignored, has_diff, diff_size, result, worktree, review, project_policy, skills,
     work_class, domain, root, rung, picked, label, floor }:
     Pick<Meta, "run_id" | "verdict" | "reason" | "refused" | "gate" | "session_id" | "tier" | "escalated_from" |
-      "prompt_ignored" | "has_diff" | "result" | "worktree" | "review" | "project_policy" | "skills" | keyof RouteLabels>, full: string): RunResult {
+      "prompt_ignored" | "has_diff" | "diff_size" | "result" | "worktree" | "review" | "project_policy" | "skills" | keyof RouteLabels>, full: string): RunResult {
     const max = this.setup.config.policy.max_result_chars;
     const cut = full.length > max;
     const final_text = cut ? full.slice(0, max) : full;
     return {
       final_text, verdict, session_id, changed_files: [],
       ...(cut && { truncated: true as const, final: `agent-mcp://runs/${run_id}/final` }),
-      ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }),
+      ...(has_diff && { diff: `agent-mcp://runs/${run_id}/diff` }), ...(diff_size && { diff_size }),
       ...result, tier, escalated_from, log: `agent-mcp://runs/${run_id}/events`,
       ...(!verdict && { reason }), ...(refused && { refused }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(prompt_ignored && { prompt_ignored }),
       ...(worktree && { worktree }), ...(review && { review }), ...(skills && { skills }),

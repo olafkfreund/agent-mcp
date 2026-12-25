@@ -979,11 +979,13 @@ test("run_result advertises a stored diff, and the diff resource serves it as te
   await writeFile(join(dir, "meta.json"), JSON.stringify({
     run_id: "with-diff", state: "succeeded", verdict, created_at: 1, finished_at: 2, has_diff: true, model: "m",
     request: { backend: "claude", kind: "implement", cwd: "/x", timeout_s: 60 }, result: { changed_files: [{ status: "A", path: "a" }] },
+    diff_size: { added: 1, deleted: 0, bytes: 31 },
   }));
   await writeFile(join(dir, "final.md"), "done");
   await writeFile(join(dir, "diff.patch"), "diff --git a/a b/a\n+DIFF-LINE\n", { mode: 0o600 });
   const result = await call("run_result", { run_id: "with-diff" });
   assert.equal(result.diff, "agent-mcp://runs/with-diff/diff");
+  assert.deepEqual(result.diff_size, { added: 1, deleted: 0, bytes: 31 });
   const [content] = (await client.readResource({ uri: result.diff })).contents as { uri: string; mimeType: string; text: string }[];
   assert.deepEqual([content.uri, content.mimeType], [result.diff, "text/x-diff"]);
   assert.match(content.text, /^\+DIFF-LINE$/m);

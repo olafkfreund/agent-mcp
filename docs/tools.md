@@ -386,7 +386,10 @@ Output: `run_id`, `state`, `reason?`, `final_text`, `structured_output?`,
 `session_id?`, `model_used?` (Claude only: the model that answered the last turn, which differs from the
 requested `model` after a fallback, #208), `tier?`, `escalated_from?`, `truncated?` and `final?` (the answer
 was cut at `policy.max_result_chars`; `final` is the resource with all of it),
-`diff?` (the resource with the run's diff), `worktree?` (`path` and `branch`
+`diff?` (the resource with the run's diff), `diff_size?` (`added` and `deleted`
+lines of the whole change, `bytes` of the stored diff, and `cut: true` when the
+stored diff was cut at 1 MiB; absent without a diff, on older runs and when the
+size could not be read), `worktree?` (`path` and `branch`
 of the worktree agent-mcp created), `review?` (the chained review), `prompt_ignored?` (a Codex native
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`), `skills?` (`[{ name, path, bytes, sha256 }]`, never the skill text), `tool_calls?` (how many tool calls the backend reported; `0` means

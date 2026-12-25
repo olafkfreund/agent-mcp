@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, loadConfig } from "../src/config.ts";
 import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
+import { diffSize } from "../src/diff.ts";
 import { progress } from "../src/report.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
@@ -2019,6 +2020,63 @@ test("an implement run that changes files stores its diff; one that changes noth
   assert.equal((await manager.result(quiet, deadline()))?.diff, undefined);
   assert.equal(await manager.diffText(quiet), undefined);
   assert.equal(await manager.diffText("bad.id"), undefined);
+});
+
+test("an implement result gives the size of its change (features-caller:7)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let change: (cwd: string) => Promise<unknown> = async () => {};
+  adapter.start = async (spec, sink) => {
+    await change(spec.cwd);
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request, stateDir } = await setup(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await writeFile(join(cwd, "a.txt"), "1\n2\n3\n");
+  await writeFile(join(cwd, "moved"), "same content\n");
+  await writeFile(join(cwd, "blob"), Buffer.from([0, 1, 2]));
+  await git(cwd, "add", ".");
+  await git(cwd, "commit", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const run = async (next: typeof change, state: RunState = "succeeded") => {
+    change = next;
+    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+    await statusIs(manager, id, state);
+    const result = await manager.result(id, deadline());
+    const file = join(stateDir, "runs", id, "diff.patch");
+    const bytes = result?.diff ? (await stat(file)).size : 0;
+    await git(linked, "add", ".");
+    await git(linked, "commit", "--allow-empty", "-m", "keep");
+    return { id, file, bytes, size: result?.diff_size };
+  };
+
+  const edit = await run((at) => writeFile(join(at, "a.txt"), "1\n3\n4\n5\n6\n"));
+  assert.deepEqual(edit.size, { added: 3, deleted: 1, bytes: edit.bytes });
+  const binary = await run(async (at) => {
+    await rename(join(at, "moved"), join(at, "renamed"));
+    await writeFile(join(at, "blob"), Buffer.from([0, 9, 9, 9]));
+  });
+  assert.deepEqual(binary.size, { added: 0, deleted: 0, bytes: binary.bytes });
+  const big = await run((at) => writeFile(join(at, "big"), `${"x".repeat(60)}\n`.repeat(20_000)));
+  assert.deepEqual(big.size, { added: 20_000, deleted: 0, bytes: big.bytes, cut: true });
+  assert.equal((await run(async () => {}, "failed")).size, undefined);
+
+  // A file of exactly 1 MiB is whole; a failed read or git call gives no size.
+  const tree = await git(linked, "rev-parse", "HEAD^{tree}");
+  const same = { workspace_unverified: false as const, branch: null, head: null, tree, indexTree: tree, indexEmpty: true };
+  const exact = join(root, "exact.patch");
+  await writeFile(exact, "x".repeat(1_048_576));
+  assert.deepEqual(await diffSize(linked, same, same, exact), { added: 0, deleted: 0, bytes: 1_048_576 });
+  assert.equal(await diffSize(linked, same, same, join(root, "missing")), undefined);
+  assert.equal(await diffSize(root, same, same, exact), undefined);
+
+  const metaFile = join(stateDir, "runs", edit.id, "meta.json");
+  const { diff_size, ...older } = JSON.parse(await readFile(metaFile, "utf8"));
+  assert.deepEqual(diff_size, edit.size);
+  await writeFile(metaFile, JSON.stringify(older));
+  const read = await manager.result(edit.id, deadline());
+  assert.ok(read?.diff && !("diff_size" in read));
 });
 
 test("captureDiff keeps exactly 1 MiB whole, cuts more with a marker, and leaves nothing on failure", async (t) => {

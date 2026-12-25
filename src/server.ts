@@ -72,6 +72,9 @@ const runResult = {
   truncated: z.literal(true).optional(),
   final: maybe,
   diff: maybe,
+  diff_size: z.strictObject({
+    added: z.int().nonnegative(), deleted: z.int().nonnegative(), bytes: z.int().nonnegative(), cut: z.literal(true).optional(),
+  }).optional(),
   worktree: z.strictObject({ path: text, branch: text }).optional(),
   review,
   changed_files: z.array(z.strictObject({ status: text, path: text, from: maybe })).optional(),
