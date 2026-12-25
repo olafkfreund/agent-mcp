@@ -8,7 +8,7 @@ import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, sta
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { activeStateDir } from "../active.ts";
 import { git, stripSecrets, toolAllowed } from "../policy.ts";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import type { Config } from "../config.ts";
 import { commandWhere, programOf, type Denial, type DenialReason } from "../denials.ts";
 import { reviewDiff } from "../diff.ts";
@@ -102,19 +102,31 @@ const mcpNameOf = (call: ToolCall | undefined, servers: string[]) => {
  * implement: shell commands are allowed too. Anything unparsed, unlisted or without the needed option is denied.
  */
 /**
- * True when a command line names a credential path, written expanded or from home as ~, $HOME or ${HOME} (#88).
+ * True when a command line names a credential path, written expanded or from home as ~, ~user, $HOME or ${HOME} (#88).
  * shortcut: a substring match; a symlink or another variable that reaches the path is not caught.
  */
 export function namesCredential(line: string, paths: string[], home: string): boolean {
+  const homes = [...tildes(home), "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'];
   return paths.some((path) => {
     const rest = path === home ? "" : path.startsWith(home + "/") ? path.slice(home.length) : undefined;
-    const homes = ["~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'];
     return [path, ...rest === undefined ? [] : homes.map((form) => form + rest)].some((form) => line.includes(form));
   });
 }
 
-function credentialWords(line: string, cwd: string, directory: string, home: string, paths: string[]): boolean {
-  const expand = (word: string) => word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home);
+/** The home folder as a shell's tilde prefix: `~`, and `~user` for the folder's own name and the login name. */
+function tildes(home: string): string[] {
+  const names = ["", basename(home)];
+  try { names.push(userInfo().username); } catch { /* no passwd entry for this uid */ }
+  return [...new Set(names.map((name) => "~" + name))];
+}
+
+/** True when a word of the line resolves into one of `paths`, or to exactly one of `folders`. */
+function credentialWords(line: string, cwd: string, directory: string, home: string, paths: string[], folders: string[]): boolean {
+  const homes = [...tildes(home), "$HOME", "${HOME}"];
+  const expand = (word: string) => {
+    const form = homes.find((form) => word === form || word.startsWith(form + "/"));
+    return form === undefined ? word : home + word.slice(form.length);
+  };
   const canonical = (path: string): string => {
     // Any other word, such as an inline script, need not be a path at all: its nearest real parent decides.
     for (let head = path, tail = ""; ; tail = join(basename(head), tail), head = dirname(head)) {
@@ -122,16 +134,19 @@ function credentialWords(line: string, cwd: string, directory: string, home: str
     }
   };
   try {
-    const roots = paths.flatMap(path => [resolve(path), canonical(isAbsolute(path) ? path : resolve(path))]);
+    const forms = (path: string) => [resolve(path), canonical(isAbsolute(path) ? path : resolve(path))];
+    const roots = paths.flatMap(forms);
+    const exact = folders.flatMap(forms);
     const from = (base: string, word: string) => isAbsolute(word) ? word : base + "/" + word;
     const base = from(cwd, expand(directory));
-    const protectedPath = (word: string) => {
+    const protectedPath = (word: string, whole: string[] = []) => {
       const path = from(base, expand(word));
-      return [resolve(path), canonical(path)].some(candidate => roots.some(root => candidate === root || candidate.startsWith(root === "/" ? "/" : root + "/")));
+      return [resolve(path), canonical(path)].some(candidate => whole.includes(candidate)
+        || roots.some(root => candidate === root || candidate.startsWith(root === "/" ? "/" : root + "/")));
     };
     if (protectedPath(".")) return true;
     let word = "", quote = "";
-    const matches = () => !!word && (protectedPath(word) || (word.includes("=") && protectedPath(word.slice(word.indexOf("=") + 1))));
+    const matches = () => !!word && (protectedPath(word, exact) || (word.includes("=") && protectedPath(word.slice(word.indexOf("=") + 1), exact)));
     for (let i = 0; i < line.length; i++) {
       const char = line[i];
       if (char === "\\" && quote !== "'" && i + 1 < line.length && (!quote || /["\\$\x60\n]/.test(line[i + 1]))) {
@@ -321,7 +336,8 @@ export function answerPermission(
     const childHome = settingsHome ?? home;
     allowed = typeof line === "string" && ![home, childHome].some((at) => namesCredential(line, credentialPaths, at))
       && !namesAgySetting(line, childHome)
-      && !credentialWords(line, cwd, directory, childHome, [...credentialPaths, ...agySettingsPaths(childHome)]);
+      && !credentialWords(line, cwd, directory, childHome, [...credentialPaths, ...agySettingsPaths(childHome)],
+        [".gemini", ".gemini/config", ".gemini/antigravity-cli"].map((folder) => join(childHome, folder)));
     if (typeof line === "string" && !allowed) reason = "credential_path";
   }
   const options = Array.isArray(request.options) ? request.options as Option[] : [];

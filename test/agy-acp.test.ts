@@ -4,7 +4,7 @@ import { existsSync, symlinkSync, unlinkSync } from "node:fs";
 import { mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
@@ -494,6 +494,31 @@ test("answerPermission protects agy settings under the child's HOME (#149)", () 
   for (const line of ["ls ~/.gemini/config/skills", "ls ~/.gemini/antigravity-cli/brain", "cat README.md"]) {
     assert.equal(decide(line).allowed, true, line);
   }
+});
+
+test("answerPermission knows ~user and the folders that hold agy's settings", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agy-folders-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "owner");
+  await mkdir(join(root, "dotfiles"));
+  await mkdir(join(home, ".gemini"), { recursive: true });
+  await symlink(join(root, "dotfiles"), join(home, ".gemini/config"));
+  const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+  const decide = (line: string, cwd = root) => answerPermission("implement", { toolCall: command(line), options }, [],
+    [join(home, ".ssh")], home, undefined, [], home, false, cwd);
+  for (const line of ["cat ~owner/.ssh/id", `cat ~${userInfo().username}/.ssh/id`, "cat ~owner/x/../.ssh/id",
+    "sh -c 'echo x >> ~owner/.gemini/config/hooks.json'", "rm -rf ~/.gemini/config", "tar czf x ~/.gemini", "rm -rf ~owner/.gemini/",
+    'mv "$HOME/.gemini/antigravity-cli" x', "rm -rf owner/.gemini", "rm -rf dotfiles"]) {
+    const decision = decide(line);
+    assert.equal(decision.allowed, false, line);
+    assert.equal(decision.reason, "credential_path", line);
+  }
+  for (const line of ["ls ~/.gemini/config/skills/x", "cat ~other/notes", "ls ~/.config", "cat ~owner2/.ssh/id", "ls ~owner/projects"]) {
+    assert.equal(decide(line).allowed, true, line);
+  }
+  // The folders are matched as words only: working inside one is not a denial by itself.
+  assert.equal(decide("git status", join(home, ".gemini")).allowed, true);
+  assert.equal(decide("rm -rf config", join(home, ".gemini")).allowed, false);
 });
 
 test("agy acp denies settings commands with empty credential_paths (#149)", async (t) => {

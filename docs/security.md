@@ -483,7 +483,7 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 | --- | --- | --- | --- |
 | Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit. `[` and `]` in a path are escaped; a path with a backslash, a control character or white space at the end cannot be written as a rule, so the run is refused | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
 | Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
-| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a path the command builds itself, for example from another variable, is not caught (see below) |
+| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `~user`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a path the command builds itself, for example from another variable, is not caught (see below) |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
 
 Denials go into `denied_actions` by tool name only; no event names a path
@@ -492,7 +492,8 @@ outside the workspace.
 On ACP, the check on agy's shell commands also resolves each word: relative paths,
 `..`, symlinks and `name=path` words, from the command's working directory. It
 reads text and does not run a shell. A path built by the command itself, from
-another variable, a `cd`, a script or a pattern such as `*`, is not seen. agy
+another variable, a `cd`, a script or a pattern such as `*`, is not seen. `~user`
+counts as the home folder for the login name and for the folder's own name. agy
 1.6.2 does not report a working directory, so the run's `cwd` is used.
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
@@ -503,7 +504,12 @@ agy reads its settings from the owner's `~/.gemini`: `antigravity-cli/settings.j
 and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugins/`,
 `skills/`). The child shares them, and agy writes files without asking (#149):
 
-- A command naming one of them is denied, so a shell edit is prevented.
+- A command naming one of them is denied, so a shell edit is prevented. So is one
+  with a word that is exactly `~/.gemini`, `~/.gemini/config` or
+  `~/.gemini/antigravity-cli`, such as `rm -rf ~/.gemini/config`; other paths below
+  them, such as `~/.gemini/config/skills/x`, are allowed. A pattern such as
+  `~/.gemini/*`, or one of these three folders inside a quoted script
+  (`sh -c '…'`), is still not seen.
 - Any other change (agy's own file tools included) is detected after the run:
   agent-mcp fingerprints those files and the listings of `hooks/`, `plugins/` and
   `skills/` before the run and compares them after. A change fails the run with

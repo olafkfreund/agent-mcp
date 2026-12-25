@@ -397,6 +397,8 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   the skills list (measured, below). The end-to-end run therefore no longer covers an `ask` with the default lean settings.
 - Step 7: the skill-folder test in `test/claude.test.ts` asserted that there is no `--add-dir`; it now asserts that the run's own folder is the
   only one, so a skill folder still never gets there. `test/runs.test.ts` also checks that the key reaches the run's spec.
+- Step 9: `docs/security.md` also says that one of the three folders inside a quoted script (`sh -c '…'`) is not seen, because they are
+  matched as whole words only (measured). `test/denials.test.ts` gained two assertions for `~user`.
 
 ## Evidence
 
@@ -445,6 +447,11 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   the escaping alone it still fails: a run with `/srv/a\b` is not refused.
 - 8: `node --test` per file: claude 46 pass, doctor 5, offline-pins 5, runs 321; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
   The real CLI was not run again for this step; the escapes rest on the spec's offline measurement.
+- 9 red: `node --test --test-name-pattern "knows ~user" test/agy-acp.test.ts` (old src) → 1 fail (`cat ~owner/.ssh/id` was allowed; so were the
+  step's other three commands, each tried alone); `node --test --test-name-pattern "commandWhere marks" test/denials.test.ts` (old src) → 1
+  fail (`cat ~u/.ssh/x` got no label).
+- 9: `node --test` per file: agy-acp 150 pass, denials 5, agy 31, claude 46, runs 321, doctor 5, probes 11; no failures. `npm run lint` and both
+  `npx tsc --noEmit` clean.
 
 ## Review triage
 

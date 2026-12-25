@@ -59,6 +59,8 @@ test("commandWhere marks a command that names a credential path (#123)", async (
   const ctx = await context(t);
   assert.equal(commandWhere("cat ~/.ssh/id_ed25519", ctx), "credential");
   assert.equal(commandWhere('cat "$HOME/.ssh/x"', ctx), "credential");
+  assert.equal(commandWhere("cat ~u/.ssh/x", ctx), "credential");
+  assert.equal(commandWhere("cat ~u2/.ssh/x", ctx), undefined);
   assert.equal(commandWhere("git status", ctx), undefined);
   assert.equal(commandWhere(42, ctx), undefined);
 });
