@@ -7,10 +7,11 @@ import { promisify } from "node:util";
 import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { activeStateDir } from "../active.ts";
-import { git, stripSecrets, toolAllowed } from "../policy.ts";
-import { homedir, tmpdir, userInfo } from "node:os";
+import { git, toolAllowed } from "../policy.ts";
+import { stripSecrets } from "../secrets.ts";
+import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
-import { commandWhere, programOf, type Denial, type DenialReason } from "../denials.ts";
+import { commandWhere, namesCredential, programOf, tildes, type Denial, type DenialReason } from "../denials.ts";
 import { reviewDiff } from "../diff.ts";
 import { launch, outcomeOf } from "./codex.ts";
 import { UnsupportedError, type BackendOutcome, type EventSink, type RunHandle, type RunSpec, type ToolRules, type Usage } from "./types.ts";
@@ -101,25 +102,6 @@ const mcpNameOf = (call: ToolCall | undefined, servers: string[]) => {
  * The answer to one `session/request_permission` (#87). review and ask: only MCP calls to a listed server are allowed.
  * implement: shell commands are allowed too. Anything unparsed, unlisted or without the needed option is denied.
  */
-/**
- * True when a command line names a credential path, written expanded or from home as ~, ~user, $HOME or ${HOME} (#88).
- * shortcut: a substring match; a symlink or another variable that reaches the path is not caught.
- */
-export function namesCredential(line: string, paths: string[], home: string): boolean {
-  const homes = [...tildes(home), "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'];
-  return paths.some((path) => {
-    const rest = path === home ? "" : path.startsWith(home + "/") ? path.slice(home.length) : undefined;
-    return [path, ...rest === undefined ? [] : homes.map((form) => form + rest)].some((form) => line.includes(form));
-  });
-}
-
-/** The home folder as a shell's tilde prefix: `~`, and `~user` for the folder's own name and the login name. */
-function tildes(home: string): string[] {
-  const names = ["", basename(home)];
-  try { names.push(userInfo().username); } catch { /* no passwd entry for this uid */ }
-  return [...new Set(names.map((name) => "~" + name))];
-}
-
 /** True when a word of the line resolves into one of `paths`, or to exactly one of `folders`. */
 function credentialWords(line: string, cwd: string, directory: string, home: string, paths: string[], folders: string[]): boolean {
   const homes = [...tildes(home), "$HOME", "${HOME}"];

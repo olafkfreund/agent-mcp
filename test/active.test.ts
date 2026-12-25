@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { activeLine, activeRuns, activeStateDir } from "../src/active.ts";
 import { configSchema } from "../src/config.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { RunManager, resultWire } from "../src/runs.ts";
 
 const exec = promisify(execFile);

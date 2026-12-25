@@ -9,7 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { followCommand, waitCommand } from "../src/active.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 
 process.env.TZ = "UTC";
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -60,7 +60,7 @@ async function store(t: TestContext) {
   return { env, index, stateDir, dir, events, meta, plant, run, follow };
 }
 
-/** A preload that fails any import of zod, Ajv, the config or the run manager. */
+/** A preload that fails any import of zod, Ajv, the config, the policy or the run manager. */
 async function importGuard(dir: string) {
   const hook = join(dir, "preload.mjs");
   await mkdir(dir, { recursive: true });
@@ -68,7 +68,7 @@ async function importGuard(dir: string) {
     'import { registerHooks } from "node:module";',
     'registerHooks({ resolve(specifier, context, next) {',
     '  const result = next(specifier, context);',
-    '  if (specifier === "zod" || result.url.includes("/node_modules/zod/") || /\\/(config|runs)\\.[jt]s$/.test(result.url)) {',
+    '  if (specifier === "zod" || result.url.includes("/node_modules/zod/") || /\\/(config|policy|runs)\\.[jt]s$/.test(result.url)) {',
     '    throw new Error("unexpected import");',
     '  }',
     '  return result;',

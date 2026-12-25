@@ -191,3 +191,11 @@ export function maskEvent<T extends object>(event: T): T {
   }
   return changed ? copy : event;
 }
+
+// NIX_CONFIG can carry `access-tokens = github.com=<token>` from a login shell; children read nix.conf instead.
+const strippedEnv = /(?:_API_KEY(?:_FILE)?$|^ANTHROPIC_AUTH_TOKEN$|^NIX_CONFIG$)/;
+
+/** Removes API keys, which must never reach a child, whatever put them in the environment. */
+export function stripSecrets(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !strippedEnv.test(name)));
+}

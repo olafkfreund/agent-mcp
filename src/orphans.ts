@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { processIdentity } from "./policy.ts";
+import { processIdentity } from "./owner.ts";
 import { processTable, stopGroup } from "./process-group.ts";
 
 /** The sessions of the processes that carry this run's id, each with its leader's start time, "0" when that one is gone. */

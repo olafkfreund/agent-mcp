@@ -15,7 +15,7 @@ import { codexAdapter } from "../src/backends/codex.ts";
 import type { RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import { stopTagged } from "../src/orphans.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 
 const skip = process.platform !== "linux";
 const live = (pid: number) => {

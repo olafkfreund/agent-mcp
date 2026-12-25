@@ -12,10 +12,11 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, LAUNCH_REFUSALS, ownerGone, PolicyError, versionAtLeast,
-  IMAGES_LIMIT, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, scratchObjects, selfOwner, snapshot, verdict,
-  type ProcessOwner, type SchemaMatch, type Snapshot,
+  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, LAUNCH_REFUSALS, PolicyError, versionAtLeast,
+  IMAGES_LIMIT, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, scratchObjects, snapshot, verdict,
+  type SchemaMatch, type Snapshot,
 } from "./policy.ts";
+import { ownerGone, processIdentity, removeStaleLock, selfOwner, type ProcessOwner } from "./owner.ts";
 import { fileIdentity } from "./binary.ts";
 import { appendLabel, readAll, readLabels } from "./route-memory.ts";
 import { floorOf, next, pick, rungOf, type RouteAttempt, type RouteOutcome, type RoutingBackend } from "./routing.ts";

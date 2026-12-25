@@ -11,7 +11,8 @@ import { createHash } from "node:crypto";
 import { saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
 import { configSchema, type Config } from "../src/config.ts";
 import { checkWorktreeBase, cleanConfirmed, cleanWorktrees, createWorktree, type CleanEntry, type WorktreeRecord } from "../src/worktrees.ts";
-import { acquireLock, processIdentity, selfOwner, snapshot } from "../src/policy.ts";
+import { acquireLock, snapshot } from "../src/policy.ts";
+import { processIdentity, selfOwner } from "../src/owner.ts";
 import { scanTrees } from "../src/process-scan.ts";
 import { capture, writeRestoreMd } from "../src/worktree-patches.ts";
 

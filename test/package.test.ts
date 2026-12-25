@@ -206,6 +206,30 @@ test("the config reference names every key in the schema", async () => {
   assert.deepEqual([...keys].filter((key) => !reference.includes(`\`${key}\``) && !reference.includes(`.${key}\``)), []);
 });
 
+test("the modules of src import each other without a cycle", async () => {
+  const files = (await readdir(join(root, "src"), { recursive: true }))
+    .filter((file) => file.endsWith(".ts") && !file.includes("codex-protocol/"));
+  const imports = new Map<string, string[]>();
+  for (const file of files) {
+    const found = (await text(`src/${file}`)).matchAll(/^(?:import|export)\s+(?!type\b)(?:([\w\s,{}*$]*?)\s+from\s+)?"(\.[^"]+)";/gm);
+    // Types are gone at run time, so a list of only `type` names is no value import.
+    imports.set(file, [...found].filter(([, names]) => !/^\{(?:\s*type\s[^,}]+,?)+\s*\}$/.test(names ?? ""))
+      .map(([, , target]) => join(dirname(file), target!)));
+  }
+  assert.ok(imports.get("policy.ts")?.includes("git-env.ts") && imports.get("runs.ts")?.includes("policy.ts"), "the scan reads imports");
+  const cycles: string[] = [];
+  const done = new Set<string>();
+  const visit = (file: string, path: string[]) => {
+    if (path.includes(file)) cycles.push([...path.slice(path.indexOf(file)), file].join(" > "));
+    else if (!done.has(file)) {
+      for (const next of imports.get(file) ?? []) visit(next, [...path, file]);
+      done.add(file);
+    }
+  };
+  for (const file of files) visit(file, []);
+  assert.deepEqual(cycles, []);
+});
+
 test("the package holds the skills twice, as real files, and the repository keeps its symlink", { timeout: 60_000 }, async () => {
   const link = join(root, "plugins/claude/skills");
   const { stdout } = await exec("npm", ["pack", "--dry-run", "--json"], { cwd: root });

@@ -14,7 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { configSchema } from "../src/config.ts";
 import { prepareConfigApply, previewConfig, writeConfigPreview } from "../src/configure.ts";
 import { doctor } from "../src/doctor.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { runRequestSchema } from "../src/run-schemas.ts";
 import { fallbackText, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";

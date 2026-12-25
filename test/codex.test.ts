@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { codexAdapter, codexTestedVersion, launch, outcomeOf, readLines } from "../src/backends/codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, stateDir } from "../src/config.ts";
-import { processIdentity } from "../src/policy.ts";
+import { processIdentity } from "../src/owner.ts";
 import { recordHerdr } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
