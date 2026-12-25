@@ -362,7 +362,8 @@ review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`), `skills?` (`[{ name, path, bytes, sha256 }]`, never the skill text), `tool_calls?` (how many tool calls the backend reported; `0` means
 the child used none: a run that had to read files and reports `0` didn't
 look, so rerun it or use a higher effort), `denials?` and `log` (the
-events resource). The prompt is redacted from `structured_output` when it is
+events resource). `usage` includes the attempt before a transient retry; a
+run stopped without an answer from the backend keeps what it last reported. The prompt is redacted from `structured_output` when it is
 at least 32 characters; paths and `session_id` are never redacted. A run that hasn't finished gives
 `reason: not_finished`. A refusal has `refused: true` and its `gate?`. Without
 a verdict, `reason` is the stored reason, so a run that failed before it
@@ -831,7 +832,9 @@ group, `runs` counts all included outcomes, `passed` counts successes and
 Under `tokens`, each of `input_tokens`, `output_tokens` and `total_tokens`
 has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
 integers separately, including recorded zeroes. A field with no observations
-has a `null` sum. An empty window returns `groups: []`. A scan error or
+has a `null` sum. A run's figures include the attempt before a transient
+retry, and a run stopped without an answer from the backend counts with what it
+last reported. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
 
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`

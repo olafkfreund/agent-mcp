@@ -294,6 +294,8 @@ stay valid.
 - 5: `--test-name-pattern "routing:" test/runs.test.ts` → 11 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 390 pass, 0 fail; `npm run lint` and both `tsc` clean
 - 6 red: `node --test --test-name-pattern "routing: one automatic|routing: a retry refused after" test/runs.test.ts` before the change → 1 pass, 1 fail (`undefined` where `retry_in_progress` was expected: the second retry was admitted); the second test guards the release of the claim, so it passes before too
 - 6: `--test-name-pattern "routing:" test/runs.test.ts` → 13 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 392 pass, 0 fail; `npm run lint` and both `tsc` clean
+- 7 red: `node --test --test-name-pattern "usage covers|keeps its last reported|counts the failed attempt" test/runs.test.ts` before the change → 1 pass, 2 fail (`15` where `1215` was expected; `undefined` where `{ total_tokens: 900 }` was); the third test guards the move, so it passes before too
+- 7: `node --test test/usage.test.ts` → 1 pass; `--test-name-pattern "usage|transient|retry|#224" test/runs.test.ts` → 37 pass, 0 fail; `test/runs.test.ts` → 328 pass and `test/cli.test.ts` whole, 0 fail; `npm run lint` and both `tsc` clean
 
 ## Review triage
 

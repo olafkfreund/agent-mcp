@@ -179,6 +179,8 @@ agent-mcp runs report --since 2026-11-14T00:00:00Z --until 2026-12-14T15:51:26Z
 
 Token sums cover only runs that reported usage. Each token field has an
 `observed_runs` count, so compare it with `runs` before you read a sum.
+Runs from this version on include the attempt before a transient retry in their
+totals; older records do not.
 [Tools](tools.md#usage-reports) lists every column.
 
 ## Onboarding a teammate

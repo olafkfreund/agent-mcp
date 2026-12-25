@@ -1296,6 +1296,76 @@ test("only transient failures retry, at most once", async (t) => {
   }
 });
 
+function usageAdapter(attempts: { tokens?: number; event?: number; error?: string; hang?: boolean }[]) {
+  const adapter = fakeAdapter();
+  const calls = { count: 0 };
+  adapter.start = async (_spec, sink) => {
+    const attempt = attempts[Math.min(calls.count++, attempts.length - 1)];
+    const reported = attempt.event ?? attempt.tokens;
+    if (reported !== undefined) sink({ t: 1, type: "usage", usage: { total_tokens: reported } });
+    const done = deferred<BackendOutcome>();
+    if (!attempt.hang) {
+      done.resolve({
+        status: attempt.error ? "failed" : "succeeded", exit_code: attempt.error ? 1 : 0, signal: null, final_text: "done",
+        denied_actions: [], error: attempt.error, usage: attempt.tokens === undefined ? undefined : { total_tokens: attempt.tokens },
+      });
+    }
+    return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {}, done: done.promise };
+  };
+  return { adapter, calls };
+}
+
+test("a run's usage covers the attempt before a transient retry, and only what an outcome reported", async (t) => {
+  const failed = { tokens: 1200, error: "connecting to sandbox server" };
+  for (const [attempts, total] of [
+    [[failed, { tokens: 15 }], 1215],
+    [[failed, {}], 1200],
+    // Codex drops wrong figures on purpose: the event log never patches an outcome the adapter returned.
+    [[{ event: 900 }], undefined],
+  ] as const) {
+    const { manager, request, stateDir } = await setup(t, usageAdapter([...attempts]).adapter);
+    const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    assert.equal(meta.state, "succeeded");
+    assert.equal(meta.result.usage?.total_tokens, total);
+  }
+});
+
+test("a cancelled run the backend did not answer keeps its last reported usage", async (t) => {
+  const { manager, request, stateDir } = await setup(t, usageAdapter([{ event: 900, hang: true }]).adapter);
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => ""), (log) => log.includes("usage"));
+  await manager.cancel(id, deadline());
+  const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+  assert.deepEqual(meta.result.usage, { total_tokens: 900 });
+});
+
+test("a stop before the retry launches counts the failed attempt's usage once", async (t) => {
+  const { adapter, calls } = usageAdapter([{ tokens: 1200, error: "connecting to sandbox server" }]);
+  const version = adapter.version;
+  const entered = deferred<void>();
+  const released = deferred<void>();
+  adapter.version = async (binary) => {
+    if (calls.count === 1) {
+      entered.resolve();
+      await released.promise;
+    }
+    return version(binary);
+  };
+  const { root, cwd, manager, request, stateDir } = await setup(t, adapter);
+  const linked = join(root, "worker");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await entered.promise;
+  await manager.cancel(id, deadline(500));
+  released.resolve();
+  const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+  assert.equal(calls.count, 1);
+  assert.deepEqual(meta.result.usage, { total_tokens: 1200 });
+});
+
 test("a fork that got its session is not retried, one that never did is (#202), a compacting run never is (#209)", async (t) => {
   for (const [session, expected, extra] of [
     ["copy", 1, { fork: true }], [undefined, 2, { fork: true }], [undefined, 1, { compact: true }],

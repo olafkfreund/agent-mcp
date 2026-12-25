@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { z } from "zod";
-import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
+import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { EVENT_UNHANDLED, UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
@@ -31,8 +31,9 @@ import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
 import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
 import { stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
+import { addUsage } from "./usage.ts";
 import {
-  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
+  batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, validVersion,
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
   type RouteLabels, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
@@ -190,6 +191,10 @@ type Run = {
   adapter: Adapter;
   transientErrors: string[];
   toolCalls: number;
+  /** The current attempt's newest usage event. */
+  lastUsage?: Usage;
+  /** The sum of the attempts that were retried. */
+  carriedUsage?: Usage;
   /** Denials whose event reached events.ndjson, the first MAX_DENIALS (#123). */
   denials: Denial[];
   /** How many waiting_on writes advise() has queued (#66). */
@@ -1170,6 +1175,7 @@ export class RunManager {
         if (text) append({ t: streamedAt, type: "message_delta", text });
       };
       run.releaseText = () => logText(stream.flush());
+      const unanswered = () => ({ ...emptyOutcome(run.stop!), usage: run.lastUsage });
       const record = (event: RunEvent) => {
         if (run.finishing) return;
         if (event.type === "message_delta") {
@@ -1191,6 +1197,7 @@ export class RunManager {
         event = maskEvent(event);
         if ((event.type === "error" || event.type === "warning") && echoesImage(run.spec, event.text)) event = { ...event, text: IMAGE_ECHO };
         if (event.type === "tool_call") run.toolCalls++;
+        if (event.type === "usage") run.lastUsage = event.usage;
         append(event);
       };
       const append = (event: RunEvent) => {
@@ -1274,9 +1281,9 @@ export class RunManager {
           // A handle that arrives after shutdown gave up on the run is killed at once.
           if (this.closed && run.finishing) await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
           if (run.stop) this.stopHandle(run);
-          outcome = await (run.stop ? run.stopping!.then(() => emptyOutcome(run.stop!)) : Promise.race([
+          outcome = await (run.stop ? run.stopping!.then(unanswered) : Promise.race([
             done,
-            run.stopStarted.then(() => run.stopping!).then(() => emptyOutcome(run.stop!)),
+            run.stopStarted.then(() => run.stopping!).then(unanswered),
           ]));
         } catch (error) {
           // Chained into the run's writes, which finish awaits: a slow log must not run into the run's timeout.
@@ -1284,6 +1291,7 @@ export class RunManager {
           run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", logged, run.meta.run_id, run.originalPrompt));
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
             ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
+          outcome.usage = run.lastUsage;
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
         }
         // A stopped backend may still send the rest of a secret: finish() releases its text.
@@ -1320,6 +1328,10 @@ export class RunManager {
         }
         run.settled = false;
         run.outcome = undefined;
+        // Moved, not copied: a stop before the next launch hands this same outcome to finish().
+        run.carriedUsage = addUsage(run.carriedUsage, outcome.usage);
+        outcome = { ...outcome, usage: undefined };
+        run.lastUsage = undefined;
       }
       clearTimeout(timer);
       if (!run.stop) {
@@ -1472,11 +1484,7 @@ export class RunManager {
       // A short prompt is common text: redacting it would mangle answers that merely contain it (#59).
       // oxlint-disable-next-line typescript/no-misused-spread -- the threshold counts Unicode code points
       structured_output: [...prompt].length >= 32 ? redactPrompt(outcome.structured_output, prompt) : outcome.structured_output,
-      usage: outcome.usage && Object.fromEntries(
-        tokenFields
-          .filter((key) => Number.isFinite(outcome.usage?.[key]))
-          .map((key) => [key, outcome.usage?.[key]]),
-      ),
+      usage: addUsage(run.carriedUsage, outcome.usage),
       changed_files,
       tool_calls: run.toolCalls,
       ...(run.denials.length && { denials: run.denials }),
