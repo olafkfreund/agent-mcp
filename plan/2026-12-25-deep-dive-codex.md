@@ -274,6 +274,8 @@ Revert the merge. No stored format changes: older versions read the new records,
   `3 !== 2`.
 - 4: `node --test --test-name-pattern='deep dive (exec|retries)|#89' test/codex.test.ts` → 5 pass, 0 fail. `node --test test/codex.test.ts` → 122 tests,
   121 pass, 0 fail, 1 skipped. `npm run lint` and both type checks → exit 0.
+- 5: `node --test --test-name-pattern='deep dive start' test/codex.test.ts` → 1 pass, 0 fail. `node --test test/codex.test.ts` → 123 tests,
+  122 pass, 0 fail, 1 skipped; `test/runs.test.ts` 321 pass, 0 fail. `npm run lint` and both type checks → exit 0.
 
 ## Review triage
 

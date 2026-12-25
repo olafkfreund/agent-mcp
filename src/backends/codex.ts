@@ -480,6 +480,20 @@ export async function outcomeOf(
   };
 }
 
+// A Codex that does not answer its first requests would hold the run until its own timeout. turn/start has no limit.
+const START_LIMITS = { initializeMs: 30_000, threadMs: 300_000 };
+
+async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("backend_start_timeout")), ms).unref();
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function connect(
   binary: string, overrides: string[], options: Launch, sink: EventSink,
   notify: (message: RpcMessage) => void,
@@ -547,7 +561,7 @@ const declineKinds = new Map<string, DenialKind>([
 
 async function startAppServer(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
-  herdr: Launch["herdr"], enabled = new Map<string, string[]>(), timeoutMs = 15_000, disabled = new Set<string>(),
+  herdr: Launch["herdr"], enabled = new Map<string, string[]>(), timeoutMs = 15_000, disabled = new Set<string>(), startLimits = START_LIMITS,
 ): Promise<RunHandle> {
   const { sandbox, profile } = permissionsFor(spec);
   let sessionId: string | undefined;
@@ -837,7 +851,7 @@ async function startAppServer(
   }
 
   void (async () => {
-    await rpc.initialize();
+    await bounded(rpc.initialize(), startLimits.initializeMs);
     if (terminal) return;
     const native = spec.kind === "review" && !spec.output_schema;
     const params: ThreadStartParams = {
@@ -852,10 +866,10 @@ async function startAppServer(
     };
     const resume: ThreadResumeParams | undefined = spec.resume_session
       ? { ...params, threadId: spec.resume_session, excludeTurns: true } : undefined;
-    const reply = resume && spec.fork
-      ? await rpc.request<ThreadForkResponse>("thread/fork", { ...resume, ephemeral: false } satisfies ThreadForkParams)
-      : resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
-      : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
+    const reply = await bounded(resume && spec.fork
+      ? rpc.request<ThreadForkResponse>("thread/fork", { ...resume, ephemeral: false } satisfies ThreadForkParams)
+      : resume ? rpc.request<ThreadResumeResponse>("thread/resume", resume)
+      : rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false }), startLimits.threadMs);
     if (terminal) return;
     const { thread } = reply;
     const safeName = (value: unknown) => typeof value === "string" && toolName.test(value) ? value : undefined;
@@ -1062,7 +1076,9 @@ async function startExec(
 
 type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[] } };
 
-export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Adapter {
+export function codexAdapter(config: Config, options: {
+  approvalTimeoutMs?: number; discoveryTimeoutMs?: number; startLimits?: typeof START_LIMITS;
+} = {}): Adapter {
   const settings = config.backends.codex;
   const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
@@ -1254,7 +1270,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       const path = spec.binary ?? binary();
       return execMode ? startExec(path, overrides, spec, sink, herdr)
         : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr, enabled,
-          options.discoveryTimeoutMs ?? 15_000, disabled);
+          options.discoveryTimeoutMs ?? 15_000, disabled, options.startLimits);
     },
   };
 }

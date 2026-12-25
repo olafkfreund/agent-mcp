@@ -502,6 +502,8 @@ git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock
 `unsupported`, `backend_unverified`, `approval_unanswered`, `cleanup_failed`,
 `owner_action`, `interrupted`, `agent_selection`, `effective_settings_mismatch`,
 `agy_settings_changed`, `backend_event_unhandled` (agent-mcp could not handle a record of the backend; never retried),
+`backend_start_timeout` (Codex did not answer its first requests in time and no
+turn ran; retried only when listed in `transient_errors`),
 `mcp_inventory_unexpected`, `auth_required`,
 `quota_exhausted`, a configured transient pattern, or `backend_error`. The
 backend's own words are only in the event log.

@@ -36,10 +36,11 @@ const schema = { type: "object", properties: { answer: { type: "string" } }, req
 async function harness(
   t: TestContext,
   records: RecordLine[] = [],
-  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, fakeFlags = [], execEvents, settings = {}, reply }: {
+  { mode = "app-server", approvalTimeoutMs, discoveryTimeoutMs, startLimits, fakeFlags = [], execEvents, settings = {}, reply }: {
     mode?: "app-server" | "exec";
     approvalTimeoutMs?: number;
     discoveryTimeoutMs?: number;
+    startLimits?: { initializeMs: number; threadMs: number };
     fakeFlags?: string[];
     execEvents?: object[];
     settings?: Record<string, unknown>;
@@ -77,7 +78,7 @@ async function harness(
   await writeFile(binary, `#!/bin/sh\nexport FAKE_BACKEND_ARGS=${quote(JSON.stringify(args))}\nexec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"\n`,
     { mode: 0o700 });
   const config = configSchema.parse({ backends: { codex: { ...settings, binary, profile_mode: mode } } });
-  const adapter = codexAdapter(config, { approvalTimeoutMs, discoveryTimeoutMs });
+  const adapter = codexAdapter(config, { approvalTimeoutMs, discoveryTimeoutMs, startLimits });
   const spec: RunSpec = {
     kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "gpt-6-luna", effort: "low",
     timeout_s: 5, env: { PATH: process.env.PATH ?? "", HOME: cwd, AGENT_MCP_DEPTH: "2" },
@@ -2147,4 +2148,18 @@ test("Codex records safe effective model and provider in an init status event (#
     assert.deepEqual(statuses, [{ status: "init", provider: "openai" }]);
     assert.equal(Object.hasOwn(statuses[0], "model"), false);
   });
+});
+
+test("deep dive start: a Codex that does not answer fails the run as backend_start_timeout", { timeout: 20_000 }, async (t) => {
+  // The never-sent line keeps the fake alive and silent after it has read the request.
+  const never: RecordLine = { t: 0, dir: "out", msg: { method: "never/sent" } };
+  for (const [records, startLimits] of [
+    [initialize.slice(0, 1), { initializeMs: 200, threadMs: 10_000 }],
+    [[...initialize, recorded[threadStart]!], { initializeMs: 10_000, threadMs: 200 }],
+  ] as const) {
+    const fake = await harness(t, [...records, never], { startLimits });
+    const result = await (await fake.start()).done;
+    assert.equal(result.status, "failed");
+    assert.match(String(result.error), /^backend_start_timeout/);
+  }
 });

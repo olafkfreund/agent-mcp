@@ -1341,7 +1341,8 @@ test("known adapter errors keep their code and everything else becomes backend_e
   const fixture = join(root, "error.ndjson");
   args.push("--replay", fixture);
   for (const [error, code] of [
-    ["approval_unanswered", "approval_unanswered"], ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
+    ["approval_unanswered", "approval_unanswered"], ["backend_start_timeout", "backend_start_timeout"],
+    ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
     ["unsupported: agy acp cannot resume", "unsupported"],

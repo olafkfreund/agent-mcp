@@ -113,8 +113,8 @@ is missing.
   `staged_changes`, `head_moved`, `branch_changed`, `modified_workspace`,
   `denied_actions`, `empty_response` and `backend_failed`.
 - `error` is a short code such as `owner_action` (the user must approve
-  something in their own session), `approval_unanswered`, `agent_selection`
-  or `backend_error`. Details are in the event log named by `log`.
+  something in their own session), `approval_unanswered`, `agent_selection`,
+  `backend_start_timeout` or `backend_error`. Details are in the event log named by `log`.
 - `error: auth_required` (the backend is signed out) and
   `error: quota_exhausted` (its subscription is out of quota) come with a
   fixed `hint` and no answer. Neither is retried. Report the hint to the
