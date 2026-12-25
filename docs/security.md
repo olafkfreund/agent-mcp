@@ -320,6 +320,9 @@ enforce it is refused with `tool_rules_unenforced`.
   `allow_unverified` doesn't cover them: an unverified version is refused
   with `tool_rules_unverified`. Claude also needs 2.1.295 or later, which
   added the hook input and `onFailure: "block"` the gate relies on.
+- **Claude's gate checks its rules itself**, on every call, and blocks on
+  anything it doesn't know: an unknown key, an empty list or a pattern the
+  config would refuse.
 - **Codex's residual limit.** A reported server outside the allow-list now
   fails the run (#146). An environment registration that the thread-scoped
   `mcpServerStatus/list` doesn't report stays outside what agent-mcp can see.
