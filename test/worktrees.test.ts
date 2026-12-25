@@ -356,6 +356,59 @@ test("clean drops the record of a deleted worktree, lists unrecorded worktrees a
     ["badpath.json", "broken.json", "mismatch.json", "victim00-1.json"]);
 });
 
+test("clean: without its base, a branch counts as merged when another branch contains it", { skip: !linux }, async (t) => {
+  const { source, stateDir, config, create, commit, outcome, branchExists } = await cleaning(t);
+  const tip = (path: string) => git(path, "rev-parse", "HEAD");
+  // The base was a commit, so there is no base_ref.
+  const detached = await create(await tip(source));
+  await commit(detached.path);
+  assert.equal(await outcome(detached.path), "kept (unmerged commits)");
+  await git(source, "branch", "feature", await tip(detached.path));
+  assert.equal(await outcome(detached.path, { dryRun: true }), "would remove");
+  // The confirm asks again: the other branch is gone by then.
+  const { items } = await cleanWorktrees({ stateDir, config, now: Date.now() });
+  await git(source, "branch", "-D", "feature");
+  assert.match((await cleanConfirmed({ token: items, stateDir, config, now: Date.now() })).refused ?? "", /reason no longer holds/);
+  assert.ok(existsSync(detached.path));
+  await git(source, "update-ref", "refs/remotes/origin/feature", await tip(detached.path));
+  assert.equal(await outcome(detached.path), "removed (branch kept)");
+  assert.equal(await branchExists(detached.branch), true);
+
+  // The base branch was merged into main and deleted.
+  await git(source, "branch", "topic");
+  const landed = await create("topic");
+  await commit(landed.path, "landed.txt");
+  await git(source, "update-ref", "refs/heads/topic", await tip(landed.path));
+  await git(source, "merge", "--no-ff", "-m", "merge", "topic");
+  await git(source, "branch", "-D", "topic");
+  assert.equal(await outcome(landed.path), "removed");
+});
+
+test("clean: another branch does not count when it is an agent's, when the base is there, or without commits", { skip: !linux }, async (t) => {
+  const { source, create, commit, outcome } = await cleaning(t);
+  const tip = (path: string) => git(path, "rev-parse", "HEAD");
+  const base = await tip(source);
+  const pushed = await create(base);
+  await commit(pushed.path, "pushed.txt");
+  await git(source, "update-ref", `refs/remotes/origin/${pushed.branch}`, await tip(pushed.path));
+  // The remote's default branch is the agent's own, as after a first push to an empty repository.
+  await git(source, "symbolic-ref", "refs/remotes/origin/HEAD", `refs/remotes/origin/${pushed.branch}`);
+  assert.equal(await outcome(pushed.path), "kept (unmerged commits)");
+
+  const sibling = await create(base);
+  await commit(sibling.path, "sibling.txt");
+  await git(source, "branch", "agent/other", await tip(sibling.path));
+  assert.equal(await outcome(sibling.path), "kept (unmerged commits)");
+
+  const based = await create("main");
+  await commit(based.path, "based.txt");
+  await git(source, "branch", "feature", await tip(based.path));
+  assert.equal(await outcome(based.path), "kept (unmerged commits)");
+
+  const fresh = await create(base);
+  assert.equal(await outcome(fresh.path), "kept (recent)");
+});
+
 test("clean removes the worktree but keeps a branch git won't delete", { skip: !linux }, async (t) => {
   const { source, create, commit, outcome, branchExists } = await cleaning(t);
   await git(source, "branch", "feature");

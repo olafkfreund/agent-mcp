@@ -333,6 +333,7 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - Step 3: `holdsWorktree()` also resolves the outer path, so a root that became a symlink does not hide a nested worktree, and a registered name that is not UTF-8 counts as existing.
 - Step 7: `run()` now ignores git's standard error for every call. Node counts it towards `maxBuffer`, so a line-ending warning would have refused a patch of exactly the cap; nothing read it.
 - Step 8: the test of an invalid `placed` list now expects the `no record` line, since such a record names nothing. Only worktree names that start with a dot are skipped; a repository folder may start with one, as `createWorktree()` allows it.
+- Step 9: the listing also prints `%(symref)`, so `origin/HEAD` does not count when it points at an `agent/` branch, and only git's exit code 1 means that the base is gone; any other failure is `kept (git error)`.
 
 ## Evidence
 
@@ -353,6 +354,8 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 7 red: `node --test --test-name-pattern='stops a patch at the cap' test/worktree-patches.test.ts` (before step 7) → fail 1: the log had two lines, git wrote both patches to a file; `--test-name-pattern='once for all' test/worktrees.test.ts` (with `scanTrees()`, before `cleanWorktrees()` used `scan`) → fail 1: no call; `test/process-scan.test.ts` → fail 1: no export `scanTrees`
 - 7: `node --test test/worktree-patches.test.ts` → pass 16, fail 0; `test/process-scan.test.ts` → pass 15, fail 0; `test/worktrees.test.ts` → pass 136, fail 0; `test/cli.test.ts` → pass 68; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 8: `node --test test/worktrees.test.ts test/cli.test.ts` → pass 204, fail 0 (before the change, `--test-name-pattern='lists unrecorded'` failed: the manual worktree had no line); `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 9 red: `node --test --test-name-pattern='without its base|another branch does not count' test/worktrees.test.ts` (before step 9) → fail 1: `kept (unmerged commits)` instead of `would remove` with the commits in `feature`; the test of the kept cases passed before and after, and fails when any one of its conditions is taken out
+- 9: `node --test test/worktrees.test.ts` → pass 138, fail 0; `test/cli.test.ts` → pass 68 (a first run under load hit the 30 s limit of the herdr probe test, which then passed alone and in the full file); `npm run lint` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 

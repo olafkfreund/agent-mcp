@@ -715,7 +715,10 @@ agent-mcp worktree clean --confirm <token>
 
 - `agent-mcp worktree clean` lists the worktrees agent-mcp created that are
   merged into their base (at least one commit), or older than
-  `worktrees.retain_days` with no commits. It prints one line per worktree
+  `worktrees.retain_days` with no commits. When the base was a commit, or its
+  branch is gone, a worktree with commits counts as merged if another local or
+  remote-tracking branch contains them; `agent/` branches do not count. A squash
+  merge is not detected. It prints one line per worktree
   (`would remove`, `kept (<why>)`, `would drop` for a record whose worktree is
   gone) and a total. It keeps a worktree that holds agent-mcp's state directory
   (`state directory inside a worktree`), and any worktree with uncommitted or untracked work,

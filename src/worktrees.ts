@@ -489,14 +489,26 @@ async function recheck(
   }
 }
 
+/** Whether a branch that no agent made holds `head`. A symbolic ref counts by its target too, say `origin/HEAD`. */
+async function mergedElsewhere(path: string, head: string): Promise<boolean> {
+  const refs = await probe(path, ["for-each-ref", "--format=%(refname) %(symref)", "--contains", head, "refs/heads", "refs/remotes"]);
+  return refs.split("\n").some((line) => line !== "" && !/(^| )refs\/(heads|remotes.*)\/agent\//.test(line));
+}
+
 async function removalReason(
   record: WorktreeRecord, config: Config, now: number,
 ): Promise<{ reason: "merged" | "abandoned" } | { kept: string }> {
   const head = `refs/heads/${record.branch}`;
   const commits = Number(await probe(record.path, ["rev-list", "--count", `${record.base_commit}..${head}`]));
-  const merged = commits > 0 && record.base_ref !== undefined
-    && await probeSucceeds(record.path, ["rev-parse", "--verify", "--quiet", record.base_ref])
-    && await probeSucceeds(record.path, ["merge-base", "--is-ancestor", head, record.base_ref]);
+  const base = record.base_ref !== undefined
+    && await probe(record.path, ["rev-parse", "--verify", "--quiet", record.base_ref]).catch((error) => {
+      // 1: no such ref. Any other failure does not prove that the base is gone.
+      if ((error as { code?: unknown }).code !== 1) throw error;
+      return "";
+    });
+  const merged = commits > 0 && (base
+    ? await probeSucceeds(record.path, ["merge-base", "--is-ancestor", head, base])
+    : await mergedElsewhere(record.path, head));
   const days = config.worktrees.retain_days;
   const abandoned = commits === 0 && days > 0 && now - record.created_at > days * 86_400_000;
   if (!merged && !abandoned) {
