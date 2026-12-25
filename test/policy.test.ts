@@ -7,12 +7,13 @@ import fs, { existsSync, lstatSync, mkdirSync, readFileSync, utimesSync, writeFi
 import { syncBuiltinESMExports } from "node:module";
 import { appendFile, chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
-import { configSchema } from "../src/config.ts";
+import { configFiles, configSchema, loadConfig } from "../src/config.ts";
+import { gitEnv } from "../src/git-env.ts";
 import {
   acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, scratchObjects, snapshot,
   verdict,
@@ -451,6 +452,33 @@ test("a backend's relocated config directory reaches only that backend", () => {
   assert.equal(childEnv(parent, "agy", defaults, 0).CLAUDE_CONFIG_DIR, undefined);
 });
 
+test("a nested server loads the parent's overlay on every backend", async (t) => {
+  const root = await scratch(t);
+  const guards = [{ path: "/owner/guard", kind: "file" }];
+  await writeFile(join(root, "overlay.json"), JSON.stringify({ policy: {
+    max_depth: 1, protected_paths: ["/owner/live"], required_guards: { claude: guards },
+  } }));
+  // Relative to this process's folder: the child starts in another one.
+  const relativePath = relative(process.cwd(), join(root, "overlay.json"));
+  for (const backend of ["claude", "codex", "agy"]) {
+    for (const value of [join(root, "overlay.json"), relativePath, "~/overlay.json"]) {
+      const parent = { HOME: root, XDG_CONFIG_HOME: root, AGENT_MCP_CONFIG: value };
+      // extra_env is the old workaround: its raw copy must not win.
+      const config = configSchema.parse({ backends: { [backend]: { extra_env: ["AGENT_MCP_CONFIG"] } } });
+      for (const settings of [defaults, config]) {
+        const env = childEnv(parent, backend, settings, 0);
+        assert.equal(env.AGENT_MCP_CONFIG, configFiles(parent)[1], `${backend} ${value}`);
+        const { policy } = loadConfig(env);
+        assert.equal(policy.max_depth, 1);
+        assert.deepEqual(policy.protected_paths, ["/owner/live"]);
+        assert.deepEqual(policy.required_guards.claude, guards);
+      }
+    }
+    assert.ok(!("AGENT_MCP_CONFIG" in childEnv({ HOME: root }, backend, defaults, 0)));
+    assert.ok(!("AGENT_MCP_CONFIG" in childEnv({ HOME: root, AGENT_MCP_CONFIG: "" }, backend, defaults, 0)));
+  }
+});
+
 test("secret names never reach the fake backend, even through markers or extra_env", async (t) => {
   const cwd = await scratch(t);
   const { adapter, spec } = capture(cwd);
@@ -690,4 +718,61 @@ test("a file swapped after the open is noticed, and a growing one is read only u
   await rename(path, join(root, "b"));
   await writeFile(path, "other");
   assert.equal(await openedIs(handle, opened, path), false);
+});
+
+test("a committed folder shaped like a git directory cannot give git commands to run", async (t) => {
+  const { root, primary } = await repo(t);
+  const proof = join(root, "proof");
+  const crafted = join(primary, "tools", "checker");
+  for (const dir of ["objects", "refs", "info", "src"]) await mkdir(join(crafted, dir), { recursive: true });
+  await writeFile(join(crafted, "HEAD"), "ref: refs/heads/main\n");
+  await writeFile(join(crafted, "config"),
+    `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n[filter "x"]\n\tclean = "touch '${proof}'; cat"\n`);
+  await writeFile(join(crafted, "info", "attributes"), "* filter=x\n");
+  for (const dir of ["objects", "refs", "src"]) await writeFile(join(crafted, dir, "keep"), "");
+  await git(primary, "add", "-A");
+  await git(primary, "commit", "-m", "crafted");
+
+  for (const cwd of [crafted, join(crafted, "src")]) {
+    const shot = await snapshot(cwd);
+    assert.ok(!existsSync(proof), "the committed filter ran");
+    assert.deepEqual(shot, { workspace_unverified: true });
+    for (const kind of ["ask", "implement"] as const) {
+      await assert.rejects(checkWorkspace(kind, cwd, defaults), { reason: "invalid_cwd", message: /bare git repository/ });
+    }
+  }
+  const bare = join(root, "bare.git");
+  await git(root, "init", "--bare", bare);
+  await assert.rejects(checkWorkspace("ask", bare, defaults), { reason: "invalid_cwd" });
+  assert.deepEqual(await checkWorkspace("ask", join(primary, ".git"), defaults), { workspace_unverified: true });
+  assert.ok(!existsSync(proof));
+});
+
+test("git is never looked up through an empty or relative PATH entry", async (t) => {
+  const { root, cwd } = await repo(t);
+  const proof = join(root, "proof");
+  const bin = join(cwd, "node_modules", ".bin");
+  await mkdir(bin, { recursive: true });
+  for (const dir of [cwd, bin]) await writeFile(join(dir, "git"), `#!/bin/sh\ntouch '${proof}'\n`, { mode: 0o700 });
+  const before = { path: process.env.PATH!, cwd: process.cwd() };
+  t.after(() => {
+    process.env.PATH = before.path;
+    process.chdir(before.cwd);
+  });
+  process.chdir(cwd);
+  const real = before.path.split(delimiter).filter((dir) => dir.startsWith("/")).join(delimiter);
+  for (const first of ["./node_modules/.bin", "node_modules/.bin", ""]) {
+    process.env.PATH = `${first}:${real}`;
+    const shot = await snapshot(cwd).catch(() => undefined);
+    assert.ok(!existsSync(proof), `a git from ${JSON.stringify(first)} ran`);
+    assert.equal(shot?.workspace_unverified, false);
+    assert.equal(gitEnv().PATH, real);
+  }
+  // An empty PATH means the current folder; an unset one means the system's default folders.
+  for (const path of ["node_modules/.bin", ""]) {
+    process.env.PATH = path;
+    await snapshot(cwd).catch(() => {});
+    assert.ok(!existsSync(proof), `a git from PATH=${JSON.stringify(path)} ran`);
+    assert.ok(!("PATH" in gitEnv()));
+  }
 });

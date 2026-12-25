@@ -56,7 +56,7 @@ test("the fake answers a Claude Messages turn: a Read of probe.txt, then FIXTURE
     const events = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
     return events;
   };
-  const user = { role: "user", content: [{ type: "text", text: "offline-probe" }] };
+  const user = { role: "user", content: [{ type: "text", text: "PROJECT-NOTE" }, { type: "text", text: "offline-probe" }] };
   const tool = await turn([user]);
   assert.deepEqual(tool.map(event => event.type), ["message_start", "content_block_start", "content_block_delta",
     "content_block_stop", "message_delta", "message_stop"]);
@@ -64,31 +64,37 @@ test("the fake answers a Claude Messages turn: a Read of probe.txt, then FIXTURE
   assert.equal(JSON.parse(tool[2].delta.partial_json).file_path, join(dir, "probe.txt"));
   assert.equal(tool[4].delta.stop_reason, "tool_use");
   const done = await turn([user, { role: "assistant", content: [tool[1].content_block] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [{ type: "text", text: "1\tPROBE-CONTENT" }] }] }]);
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [{ type: "text", text: "1\tPROBE-CONTENT" }] },
+      { type: "text", text: "PROJECT-SKILL" }] }]);
   assert.deepEqual(done.map(event => event.type), tool.map(event => event.type));
   assert.equal(done[1].content_block.type, "text");
   assert.equal(done[2].delta.text, "FIXTURE-DONE");
   assert.equal(done[4].delta.stop_reason, "end_turn");
   const rows = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(rows, [
-    { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "m", user: "offline-probe", output: null, tools: ["Read", "Bash"] },
-    { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "m", user: "offline-probe", output: "1\tPROBE-CONTENT", tools: ["Read", "Bash"] },
+    { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "m", user: "offline-probe", output: null, tools: ["Read", "Bash"], note: true, skill: false },
+    { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "m", user: "offline-probe", output: "1\tPROBE-CONTENT", tools: ["Read", "Bash"], note: true, skill: true },
   ]);
 });
 
 const claudeFirst = { method: "POST", url: "/v1/messages?beta=true", auth: true, model: "sonnet", user: "offline-probe", output: null,
-  tools: ["Bash", "Glob", "Grep", "Read", "ToolSearch"] };
+  tools: ["Bash", "Glob", "Grep", "Read", "ToolSearch"], note: true, skill: false };
 const claudeSecond = { ...claudeFirst, output: "1\tPROBE-CONTENT" };
 test("a Claude ask with the Read result and only read tools passes (#188)", () => {
-  checkClaudeResult("succeeded", "FIXTURE-DONE", [claudeFirst, claudeSecond]);
+  checkClaudeResult("succeeded", "FIXTURE-DONE", [claudeFirst, claudeSecond], false);
 });
 for (const [name, rows, pattern] of [
   ["a write tool", [claudeFirst, { ...claudeSecond, tools: [...claudeFirst.tools, "Write"] }], /write or MCP tool/],
   ["an MCP tool", [{ ...claudeFirst, tools: [...claudeFirst.tools, "mcp__x__y"] }, claudeSecond], /write or MCP tool/],
   ["missing auth", [claudeFirst, { ...claudeSecond, auth: false }], /authorization/],
   ["missing PROBE-CONTENT", [claudeFirst, { ...claudeSecond, output: "1\tother" }], /PROBE-CONTENT/],
+  ["no CLAUDE.md", [{ ...claudeFirst, note: false }, claudeSecond], /CLAUDE\.md/],
+  ["a project skill", [claudeFirst, { ...claudeSecond, skill: true }], /project skill/],
 ] as const) {
   test(`a Claude ask with ${name} fails (#188)`, () => {
-    assert.throws(() => checkClaudeResult("succeeded", "FIXTURE-DONE", rows as never), pattern);
+    assert.throws(() => checkClaudeResult("succeeded", "FIXTURE-DONE", rows as never, false), pattern);
   });
 }
+test("a Claude ask that ran the project's hook fails", () => {
+  assert.throws(() => checkClaudeResult("succeeded", "FIXTURE-DONE", [claudeFirst, claudeSecond], true), /project hook/);
+});

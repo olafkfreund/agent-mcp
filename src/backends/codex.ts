@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
-import { childEnv, processIdentity, stripSecrets, toolAllowed } from "../policy.ts";
+import { childEnv, git, processIdentity, stripSecrets, toolAllowed } from "../policy.ts";
 import { stopGroup } from "../process-group.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
@@ -975,8 +975,7 @@ async function startExec(
 ): Promise<RunHandle> {
   const native = spec.kind === "review" && !spec.output_schema;
   const launchOptions = { cwd: spec.cwd, env: spec.env };
-  const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], launchOptions)
-    .then(({ stdout }) => stdout.trim() === "true", () => false);
+  const inGit = await git(spec.cwd, ["rev-parse", "--is-inside-work-tree"]).then((out) => out === "true", () => false);
   const last = join(spec.runDir, "last.md");
   const schema = join(spec.runDir, "schema.json");
   if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });
@@ -1080,7 +1079,23 @@ async function startExec(
   };
 }
 
-type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[] } };
+export type McpServer = {
+  name: string;
+  enabled?: boolean;
+  transport: {
+    type?: string; command?: string; args?: string[]; env?: Record<string, string> | null;
+    env_vars?: (string | { name: string })[] | null;
+  };
+};
+
+/** Whether an entry of `codex mcp list` starts agent-mcp. Only a stdio entry can: an HTTP one takes no `env`. */
+export function isAgentMcp({ name, transport: { command, args } }: McpServer): boolean {
+  return typeof command === "string" && (basename(command) === "agent-mcp" || /^agent[-_]mcp$/.test(name)
+    || Boolean(args?.some((arg) => arg.includes("agent-mcp"))));
+}
+
+/** What a nested server needs to find the owner's config, overlay and state: Codex passes MCP servers no environment. */
+export const NESTED_ENV = ["AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
 
 export function codexAdapter(config: Config, options: {
   approvalTimeoutMs?: number; discoveryTimeoutMs?: number; startLimits?: typeof START_LIMITS;
@@ -1108,15 +1123,22 @@ export function codexAdapter(config: Config, options: {
     const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
       ? ["--disable", "apps"] : [];
     const disabled = new Set<string>();
-    for (const { name, transport } of await servers) {
+    for (const server of await servers) {
+      const { name, transport } = server;
       const path = `mcp_servers.${name}`;
       if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) {
         overrides.push("-c", `${path}.enabled=false`);
         // "disabled" was confirmed live for stdio and streamable_http servers only (#146); others are never exempt.
         if (name !== "codex_apps" && (transport.type === "stdio" || transport.type === "streamable_http")) disabled.add(name);
       }
-      if (basename(transport.command ?? "") === "agent-mcp" || transport.args?.some((arg) => arg.includes("agent-mcp"))) {
+      if (isAgentMcp(server)) {
         overrides.push("-c", `${path}.env.AGENT_MCP_DEPTH=${JSON.stringify(spec.env.AGENT_MCP_DEPTH ?? String(spec.depth))}`);
+        for (const key of NESTED_ENV) {
+          const value = spec.env[key];
+          if (value === undefined || Object.hasOwn(transport.env ?? {}, key)) continue;
+          // TOML needs DEL escaped too.
+          overrides.push("-c", `${path}.env.${key}=${JSON.stringify(value).replaceAll("\x7f", "\\u007f")}`);
+        }
       }
     }
     // Tool rules (#114): the positive enabled_tools list from each ruled server's own catalog, discovered in the

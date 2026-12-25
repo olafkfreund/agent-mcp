@@ -162,7 +162,7 @@ $HOME/.codex/config.toml:
 command = "agent-mcp"
 args = ["serve"]
 tool_timeout_sec = 60
-env_vars = ["AGENT_MCP_DEPTH"]
+env_vars = ["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"]
 
 --- $HOME/.codex/config.toml
 +++ $HOME/.codex/config.toml
@@ -171,7 +171,7 @@ env_vars = ["AGENT_MCP_DEPTH"]
 +command = "agent-mcp"
 +args = ["serve"]
 +tool_timeout_sec = 60
-+env_vars = ["AGENT_MCP_DEPTH"]
++env_vars = ["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"]
 
 Skills:
   $HOME/.codex/skills does not exist; skills skipped
@@ -181,12 +181,20 @@ Nothing was written. Run again with --yes to apply.
 
 `CODEX_HOME` is honoured. The table is only ever appended:
 
-- if an identical table is there, nothing changes;
+- if an identical table is there, or the one an older version wrote, nothing
+  changes;
 - if a different one is there, or `agent_mcp` is spelled another way, install
   leaves the file alone, prints the wanted table and exits nonzero.
 
-`env_vars` matters: Codex passes no environment to MCP servers by default, and
-the delegation depth must reach a nested agent-mcp.
+`env_vars` matters: Codex passes no environment to MCP servers by default.
+Without these names, an agent-mcp that Codex starts begins at delegation depth
+0, does not load your `AGENT_MCP_CONFIG` overlay (its guards, protected paths
+and `retain_days`), and looks for its config and state in the default folders.
+
+Older versions wrote only `AGENT_MCP_DEPTH`. Install leaves such a table alone
+and says so; replace its `env_vars` line by hand with the one above. `agent-mcp doctor`
+warns (`mcp-entry`) and names the missing variables; it checks this only when
+Codex has a ChatGPT login.
 
 ### agy
 

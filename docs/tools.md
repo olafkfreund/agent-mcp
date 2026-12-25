@@ -137,7 +137,7 @@ Listing entries that aren't plain names are dropped.
 | `compact` | no | with `resume_session`: compact the session before the prompt runs, so this and later follow-ups send less history. Worth it on a long session with much tool output (measured: about half the tokens on Codex and agy); a short one, or one that is mostly your own text, hardly shrinks, and the next turn loses most of its prompt cache. It drops detail for good; with `fork`, only in the copy. If compaction fails, the run fails before the prompt, and such a run is never retried. An agent that cannot gives `compact_unsupported` (Claude, Codex `exec`, agy `print`) (#209) |
 | `images` | no | 1–8 absolute paths of PNG, JPEG, GIF or WebP files to show with the prompt (CLI `--image`, repeatable), at most 5 MB each and 10 MB together. They go to the provider, so a file at a protected path or credential location, or with a second hard link, is refused. An agent that cannot take them gives `images_unsupported`: Claude (it can open image files itself), Codex `exec`, a Codex review without `output_schema`, and agy `print`. Follow-ups and a chained review do not get them. `images_busy`: unfinished runs hold 40 MB of images; try again when one ends (#207) |
 | `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
-| `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>`. For agy over ACP, untracked files are named, without content, for `uncommitted` and `base:` |
+| `review_target` | no | `uncommitted`, `base:<ref>` or `commit:<sha>`; the ref may not start with `-`. For agy over ACP, untracked files are named, without content, for `uncommitted` and `base:` |
 | `timeout_s` | no | default `default_timeout_s`, at most `max_timeout_s` |
 | `wait_s` | no | 0 to 50, default `defaults.wait_s` (20) |
 | `worktree` | no | `implement` only: create a worktree from this base (`"HEAD"`, a branch or a commit) |
@@ -527,6 +527,9 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
 `no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+
+`invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
+repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
 
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
@@ -974,7 +977,8 @@ agent-mcp worktree clean --confirm <token>
   instant between that look and the move is the one thing it can replace. An
   item that can't go back stays at the path it prints (`<id>: left at <path>`).
   A failed delete exits 1 with `pruned <n> of <total>`. A running server also
-  prunes at start and once a day, with no token, and removes expired tokens.
+  prunes at start and once a day, with no token, and removes expired tokens;
+  a nested server never does.
 - Every claim (`.pruning-<id>-<uuid>`) has an owner record in
   `prune-owners/<uuid>/`: the pruning process, by pid and start time, and a
   `committed` marker written only after every check passed (#183). The next

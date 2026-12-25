@@ -15,6 +15,7 @@ import { configSchema } from "../src/config.ts";
 import { prepareConfigApply, previewConfig, writeConfigPreview } from "../src/configure.ts";
 import { doctor } from "../src/doctor.ts";
 import { processIdentity } from "../src/policy.ts";
+import { runRequestSchema } from "../src/run-schemas.ts";
 import { fallbackText, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -157,6 +158,37 @@ test("the prune timer reloads retain_days from disk first, without a tool call",
   await writePolicy(30);
   for (let i = 0; i < 40 && existsSync(join(runs, "old-run")); i++) await sleep(50);
   assert.ok(!existsSync(join(runs, "old-run")), "the timer prunes once retain_days allows it");
+});
+
+test("a nested server never prunes, and a top-level one says what it removed", { timeout: 60_000 }, async (t) => {
+  // The store is planted before any server starts, so the start-up prune sees it as well as the timer.
+  const state = await mkdtemp(join(tmpdir(), "agent-mcp-prune-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const old = Date.now() - 60 * 86_400_000;
+  const runs = join(state, "agent-mcp", "runs");
+  const batch = join(state, "agent-mcp", "batches", "old-batch.json");
+  await mkdir(join(runs, "old-run"), { recursive: true });
+  await writeFile(join(runs, "old-run", "meta.json"),
+    JSON.stringify({ run_id: "old-run", state: "succeeded", created_at: old, finished_at: old }));
+  await mkdir(dirname(batch));
+  await writeFile(batch, JSON.stringify({ batch_id: "old-batch", created_at: old, members: [{ run_id: "old-run" }] }));
+  const start = (env: Record<string, string>, serve: Output) => setup(t, { env: { XDG_STATE_HOME: state, ...env }, serve });
+  // A depth that is not a number must not delete either.
+  for (const AGENT_MCP_DEPTH of ["1", "x"]) {
+    const nested = await start({ AGENT_MCP_DEPTH }, { pruneIntervalMs: 50 });
+    await sleep(500);
+    assert.ok(existsSync(join(runs, "old-run")) && existsSync(batch), `a server at depth ${AGENT_MCP_DEPTH} pruned the store`);
+    assert.doesNotMatch(nested.stderr(), /prune/);
+    await nested.client.close();
+  }
+  // Its start-up prune only: a timer pass beside it could take the batch and split the counts.
+  const top = await start({}, {});
+  for (let i = 0; i < 200 && !/pruned/.test(top.stderr()); i++) await sleep(50);
+  assert.ok(!existsSync(join(runs, "old-run")) && !existsSync(batch));
+  assert.deepEqual(top.stderr().match(/.*prune.*/g), ["agent-mcp: pruned 1 runs, 1 batches"]);
+  const idle = await start({}, { pruneIntervalMs: 50 });
+  await sleep(500);
+  assert.doesNotMatch(idle.stderr(), /prune/, "a prune that removes nothing is silent");
 });
 
 test("run_start reloads policy and agents_list reports invalid config until recovery", async (t) => {
@@ -1799,6 +1831,24 @@ test("a dry run_start is not an error and has no run_id (#65)", { timeout: 10_00
   assert.deepEqual([refused.dry_run, refused.admitted, refused.reason, refused.run_id], [true, false, "backend_unavailable", undefined]);
   assert.ok(server.text().startsWith("refused: backend_unavailable"), server.text());
   assert.equal((await server.call("runs_list")).runs.length, 0);
+});
+
+test("a review target cannot be read as an option", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t);
+  const start = (review_target: string) => server.client.callTool({ name: "run_start",
+    arguments: { backend: "claude", kind: "review", role: "explorer", cwd: server.cwd, dry_run: true, review_target } });
+  const valid = (review_target: string) => runRequestSchema.shape.review_target.safeParse(review_target).success;
+  for (const bad of ["base:--output=/tmp/x", "commit:-p", "base:", "base:a b"]) {
+    const reply = await start(bad);
+    assert.equal(reply.isError, true, bad);
+    assert.match((reply.content as { text: string }[])[0].text, /^Input validation error: .*review_target/, bad);
+    // The CLI and library callers reach only this schema.
+    assert.equal(valid(bad), false, bad);
+  }
+  for (const good of ["uncommitted", "base:main", "base:feature-x", "base:m", "commit:abc"]) {
+    assert.equal(((await start(good)).structuredContent as { admitted?: boolean }).admitted, true, good);
+    assert.equal(valid(good), true, good);
+  }
 });
 
 test("run_start and run_status report the requested Codex service tier", { timeout: 10_000 }, async (t) => {

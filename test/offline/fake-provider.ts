@@ -14,6 +14,9 @@ export interface FixtureRequest {
   output: string | null;
   /** Tool names a Messages request offered (Claude); absent for Codex. */
   tools?: string[];
+  /** Whether the body held the text of the project's CLAUDE.md, and of its skill (Claude). */
+  note?: boolean;
+  skill?: boolean;
 }
 
 type Block = { type?: string; text?: string; content?: unknown };
@@ -63,7 +66,8 @@ async function main() {
         log({ method: req.method, url: req.url,
           auth: req.headers.authorization !== undefined || req.headers["x-api-key"] !== undefined, model: payload.model,
           user: Array.isArray(first) ? first.findLast(block => block.type === "text")?.text : first,
-          output: result ? text(result.content) : null, tools: (payload.tools ?? []).map(tool => String(tool.name)) });
+          output: result ? text(result.content) : null, tools: (payload.tools ?? []).map(tool => String(tool.name)),
+          note: body.includes("PROJECT-NOTE"), skill: body.includes("PROJECT-SKILL") });
         if (req.method !== "POST") { res.writeHead(404).end(); return; }
         if (process.env.FAKE_FAULT === "stall") return;
         messages(res, payload.model, result !== undefined, process.argv[4] ?? process.cwd());

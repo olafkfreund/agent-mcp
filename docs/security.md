@@ -48,6 +48,12 @@ owner-only directory. Treat each answer as advice that needs verification.
 - `cwd` must be absolute and exist. It is resolved through symlinks first, then
   refused if it lies under a `protected_paths` entry. A protected path that
   can't be resolved blocks every run.
+- A `cwd` inside a bare git repository is refused with `invalid_cwd`, for every
+  kind. A repository can commit a folder shaped like one (`HEAD`, `objects`,
+  `refs` and a `config`), and git run there would take its configuration, with
+  commands to run, from that folder. A linked worktree of a bare repository
+  works as any other. Git older than 2.38 does not know the setting this uses
+  (`safe.bareRepository=explicit`), and the check does nothing there.
 - `implement` needs a linked git worktree, on a branch (not detached) that is
   not protected, with an empty index. A lock file in the worktree allows one
   `implement` run at a time.
@@ -168,7 +174,11 @@ owner-only directory. Treat each answer as advice that needs verification.
 - Every git command agent-mcp runs (creation, snapshots, rollback, clean)
   has `core.hooksPath=/dev/null` and `core.fsmonitor=false`, so committed
   hooks (such as husky's) never run, and drops `GIT_*` and API keys from its
-  environment. Your own git config (global and the checkout's `.git/config`)
+  environment. It also has `safe.bareRepository=explicit` (see section 1),
+  except where it runs in the git directory a worktree's record names. `git`
+  itself is looked up only in the absolute entries of `PATH`, so an empty or
+  relative entry cannot pick one from the checkout. An absolute entry that points
+  into a checkout (`PATH_add node_modules/.bin`) is trusted. Your own git config (global and the checkout's `.git/config`)
   is trusted, as for any `implement` run: filters and other drivers it
   configures still run.
 - `worktrees.copy` and `worktrees.symlink` come only from your config. A
@@ -253,8 +263,9 @@ owner-only directory. Treat each answer as advice that needs verification.
 
 A child gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`,
 `TZ`, `XDG_*`, `SHELL`, `TMPDIR`, `NIX_*`, `SSH_AUTH_SOCK`, the backend's
-config directory variable, your `extra_env` names, any coder markers and
-`AGENT_MCP_DEPTH`. Variables ending in `_API_KEY` or `_API_KEY_FILE`,
+config directory variable, your `extra_env` names, any coder markers,
+`AGENT_MCP_DEPTH` and, when it is set, `AGENT_MCP_CONFIG` as an absolute path,
+so that a nested server applies your overlay too. Variables ending in `_API_KEY` or `_API_KEY_FILE`,
 `ANTHROPIC_AUTH_TOKEN` and `NIX_CONFIG` (which can carry a GitHub token) are
 always removed. Codex is also started with
 `forced_login_method=chatgpt`.
@@ -323,6 +334,14 @@ plan mode and the after-the-fact workspace checks, not on permission prompts. Th
 net changes to tracked or non-ignored files, the index, HEAD or the branch in
 a Git worktree.
 
+**Claude project settings.** A Claude run loads no settings from the checkout,
+whatever its kind: a repository's hooks, `env`, plugins and `.mcp.json`
+servers would run outside every sandbox. The checkout's `CLAUDE.md` still
+loads. Only `roles.<role>.claude.project_settings: true` in your config brings
+the settings back; what is dropped and kept is in
+[config.md](config.md#project_settings). agent-mcp's own deny rules and hooks
+come from the generated `--settings` file and apply either way.
+
 ### 5. Child MCP allowlist
 
 A role's `child_mcp` lists the servers its child may use. If a list can't be
@@ -335,7 +354,7 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 | Codex (exec mode, or a profile) | the overrides only: exec has no thread, so the configured list is what is checked, not what Codex connects to |
 | agy (ACP, default) | each `call_mcp_tool` permission request is allowed only when its server is on the list (any server for `"inherit"`); every other request is denied. An eager tool (`mcp_<server>_<tool>`) is resolved against the server names `agy mcp list` reports at start and must match exactly one, then is checked the same way; otherwise it is denied (#144). agy reads MCP resources (`list_resources`, `read_resource`) without asking: a read of a server not on the list is detected, recorded as a denial and the turn is stopped, so the run fails, but the read itself is not prevented (#144) |
 | agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
-| Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`. Project `.mcp.json` servers are not used. A missing definition refuses the run. The generated file is private and removed after the run |
+| Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`; local scope wins. Local scope is looked up where Claude does: under the main checkout, also from a subfolder or a linked worktree (for a worktree of a bare repository, under that repository), and outside Git under the exact folder. Project `.mcp.json` servers are not used. A missing definition refuses the run. With `"inherit"`, Claude loads your user scope itself and gets every local-scope server in the same kind of file; project `.mcp.json` servers load only with `project_settings: true`, and then start without asking. The generated file is private and removed after the run |
 
 A Claude run with a list `child_mcp` and lean connectors off warns
 `mcp_inventory_unexpected: <names>` when Claude Code's init event names a
@@ -418,6 +437,18 @@ Text inside an image can carry instructions aimed at the agent.
 Each child gets `AGENT_MCP_DEPTH` one higher than its server. `run_start` is
 refused at `max_depth` (default 2), whatever the allowlist says.
 
+Codex does not pass its environment to MCP servers. agent-mcp therefore sets
+the depth, `AGENT_MCP_CONFIG`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+`XDG_DATA_HOME` on its own entry in Codex's MCP list; except for the depth, a
+name in the entry's own `env` keeps its value. It knows the entry by its name
+(`agent-mcp` or `agent_mcp`) or by `agent-mcp` in its command or arguments. A
+server that Codex starts through any other entry begins at depth 0, without
+your overlay, unless that entry passes the variables itself.
+
+A child that can run commands can also remove `AGENT_MCP_DEPTH` and start
+`agent-mcp` again at depth 0. The depth limit stops accidental recursion, not
+a program that runs as you and works around it.
+
 `max_depth` counts agent-mcp runs only. A backend's own sub-agents are governed
 by the role's `allow_delegate` (#145):
 
@@ -478,7 +509,11 @@ finished runs of the store: never a symlink, an unknown name or a running run.
 It also deletes batch records whose member runs have all finished or are
 gone, and config previews more than an hour old. It reads those only from
 real directories in the store, and deletes only files that parse as its own
-records (#59).
+records (#59). Only a server at depth 0 prunes: one that a child started may
+have loaded another `retain_days`, so with any other `AGENT_MCP_DEPTH`, a
+malformed one too, it deletes nothing. A server that does prune writes the
+number of runs and batches it removed to stderr. A child that removes the
+variable counts as depth 0 (section 6).
 
 The debug log (#67), `debug.log` in the state directory, holds the cause of
 each exception a run drops: admission and refusal-record failures (the
@@ -497,9 +532,10 @@ owner, prints it.
 
 ## Credential paths
 
-Children are kept from the files in `policy.credential_paths` (23 defaults:
-SSH, cloud, Git, registry, the three agents' own logins and agy's six settings
-paths, `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
+Children are kept from the files in `policy.credential_paths` (31 defaults:
+SSH, cloud, Git, registry (npm, PyPI, Cargo), sops age keys, 1Password's CLI,
+`pass`, desktop keyrings, rclone, Terraform, `glab`, the three agents' own
+logins and agy's six settings paths, `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
 `hooks.json`, `mcp_config.json`, `hooks/` and `plugins/`; `~/.gemini/config/skills`
 is left out because it is agy's default skill folder, #149) plus
 `policy.extra_credential_paths` and any project `credential_paths` (#88).
@@ -507,9 +543,9 @@ How far depends on the backend, and `agents_list` and `doctor` report it:
 
 | Backend | How | Reported | Gap |
 | --- | --- | --- | --- |
-| Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
+| Claude | `permissions.deny` in the generated settings: `Read` and `Edit` on `//<path>`, which cover everything under it; a `Read` deny also blocks Write, and `Edit` covers NotebookEdit. `[` and `]` in a path are escaped; a path with a backslash, a control character or white space at the end cannot be written as a rule, so the run is refused | `partial` | a shell command such as `cat ~/.ssh/id` isn't covered by those rules |
 | Codex | a named permission profile (`default_permissions`) extending `:read-only` or `:workspace`, with each path set to `deny`, in place of the sandbox mode | `partial` | a blocked read emits no event, so it never reaches `denied_actions`; `danger-full-access` can't carry the profile (`unenforced`); checked on codex-cli 0.175 |
-| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a path the command builds itself, for example from another variable, is not caught (see below) |
+| agy (ACP) | with a passed ACP probe for the installed version (see [permissions by kind](#4-permissions-by-kind)), a read outside the workspace raises a permission request that agent-mcp denies; an `implement` shell command naming a credential path (expanded, `~`, `~user`, `$HOME` or `${HOME}`) is denied, and so is one naming agy's settings paths under the child's HOME, built in even with `credential_paths: []` (#149); `review` and `ask` deny every command | `partial` | a direct read of a credential path inside the workspace raises no request; a path the command builds itself, for example from another variable, is not caught (see below) |
 | agy (`transport: "print"`) | none | `unenforced` | everything |
 
 Denials go into `denied_actions` by tool name only; no event names a path
@@ -518,8 +554,18 @@ outside the workspace.
 On ACP, the check on agy's shell commands also resolves each word: relative paths,
 `..`, symlinks and `name=path` words, from the command's working directory. It
 reads text and does not run a shell. A path built by the command itself, from
-another variable, a `cd`, a script or a pattern such as `*`, is not seen. agy
+another variable, a `cd`, a script or a pattern such as `*`, is not seen. `~user`
+counts as the home folder for the login name and for the folder's own name. agy
 1.6.2 does not report a working directory, so the run's `cwd` is used.
+The check also matches a path as plain text, so a command naming a folder that
+only starts like an entry is denied too, such as `~/.config/opencode` for
+`~/.config/op`.
+
+A tool that needs one of these files fails in a child: a Cargo build that needs a
+private registry's token, as `npm` with a token in `~/.npmrc`. An explicit
+`credential_paths` replaces the whole list and gets none of the defaults; add
+paths of your own, such as `/run/secrets`, with `extra_credential_paths`.
+
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
 
@@ -529,7 +575,12 @@ agy reads its settings from the owner's `~/.gemini`: `antigravity-cli/settings.j
 and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugins/`,
 `skills/`). The child shares them, and agy writes files without asking (#149):
 
-- A command naming one of them is denied, so a shell edit is prevented.
+- A command naming one of them is denied, so a shell edit is prevented. So is one
+  with a word that is exactly `~/.gemini`, `~/.gemini/config` or
+  `~/.gemini/antigravity-cli`, such as `rm -rf ~/.gemini/config`; other paths below
+  them, such as `~/.gemini/config/skills/x`, are allowed. A pattern such as
+  `~/.gemini/*`, or one of these three folders inside a quoted script
+  (`sh -c '…'`), is still not seen.
 - Any other change (agy's own file tools included) is detected after the run:
   agent-mcp fingerprints those files and the listings of `hooks/`, `plugins/` and
   `skills/` before the run and compares them after. A change fails the run with
@@ -668,6 +719,12 @@ Assigned skills are instructions, not code, and only come from trusted folders (
 
 - **Your own global setup applies to children.** They load your global
   instructions, hooks, skills and user settings, as any session of yours would.
+- **Project text can instruct the child.** `CLAUDE.md` and any other file of
+  the checkout that the child reads can hold instructions aimed at it.
+- **agy starts workspace MCP servers.** agy starts the servers named in
+  `.agents/mcp_config.json` in the checkout and in the folders above it, on
+  read-only runs too. agent-mcp only denies their tool calls. Do not point agy
+  at a checkout whose content you don't trust.
 - **Reading.** Apart from [credential paths](#credential-paths), within
   each backend's gaps, a child, read-only or not, can read any file your
   user can. `protected_paths` limits where a run starts, not what it can
@@ -685,20 +742,25 @@ Assigned skills are instructions, not code, and only come from trusted folders (
   can have gaps.
 - **Network.** agent-mcp restricts no network access.
 - **Open questions.** Whether agy loads plugin MCP servers that it doesn't
-  list (a non-empty allowlist would miss them; an empty one is covered); how
-  Claude keys local-scope servers in linked worktrees (a miss refuses the
-  run); whether headless Claude denies allowlisted MCP tools.
+  list (a non-empty allowlist would miss them; an empty one is covered);
+  whether headless Claude denies allowlisted MCP tools.
 - **The debug log** holds exception messages, which can name accounts or
   paths. It is private to your user and read only through the CLI.
 - **Event logs** hold transcript and backend error text, which may include
   anything the child saw. They are private to your user. Before an event is
   written, agent-mcp replaces text that looks like a secret with
-  `[redacted:<kind>]`: private keys, GitHub, Anthropic, OpenAI, Google, AWS
-  and Slack tokens, JWTs, `Bearer` values, and values assigned to keys such as
-  `api_key`, `token`, `secret` or `password`, also with a prefix
-  (`DB_PASSWORD`). An assigned value is recognised from 16 characters on, so a
-  short password stays, and at most its first 4,096 characters are replaced.
-  Streamed text is held back until a line is complete, at most 32,768
+  `[redacted:<kind>]`: private keys (PEM, PGP and age), GitHub, GitLab, npm,
+  Hugging Face, Stripe, Anthropic, OpenAI, Google (API keys and OAuth access
+  tokens), AWS and Slack tokens, 1Password service account tokens, JWTs (after a
+  hyphen, only if at most 512 letters, digits, `_` and `-` come before it),
+  `Bearer` values, `Basic` values after `Authorization`, passwords in URLs
+  (`https://user:password@host`, from 8 to 255 characters without a space, `"`,
+  `/` or `@`, and not if it starts like a port: one to five digits and then `'`,
+  `<`, `>`, `?`, `#` or `,`), and values assigned to keys such as `api_key`,
+  `token`, `secret` or `password`, also with a prefix (`DB_PASSWORD`). An
+  assigned value is recognised from 16 characters on, so a short password stays,
+  and at most its first 4,096 characters are replaced.
+  Streamed text is held back at least until a line is complete, at most 32,768
   characters, so a secret split over the pieces of one message is found; one
   split over two messages, or by a tool call between them, is not. A server that
   is killed outright loses the text it still holds from the log. The child's answer is kept as

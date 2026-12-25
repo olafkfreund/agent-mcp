@@ -19,6 +19,8 @@ export const progressFiles = z.int().nonnegative();
 const name = z.string().min(1).meta({ minLength: undefined });
 export const validTier = /^[A-Za-z0-9._-]{1,64}$/;
 export const validSessionId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** A ref that starts with a dash could be read as an option by git or a backend. */
+export const validReviewTarget = /^(uncommitted|(?:base|commit):[^\s\0-][^\s\0]*)$/;
 /** "<work_class>" or "<work_class>/<domain>" (#118); each part follows the tier rule. */
 export const parseRoute = (route: string): { work_class: string; domain?: string } => {
   const [work_class, domain] = route.split("/");
@@ -55,7 +57,7 @@ export const runRequestSchema = z.strictObject({
   images: z.array(z.string().min(1)).min(1).max(8).optional(),
   read_dirs: z.array(z.string().min(1)).min(1).max(8).optional(),
   review_target: z.custom<RunSpec["review_target"]>((value) =>
-    typeof value === "string" && /^(uncommitted|(?:base|commit):[^\s\0]+)$/.test(value)).optional(),
+    typeof value === "string" && validReviewTarget.test(value)).optional(),
   // min, not positive: agy rejects exclusiveMinimum (#15). The max keeps timeout_s * 1000 a valid setTimeout delay.
   timeout_s: z.int().min(1).max(2_147_483).optional(),
   // The base to branch a new worktree from ("HEAD" for cwd's); implement only (#34). Checked in prepare.

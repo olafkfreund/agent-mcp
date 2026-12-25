@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { escapeChar } from "./terminal.ts";
 
 const USAGE = `Usage: agent-mcp <command> [options]
 
@@ -56,7 +57,7 @@ const HELPABLE = { serve: 1, doctor: 1, install: 1, config: 1, runs: 1, worktree
 /** A parse error's own message can quote the file; such errors carry a fixed one to print instead. */
 const printable = (error: Error & { publicMessage?: string }) => error.publicMessage ?? error.message;
 const terminalSafe = (text: string) =>
-  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+  text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, escapeChar);
 
 export function main(argv: string[]): number | Promise<number> {
   const [command = "serve", ...rest] = argv;

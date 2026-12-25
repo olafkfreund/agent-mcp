@@ -254,6 +254,34 @@ a caller picks the role. A chained review uses the `reviewer` role's setting.
 Any change is **loosening**. See
 [security.md](security.md) before turning it on.
 
+#### `project_settings`
+
+Claude only: whether a run loads the settings of the checkout it runs in.
+Default `false`. Those settings hold hooks and `env`, which run outside every
+sandbox, on `review` and `ask` runs too. A role with `true` runs the hooks of
+**any** checkout it is pointed at.
+
+Left out or `false` (`--setting-sources user`), a run
+
+- **drops** the checkout's `.claude/settings.json` and
+  `.claude/settings.local.json` with their hooks, `env`, permission rules and
+  plugins, its `.mcp.json` servers, its agents, skills and commands, and
+  `CLAUDE.local.md`. Permission rules you saved in
+  `.claude/settings.local.json` yourself are dropped too, and an `agent`
+  defined by the project needs `true`;
+- **keeps** the checkout's `CLAUDE.md` with its `@` imports,
+  `.claude/CLAUDE.md` and `.claude/rules/`, your own user settings, agents,
+  skills and `CLAUDE.md`, and managed settings in `/etc/claude-code`.
+
+A `review` or `ask` run in a subfolder also loads the `CLAUDE.md` files from
+the checkout's top down. An `implement` run in a subfolder loads only its own
+folder's and logs a warning: Claude may edit an added folder without asking.
+`CLAUDE.md` files above the checkout are not loaded. With
+`child_mcp: "inherit"` your local-scope MCP servers are still passed on.
+
+Config only: neither a run request nor a project file can set it. Turning it
+on is **loosening**; turning it off or removing it is **safe**.
+
 #### `fallback_models`
 
 Claude only: 1 to 3 models Claude Code tries in order when the role's model
@@ -331,10 +359,14 @@ protections is **safe**. Removing protections or deleting the setting is
 ### `credential_paths`
 
 Credential files and directories a child must not read, specified as
-absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
+absolute or `~/` paths (#88). Defaults to 31 entries: `~/.ssh`, `~/.aws`,
 `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`,
 `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
 `~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
+`~/.config/sops/age`, `~/.config/op`, `~/.password-store`,
+`~/.local/share/keyrings`, `~/.config/rclone/rclone.conf`,
+`~/.terraform.d/credentials.tfrc.json`, `~/.cargo/credentials.toml`,
+`~/.config/glab-cli`,
 `~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json`,
 `~/.gemini/oauth_creds.json`, and agy's settings:
 `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
@@ -344,8 +376,10 @@ absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
 default list, `auth.json` under a set `CODEX_HOME` (the server's, or one from
 `coder_markers`) is protected too; a relative `CODEX_HOME` resolves against the
 run's cwd and `~` in it is not expanded (#150). Setting it replaces the default; `[]` turns
-the feature off. How each backend enforces it is in
-[security](security.md#credential-paths). Adding entries while retaining
+the feature off. A tool that needs one of these files fails in a child, such as a
+Cargo build with a private registry. On agy a command naming a folder that only
+starts like an entry is denied too (`~/.config/opencode` for `~/.config/op`). How
+each backend enforces it is in [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is
 **loosening**. So is making the default list explicit while a `CODEX_HOME` is
 set, even as a copy of the defaults, since an explicit list ends the generated
@@ -398,7 +432,9 @@ or removing one is **loosening**.
 
 Days a finished run's directory is kept before it is pruned. Pruning runs
 at server start, once a day, and on `agent-mcp runs prune --confirm <token>`
-after a preview (#178).
+after a preview (#178). A nested server, one whose `AGENT_MCP_DEPTH` is not
+`0`, never prunes. A server that removes runs or batches says so on stderr:
+`agent-mcp: pruned <n> runs, <m> batches`.
 A confirm checks this value again, so raising it after the preview refuses
 the confirm. Only finished
 runs are removed. Batch records older than this are removed once all their
@@ -446,7 +482,10 @@ a blocking `PreToolUse` hook on `Bash`.
 Per-backend command arguments for testing a guard. Defaults to `{}`.
 When configured, `implement` requires a passed probe for the current
 backend version or returns `guard_unprobed`. The command runs with the
-child environment during `agent-mcp doctor --probe`. Exit 0 means passed.
+child environment, without empty and relative `PATH` entries, during
+`agent-mcp doctor --probe`. Exit 0 means passed.
+The first word is a command name, an absolute path or a `~/` path. A relative
+path such as `./guard` is refused: the config does not load until it is changed.
 The result belongs to this exact command: after a change, and once after an
 update from a version that did not record the command, `implement` returns
 `guard_unprobed` until `agent-mcp doctor --probe` has run again.
@@ -586,7 +625,10 @@ Defaults to `false`. Changes are **loosening**.
 
 ### `wrapper`
 
-Wrapper command. Defaults to `"herdr-run"`. Changes are **loosening**.
+Wrapper command: a command name, an absolute path or a `~/` path. Defaults to
+`"herdr-run"`. A name is looked up in the absolute entries of `PATH` only. A
+relative path such as `./tools/herdr-run` is refused: the config does not load
+until it is changed. Changes are **loosening**.
 
 ## `routing`
 

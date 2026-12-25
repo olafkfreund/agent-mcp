@@ -176,6 +176,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -489,6 +492,9 @@
                   "additionalProperties": false
                 },
                 "web": {
+                  "type": "boolean"
+                },
+                "project_settings": {
                   "type": "boolean"
                 },
                 "fallback_models": {
@@ -806,6 +812,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -1121,6 +1130,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -1432,6 +1444,14 @@
             "~/.npmrc",
             "~/.pypirc",
             "~/.vault-token",
+            "~/.config/sops/age",
+            "~/.config/op",
+            "~/.password-store",
+            "~/.local/share/keyrings",
+            "~/.config/rclone/rclone.conf",
+            "~/.terraform.d/credentials.tfrc.json",
+            "~/.cargo/credentials.toml",
+            "~/.config/glab-cli",
             "~/.codex/auth.json",
             "~/.claude.json",
             "~/.claude/.credentials.json",

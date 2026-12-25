@@ -1,14 +1,14 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { ClaudeLean, Config } from "../config.ts";
 import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
-import { childEnv, toolAllowed } from "../policy.ts";
+import { childEnv, git, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
 import { launch, outcomeOf } from "./codex.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage, type QuotaWindow } from "./types.ts";
@@ -168,17 +168,38 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const own = (value: unknown, key: string): unknown => isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
 
+/** The cwd's real path, the checkout's top folder, and the folder Claude keys local scope by; all are the cwd outside git. */
+async function checkout(cwd: string): Promise<{ real: string; top: string; main: string }> {
+  const real = await realpath(cwd);
+  const lines = await git(real, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
+    .then((out) => out.split("\n"), () => []);
+  const [top, gitDir, common] = lines;
+  if (lines.length !== 3 || !top || !gitDir || !common) return { real, top: real, main: real };
+  // A submodule or a separate git directory is its own checkout; a linked worktree of a bare repository is keyed by that repository.
+  if (gitDir === common) return { real, top, main: top };
+  return { real, top, main: basename(common) === ".git" ? dirname(common) : common };
+}
+
 /**
  * The allowlisted entries from Claude's user and local scope; nothing else leaves this function.
- * `claude mcp get` prints definitions as lossy text, and project `.mcp.json` servers are left to Claude's own approval.
+ * For "inherit" they are the local-scope entries, or undefined when there are none: Claude loads user scope itself.
+ * Local scope is the main checkout's, also from a subfolder or a linked worktree (checked offline on 2.1.358).
+ * `claude mcp get` prints definitions as lossy text. Project `.mcp.json` servers are not loaded without the role's
+ * `project_settings`; with it and "inherit", headless Claude starts them without asking (2.1.358).
  */
-async function mcpServers(spec: RunSpec, allowed: string[]): Promise<Record<string, object>> {
+async function mcpServers(spec: RunSpec, main: string): Promise<Record<string, object> | undefined> {
+  const allowed = spec.child_mcp;
   if (!allowed.length) return {};
   try {
     const directory = spec.env.CLAUDE_CONFIG_DIR || spec.env.HOME;
     if (!directory) throw new Error("no config directory");
-    const file: unknown = JSON.parse(await readFile(join(directory, ".claude.json"), "utf8"));
-    const local = own(own(own(file, "projects"), await realpath(spec.cwd)), "mcpServers");
+    const text = await readFile(join(directory, ".claude.json"), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (allowed === "inherit" && error.code === "ENOENT") return "{}";
+      throw error;
+    });
+    const file: unknown = JSON.parse(text);
+    const local = own(own(own(file, "projects"), main), "mcpServers");
+    if (allowed === "inherit") return isObject(local) && Object.keys(local).length ? local as Record<string, object> : undefined;
     return Object.fromEntries(allowed.map((name) => {
       // A local entry wins by presence: an invalid one must not fall back to user scope.
       const server = isObject(local) && Object.hasOwn(local, name) ? local[name] : own(own(file, "mcpServers"), name);
@@ -209,6 +230,14 @@ function quotaWindows(info: unknown): QuotaWindow[] {
   });
 }
 
+// "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
+// Checked offline on 2.1.358: a raw "[" matches nothing, while an escaped "?" breaks a rule that works.
+function rulePath(path: string) {
+  // No spelling names these; the path stays out of the message.
+  if (/[\\\p{Cc}]|\s$/u.test(path)) throw new Error("a credential or skill path cannot be written as a Claude rule");
+  return `/${path.replace(/[[\]]/g, "\\$&")}`;
+}
+
 export function claudeAdapter(config: Config): Adapter {
   /** The last windows seen, by the config directory that names the account. */
   const quotas = new Map<string | undefined, { at: number; windows: QuotaWindow[] }>();
@@ -225,13 +254,13 @@ export function claudeAdapter(config: Config): Adapter {
       const command = [process.execPath, cli, "tool-gate", encoded, nonce].map(shellQuote).join(" ");
       preToolUse.push({ matcher: "mcp__.*", hooks: [{ type: "command", command, timeout: 5, onFailure: "block" }] });
     }
-    // "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
     // A rule on a path covers everything under it; a Read deny also blocks Edit and Write; Edit covers
     // NotebookEdit; Write(path) rules match nothing (#107).
-    const deny = (spec.credential_paths ?? []).flatMap((path) => [`Read(/${path})`, `Edit(/${path})`]);
-    const allow = (spec.skill_dirs ?? []).flatMap((dir) => [`Read(/${dir})`, `Read(/${dir}/**)`]);
+    const deny = (spec.credential_paths ?? []).map(rulePath).flatMap((path) => [`Read(${path})`, `Edit(${path})`]);
+    const skills = (spec.skill_dirs ?? []).map(rulePath);
+    const allow = skills.flatMap((dir) => [`Read(${dir})`, `Read(${dir}/**)`]);
     // A skill folder holds instructions for later runs: no run may change it, even in bypassPermissions (#110).
-    deny.push(...(spec.skill_dirs ?? []).map((dir) => `Edit(/${dir})`));
+    deny.push(...skills.map((dir) => `Edit(${dir})`));
     return {
       ...((deny.length || allow.length) && { permissions: {
         ...(deny.length && { deny }),
@@ -247,7 +276,8 @@ export function claudeAdapter(config: Config): Adapter {
     if (schema && Buffer.byteLength(schema) > 131_071) {
       throw new UnsupportedError("output_schema is too large for Claude Code (limit 128 KiB)");
     }
-    const servers = spec.child_mcp === "inherit" ? undefined : await mcpServers(spec, spec.child_mcp);
+    const { real, top, main } = await checkout(spec.cwd);
+    const servers = spec.child_mcp === "inherit" && spec.project_settings ? undefined : await mcpServers(spec, main);
     const mcpPath = join(spec.runDir, "mcp.json");
     const removeMcp = () => rm(mcpPath, { force: true });
     // A5: without a capped mode, fall back to read-only.
@@ -267,7 +297,19 @@ export function claudeAdapter(config: Config): Adapter {
       // The echo of a message tells when a steer was taken (#205).
       "--permission-mode", mode, "--settings", settingsArg, "--replay-user-messages",
     ];
-    if (servers) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
+    if (!spec.project_settings) {
+      // Repository hooks run outside every sandbox. "user" also drops the project's CLAUDE.md, which --add-dir with
+      // CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD brings back without its settings (checked offline on 2.1.358).
+      const folders = [real];
+      if (spec.kind !== "implement") {
+        while (folders[0].startsWith(`${top}/`)) folders.unshift(dirname(folders[0]));
+      } else if (real !== top) {
+        // An added folder may be edited without asking, so the ones above the cwd are left out.
+        sink({ t: Date.now(), type: "warning", text: "CLAUDE.md files above the run's folder are not loaded" });
+      }
+      argv.push("--setting-sources", "user", ...folders.flatMap((folder) => ["--add-dir", folder]));
+    }
+    if (servers) argv.push(...(spec.child_mcp === "inherit" ? [] : ["--strict-mcp-config"]), "--mcp-config", mcpPath);
     if (spec.effort) argv.push("--effort", spec.effort);
     if (spec.fallback_models?.length) argv.push("--fallback-model", spec.fallback_models.join(","));
     // The snapshot is off so a resumed session gets the current contract, not its first one.
@@ -316,7 +358,7 @@ export function claudeAdapter(config: Config): Adapter {
     let child: Awaited<ReturnType<typeof launch>> | undefined;
     try {
       if (servers) await writeJson(mcpPath, { mcpServers: servers });
-      const env = { ...spec.env };
+      const env: Record<string, string> = { ...spec.env, ...(!spec.project_settings && { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: "1" }) };
       for (const [key, value] of Object.entries(parts.env)) {
         if (value === undefined) delete env[key];
         else env[key] = value;
@@ -386,11 +428,11 @@ export function claudeAdapter(config: Config): Adapter {
         if (spec.agent && !Array.isArray(event.agents)) return abort("agent selection could not be verified");
         if (spec.agent && !event.agents!.includes(spec.agent)) return abort(`unknown claude agent: ${spec.agent}`);
         // The CLI may load a server the run did not list. Each turn repeats the init; one warning is enough.
-        if (servers && spec.lean?.connectors !== true && !inventoryWarned && Array.isArray(event.mcp_servers)) {
+        if (Array.isArray(spec.child_mcp) && spec.lean?.connectors !== true && !inventoryWarned && Array.isArray(event.mcp_servers)) {
           const extra = event.mcp_servers.flatMap((entry) => {
             const { name, status } = (typeof entry === "string" ? { name: entry } : entry ?? {}) as
               { name?: unknown; status?: unknown };
-            if (typeof name !== "string" || status === "disabled" || (spec.child_mcp as string[]).includes(name)) return [];
+            if (typeof name !== "string" || status === "disabled" || spec.child_mcp.includes(name)) return [];
             return [toolName.test(name) ? name : "?"];
           });
           if (extra.length) {

@@ -27,6 +27,27 @@ test("doctor binds the guard result to the configured argv before expanding home
   assert.equal(await check(join(root, "guard")), "missing: run doctor --probe");
 });
 
+test("doctor never looks a guard command up in the temporary folder it runs in", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const saved = process.env.TMPDIR;
+  t.after(() => {
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+  });
+  process.env.TMPDIR = root;
+  const ran = join(root, "ran");
+  await mkdir(join(root, "bin"));
+  for (const file of ["planted-guard", "bin/planted-guard"]) await writeFile(join(root, file), `#!/bin/sh\n: > '${ran}'\n`, { mode: 0o700 });
+  const config = configSchema.parse({ backends: { agy: { enabled: true } }, policy: { guard_probe: { agy: ["planted-guard"] } } });
+  for (const PATH of ["./bin:/usr/bin", ":/usr/bin", ""]) {
+    const env = { PATH, HOME: root, XDG_CONFIG_HOME: root };
+    const checks = await doctor({ config, adapters: new Map([["agy", fakeAdapter({ id: "agy" })]]), stateDir: root, env, probeIfChanged: true });
+    assert.equal(checks.find(({ check }) => check === "guard-probe")?.message, "not probed: the guard command could not run", PATH);
+    assert.equal(existsSync(ran), false, PATH);
+  }
+});
+
 test("doctor warns about run records it cannot read, with their number and folder (#224)", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -141,4 +162,47 @@ test("doctor reports quota windows, a config without a usable role and unlisted 
   assert.deepEqual(lines(await doctor({
     config: claude, adapters: new Map([["claude", fakeAdapter({ id: "claude" })]]), stateDir, env,
   }), "role-models"), []);
+});
+
+test("doctor names the variables Codex's agent-mcp entry does not pass on", { timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state") };
+  const binary = join(root, "codex");
+  await writeFile(binary, `#!/bin/sh
+case "$*" in
+  --version) echo "codex-cli 0.178.0" ;;
+  "login status") echo "Logged in using ChatGPT" ;;
+  "mcp list --json") cat '${join(root, "list")}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const config = configSchema.parse({ backends: { codex: { binary } } });
+  const entry = async (list: unknown) => {
+    await writeFile(join(root, "list"), typeof list === "string" ? list : JSON.stringify(list));
+    const checks = await doctor({ config, adapters: backendAdapters(config), stateDir: join(root, "state"), backend: "codex", env });
+    assert.ok(!JSON.stringify(checks).includes("SENTINEL"));
+    return checks.filter(({ check }) => check === "mcp-entry").map(({ status, message }) => [status, message]);
+  };
+  const server = (env_vars: unknown, vars: object | null = null, name = "agent_mcp", command = "agent-mcp") =>
+    ({ name, transport: { type: "stdio", command, args: ["serve"], env: vars, env_vars } });
+  const xdg = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
+  const lacks = (...names: string[]) => [["warn", `the agent-mcp entry in Codex's config lacks env_vars: ${names.join(", ")}`]];
+
+  assert.deepEqual(await entry([server(["AGENT_MCP_DEPTH", ...xdg])]), lacks("AGENT_MCP_CONFIG"));
+  assert.deepEqual(await entry([server(["AGENT_MCP_DEPTH"], { AGENT_MCP_CONFIG: "/SENTINEL" })]), lacks(...xdg));
+  assert.deepEqual(await entry([server(undefined)]), lacks("AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", ...xdg));
+  // Codex also takes { name, source } in env_vars.
+  assert.deepEqual(await entry([server(["AGENT_MCP_DEPTH", { name: "AGENT_MCP_CONFIG", source: "local" }, ...xdg])]),
+    [["ok", "the agent-mcp entry in Codex's config passes the variables a nested server needs"]]);
+  // An entry under another name counts by what it starts, not by a path that holds the text; a disabled one is not used.
+  const started = (command: string, ...args: string[]) => ({ name: "other", transport: { type: "stdio", command, args, env: null, env_vars: [] } });
+  for (const other of [started("node", "/src/agent-mcp/src/cli.ts", "serve"), started("npx", "-y", "agent-mcp", "serve"), started("nix", "run", "github:o/agent-mcp", "--", "serve")]) {
+    assert.deepEqual(await entry([other]), lacks("AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", ...xdg));
+  }
+  const files = started("mcp-server-filesystem", "/src/GitHub/agent-mcp");
+  assert.equal((await entry([server(["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", ...xdg]), files]))[0]![0], "ok");
+  for (const list of [[files], [{ ...server([]), enabled: false }]]) assert.deepEqual(await entry(list), []);
+  // No entry of ours, or a listing that cannot be read: nothing to say.
+  for (const list of [[], [server([], null, "docs", "other")], "SENTINEL broken", [{ name: "x" }]]) assert.deepEqual(await entry(list), []);
 });

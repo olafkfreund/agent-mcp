@@ -2538,6 +2538,7 @@ test("web access follows the role, also into a chained review, and agy's block r
   await statusIs(manager, idOf(await manager.start({ ...input, backend: "claude", role: "explorer", kind: "ask", review_by: undefined }, deadline())), "succeeded");
   assert.deepEqual(own.map((spec) => spec.web), [true, undefined]);
   assert.ok(!Object.hasOwn(own[1], "web"));
+  assert.ok(!Object.hasOwn(own[1], "project_settings"));
   assert.deepEqual(specs.map((spec) => spec.web), [false]);
   assert.equal(parse({ worker: { agy: { model: "m", web: true } } }).success, false);
 });
@@ -3719,7 +3720,7 @@ test("the run's git diff commands disable hooks and fsmonitor (#59)", { skip: !l
   const started = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
   assert.equal(started.state, "succeeded", JSON.stringify(started));
   const lines = (await readFile(log, "utf8")).split("\n");
-  const safe = /^-C \S+ -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false diff /;
+  const safe = /^-C \S+ -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c safe\.bareRepository=explicit diff /;
   for (const command of ["diff --name-status", "diff --no-ext-diff --no-textconv"]) {
     const found = lines.filter((line) => line.includes(command));
     assert.equal(found.length, 1, command);
@@ -4793,7 +4794,7 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   const lean = { tools: ["Read", "Edit"] };
   const claudeConfig = configSchema.parse({
     backends: { claude: { enabled: true } },
-    roles: { worker: { allow_delegate: true, claude: { model: "fake-model", lean } } },
+    roles: { worker: { allow_delegate: true, claude: { model: "fake-model", lean, project_settings: true } } },
   });
   const adapter = fakeAdapter({ id: "claude", args: ["--replay", replay] });
   const start = adapter.start;
@@ -4814,6 +4815,7 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   for (const spec of specs) {
     assert.equal(spec.kind, "review");
     assert.deepEqual(spec.lean, lean);
+    assert.equal(spec.project_settings, true);
     assert.equal(spec.allow_delegate, true);
   }
   assert.equal(specs[1]!.resume_session, "session-1");

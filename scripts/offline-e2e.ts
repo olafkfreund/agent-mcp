@@ -45,8 +45,9 @@ export function checkResult(state: unknown, finalText: unknown, requests: Fixtur
 
 const WRITE_TOOLS = ["Edit", "Write", "NotebookEdit"];
 
-/** A Claude ask (#188): the Read of probe.txt came back, and Claude was offered no write or MCP tool. */
-export function checkClaudeResult(state: unknown, finalText: unknown, requests: FixtureRequest[]) {
+/** A Claude ask (#188): the Read of probe.txt came back, and Claude was offered no write or MCP tool.
+ *  Of the project it loaded CLAUDE.md only: not its skill, which Claude documents for an added folder, nor its hook. */
+export function checkClaudeResult(state: unknown, finalText: unknown, requests: FixtureRequest[], hookRan: boolean) {
   assert.equal(state, "succeeded");
   assert.equal(finalText, "FIXTURE-DONE");
   assert.equal(requests.length, 2, "expected two requests");
@@ -57,9 +58,12 @@ export function checkClaudeResult(state: unknown, finalText: unknown, requests: 
     const offered = request.tools ?? [];
     assert(offered.includes("Read"), "Read not offered");
     assert(!offered.some(tool => WRITE_TOOLS.includes(tool) || tool.startsWith("mcp__")), `write or MCP tool offered: ${offered.join(", ")}`);
+    assert.equal(request.note, true, "the project's CLAUDE.md is missing");
+    assert.equal(request.skill, false, "a project skill was loaded");
   }
   assert.equal(requests[0].output, null);
   assert(requests[1].output?.includes("PROBE-CONTENT"), "missing PROBE-CONTENT");
+  assert.equal(hookRan, false, "a project hook ran");
 }
 
 async function counters() {
@@ -118,6 +122,14 @@ async function main() {
     await writeFile(join(cwd, "probe.txt"), "PROBE-CONTENT\n");
     git("add", "probe.txt");
     git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "probe");
+    const hookProof = join(root, "hook-ran");
+    if (backend === "claude") {
+      await mkdir(join(cwd, ".claude", "skills", "probe"), { recursive: true });
+      await writeFile(join(cwd, "CLAUDE.md"), "PROJECT-NOTE\n");
+      await writeFile(join(cwd, ".claude", "settings.json"), JSON.stringify({
+        hooks: { SessionStart: [{ hooks: [{ type: "command", command: `touch '${hookProof}'` }] }] } }));
+      await writeFile(join(cwd, ".claude", "skills", "probe", "SKILL.md"), "---\nname: probe\ndescription: PROJECT-SKILL\n---\nProbe.\n");
+    }
     if (backend === "codex") await writeFile(join(env.CODEX_HOME, "config.toml"), `model = "fake-model"
 model_provider = "fake"
 ${fault === "egress" ? "" : "[analytics]\nenabled = false\n[features]\nplugins = false"}
@@ -127,8 +139,10 @@ base_url = "http://127.0.0.1:${port}/v1"
 wire_api = "responses"
 requires_openai_auth = false
 `);
+    // An ask lists no skills by default, and its budget drops their descriptions: with these a loaded skill would be seen.
+    const lean = { slash_commands: true, skill_budget: 0, tools: ["Bash", "Read", "Glob", "Grep", "ToolSearch", "Skill"] };
     const roles = Object.fromEntries(["manager", "reviewer", "worker", "explorer"].map(role =>
-      [role, backend === "codex" ? { codex: { model: "fake-model", effort: "low" } } : { claude: { model: "sonnet" } }]));
+      [role, backend === "codex" ? { codex: { model: "fake-model", effort: "low" } } : { claude: { model: "sonnet", lean } }]));
     await writeFile(env.AGENT_MCP_CONFIG, JSON.stringify({ roles, backends: backend === "codex" ? { codex: { binary } }
       : { claude: { binary, extra_env: Object.keys(claudeEnv).filter(key => key !== "CLAUDE_CONFIG_DIR") } } }));
     const queries: string[] = [];
@@ -193,7 +207,7 @@ requires_openai_auth = false
       assert(requests.some(row => row.method === "POST" && row.url?.split("?")[0] === wire), "no stalled request");
       assert.equal(state, "timed_out");
     } else if (fault !== "egress") {
-      if (backend === "claude") checkClaudeResult(state, result.final_text, requests);
+      if (backend === "claude") checkClaudeResult(state, result.final_text, requests, await present(hookProof));
       else checkResult(state, result.final_text, requests, await present(join(cwd, "written.txt")));
     }
     console.log("PASS", { fault, state, requests: requests.length, connections: rows.length - requests.length, baseline, end, queries });

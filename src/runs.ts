@@ -926,6 +926,7 @@ export class RunManager {
         ...(readDirs?.length && { read_dirs: readDirs }),
         ...(skills && { skill_dirs: skills.dirs }),
         ...(backend === "claude" && { lean: roleSettings.claude?.lean }),
+        ...(backend === "claude" && roleSettings.claude?.project_settings && { project_settings: true as const }),
         ...(web !== undefined && { web }),
         // A routed run keeps its model: a fallback could answer below the floor or under another rung's label (#208).
         ...(backend === "claude" && (request.route || request.tier || labels || floor ? { fallback_models: [] }

@@ -20,7 +20,7 @@ import { dropUnknownKeys } from "./reply-fit.ts";
 import { RunManager, batchRequestSchema, newTail, resultWire as wire, runRequestSchema } from "./runs.ts";
 import { within } from "./deadline.ts";
 import { KINDS, MAX_DENIALS, REASONS, WHERES } from "./denials.ts";
-import { progressFiles, serviceTier, validSessionId, waitSeconds } from "./run-schemas.ts";
+import { progressFiles, serviceTier, validReviewTarget, validSessionId, waitSeconds } from "./run-schemas.ts";
 import { staleness } from "./staleness.ts";
 import { FINAL_STATES, RUN_STATES, UNFINISHED } from "./states.ts";
 
@@ -227,7 +227,7 @@ const runId = z.string().min(1).max(128);
 const startInput = z.object({
   ...runRequestSchema.shape,
   // A refine, not a regex: agy compiles a published pattern as Go RE2, which rejects \0 (#10).
-  review_target: z.string().refine((v) => /^(uncommitted|(base|commit):[^\s\0]+)$/.test(v)).optional(),
+  review_target: z.string().refine((v) => validReviewTarget.test(v)).optional(),
   cwd: z.string(),
   service_tier: z.string().optional(),
   // Checked by runRequestSchema; published bare to stay inside agy's size budget (#17, #35).
@@ -328,7 +328,7 @@ export interface ServeOptions {
   /** How long a launcher check stays valid, in milliseconds. */
   staleTtlMs?: number;
   configTtlMs?: number;
-  /** How often a running server prunes old runs (#33). */
+  /** How often a running server prunes old runs (#33); a nested server never does. */
   pruneIntervalMs?: number;
 }
 
@@ -1039,13 +1039,20 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       log("config reloaded");
     },
   };
-  void manager.reconcile().then(() => manager.prune()).catch(() => log("prune failed"));
+  // The store is the owner's: a server inside a child may run on another retain_days. An odd depth counts as nested.
+  const nested = (process.env.AGENT_MCP_DEPTH ?? "0") !== "0";
+  const prune = async () => {
+    if (nested) return;
+    const { runs, batches } = await manager.prune();
+    if (runs || batches) log(`pruned ${runs} runs, ${batches} batches`);
+  };
+  void manager.reconcile().then(prune).catch(() => log("prune failed"));
   // An uncached reload first, so a retain_days the owner just changed on disk applies even without a tool call.
   // A config that failed to load keeps the old policy, so no scheduled deletion runs on it.
   setInterval(() => {
     source.refresh(true);
     if (source.current().error) return;
-    void manager.prune().catch(() => log("prune failed"));
+    void prune().catch(() => log("prune failed"));
   }, options.pruneIntervalMs ?? 86_400_000).unref();
   const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
   let noticed = false;

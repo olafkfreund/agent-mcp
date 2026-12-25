@@ -1,6 +1,8 @@
 // Optional spawning through a herdr wrapper: `<wrapper> <label> <command> [args…]`.
 import { randomInt } from "node:crypto";
 import { spawn } from "node:child_process";
+import { isAbsolute } from "node:path";
+import { resolveOnPath } from "./binary.ts";
 import { stateDir, type Config } from "./config.ts";
 import { stripSecrets } from "./policy.ts";
 import { readProbesOrEmpty } from "./probes.ts";
@@ -11,6 +13,9 @@ const wrapperVariables = ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HER
 
 const herdrEnv = (env: NodeJS.ProcessEnv): Record<string, string> =>
   Object.fromEntries(wrapperVariables.flatMap((name) => env[name] === undefined ? [] : [[name, env[name]]]));
+
+// Spawning a bare name would also search relative PATH entries, inside the current folder.
+const wrapperPath = (wrapper: string, env: NodeJS.ProcessEnv) => isAbsolute(wrapper) ? wrapper : resolveOnPath(wrapper, env);
 
 export function herdrWarn(label: string, why: string): void {
   const message = `agent-mcp: spawning ${label} directly, not through herdr: ${why}\n`;
@@ -31,7 +36,9 @@ export function herdrWrap(config: Config, label: string, env: NodeJS.ProcessEnv 
   if (probe?.wrapper !== wrapper || probe.labels[label] !== true) {
     return herdrWarn(label, "the stdio probe has not passed (agent-mcp doctor)");
   }
-  return { command: wrapper, args: [label], env: herdrEnv(env) };
+  const command = wrapperPath(wrapper, env);
+  if (!command) return herdrWarn(label, "the wrapper was not found");
+  return { command, args: [label], env: herdrEnv(env) };
 }
 
 const sentinel = "agent-mcp-herdr-probe";
@@ -45,9 +52,11 @@ const reply = new RegExp(`^${sentinel} ([1-9][0-9]*) ([^\\n]*)\\n$`);
 export function probeHerdr(
   wrapper: string, label: string, env: Record<string, string>, timeoutMs = 20_000, onDepthMismatch?: () => void,
 ): Promise<boolean> {
+  const command = wrapperPath(wrapper, env);
+  if (!command) return Promise.resolve(false);
   return new Promise((resolve) => {
     const depth = String(randomInt(1, 0x7fffffff));
-    const child = spawn(wrapper, [label, "/bin/sh", "-c", report], {
+    const child = spawn(command, [label, "/bin/sh", "-c", report], {
       env: stripSecrets({ ...env, ...herdrEnv(process.env), AGENT_MCP_DEPTH: depth }), detached: true, stdio: ["pipe", "pipe", "ignore"],
     });
     let output = "";

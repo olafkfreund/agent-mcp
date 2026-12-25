@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { configSchema } from "../src/config.ts";
 import { checkProtected, git, PolicyError } from "../src/policy.ts";
-import { inspectProject, loadProjectPolicy, renderProjectSchema } from "../src/project.ts";
+import { displayText, inspectProject, loadProjectPolicy, renderProjectSchema } from "../src/project.ts";
 
 const owner = configSchema.parse({ policy: { protected_paths: ["/owner"], protected_branches: ["stable"] },
   backends: { codex: { extra_env: ["KEEP"] } } });
@@ -75,6 +75,10 @@ test("project credential paths only append, expand ~ and can't replace the list 
     assert.equal(result.problems[0].split(": ")[0], path);
     await assert.rejects(loadProjectPolicy(top, base), { reason: "project_policy_invalid" });
   }
+});
+
+test("displayText escapes a character above U+FFFF as a whole", () => {
+  assert.equal(displayText("a\u{e0061}b\u202e\n"), "a\\u{e0061}b\\u202e\\n");
 });
 
 test("rejects a git top outside cwd", async (t) => {
