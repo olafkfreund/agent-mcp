@@ -335,6 +335,7 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - Step 8: the test of an invalid `placed` list now expects the `no record` line, since such a record names nothing. Only worktree names that start with a dot are skipped; a repository folder may start with one, as `createWorktree()` allows it.
 - Step 9: the listing also prints `%(symref)`, so `origin/HEAD` does not count when it points at an `agent/` branch, and only git's exit code 1 means that the base is gone; any other failure is `kept (git error)`.
 - Step 10: the `worktree clean` usage line in `src/cli.ts` and in the synopsis of `docs/tools.md` also names `--json`; `src/cli.ts` was not in `files`.
+- Step 13: the step does not edit `CHANGELOG.md`; it hands the ten entries to the manager, who adds them for all packages at the merge. The check ran on a scratch copy.
 
 ## Evidence
 
@@ -361,6 +362,8 @@ clean-only confirm is recovered by them as well. A leftover `objects` folder goe
 - 11 red: `node --test --test-name-pattern='adds no object|cancelled while it waits' test/runs.test.ts` (before step 11) → fail 2: new loose objects in the repository after the `ask` run and after the runs cancelled in the queue; `test/policy.test.ts` → no export `scratchObjects`. The test of a folder that cannot be removed fails when the `catch` is taken out
 - 11: `node --test test/policy.test.ts test/diff.test.ts test/runs.test.ts` → pass 357, fail 0; `test/worktrees.test.ts` → pass 138, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
 - 12: `node --test test/diff.test.ts` → pass 10, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
+- 13 red: `git diff --numstat -- CHANGELOG.md` before the edit → empty output; none of O1 to O10 has an entry in `## Unreleased`
+- 13: `git diff --no-index --numstat CHANGELOG.md <scratch copy with the entries>` → 20 added, 0 removed; ten entries, one per outcome O1 to O10 in that order, each read against the code and docs of its step; `npm run lint` and both `tsc --noEmit` checks → exit 0. `CHANGELOG.md` itself is unchanged: the manager adds the entries and repeats the check there
 
 ## Review triage
 
