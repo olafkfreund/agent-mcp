@@ -1621,6 +1621,34 @@ test("worktree clean: --include-dirty is preview-only, and an empty journal is f
   assert.equal(confirmed.stdout, "recovered confirm-00000000-0000-4000-8000-000000000001\n");
 });
 
+test("worktree clean says how to recover when the confirm itself fails part-way", {
+  timeout: 30_000, skip: process.platform !== "linux" || process.getuid?.() === 0,
+}, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const patches = join(stateDir, "worktree-patches");
+  const gone = join(root, "gone-worktree");
+  const id = randomUUID();
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  await writeFile(join(stateDir, "worktrees", `${id}.json`), JSON.stringify({
+    run_id: id, path: gone, branch: "agent/gone", common_dir: root,
+    base_commit: "0".repeat(40), marker: randomUUID(), created_at: Date.now(),
+  }));
+  // Once the journal exists, git lists the worktree again, so the confirm refuses, but it can't remove the journal folder.
+  await mkdir(join(root, "bin"));
+  await script("bin/git", `for f in ${quote(patches)}/confirm-*/journal.json; do
+  [ -e "$f" ] && chmod 500 ${quote(patches)} && printf 'worktree %s\\0' ${quote(gone)}
+done
+exit 0`);
+  const clean = (...args: string[]) => exec([cli, "worktree", "clean", ...args], { ...env, PATH: `${join(root, "bin")}:${env.PATH}` }, root);
+  const token = /--confirm (\S+)$/m.exec((await clean()).stdout)?.[1];
+  assert.ok(token);
+  const confirmed = await clean("--confirm", token);
+  await chmod(patches, 0o700);
+  assert.deepEqual([confirmed.code, confirmed.stdout, confirmed.stderr],
+    [1, "", 'cleanup stopped part-way; run "agent-mcp worktree clean" again to recover\n']);
+  assert.ok(existsSync(join(stateDir, "worktrees", `${id}.json`)));
+});
+
 test("worktree clean names ignored files on the preview line, escaped onto one line (#190)", { timeout: 30_000, skip: process.platform !== "linux" }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const git = (cwd: string, ...args: string[]) => new Promise<void>((resolve, reject) => execFile("git",

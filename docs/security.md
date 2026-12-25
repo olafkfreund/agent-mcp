@@ -177,7 +177,9 @@ owner-only directory. Treat each answer as advice that needs verification.
   Only one confirm can use it, and only within 10 minutes. It removes nothing
   but the items its preview listed, after checking each one again.
 - `worktree clean --confirm` holds the worktree's implement lock while it
-  checks and removes. It never removes a worktree with uncommitted or untracked
+  checks and removes. Before it moves any record aside it writes a journal
+  (0600, in a 0700 folder under the state directory), so the next
+  `worktree clean` can put the records of an interrupted cleanup back. It never removes a worktree with uncommitted or untracked
   work, a live lock, unmerged commits, or a branch, `HEAD` or repository that
   no longer matches the record. It uses `git worktree remove` and
   `git branch -d` without force, so git refuses anything dirty or unmerged too.

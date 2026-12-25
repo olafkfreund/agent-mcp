@@ -1,5 +1,5 @@
 import { constants, existsSync } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
@@ -473,17 +473,16 @@ export async function cleanWorktrees(
     .filter((item): item is { record: WorktreeRecord; sha256: string } => item !== undefined && !journalRuns.has(item.record.run_id))
     .sort((a, b) => a.record.created_at - b.record.created_at);
   // The patch and scratch folders must resolve outside every tree in the batch, not only the one captured (#182).
-  let stateInside = false;
-  if (includeDirty) {
-    const target = await resolvedParent(patchesDir(stateDir));
-    for (const { record } of loaded) {
-      const real = await realpath(record.path).catch(() => undefined);
-      if (real !== undefined && (target === real || target.startsWith(real + sep))) stateInside = true;
-    }
+  // The journal needs the same of a clean tree, which is kept only when it holds the folder itself.
+  const holdsState = new Set<string>();
+  const target = await resolvedParent(patchesDir(stateDir));
+  for (const { record } of loaded) {
+    const real = await realpath(record.path).catch(() => undefined);
+    if (real !== undefined && (target === real || target.startsWith(real + sep))) holdsState.add(record.run_id);
   }
   for (const { record, sha256: hash } of loaded) {
-    const dirtyState = !includeDirty ? undefined : stateInside ? false : stateDir;
-    const preview = await previewOne(record, hash, config, now, dirtyState);
+    const dirtyState = !includeDirty ? undefined : holdsState.size ? false : stateDir;
+    const preview = await previewOne(record, hash, config, now, holdsState.has(record.run_id), dirtyState);
     entries.push(preview.entry);
     if (preview.item) items.push(preview.item);
   }
@@ -575,7 +574,7 @@ async function ignoredWhy(path: string, configured: string[]): Promise<string | 
 }
 
 async function previewOne(
-  record: WorktreeRecord, hash: string, config: Config, now: number, dirtyStateDir?: string | false,
+  record: WorktreeRecord, hash: string, config: Config, now: number, holdsState: boolean, dirtyStateDir?: string | false,
 ): Promise<{ entry: CleanEntry; item?: WorktreeCleanItem }> {
   const { path, common_dir } = record;
   const kept = (why: string): { entry: CleanEntry } => ({ entry: { path, outcome: "kept", why } });
@@ -623,6 +622,7 @@ async function previewOne(
     }
     const reason = await removalReason(record, config, now);
     if ("kept" in reason) return kept(reason.kept);
+    if (holdsState) return kept("state directory inside a worktree");
     const why = await ignoredWhy(path, [...config.worktrees.copy, ...config.worktrees.symlink]);
     return {
       entry: { path, outcome: "would remove", ...(why && { why }) },
@@ -888,7 +888,8 @@ async function recoverJournals(stateDir: string, tokens: z.infer<typeof recoverI
 /**
  * Confirms and executes worktree cleanup for bound items from a preview token (#178).
  * Phase 1 takes locks in path order, re-checks bindings, and claims records; any failure rolls back.
- * Dirty removals persist their patches and journal, then move and verify the trees before forced removal.
+ * A journal written before the first claim makes an interrupted confirm recoverable.
+ * Dirty removals also persist their patches, then move and verify the trees before forced removal.
  * Phase 3 deletes claimed stale records. Every held lock is released before returning.
  */
 export async function cleanConfirmed(
@@ -985,9 +986,9 @@ export async function cleanConfirmed(
   };
 
   try {
-    if (dirty.length) {
-      const markers = new Set(["done", ...dirty.map(item => `removing-${item.run_id}`)]);
-      if (dirty.some(item => markers.has(item.run_id))) return await refuse("patch folder conflicts with journal marker");
+    const markers = new Set(["done", ...dirty.map(item => `removing-${item.run_id}`)]);
+    if (dirty.some(item => markers.has(item.run_id))) return await refuse("patch folder conflicts with journal marker");
+    if (removals.length) {
       const base = patchesDir(stateDir);
       const dest = await exists(base) ? await realpath(base) : join(await realpath(stateDir), basename(base));
       for (const item of removals) {
@@ -1045,7 +1046,7 @@ export async function cleanConfirmed(
       recordsByRunId.set(item.run_id, loaded.record);
     }
 
-    if (dirty.length) {
+    if (removals.length || drops.length) {
       const base = patchesDir(stateDir);
       await mkdir(base, { recursive: true, mode: 0o700 });
       await fsyncDir(stateDir);
@@ -1073,7 +1074,7 @@ export async function cleanConfirmed(
       });
       const owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
       await fsyncPublish(join(journal, "journal.json"), JSON.stringify({ owner, items: entries }));
-      await hooks?.afterJournal?.(dirty[0].run_id);
+      await hooks?.afterJournal?.((dirty[0] ?? removals[0] ?? drops[0]).run_id);
     }
 
     // Claim every listed record and recheck its bytes (and drop rule).
@@ -1224,7 +1225,11 @@ export async function cleanConfirmed(
     }
 
     await releaseLocks();
-    if (created && !leftClaims.length && !leftLocks.length) await fsyncPublish(join(journal, "done"), "");
+    if (created && !leftClaims.length && !leftLocks.length) {
+      if (dirty.length) await fsyncPublish(join(journal, "done"), "");
+      // Without patches nothing in it is worth keeping. After an error here, recovery finishes the journal.
+      else await unlink(join(journal, "journal.json")).then(() => rmdir(journal)).catch(() => {});
+    }
     return { removed, dropped, failures, leftClaims, leftLocks };
   } catch (error) {
     if (phaseOne) return await refuse(message(error));

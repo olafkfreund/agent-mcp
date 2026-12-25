@@ -601,7 +601,11 @@ async function worktreeCommand(args: string[]): Promise<number> {
       return 1;
     }
     const total = used.token.items.filter((item) => item.kind !== "drop" && item.kind !== "recover").length;
-    const result = await cleanConfirmed({ token: used.token.items, stateDir: stateDir(), config });
+    const result = await cleanConfirmed({ token: used.token.items, stateDir: stateDir(), config }).catch(() => undefined);
+    if (!result) {
+      process.stderr.write('cleanup stopped part-way; run "agent-mcp worktree clean" again to recover\n');
+      return 1;
+    }
     const left = [...result.leftClaims, ...result.leftLocks].map((path) => `left at ${printable(path)}\n`).join("");
     if (result.refused !== undefined) {
       process.stderr.write(`agent-mcp worktree clean: ${printable(result.refused)}; nothing was removed\n${left}`);

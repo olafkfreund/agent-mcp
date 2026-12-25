@@ -1284,6 +1284,99 @@ for (const hook of ["afterJournal", "afterClaim", "afterMove", "duringMoveBack",
   });
 }
 
+const journals = async (stateDir: string) =>
+  (await readdir(join(stateDir, "worktree-patches")).catch(() => [])).filter((name) => name.startsWith("confirm-"));
+
+/** Runs a confirm in a child that exits with 77 at `hook`. */
+const killConfirm = (args: object, hook: string) => assert.rejects(exec(process.execPath, ["--input-type=module", "-e",
+  `import { cleanConfirmed } from "./src/worktrees.ts";
+    await cleanConfirmed({ ...JSON.parse(process.argv[1]), hooks: { [process.argv[2]]: () => process.exit(77) } });`,
+  JSON.stringify(args), hook]), { code: 77 });
+
+for (const hook of ["afterJournal", "afterClaim", "afterCheck"]) {
+  test(`a clean-only confirm killed at ${hook} is listed and restored`, { skip: !linux, timeout: 120_000 }, async t => {
+    const { stateDir, config, create, records } = await cleaning(t);
+    const made = [await create("HEAD", "crash001-x"), await create("HEAD", "crash002-x"), await create("HEAD", "crash003-x")];
+    const args = { stateDir, config, now: Date.now() + 30 * DAY };
+    const first = await cleanWorktrees(args);
+    assert.deepEqual(first.items.map((item) => item.kind), ["remove", "remove", "remove"]);
+    await killConfirm({ ...args, token: first.items }, hook);
+
+    const { entries, items } = await cleanWorktrees(args);
+    assert.deepEqual(items.map((item) => item.kind), ["recover"]);
+    assert.deepEqual(entries.map(({ path, outcome }) => ({ path, outcome })),
+      made.map(({ path }) => ({ path, outcome: "would recover" })));
+    const result = await cleanConfirmed({ ...args, token: items });
+    assert.equal(result.refused, undefined);
+    assert.deepEqual(result.failures, []);
+    assert.equal(result.recovered?.length, 1);
+    assert.deepEqual((await records()).sort(), ["crash001-x.json", "crash002-x.json", "crash003-x.json"]);
+    assert.ok(made.every(({ path }) => existsSync(join(path, "tracked.txt"))));
+    assert.deepEqual(await cleanWorktrees(args), first);
+  });
+}
+
+test("a drop-only confirm killed after its claim is recovered, and a finished one leaves no journal", { skip: !linux, timeout: 120_000 }, async t => {
+  const { source, stateDir, config, create, records } = await cleaning(t);
+  const args = { stateDir, config };
+  const gone = async (id: string) => {
+    const { path } = await create("HEAD", id);
+    await git(source, "worktree", "remove", path);
+    const { items } = await cleanWorktrees(args);
+    assert.deepEqual(items.map((item) => item.kind), ["drop"]);
+    return { path, token: items };
+  };
+  const killed = await gone("dropkill-x");
+  await killConfirm({ ...args, token: killed.token }, "afterClaim");
+  const { entries, items } = await cleanWorktrees(args);
+  assert.deepEqual(entries, [{ path: killed.path, outcome: "would recover", why: "drop claim" }]);
+  assert.deepEqual((await cleanConfirmed({ ...args, token: items })).failures, []);
+  assert.deepEqual(await readdir(join(stateDir, "worktrees")), []);
+
+  const before = await journals(stateDir);
+  const dropped = await gone("dropdone-x");
+  assert.deepEqual((await cleanConfirmed({ ...args, token: dropped.token })).dropped, [dropped.path]);
+  assert.deepEqual(await records(), []);
+  assert.deepEqual(await journals(stateDir), before);
+});
+
+test("a clean-only confirm writes a journal before its first claim and removes it at the end", { skip: !linux }, async t => {
+  const { stateDir, config, create } = await cleaning(t);
+  const made = await create();
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const token = (await cleanWorktrees(args)).items;
+  assert.ok(!existsSync(join(stateDir, "worktree-patches")), "the preview creates nothing");
+  await cleanConfirmed({ ...args, token: [] });
+  assert.ok(!existsSync(join(stateDir, "worktree-patches")), "an empty token creates nothing");
+  let during: string[] = [];
+  const result = await cleanConfirmed({ ...args, token, hooks: { afterClaim: async () => { during = await journals(stateDir); } } });
+  assert.deepEqual(result.removed.map(({ path }) => path), [made.path]);
+  assert.equal(during.length, 1);
+  assert.deepEqual(await readdir(join(stateDir, "worktree-patches")), []);
+});
+
+test("a clean worktree that holds the state directory is kept by the preview and refused by the confirm", { skip: !linux }, async t => {
+  const { stateDir, config, create } = await cleaning(t);
+  const holder = await create("HEAD", "holder00-x");
+  const other = await create("HEAD", "other000-x");
+  const now = Date.now() + 30 * DAY;
+  const { items: token } = await cleanWorktrees({ stateDir, config, now });
+  assert.equal(token.length, 2);
+  // build/ is ignored, so the worktree stays clean.
+  await mkdir(join(holder.path, "build"));
+  const within = join(holder.path, "build", "state");
+  await rename(stateDir, within);
+  const { entries, items } = await cleanWorktrees({ stateDir: within, config, now });
+  assert.deepEqual(entries, [
+    { path: holder.path, outcome: "kept", why: "state directory inside a worktree" },
+    { path: other.path, outcome: "would remove" },
+  ]);
+  assert.deepEqual(items.map((item) => "path" in item && item.path), [other.path]);
+  const result = await cleanConfirmed({ stateDir: within, config, now, token });
+  assert.equal(result.refused, "state directory inside a worktree");
+  assert.ok(existsSync(join(within, "worktrees", "holder00-x.json")) && existsSync(other.path));
+});
+
 async function recoveryFixture(t: TestContext, shared?: Awaited<ReturnType<typeof cleaning>>, sequence = 1) {
   const context = shared ?? await cleaning(t);
   const { stateDir, config, create, source } = context;

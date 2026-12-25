@@ -717,7 +717,8 @@ agent-mcp worktree clean --confirm <token>
   merged into their base (at least one commit), or older than
   `worktrees.retain_days` with no commits. It prints one line per worktree
   (`would remove`, `kept (<why>)`, `would drop` for a record whose worktree is
-  gone) and a total. It keeps any worktree with uncommitted or untracked work,
+  gone) and a total. It keeps a worktree that holds agent-mcp's state directory
+  (`state directory inside a worktree`), and any worktree with uncommitted or untracked work,
   edits hidden by index flags (`assume-unchanged`, or `skip-worktree` on a file
   that exists), a live lock, or no longer matching its record. A stale lock (its process is
   gone) does not keep it. With `--confirm <token>`, it:
@@ -751,10 +752,14 @@ agent-mcp worktree clean --confirm <token>
   `git apply --index staged.patch`, then `git apply worktree.patch`.
   A worktree that changed after its patches were written is moved back and
   reported, and the others still run.
-- An unfinished `--include-dirty` cleanup leaves an open journal. The next
-  preview lists each of its worktrees with the folder it was moved to, its
-  original path and what will happen; other worktrees are offered as usual, and
-  one `--confirm` does both. Recovery removes a moved folder only when its
+- Every confirm with something to remove or drop first writes a journal under
+  `<stateDir>/worktree-patches/`. Without dirty worktrees, the journal is
+  deleted at the end. Any unfinished cleanup, with or without
+  `--include-dirty`, leaves its journal open. The next preview lists each of
+  its worktrees as `would recover` with what will happen, and for a dirty one
+  also the folder it was moved to and its original path; other worktrees are
+  offered as usual, and one `--confirm` does both. Recovery puts back the
+  record of each worktree that is still there. It removes a moved folder only when its
   `HEAD` is the saved one and every file still in it matches the saved patches.
   A changed one goes back to its original path. If that path is taken, or the
   folder lost its `.git` file, it is `kept` and the line says what to do. Once

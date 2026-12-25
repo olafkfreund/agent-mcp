@@ -334,6 +334,11 @@ None yet.
 
 ## Evidence
 
+- 1 red: `node --test --test-name-pattern='clean-only|drop-only|holds the state directory' test/worktrees.test.ts` (before step 1) → fail 6: `afterJournal` never fired, after a kill at `afterClaim` the preview offered two `remove` items and no `recover`, after `afterCheck` it was empty
+- 1 red: `node --test --test-name-pattern='fails part-way' test/cli.test.ts` (with the old `src/commands.ts`) → fail 1: `could not read the worktree records`
+- 1: `node --test test/worktrees.test.ts` → pass 113, fail 0
+- 1: `node --test test/cli.test.ts` → pass 68, fail 0; `npm run lint` and both `tsc --noEmit` checks → exit 0
+
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
