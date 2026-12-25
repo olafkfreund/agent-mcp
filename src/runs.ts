@@ -960,7 +960,7 @@ export class RunManager {
       await mkdir(runDir, { mode: 0o700 });
       created = true;
       await writeFile(join(runDir, "events.ndjson"), "", { mode: 0o600 });
-      await atomicMeta(runDir, meta);
+      await atomicMeta(runDir, meta, "meta.json", true);
       // Before the last checks, so the map, the queue and acceptance below follow with no await between them.
       await markActive(this.stateDir, run_id);
       marked = true;

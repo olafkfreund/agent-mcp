@@ -182,6 +182,15 @@ function readLockOwner(lock: string): { data: Buffer; owner: LockOwner } | undef
   }
 }
 
+/**
+ * The inode of a lock file of zero bytes. Locks are linked in with their content, so only a power loss empties one, and
+ * its owner died with it. Any other damage counts as held.
+ */
+function emptyLock(lock: string): bigint | undefined {
+  const found = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+  return found?.isFile() && found.size === 0n ? found.ino : undefined;
+}
+
 /** Runs whose lock counts as held although their owner is gone: their review could not be read (#224). */
 type KeptRuns = ReadonlySet<string | null>;
 
@@ -197,11 +206,20 @@ export function lockHeld(gitDir: string, kept?: KeptRuns): boolean {
     throw error;
   }
   const found = readLockOwner(lock);
-  return !found || !ownerGone(found.owner) || !!kept?.has(found.owner.run_id) || reapOwner(`${lock}.reap`) === undefined;
+  const held = found ? !ownerGone(found.owner) || !!kept?.has(found.owner.run_id) : emptyLock(lock) === undefined;
+  return held || reapOwner(`${lock}.reap`) === undefined;
 }
 
 export function removeStaleLock(lock: string, runId?: string): boolean {
   const found = readLockOwner(lock);
+  const empty = found || runId !== undefined ? undefined : emptyLock(lock);
+  if (empty !== undefined) {
+    return withReapLock(lock, () => {
+      if (emptyLock(lock) !== empty) return false;
+      unlinkSync(lock);
+      return true;
+    });
+  }
   if (!found || (runId !== undefined && found.owner.run_id !== runId) || !ownerGone(found.owner)) return false;
   return withReapLock(lock, () => {
     const current = readLockOwner(lock);
@@ -500,7 +518,7 @@ export async function acquireLock(
   const temp = await mkdtemp(join(gitDir, "agent-mcp-lock-"));
   try {
     const prepared = join(temp, "lock");
-    await writeFile(prepared, JSON.stringify(owner ?? { ...selfOwner(), run_id: null }), { mode: 0o600 });
+    await writeFile(prepared, JSON.stringify(owner ?? { ...selfOwner(), run_id: null }), { mode: 0o600, flush: true });
     while (true) {
       try {
         await link(prepared, lock);

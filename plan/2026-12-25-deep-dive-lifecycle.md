@@ -409,6 +409,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
   `unknown`, so never taken for dead. `releaseLock()` opens the lock without following a symlink or waiting on a pipe.
 - Step 3: three checks more than named: `selfOwner()` itself, a prune owner that keeps the three values, and a cleanup journal of
   another namespace that is not recovered. Two whole-owner comparisons in `test/runs.test.ts` now expect `selfOwner()`.
+- Step 4: two checks more than named: an empty lock replaced between the two looks stays, and the recovery of one run refuses an
+  empty lock. The docs section takes in the existing recipe for an empty `.reap`.
 
 ## Evidence
 
@@ -418,6 +420,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 2: `node --test test/runs.test.ts` → 332 pass, 0 fail; `server`, `follow`, `notify`, `active` and `prune-claims` test files → 72, 14, 5, 13 and 15 pass, 0 fail; lint and both `tsc --noEmit` clean
 - 3 red: `node --test test/policy.test.ts` and `node --test --test-name-pattern="another PID namespace" test/runs.test.ts`, `src/policy.ts` with a `selfOwner()` that only has pid and start time → 5 failed: `alive`/`gone` instead of `unknown`, the three values missing, no marker suffix, the second run's lock removed, and the `unshare` reader's implement run `running` instead of `worktree_locked`
 - 3: `policy`, `prune-claims`, `worktrees`, `probes` and `runs` test files → 26, 15, 108, 10 and 333 pass, 0 fail, none skipped (the `unshare` test ran); `active`, `process-scan`, `server`, `cli` and `package` → 13, 14, 72, 67 and 8 pass, 0 fail; lint and both `tsc --noEmit` clean
+- 4 red: `node --test test/policy.test.ts` and `node --test --test-name-pattern="tmp" test/runs.test.ts`, old sources → 1 failed each: the empty lock counts as held (`true` instead of `false`), and a `<uuid>.tmp` file is left; the damaged-lock and held-`.reap` tests guard unchanged behaviour and passed. With the second look taken out, "changes before it is removed" fails
+- 4: `policy` and `runs` test files → 30 and 334 pass, 0 fail, none skipped; `--test-name-pattern="tmp"` → 1 pass; `probes`, `prune-claims`, `worktrees`, `active`, `server`, `follow`, `cli` and `package` → 10, 15, 108, 13, 72, 14, 67 and 8 pass, 0 fail; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

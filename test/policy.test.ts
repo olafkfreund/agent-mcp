@@ -548,6 +548,78 @@ test("a release leaves a lock that someone else took", { skip: process.platform 
   await third();
 });
 
+test("an empty lock file is replaced", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  writeFileSync(lock, "");
+  // It names no run, so the recovery of one run leaves it.
+  assert.equal(removeStaleLock(lock, "run"), false);
+  assert.equal(lstatSync(lock).size, 0);
+  assert.equal(lockHeld(root), false);
+  await acquireLock(root, { ...selfOwner(), run_id: "next" });
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).run_id, "next");
+  assert.deepEqual(readdirSync(root), ["agent-mcp.lock"]);
+});
+
+test("an empty lock file under a held .reap stays", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  writeFileSync(lock, "");
+  assert.equal(withReapLock(lock, () => {
+    assert.equal(lockHeld(root), true);
+    assert.equal(removeStaleLock(lock), false);
+    return true;
+  }), true);
+  mkdirSync(`${lock}.reap`);
+  assert.equal(lockHeld(root), true);
+  await assert.rejects(acquireLock(root), { reason: "worktree_locked" });
+  assert.equal(lstatSync(lock).size, 0);
+});
+
+test("an empty lock file that changes before it is removed stays", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  const next = join(root, "next");
+  const make = fs.mkdirSync;
+  t.after(() => { fs.mkdirSync = make; syncBuiltinESMExports(); });
+  // Taking `.reap` is the moment between the two looks.
+  fs.mkdirSync = ((path: string, options: object) => {
+    if (path === `${lock}.reap`) fs.renameSync(next, lock);
+    return make(path, options);
+  }) as typeof fs.mkdirSync;
+  syncBuiltinESMExports();
+  for (const content of ["taken", ""]) {
+    writeFileSync(lock, "");
+    writeFileSync(next, content);
+    const { ino } = lstatSync(next);
+    assert.equal(removeStaleLock(lock), false);
+    assert.equal(lstatSync(lock).ino, ino);
+  }
+});
+
+test("a damaged lock file still counts as held", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  const empty = join(root, "empty");
+  writeFileSync(empty, "");
+  for (const [name, arrange] of [
+    ["cut JSON", () => writeFileSync(lock, "{")],
+    ["a line break", () => writeFileSync(lock, "\n")],
+    ["zero bytes on disk", () => writeFileSync(lock, Buffer.alloc(80))],
+    ["null", () => writeFileSync(lock, "null")],
+    ["a link to an empty file", () => symlink(empty, lock)],
+    ["a folder", () => mkdirSync(lock)],
+  ] as const) {
+    await rm(lock, { recursive: true, force: true });
+    await arrange();
+    const { ino } = lstatSync(lock);
+    assert.equal(lockHeld(root), true, name);
+    assert.equal(removeStaleLock(lock), false, name);
+    await assert.rejects(acquireLock(root), { reason: "worktree_locked" }, name);
+    assert.equal(lstatSync(lock).ino, ino, name);
+  }
+});
+
 test("a live owner hidden by procfs keeps its worktree lock", { skip: process.platform !== "linux" }, async (t) => {
   const root = await scratch(t);
   const owner = { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: "live" };

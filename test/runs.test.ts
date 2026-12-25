@@ -1582,6 +1582,14 @@ test("incremental wait sees a terminal state within 400ms after two idle seconds
   assert.ok(performance.now() - published < 400);
 });
 
+test("a record whose rename fails leaves no .tmp file", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-record-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, "meta.json"));
+  await assert.rejects(atomicMeta(dir, { run_id: "r" } as Meta), { code: "EISDIR" });
+  assert.deepEqual(await readdir(dir), ["meta.json"]);
+});
+
 test("prune removes only old runs in a persisted terminal state", async (t) => {
   const { root, runs, at, plant, manage, left } = await pruneStore(t);
   for (const state of ["succeeded", "failed", "cancelled", "timed_out"]) {

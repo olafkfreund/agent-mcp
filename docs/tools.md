@@ -496,13 +496,41 @@ git_dir=$(git rev-parse --absolute-git-dir) && cat -- "$git_dir/agent-mcp.lock" 
 Then remove that run's folder, `runs/<run_id>` in the state directory, with its log and answer: its record would stay
 `running` otherwise. The next recovery pass removes its marker in `active/`.
 
-For `worktree_locked` caused by an abandoned empty recovery directory, first
-confirm that no agent-mcp server is using it. Run this from the affected
-worktree.
+**Leftovers of a crash.** The next run replaces a lock file that a power loss left empty. The files below name no owner,
+so agent-mcp never removes them itself. First confirm that no agent-mcp server and no agent is running.
 
-```sh
-git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock.reap"
-```
+- A damaged `agent-mcp.lock` keeps the answer `worktree_locked`. From the affected worktree, print and remove it:
+
+  ```sh
+  git_dir=$(git rev-parse --absolute-git-dir) && cat -- "$git_dir/agent-mcp.lock" && rm -- "$git_dir/agent-mcp.lock"
+  ```
+
+- An empty `agent-mcp.lock.reap` folder does too. From the affected worktree:
+
+  ```sh
+  git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock.reap"
+  ```
+
+- An unreadable `meta.json` can keep a reviewed run's worktree locked, and its run is never pruned. `agent-mcp doctor`
+  counts these records and writes their run ids to the debug log. This prints the entries; then repair the record or
+  remove `runs/<run_id>`, which also removes the run's answer:
+
+  ```sh
+  grep -h '"meta_read"' "${XDG_STATE_HOME:-$HOME/.local/state}"/agent-mcp/debug.log
+  ```
+
+- A run folder without a `meta.json` belongs to a run that never started, or whose record a power loss took. It is not
+  listed or pruned. This lists them; add `-exec rm -r -- {} +` to remove them:
+
+  ```sh
+  find "${XDG_STATE_HOME:-$HOME/.local/state}/agent-mcp/runs" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -exec test -e '{}/meta.json' \; -print
+  ```
+
+- `.tmp` files in `batches/` are records that were never finished:
+
+  ```sh
+  find "${XDG_STATE_HOME:-$HOME/.local/state}/agent-mcp/batches" -maxdepth 1 -type f -name '*.tmp' -print -delete
+  ```
 
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
