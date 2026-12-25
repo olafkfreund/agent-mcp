@@ -236,6 +236,7 @@ test("the tools carry exact annotations, output schemas and small input schemas"
     agents_list: hints(true, false, true, true),
     run_batch: hints(false, false, false, true),
     batch_status: hints(true, false, true, false),
+    batch_cancel: hints(false, true, true, false),
     run_start: hints(false, true, false, true),
     run_status: hints(true, false, true, false),
     run_result: hints(true, false, true, false),

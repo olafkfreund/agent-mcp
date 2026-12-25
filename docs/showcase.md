@@ -233,7 +233,7 @@ How to read it:
   had no tests or callers to show the intended behaviour. Treat that as a gap
   in the review, not as a pass.
 
-Reference: [`run_batch` and `batch_status`](tools.md#run_batch-and-batch_status).
+Reference: [`run_batch` and `batch_status`](tools.md#run_batch-batch_status-and-batch_cancel).
 
 ## 6. Watching runs
 

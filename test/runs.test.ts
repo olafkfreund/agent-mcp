@@ -2957,6 +2957,52 @@ test("server exit announces a reviewing parent alone (#40)", { skip: !linux }, a
   assert.deepEqual(heard, [id]);
 });
 
+test("batch_cancel ends a batch's running members and keeps finished results; another server's member keeps running", async t => {
+  const { manager, cwd, adapters, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  adapters.set("codex", fakeAdapter({ args: ["--sleep", "60000"] }));
+  const roles = { explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } };
+  manager.useConfig(configSchema.parse({ ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, roles }), adapters);
+  const started = await manager.startBatch({ kind: "ask", prompt: "batch", cwd, backends: ["agy", "codex"], wait_s: 0 }, deadline());
+  assert.ok("batch_id" in started);
+  const [quick, slow] = started.members.map((m) => m.run_id!);
+  await statusIs(manager, quick!, "succeeded");
+  await statusIs(manager, slow!, "running");
+
+  const other = new RunManager({ config, adapters, stateDir, serverId: "second" });
+  const theirs = await other.cancelBatch(started.batch_id, deadline());
+  assert.ok("members" in theirs);
+  assert.equal(theirs.state, "running");
+  assert.deepEqual(theirs.members.map((m) => [m.state, m.reason]), [["succeeded", undefined], ["running", "run_not_owned"]]);
+
+  const mine = await manager.cancelBatch(started.batch_id, deadline());
+  assert.ok("members" in mine);
+  assert.equal(mine.state, "done");
+  assert.deepEqual(mine.members.map((m) => m.state), ["succeeded", "cancelled"]);
+  assert.ok(mine.members[0]!.result?.final_text);
+  assert.deepEqual(await manager.cancelBatch("missing", deadline()), { state: "failed", reason: "not_found" });
+});
+
+test("batch_cancel still answers with its members when a stop outlasts the deadline", async t => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const start = adapter.start;
+  const gate = deferred<void>();
+  const reached = deferred<void>();
+  adapter.start = async (...args) => { reached.resolve(); await gate.promise; return start(...args); };
+  t.after(() => gate.resolve());
+  const { manager, cwd } = await setup(t, adapter);
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  const started = await manager.startBatch({ kind: "ask", prompt: "batch", cwd, backends: ["agy", "unknown"], wait_s: 0 }, deadline());
+  assert.ok("batch_id" in started);
+  // A stop before the launch ends at once; this one has to wait for the launch.
+  await reached.promise;
+  const answer = await manager.cancelBatch(started.batch_id, deadline(2000));
+  assert.ok("members" in answer);
+  assert.equal(answer.state, "running");
+  gate.resolve();
+  await statusIs(manager, started.members[0]!.run_id!, "cancelled");
+});
+
 test("batch members use ordinary slots and results, in order, across managers", async t => {
   const args: string[] = [];
   const adapter = fakeAdapter({ args, startDelayMs: 250 });

@@ -129,7 +129,7 @@ agent-mcp can follow the task's attempts.
 
 Plan and diff reviews run under a reviewer contract: a fixed set of rules for
 what the reviewer reads and how it reports. See
-[tools](tools.md#run_batch-and-batch_status) for the batch fields.
+[tools](tools.md#run_batch-batch_status-and-batch_cancel) for the batch fields.
 
 Review output is advice. It never approves a plan, a diff or a merge. The
 manager verifies each finding before acting on it.

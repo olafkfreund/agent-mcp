@@ -430,6 +430,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
   state: one server now refuses it with `session_busy`. Its assertions are unchanged. `test/configure.test.ts` lists both fields.
 - Step 10: the deadline test uses its 40 runs twice: with the deadline already past, and with the time running out during the first
   claim. The second part also counts the reads (one group of 16), so it proves the grouping.
+- Step 11: the cancels get a deadline up to 500 ms before the call's own, so a slow stop still leaves time to read the answer; a second
+  test covers it. The `docs/tools.md` section is renamed, so its links in `docs/workflow.md`, `onboarding.md` and `showcase.md` follow.
 
 ## Evidence
 
@@ -453,6 +455,7 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 9: `node --test test/config.test.ts test/configure.test.ts` → 42 pass, 0 fail; `--test-name-pattern="session in use|full queue|waits too long"` → 7 pass, 0 fail; `runs` → 348 pass, 0 fail, none skipped; `agy-acp`, `server`, `follow`, `notify`, `project`, `package`, `cli`, `schema-check`, `crash-recovery`, `codex`, `claude`, `agy`, `policy` and `offline-e2e` → 149, 72, 14, 5, 8, 8, 67, 3, 3, 116, 42, 32, 30 and 14 pass, 0 fail, 1 skipped (real binary); lint and both `tsc --noEmit` clean
 - 10 red: `node --test --test-name-pattern="symlinked runs folder|past its deadline claims" test/runs.test.ts` and `node --test --test-name-pattern="recovery pass at start" test/server.test.ts`, old sources → 2 and 1 failed: both runs behind the link counted for removal (2 instead of 0), 2 reads instead of 17, and 2 recovery passes instead of 1. The claim limit guards unchanged behaviour: with the deadline checked once per group only, 16 runs are claimed instead of 1
 - 10: `node --test test/prune-claims.test.ts` → 15 pass, `--test-name-pattern="prun" test/runs.test.ts` → 46 pass, `--test-name-pattern="recovery pass at start" test/server.test.ts` → 1 pass, 0 fail; `runs`, `server`, `follow`, `notify`, `crash-recovery`, `cli` and `package` → 350, 73, 14, 5, 3, 67 and 8 pass, 0 fail, none skipped; lint and both `tsc --noEmit` clean
+- 11: `node --test --test-name-pattern="batch" test/runs.test.ts test/server.test.ts test/package.test.ts` → 25 pass, 0 fail (before the change: `cancelBatch is not a function`, and the annotations differed); `runs`, `server`, `package`, `follow` and `notify` → 352, 73, 8, 14 and 5 pass, 0 fail, none skipped; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

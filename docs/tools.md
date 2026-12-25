@@ -54,6 +54,7 @@ rule, not the value.
 | `run_start` | no | yes | no | yes |
 | `run_batch` | no | no | no | yes |
 | `batch_status` | yes | no | yes | no |
+| `batch_cancel` | no | yes | yes | no |
 | `run_status` | yes | no | yes | no |
 | `run_result` | yes | no | yes | no |
 | `run_send` | no | yes | no | yes |
@@ -278,7 +279,7 @@ task data and other private details out of labels. Both labels are optional
 for older callers and records. They leave model selection, permissions and
 verdicts as before.
 
-### run_batch and batch_status
+### run_batch, batch_status and batch_cancel
 
 Call `run_batch` with two to five distinct IDs in `backends`, a shared
 `kind` (`review` or `ask`), `prompt` and absolute `cwd`. Optional fields
@@ -298,6 +299,11 @@ wait for all members, for up to 20 seconds by default (maximum 50),
 within the tool deadline. A member still awaiting admission is `pending`.
 Members left unadmitted at the deadline fail with `deadline_exceeded`.
 An unknown batch ID returns `not_found`.
+
+`batch_cancel` with `batch_id` cancels every unfinished member at once and
+answers like `batch_status`. Finished members keep their results. A member
+owned by another server keeps running and carries the reason `run_not_owned`.
+A member may still be `cancelling`; poll `batch_status` for the end state.
 
 Whole-batch refusals have `state: failed` and a `reason`. Invalid backend
 counts, empty names and duplicates give `batch_backends_invalid`. An

@@ -643,6 +643,25 @@ export class RunManager {
     return batchReply(batch_id, members);
   }
 
+  /** Cancels every unfinished member; one that another server owns keeps running and says so. */
+  async cancelBatch(batch_id: string, options: Deadline) {
+    const at = this.deadline(options);
+    const before = await this.batchView(batch_id, { deadlineAt: at });
+    if (!("members" in before)) return before;
+    // A slow stop must leave time to read the answer.
+    const wait = { deadlineAt: at - Math.min(500, (at - this.now()) / 2) };
+    const unowned = new Set<string>();
+    await Promise.all(before.members.map(async ({ run_id, state }) => {
+      if (!run_id || state === "pending" || terminal(state)) return;
+      const cancelled = await this.cancel(run_id, wait);
+      if (cancelled && "reason" in cancelled && cancelled.reason === "run_not_owned") unowned.add(run_id);
+    }));
+    const after = await this.batchView(batch_id, { deadlineAt: at });
+    if (!("members" in after)) return after;
+    return { ...after, members: after.members.map((member) => member.run_id && unowned.has(member.run_id)
+      && member.state !== "pending" && !terminal(member.state) ? { ...member, reason: "run_not_owned" } : member) };
+  }
+
   async batchStatus(batch_id: string, wait_s: number, options: Deadline) {
     const at = this.deadline(options);
     const duration = Math.min(at - this.now(), Math.max(0, Math.min(wait_s, 50)) * 1000);
