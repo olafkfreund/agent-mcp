@@ -7512,6 +7512,20 @@ test("a final record that fails twice is answered from memory and written later"
   assert.deepEqual(heard, [id]);
 });
 
+test("a run whose folder vanished before its end is answered from memory by status too", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+    if (meta.state === "failed" || meta.state === "succeeded") throw new Error("injected write failure");
+    await proceed();
+  });
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), { writeMeta });
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => manager.busy(), (busy) => !busy);
+  await rm(join(stateDir, "runs", id), { recursive: true });
+  assert.equal((await manager.get(id, deadline()))?.state, "failed");
+  const status = await manager.status(id, deadline());
+  assert.deepEqual([status?.state, status?.reason], ["failed", "run_store_failed"]);
+});
+
 test("a server stop writes a final record that could not be written before", { skip: !linux }, async (t) => {
   const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
     if ((meta.state === "failed" || meta.state === "succeeded") && finals.length <= 2) throw new Error("injected write failure");

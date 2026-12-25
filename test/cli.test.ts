@@ -1326,6 +1326,10 @@ test("runs list filters by backend, kind, age, project and missing label before 
   await plant("beside", { created_at: now - 5 * 86_400_000, ...at(`${real}-other`) });
   await plant("made", { created_at: now - 6 * 86_400_000, worktree: { path: "/wt", branch: "b" }, ...at("/wt") });
   await writeFile(join(stateDir, "worktrees", "made.json"), JSON.stringify({ common_dir: join(real, ".git") }));
+  // A chained review and a routed retry work in a worktree another run created.
+  await writeFile(join(stateDir, "worktrees", "maker.json"), JSON.stringify({ common_dir: join(real, ".git"), path: "/wt2" }));
+  await plant("chained", { created_at: now - 7 * 86_400_000, review_of: "maker", ...at("/wt2") });
+  await plant("retry", { ...routed, created_at: now - 8 * 86_400_000, escalated_from: "maker", ...at("/wt2/sub") });
 
   const ids = async (...args: string[]) => {
     const result = await runs("list", ...args);
@@ -1334,12 +1338,13 @@ test("runs list filters by backend, kind, age, project and missing label before 
   };
   assert.deepEqual(await ids("--backend", "agy"), ["old"], "older than the newest 200");
   assert.deepEqual(await ids("--kind", "review"), ["old"]);
-  assert.deepEqual(await ids("--project", project), ["inside", "made"]);
-  assert.deepEqual(await ids("--project", "project"), ["inside", "made"], "relative to the current folder");
-  assert.deepEqual(await ids("--unlabelled"), ["open", "old"]);
+  assert.deepEqual(await ids("--project", project), ["inside", "made", "chained", "retry"]);
+  assert.deepEqual(await ids("--project", project, "--unlabelled"), ["retry"]);
+  assert.deepEqual(await ids("--project", "project"), ["inside", "made", "chained", "retry"], "relative to the current folder");
+  assert.deepEqual(await ids("--unlabelled"), ["open", "retry", "old"]);
   assert.deepEqual(await ids("--unlabelled", "--limit", "1"), ["open"]);
   assert.deepEqual(await ids("--unlabelled", "--since", "24h"), ["open"]);
-  assert.deepEqual(await ids("--unlabelled", "--since", new Date(now - 11 * 86_400_000).toISOString()), ["open", "old"]);
+  assert.deepEqual(await ids("--unlabelled", "--since", new Date(now - 11 * 86_400_000).toISOString()), ["open", "retry", "old"]);
   assert.deepEqual(await ids("--since", "7d", "--state", "failed"), ["refused"]);
   assert.equal((await ids("--since", "60m", "--limit", "200")).length, 200);
 
@@ -1357,7 +1362,8 @@ test("runs list filters by backend, kind, age, project and missing label before 
   await writeFile(join(stateDir, "worktrees", "made.json"), "{SENTINEL");
   const damaged = await runs("list", "--project", project);
   assert.deepEqual([damaged.code, damaged.stderr], [0, "agent-mcp runs list: left out made: its worktree record is unreadable\n"]);
-  assert.deepEqual(damaged.stdout.trim().split("\n").map((line) => JSON.parse(line).run_id), ["inside"]);
+  assert.deepEqual(damaged.stdout.trim().split("\n").map((line) => JSON.parse(line).run_id), ["inside", "chained", "retry"]);
+  assert.deepEqual(await ids("--project", project, "--unlabelled"), ["retry"], "a run another filter leaves out is not named");
 });
 
 test("runs report takes an age for --since and --until", { timeout: 30_000 }, async (t) => {
@@ -1849,19 +1855,24 @@ test("runs --follow into a closed pipe exits 0 and says nothing", { timeout: 30_
   assert.equal(readFileSync(code, "utf8"), "0\n");
 });
 
-test("run ends with run_not_found when its record vanished", { timeout: 30_000 }, async (t) => {
+for (const [when, wait, sleepMs, expected] of [
+  ["while it runs", "0", 60_000, { state: "failed", reason: "run_not_found" }],
+  // Its end is then known from memory only.
+  ["before it ended", "10", 0, { state: "failed", reason: "run_store_failed", changed_files: [] }],
+] as const) test(`run ends when its record vanished ${when}`, { timeout: 30_000 }, async (t) => {
   const { root, env, stateDir, script } = await home(t);
   const capture = join(root, "capture");
   await mkdir(capture);
   const binary = await script("agy", `[ "$1" = --version ] && { echo 1.5.18; exit 0; }
 [ "$1" = usage ] && exit 1
-export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--capture", capture, "--sleep", "60000"]))}
+${sleepMs ? "" : `: > ${quote(join(capture, "spawns"))}; sleep 3; exit 0`}
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--capture", capture, "--sleep", String(sleepMs)]))}
 exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
   await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
     backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
   }));
-  const child = execFile(process.execPath, [cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "p", "--cwd", root, "--wait-s", "0"], { env });
+  const child = execFile(process.execPath, [cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "p", "--cwd", root, "--wait-s", wait], { env });
   t.after(() => { child.kill("SIGKILL"); });
   let stdout = "";
   child.stdout!.on("data", (chunk) => { stdout += chunk; });
@@ -1873,7 +1884,8 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   const code = await closed;
   clearTimeout(slow);
   assert.equal(code, 1);
-  assert.deepEqual(JSON.parse(stdout), { run_id: id, state: "failed", reason: "run_not_found" });
+  const { verdict: _, error: _error, ...line } = JSON.parse(stdout);
+  assert.deepEqual(line, { run_id: id, ...expected });
 });
 
 test("install agy --allow-tools checks every target folder before the first write", async (t) => {
@@ -2445,7 +2457,7 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
     roles: { explorer: { agy: { model: "fake-model" }, claude: { model: "fake-model" } } },
     ...(guard && { policy: { guard_probe: { agy: guard } } }),
   });
-  const run = async (version: string | undefined, extra: { quota?: boolean; guard?: string[]; plain?: boolean } = {}) => {
+  const run = async (version: string | undefined, extra: { quota?: boolean; error?: string; guard?: string[]; plain?: boolean } = {}) => {
     const base = { ...fakeAdapter({ args: ["--replay", fixture], startDelayMs: options.startDelayMs }), testedVersion: "1.0.0" };
     const quota = extra.quota ?? options.quota;
     const adapter: typeof base = {
@@ -2455,9 +2467,10 @@ async function changing(t: TestContext, options: { quota?: boolean; startDelayMs
       start: async (spec, sink) => {
         turns.n++;
         const handle = await base.start(spec, sink);
-        if (!quota) return handle;
+        const failure = quota ? { failure: "quota_exhausted" as const } : extra.error ? { error: extra.error } : undefined;
+        if (!failure) return handle;
         return Object.assign(Object.create(Object.getPrototypeOf(handle)), handle,
-          { done: handle.done.then((outcome) => ({ ...outcome, status: "failed" as const, failure: "quota_exhausted" as const })) });
+          { done: handle.done.then((outcome) => ({ ...outcome, status: "failed" as const, ...failure })) });
       },
     };
     const probed: Probed[] = [];
@@ -2548,10 +2561,36 @@ test("doctor --probe records nothing when the probe could not run", { timeout: 6
   assert.equal(quota.failed, true);
   assert.equal(quota.checks.find(({ check }) => check === "version-gate")?.message, "not probed: the probe could not run (quota_exhausted)");
   assert.equal(probes(), undefined);
-  const later = await run("0.0.1");
+  // Codex was only slow to start.
+  const slow = await run("0.0.1", { error: "backend_start_timeout", plain: true });
   assert.equal(turns.n, 2);
+  assert.equal(slow.checks.find(({ check }) => check === "version-gate")?.message, "not probed: the probe could not run (backend_start_timeout)");
+  assert.equal(probes(), undefined);
+  const later = await run("0.0.1");
+  assert.equal(turns.n, 3);
   assert.equal(probeFor(probes(), "0.0.1")?.ok, true);
   assert.equal(later.probed[0]!.result, "probed");
+});
+
+test("doctor records no Claude probe that a path without a rule spelling kept from starting", { timeout: 60_000 }, async (t) => {
+  const { root, env, script, stateDir } = await home(t);
+  const turn = join(root, "turn");
+  const binary = await script("claude", `case "$1" in
+  --version) echo "9.9.9 (Claude Code)" ;;
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
+  -p) : > ${quote(turn)} ;;
+esac`);
+  const config = configSchema.parse({
+    backends: { claude: { binary } }, roles: { explorer: { claude: { model: "haiku" } } },
+    policy: { extra_credential_paths: ["/srv/key\\file"] },
+  });
+  for (const mode of [{ probe: true }, { probeIfChanged: true }]) {
+    const checks = await doctor({ config, adapters: backendAdapters(config), stateDir, backend: "claude", env, ...mode });
+    assert.equal(checks.find(({ check }) => check === "version-gate")?.message,
+      "not probed: the probe did not start (claude_rule_path)", JSON.stringify(checks));
+    assert.equal(readProbes(stateDir).claude, undefined);
+  }
+  assert.equal(existsSync(turn), false);
 });
 
 test("doctor --probe-if-changed probes only a legacy record's stale guard, and one of two callers probes (#124)", { timeout: 60_000 }, async (t) => {

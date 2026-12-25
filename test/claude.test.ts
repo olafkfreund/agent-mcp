@@ -1180,3 +1180,25 @@ test("Claude: a denial list that is not a list is a record that cannot be handle
   assert.deepEqual([outcome.status, outcome.error, outcome.denied_actions], ["failed", "backend_event_unhandled", []]);
   assert.ok(!fake.events.some((event) => event.type === "permission_denied"));
 });
+
+/** Puts a git first in PATH that hangs on the calls whose arguments match `pattern`. */
+async function hangingGit(t: TestContext, pattern: string) {
+  const bin = await mkdtemp(join(tmpdir(), "agent-mcp-git-"));
+  const PATH = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = PATH;
+    await rm(bin, { force: true, recursive: true });
+  });
+  await writeFile(join(bin, "git"), `#!/bin/sh\ncase "$*" in ${pattern}) exec sleep 20 ;; esac\nPATH=${quote(PATH ?? "")} exec git "$@"\n`, { mode: 0o700 });
+  process.env.PATH = `${bin}:${PATH}`;
+}
+
+test("Claude does not start on a guessed checkout when git does not answer", { timeout: 40_000 }, async (t) => {
+  const fake = await harness(t);
+  await hangingGit(t, "*--show-toplevel*");
+  const began = Date.now();
+  await assert.rejects(fake.start(), { message: "git did not answer in time; Claude's local MCP scope is unknown" });
+  const took = Date.now() - began;
+  assert.ok(took < 15_000, `${took} ms`);
+  assert.equal(fake.exists("argv.ndjson"), false);
+});

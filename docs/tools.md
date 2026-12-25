@@ -79,7 +79,8 @@ Output: `depth`, `max_depth`, `reason?`, and per backend: `id`, `available`,
 `supported` efforts and `default?`), `model_tiers` (service tier IDs by Codex model), `quota?` (one entry per quota window: `name`,
 `used_percent`, `resets_at?` in Unix milliseconds, and `models?`, the model name
 prefixes it covers; absent when the backend cannot tell) (#201; `agent-mcp doctor`
-shows the same windows), `modes`, `agents`,
+shows the same windows for Codex and agy; Claude's are known only to the server
+that ran it), `modes`, `agents`,
 `capabilities` (`steer`, `follow_up`, `resume`, `fork`, `images`, `compact`, `native_review`,
 `output_schema`, `interrupt`, `mcp_allowlist`), `mcp_allowlist`,
 `delegation_allowed`, `doctor` (`verified`, `unverified` or `failed`) and
@@ -621,8 +622,8 @@ so agent-mcp never removes them itself. First confirm that no agent-mcp server a
 its answer. If it cannot write this verdict either, it answers `run_status`,
 `run_result` and `run_cancel` from memory and tries the write again every 30
 seconds and once when it stops. Until a write succeeds, `runs_list`, the
-`final` and `diff` resources and other servers still see the run as not
-finished.
+`final` and `diff` resources, other servers and the `agent-mcp runs` commands
+(`runs cancel` too) still see the run as not finished.
 
 **Tool calls**: `not_found`, `not_finished`, `deadline_exceeded`,
 `internal_error`.
@@ -748,7 +749,7 @@ if you may want to undo it.
 `isError: true` is set on:
 
 - `run_start` when it refuses, or fails before a run exists;
-- `run_batch` and `batch_status` when `state` is `failed`;
+- `run_batch`, `batch_status` and `batch_cancel` when `state` is `failed`;
 - `run_status`, `run_result`, `run_send` and `run_cancel` on `not_found`, and
   when the tool itself fails (`internal_error`, `deadline_exceeded` before the
   run could be read, `server_exiting`). `state: failed` then describes the
@@ -838,10 +839,11 @@ agent-mcp worktree clean --confirm <token>
   before the limit applies, and combine: `--state`, `--backend`, `--kind`,
   `--since` (created at or after a UTC timestamp, or an age such as `30m`,
   `24h` or `7d`), `--project <dir>` (its `cwd` is in that folder, or it ran in
-  a worktree agent-mcp created from that repository) and `--unlabelled`
+  a worktree agent-mcp created from that repository, for this run or another)
+  and `--unlabelled`
   (finished, routed runs that `runs label` accepts and that have no label yet).
-  With `--project`, a run whose worktree record cannot be read is left out and
-  named on stderr.
+  With `--project`, a run whose own worktree record cannot be read, and that
+  matches in no other way, is left out and named on stderr.
 - `agent-mcp runs --active` prints the active runs (queued, running,
   reviewing, cancelling) as `runs list` does, plus `idle_s`, the whole seconds
   since the run's event log last changed (not for a queued run, or without a
@@ -891,7 +893,7 @@ agent-mcp worktree clean --confirm <token>
 
   | Answer | Meaning |
   |---|---|
-  | `reason: "not_picked_up"` | after 10 s the server had not taken the request (an older version, or it hangs); the request is withdrawn |
+  | `reason: "not_picked_up"` | after 10 s the server had not taken the request (an older version, it hangs, or the run has ended but its record cannot be written yet, see `run_store_failed`: try again later); the request is withdrawn |
   | `reason: "still_stopping"` | the request was taken, but the run had not ended after 50 s |
   | `reason: "request_failed"` | the request could not be written |
   | `reason: "not_recovered"` | the run's server died and its record could not be finished, for example a run under review while another record in the store is unreadable |
@@ -921,11 +923,13 @@ agent-mcp worktree clean --confirm <token>
   escaped. It reads the store without creating it, and exits 1 for an id
   with no record and no entries.
 - `agent-mcp runs news --project <dir>` lists, at most five, the runs in
-  that project (by `cwd`, or a worktree agent-mcp created from it) that
+  that project (by `cwd`, or a worktree agent-mcp created from it, for this
+  run or another) that
   finished since the previous call for the same project, with their id,
   backend, kind, state and any chained review's state. The first call only
   records the time. It prints only those fixed values and never fails: on any
-  error it prints nothing and exits 0. When two sessions start in the same
+  error, such as a damaged worktree record of a run it would check, it prints
+  nothing, exits 0 and reports those runs once the error is gone. When two sessions start in the same
   project at once, only one of them prints. The Claude plugin's SessionStart
   hook runs it.
 
@@ -1080,7 +1084,9 @@ agent-mcp worktree clean --confirm <token>
   `-h` or `--help` prints the usage only as the first argument after `run`;
   anywhere else it is a failure like any other bad input.
   If the run's record disappears while it waits, the backend is stopped and
-  the line is `{"run_id":"…","state":"failed","reason":"run_not_found"}`.
+  the line is `{"run_id":"…","state":"failed","reason":"run_not_found"}`. If
+  the run had already ended by then, the line has its final state from memory,
+  with the reason `run_store_failed`.
 - `agent-mcp run --dry-run --kind ask --backend codex` checks admission only
   (#65): no prompt needed, no model turn, nothing written. It prints the
   answer as one JSON line and exits 0 when admitted, 1 when refused and 2 on

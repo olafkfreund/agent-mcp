@@ -171,8 +171,12 @@ const own = (value: unknown, key: string): unknown => isObject(value) && Object.
 /** The cwd's real path, the checkout's top folder, and the folder Claude keys local scope by; all are the cwd outside git. */
 async function checkout(cwd: string): Promise<{ real: string; top: string; main: string }> {
   const real = await realpath(cwd);
-  const lines = await git(real, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
-    .then((out) => out.split("\n"), () => []);
+  const lines = await git(real, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], undefined, undefined, 5_000)
+    .then((out) => out.split("\n"), (error: { killed?: boolean }) => {
+      // Guessing the cwd here could load a user-scope server in place of a local one.
+      if (error.killed) throw new Error("git did not answer in time; Claude's local MCP scope is unknown");
+      return [];
+    });
   const [top, gitDir, common] = lines;
   if (lines.length !== 3 || !top || !gitDir || !common) return { real, top: real, main: real };
   // A submodule or a separate git directory is its own checkout; a linked worktree of a bare repository is keyed by that repository.
@@ -232,9 +236,10 @@ function quotaWindows(info: unknown): QuotaWindow[] {
 
 // "//" marks an absolute path; Claude reads a single "/" as relative to the settings file (#88).
 // Checked offline on 2.1.358: a raw "[" matches nothing, while an escaped "?" breaks a rule that works.
+export const RULE_PATH_ERROR = "a credential or skill path cannot be written as a Claude rule";
 function rulePath(path: string) {
   // No spelling names these; the path stays out of the message.
-  if (/[\\\p{Cc}]|\s$/u.test(path)) throw new Error("a credential or skill path cannot be written as a Claude rule");
+  if (/[\\\p{Cc}]|\s$/u.test(path)) throw new Error(RULE_PATH_ERROR);
   return `/${path.replace(/[[\]]/g, "\\$&")}`;
 }
 

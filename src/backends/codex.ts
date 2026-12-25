@@ -1006,7 +1006,8 @@ async function startExec(
 ): Promise<RunHandle> {
   const native = spec.kind === "review" && !spec.output_schema;
   const launchOptions = { cwd: spec.cwd, env: spec.env };
-  const inGit = await git(spec.cwd, ["rev-parse", "--is-inside-work-tree"]).then((out) => out === "true", () => false);
+  // A stop is not raced against start(), so the check has its own limit.
+  const inGit = await git(spec.cwd, ["rev-parse", "--is-inside-work-tree"], undefined, undefined, 5_000).then((out) => out === "true", () => false);
   const last = join(spec.runDir, "last.md");
   const schema = join(spec.runDir, "schema.json");
   if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });

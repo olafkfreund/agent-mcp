@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -205,4 +205,24 @@ esac
   for (const list of [[files], [{ ...server([]), enabled: false }]]) assert.deepEqual(await entry(list), []);
   // No entry of ours, or a listing that cannot be read: nothing to say.
   for (const list of [[], [server([], null, "docs", "other")], "SENTINEL broken", [{ name: "x" }]]) assert.deepEqual(await entry(list), []);
+});
+
+test("doctor does not wait for a Codex that ignores SIGTERM while it lists its MCP servers", { timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state") };
+  const binary = join(root, "codex");
+  const listed = join(root, "listed");
+  await writeFile(binary, `#!/bin/sh
+case "$*" in
+  --version) echo "codex-cli 0.178.0" ;;
+  "login status") echo "Logged in using ChatGPT" ;;
+  "mcp list --json") date +%s%3N > '${listed}'; trap '' TERM; exec sleep 25 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const config = configSchema.parse({ backends: { codex: { binary } } });
+  await doctor({ config, adapters: backendAdapters(config), stateDir: join(root, "state"), backend: "codex", env });
+  const took = Date.now() - Number(await readFile(listed, "utf8"));
+  assert.ok(took < 15_000, `${took} ms`);
 });
