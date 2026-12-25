@@ -488,9 +488,13 @@ and `config/` (`config.json`, `hooks.json`, `mcp_config.json`, `hooks/`, `plugin
   `skills/` before the run and compares them after. A change fails the run with
   `agy_settings_changed` and a warning naming the file; check that file. agent-mcp
   never restores it, and the run is never retried.
-- A listing is bounded to 2,000 entries, past which the folder is recorded as too
-  large. Symlinked folders are followed, so a re-pointed link or an edit inside a
-  linked skill is seen.
+- A listing is bounded to 2,000 entries and a file to 16 MiB. Past that a change
+  cannot be ruled out, so the run is refused before its agy launch, with reason
+  `unsupported` and `agy settings too large to verify: <name>`. Remove or move
+  entries out of that folder (or shrink that file) until it is within the bound. A
+  folder that grows past it during the run fails with `agy_settings_changed`.
+  Symlinked folders are followed and their entries count, so a re-pointed link or an
+  edit inside a linked skill is seen.
 - The comparison runs again after agent-mcp has stopped the run's process group,
   and on a start that fails after agy's agent or MCP server discovery ran. So a
   cancelled or timed-out run, a process agy left in its group, and that

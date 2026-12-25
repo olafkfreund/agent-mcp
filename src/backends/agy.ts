@@ -254,6 +254,9 @@ export function agyAdapter(config: Config): Adapter {
     const home = spec.env.HOME;
     if (!home || !isAbsolute(home)) throw new Error("unsupported: agy needs an absolute HOME");
     const before = await settingsFingerprint(home);
+    // Before startTransport, whose discovery already runs agy.
+    const over = [...before].find(([, value]) => value === "over")?.[0];
+    if (over) throw new Error(`unsupported: agy settings too large to verify: ${over}`);
     const reported = new Set<string>();
     // Each label is reported once, whichever check sees it first (#159).
     const check = async () => {

@@ -1373,7 +1373,7 @@ test("agy detects a repointed hooks root", async t => {
 });
 
 for (const linked of [false, true]) {
-  test(`agy fails a skills tree over 2000 entries (linked=${linked})`, async t => {
+  test(`agy refuses a skills tree over 2000 entries before launch (linked=${linked})`, async t => {
     const fake = await harness(t, {});
     const skills = join(fake.cwd, ".gemini/config/skills");
     await mkdir(skills, { recursive: true });
@@ -1383,9 +1383,20 @@ for (const linked of [false, true]) {
       await symlink(target, join(skills, "example"));
     }
     for (let i = 0; i < 2001; i++) await writeFile(join(linked && i < 1000 ? target : skills, String(i)), "");
-    assertSettingsChanged(fake.events, await (await fake.start()).done, "skills/");
+    await assert.rejects(fake.start(), /^Error: unsupported: agy settings too large to verify: skills\/$/);
+    assert.deepEqual(await fake.transcript(), []);
+    // The fake logs every launch here, `agy mcp list` included.
+    assert.equal(existsSync(join(fake.cwd, "transcript.ndjson.env")), false);
   });
 }
+
+test("agy fails a skills tree that grows past 2000 entries during the run", async t => {
+  const fake = await harness(t, { turns: [{ settingsWrite: { path: "config/skills/new", op: "write" } }] });
+  const skills = join(fake.cwd, ".gemini/config/skills");
+  await mkdir(skills, { recursive: true });
+  for (let i = 0; i < 2000; i++) await writeFile(join(skills, String(i)), "");
+  assertSettingsChanged(fake.events, await (await fake.start({ kind: "implement" })).done, "skills/");
+});
 
 test("settingsFingerprint hashes a symlinked config file's target", async t => {
   const fake = await harness(t, {});
