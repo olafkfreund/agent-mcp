@@ -940,6 +940,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   };
   const manager = new RunManager({
     config, adapters, stateDir: stateDir(),
+    reconcileOnStart: false, // serve() reconciles below, before its first prune
     onFinished: (fields) => {
       if (shown.delete(fields.run_id)) return;
       queued.push(fields);

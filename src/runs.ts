@@ -2619,16 +2619,25 @@ export class RunManager {
   }
 
   private async pruneRuns(cutoff: number, at: number, dryRun: boolean | undefined, hooks?: PruneHooks): Promise<number> {
+    // Never follow a symlinked directory out of the store, as in pruneFiles().
+    const found = await lstat(this.directory).catch(() => undefined);
+    if (!found?.isDirectory()) return 0;
     const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw new Error("the run store could not be read");
     });
+    const valid = entries.filter((entry) => entry.isDirectory() && validId.test(entry.name));
+    let group: Awaited<ReturnType<RunManager["expired"]>>[] = [];
     let count = 0;
-    for (const entry of entries) {
+    for (const [i, entry] of valid.entries()) {
       if (this.now() >= at) break;
-      if (!entry.isDirectory() || !validId.test(entry.name)) continue;
+      // Read in groups, not all runs first: a slow store would use up the deadline before the first removal.
+      if (i % READ_CONCURRENCY === 0) {
+        group = await Promise.all(valid.slice(i, i + READ_CONCURRENCY)
+          .map(({ name }) => this.expired(join(this.directory, name), name, cutoff)));
+      }
       const dir = join(this.directory, entry.name);
-      const seen = await this.expired(dir, entry.name, cutoff);
+      const seen = group[i % READ_CONCURRENCY];
       if (!seen) continue;
       if (dryRun) {
         count++;

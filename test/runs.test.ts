@@ -1649,6 +1649,46 @@ test("prune follows a reloaded retain_days, and two pruners count one run once",
   assert.deepEqual(await left(), []);
 });
 
+test("a symlinked runs folder is not pruned", async (t) => {
+  const { root, runs, at, plant, manage, left } = await pruneStore(t);
+  for (const id of ["one", "two"]) await plant(id, { state: "succeeded", created_at: at(41), finished_at: at(40) });
+  const outside = join(root, "outside");
+  await rename(runs, outside);
+  await symlink(outside, runs);
+  assert.equal((await manage().prune({ dryRun: true })).runs, 0);
+  assert.equal((await manage().prune()).runs, 0);
+  assert.deepEqual(await left(), ["one", "two"]);
+  await rm(runs);
+  assert.equal((await manage().prune()).runs, 0, "a missing runs folder counts nothing");
+});
+
+test("a prune past its deadline claims nothing", async (t) => {
+  const { stateDir, at, plant, left } = await pruneStore(t);
+  for (let i = 0; i < 40; i++) await plant(`old-${i}`, { state: "succeeded", created_at: at(41), finished_at: at(40) });
+  let clock = at(0);
+  const manager = new RunManager({
+    config, adapters: new Map(), stateDir, now: () => clock, reconcileOnStart: false, createStore: false,
+  });
+  const reader = manager as unknown as { expired(...args: unknown[]): Promise<unknown> };
+  const expired = reader.expired;
+  let reads = 0;
+  reader.expired = function (...args) {
+    reads++;
+    return expired.apply(this, args);
+  };
+  assert.equal((await manager.prune({ deadlineAt: clock })).runs, 0);
+  assert.equal(reads, 0);
+  assert.equal((await left()).length, 40);
+
+  // The time runs out during the first claim: that run goes, and no other run of its group is claimed.
+  const claims: string[] = [];
+  const hooks = { afterClaim: async (id: string) => { claims.push(id); clock += 1000; } };
+  assert.equal((await manager.prune({ deadlineAt: clock + 1000, hooks })).runs, 1);
+  assert.equal(claims.length, 1);
+  assert.equal(reads, 17, "one group of 16, and the second look at the claimed run");
+  assert.equal((await left()).length, 39);
+});
+
 test("a dry run leaves an orphaned running record untouched", async (t) => {
   const { runs, at, plant, manage } = await pruneStore(t);
   await plant("orphan", {

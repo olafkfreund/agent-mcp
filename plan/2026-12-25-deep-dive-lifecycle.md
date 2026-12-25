@@ -428,6 +428,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
   by then, and the run keeps its failure; otherwise two runs could resume one session through that gap. One test more than named.
 - Step 9: `test/agy-acp.test.ts` "a concurrent resume cannot copy …" starts its second run from a second `RunManager` on the same
   state: one server now refuses it with `session_busy`. Its assertions are unchanged. `test/configure.test.ts` lists both fields.
+- Step 10: the deadline test uses its 40 runs twice: with the deadline already past, and with the time running out during the first
+  claim. The second part also counts the reads (one group of 16), so it proves the grouping.
 
 ## Evidence
 
@@ -449,6 +451,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 8: `node --test --test-name-pattern="queued run" test/runs.test.ts` → 7 pass, 0 fail; `runs` → 342 pass, 0 fail, none skipped; `policy`, `project`, `server`, `follow`, `notify`, `agy-acp`, `package` and `crash-recovery` → 30, 8, 72, 14, 5, 149, 8 and 3 pass, 0 fail; lint and both `tsc --noEmit` clean
 - 9 red: `node --test --test-name-pattern="session in use|full queue|waits too long" test/runs.test.ts`, old `src/runs.ts` with the two config fields → 5 failed: both parallel resumes `running`, a resume beside a queued one admitted, a retry on a session taken meanwhile, a run beyond the limit admitted, and the waiting run never `timed_out`; `test/config.test.ts` and `test/configure.test.ts`, old `src/config.ts` → 1 failed each. The chained review test guards the exemption and passed; it fails with either `!link` taken out
 - 9: `node --test test/config.test.ts test/configure.test.ts` → 42 pass, 0 fail; `--test-name-pattern="session in use|full queue|waits too long"` → 7 pass, 0 fail; `runs` → 348 pass, 0 fail, none skipped; `agy-acp`, `server`, `follow`, `notify`, `project`, `package`, `cli`, `schema-check`, `crash-recovery`, `codex`, `claude`, `agy`, `policy` and `offline-e2e` → 149, 72, 14, 5, 8, 8, 67, 3, 3, 116, 42, 32, 30 and 14 pass, 0 fail, 1 skipped (real binary); lint and both `tsc --noEmit` clean
+- 10 red: `node --test --test-name-pattern="symlinked runs folder|past its deadline claims" test/runs.test.ts` and `node --test --test-name-pattern="recovery pass at start" test/server.test.ts`, old sources → 2 and 1 failed: both runs behind the link counted for removal (2 instead of 0), 2 reads instead of 17, and 2 recovery passes instead of 1. The claim limit guards unchanged behaviour: with the deadline checked once per group only, 16 runs are claimed instead of 1
+- 10: `node --test test/prune-claims.test.ts` → 15 pass, `--test-name-pattern="prun" test/runs.test.ts` → 46 pass, `--test-name-pattern="recovery pass at start" test/server.test.ts` → 1 pass, 0 fail; `runs`, `server`, `follow`, `notify`, `crash-recovery`, `cli` and `package` → 350, 73, 14, 5, 3, 67 and 8 pass, 0 fail, none skipped; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

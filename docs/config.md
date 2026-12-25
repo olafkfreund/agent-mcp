@@ -698,6 +698,10 @@ Under `$XDG_STATE_HOME/agent-mcp/` (`~/.local/state/agent-mcp/` by default):
 - `config-previews/<id>.json`: saved merge patches and their base hashes.
   Preview files are private (mode 0600) and expire after one hour.
 
+To keep the state on another disk, make the whole `agent-mcp` folder a symlink or
+set `XDG_STATE_HOME`. Do not link `runs/` alone: a symlinked `runs/` is never
+pruned, so its old runs stay.
+
 ## Environment variables
 
 | Variable | Use |
