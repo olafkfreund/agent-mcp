@@ -11,10 +11,16 @@ export async function readJson<T>(path: string): Promise<T | undefined> {
   }
 }
 
-export async function atomicMeta(dir: string, meta: Meta | BatchRecord, filename = "meta.json"): Promise<void> {
+/** `flush`: on the disk before the rename, so a power loss cannot leave an empty record. One disk sync per call. */
+export async function atomicMeta(dir: string, meta: Meta | BatchRecord, filename = "meta.json", flush = false): Promise<void> {
   const temp = join(dir, `${randomUUID()}.tmp`);
-  await writeFile(temp, JSON.stringify(meta), { mode: 0o600 });
-  await rename(temp, join(dir, filename));
+  try {
+    await writeFile(temp, JSON.stringify(meta), { mode: 0o600, flush });
+    await rename(temp, join(dir, filename));
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
+  }
 }
 
 /**

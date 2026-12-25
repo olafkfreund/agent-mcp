@@ -61,7 +61,8 @@ protected path, or is unwritable, apply leaves the file in place.
 The MCP tool returns redacted JSON for the base settings. Use it to update
 the declaration in the owning configuration manager, for example the Nix
 configuration that generated a Home Manager symlink. Preserve any values
-that the tool redacted.
+that the tool redacted. For the module this repository ships, see
+[Home Manager](install.md#home-manager).
 
 ## Threat model
 

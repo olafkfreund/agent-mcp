@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { guardHash } from "../src/probes.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
-import { configSchema } from "../src/config.ts";
+import { configFiles, configSchema, loadConfig } from "../src/config.ts";
+import { gitEnv } from "../src/git-env.ts";
 import {
-  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
-  verdict,
+  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, scratchObjects, selfOwner, snapshot,
+  verdict, withReapLock,
   openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
@@ -51,8 +52,9 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout.trimEnd();
 }
 
-async function repo(t: TestContext) {
-  const root = await scratch(t);
+async function repo(t: TestContext, folder = "") {
+  const root = join(await scratch(t), folder);
+  await mkdir(root, { recursive: true });
   const primary = join(root, "primary");
   const cwd = join(root, "linked");
   await git(root, "init", "--initial-branch=base", primary);
@@ -289,6 +291,37 @@ test("the snapshot sees a same-size edit made in the same second as the index (r
   assert.notEqual(edited.tree, clean.tree);
 });
 
+test("snapshots with a scratch folder add nothing to the repository's object store", async (t) => {
+  const { root, primary, cwd, tracked } = await repo(t, 'a "quoted": folder');
+  const store = async () => (await readdir(join(primary, ".git", "objects"), { recursive: true })).sort();
+  const listed = await store();
+  await writeFile(join(cwd, "untracked"), "never stored\n");
+  const dir = join(root, "objects");
+  const objects = await scratchObjects(cwd, dir);
+  assert.equal(lstatSync(dir).mode & 0o777, 0o700);
+  const before = await snapshot(cwd, [], objects);
+  const first = await readdir(dir, { recursive: true });
+  const again = await snapshot(cwd, [], objects);
+  assert.deepEqual(again, before);
+  assert.deepEqual(await readdir(dir, { recursive: true }), first, "the second snapshot reuses the first one's objects");
+  await writeFile(tracked, "edited\n");
+  const after = await snapshot(cwd, [], objects);
+  assert.deepEqual(await store(), listed);
+  // The same trees as without the folder, which still writes to the repository.
+  assert.deepEqual(await snapshot(cwd), after);
+  assert.notDeepEqual(await store(), listed);
+});
+
+test("no scratch folder outside git, or for a store whose path git cannot read from the environment", async (t) => {
+  const root = await scratch(t);
+  const dir = join(root, "objects");
+  assert.equal(await scratchObjects(root, dir), undefined);
+  const cwd = join(root, "control\u0001character");
+  await git(root, "init", cwd);
+  assert.equal(await scratchObjects(cwd, dir), undefined);
+  assert.equal(existsSync(dir), false);
+});
+
 test("verdict uses the content baseline and checks the branch, HEAD and real index", async (t) => {
   const { cwd, tracked } = await repo(t);
   const clean = await snapshot(cwd);
@@ -419,6 +452,33 @@ test("a backend's relocated config directory reaches only that backend", () => {
   assert.equal(childEnv(parent, "agy", defaults, 0).CLAUDE_CONFIG_DIR, undefined);
 });
 
+test("a nested server loads the parent's overlay on every backend", async (t) => {
+  const root = await scratch(t);
+  const guards = [{ path: "/owner/guard", kind: "file" }];
+  await writeFile(join(root, "overlay.json"), JSON.stringify({ policy: {
+    max_depth: 1, protected_paths: ["/owner/live"], required_guards: { claude: guards },
+  } }));
+  // Relative to this process's folder: the child starts in another one.
+  const relativePath = relative(process.cwd(), join(root, "overlay.json"));
+  for (const backend of ["claude", "codex", "agy"]) {
+    for (const value of [join(root, "overlay.json"), relativePath, "~/overlay.json"]) {
+      const parent = { HOME: root, XDG_CONFIG_HOME: root, AGENT_MCP_CONFIG: value };
+      // extra_env is the old workaround: its raw copy must not win.
+      const config = configSchema.parse({ backends: { [backend]: { extra_env: ["AGENT_MCP_CONFIG"] } } });
+      for (const settings of [defaults, config]) {
+        const env = childEnv(parent, backend, settings, 0);
+        assert.equal(env.AGENT_MCP_CONFIG, configFiles(parent)[1], `${backend} ${value}`);
+        const { policy } = loadConfig(env);
+        assert.equal(policy.max_depth, 1);
+        assert.deepEqual(policy.protected_paths, ["/owner/live"]);
+        assert.deepEqual(policy.required_guards.claude, guards);
+      }
+    }
+    assert.ok(!("AGENT_MCP_CONFIG" in childEnv({ HOME: root }, backend, defaults, 0)));
+    assert.ok(!("AGENT_MCP_CONFIG" in childEnv({ HOME: root, AGENT_MCP_CONFIG: "" }, backend, defaults, 0)));
+  }
+});
+
 test("secret names never reach the fake backend, even through markers or extra_env", async (t) => {
   const cwd = await scratch(t);
   const { adapter, spec } = capture(cwd);
@@ -459,6 +519,165 @@ test("ownerState distinguishes live, gone and unknown owners", { skip: process.p
   child.stdin.end();
   assert.deepEqual(await exited, [0, null]);
   assert.equal(ownerState({ pid, start_time: childStart }), "gone");
+});
+
+test("an owner from another PID namespace or machine is not judged by its pid", { skip: process.platform !== "linux" }, () => {
+  const live = { pid: process.pid, start_time: processIdentity(process.pid)!.start_time! };
+  const dead = { ...live, start_time: "0" };
+  const here = { boot: "b1", ns: "n1", machine: "m1" };
+  type Where = Partial<typeof here>;
+  // "pid": the answer follows the process, as for an owner without the three values.
+  const cases: [string, Where, Where, "pid" | "gone" | "unknown"][] = [
+    ["an older record", {}, here, "pid"],
+    ["the same place", here, here, "pid"],
+    ["the same place, a machine id on one side", { boot: "b1", ns: "n1" }, here, "pid"],
+    ["another namespace", { ...here, ns: "n2" }, here, "unknown"],
+    ["a namespace only in the record", here, { boot: "b1", machine: "m1" }, "unknown"],
+    ["a namespace only here", { boot: "b1", machine: "m1" }, here, "unknown"],
+    ["a boot only in the record", here, { ns: "n1", machine: "m1" }, "unknown"],
+    ["a boot only here", { ns: "n1", machine: "m1" }, here, "unknown"],
+    ["no boot on either side", { ns: "n1" }, { ns: "n1" }, "pid"],
+    ["no boot on either side, another namespace", { ns: "n2" }, { ns: "n1" }, "unknown"],
+    ["this machine before a restart", { ...here, boot: "b0" }, here, "gone"],
+    ["this machine before a restart, another namespace", { ...here, boot: "b0", ns: "n2" }, here, "gone"],
+    ["another boot, no machine on either side", { boot: "b0", ns: "n1" }, { boot: "b1", ns: "n1" }, "pid"],
+    ["another machine", { boot: "b0", ns: "n1", machine: "m2" }, here, "unknown"],
+    ["another boot, a machine only in the record", { ...here, boot: "b0" }, { boot: "b1", ns: "n1" }, "unknown"],
+    ["another boot, a machine only here", { boot: "b0", ns: "n1" }, here, "unknown"],
+  ];
+  for (const [name, record, self, expected] of cases) {
+    assert.deepEqual([live, dead].map((owner) => ownerState({ ...owner, ...record }, { ...live, ...self })),
+      expected === "pid" ? ["alive", "gone"] : [expected, expected], name);
+  }
+});
+
+test("selfOwner names the boot, the PID namespace and a hash of the machine id", { skip: process.platform !== "linux" }, () => {
+  const read = (path: string) => { try { return readFileSync(path, "utf8").trim() || undefined; } catch { return undefined; } };
+  const machine = read("/etc/machine-id");
+  assert.deepEqual(selfOwner(), {
+    pid: process.pid, start_time: processIdentity(process.pid)!.start_time,
+    boot: read("/proc/sys/kernel/random/boot_id"), ns: readlinkSync("/proc/self/ns/pid"),
+    ...(machine && { machine: createHash("sha256").update(`agent-mcp:${machine}`).digest("hex").slice(0, 32) }),
+  });
+});
+
+test("a .reap marker names its owner's boot, namespace and machine", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  const { start_time, boot, ns, machine } = selfOwner();
+  const suffix = (from: string | undefined, space = ns?.replace(/\D/g, "")) => `.${from ?? "-"}.${space}.${machine ?? "-"}`;
+  let names: string[] = [];
+  assert.equal(withReapLock(lock, () => { names = readdirSync(`${lock}.reap`); return true; }), true);
+  assert.equal(names.length, 1);
+  assert.ok(names[0]!.startsWith(`${process.pid}-${start_time}-`) && names[0]!.endsWith(suffix(boot)), names[0]);
+  for (const [name, start, end, taken] of [
+    ["older form, live", start_time, "", false],
+    ["older form, dead", "0", "", true],
+    ["live", start_time, suffix(boot), false],
+    ["dead", "0", suffix(boot), true],
+    ["dead here, but from another namespace", "0", suffix(boot, "1"), false],
+    ["dead here, but its boot is not known", "0", suffix(undefined), false],
+    ["before a restart", start_time, suffix(randomUUID()), machine !== undefined],
+    ["damaged", "0", ".x", false],
+  ] as const) {
+    await rm(`${lock}.reap`, { recursive: true, force: true });
+    mkdirSync(`${lock}.reap`);
+    writeFileSync(join(`${lock}.reap`, `${process.pid}-${start}-${randomUUID()}${end}`), "");
+    assert.equal(withReapLock(lock, () => true), taken, name);
+  }
+});
+
+test("a release leaves a lock that someone else took", { skip: process.platform !== "linux" }, async (t) => {
+  const { cwd } = await repo(t);
+  const lock = join(await git(cwd, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  const take = async (run_id: string) => {
+    const workspace = await checkWorkspace("implement", cwd, defaults, { ...selfOwner(), run_id });
+    assert.ok(!workspace.workspace_unverified && workspace.release);
+    return workspace.release;
+  };
+  const first = await take("first");
+  await rm(lock);
+  const second = await take("second");
+  await first();
+  assert.equal(JSON.parse(await readFile(lock, "utf8")).run_id, "second");
+  await second();
+  await assert.rejects(readFile(lock), { code: "ENOENT" });
+  // A lock that is already gone is no error.
+  const third = await take("third");
+  await rm(lock);
+  await third();
+});
+
+test("an empty lock file is replaced", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  writeFileSync(lock, "");
+  // It names no run, so the recovery of one run leaves it.
+  assert.equal(removeStaleLock(lock, "run"), false);
+  assert.equal(lstatSync(lock).size, 0);
+  assert.equal(lockHeld(root), false);
+  await acquireLock(root, { ...selfOwner(), run_id: "next" });
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).run_id, "next");
+  assert.deepEqual(readdirSync(root), ["agent-mcp.lock"]);
+});
+
+test("an empty lock file under a held .reap stays", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  writeFileSync(lock, "");
+  assert.equal(withReapLock(lock, () => {
+    assert.equal(lockHeld(root), true);
+    assert.equal(removeStaleLock(lock), false);
+    return true;
+  }), true);
+  mkdirSync(`${lock}.reap`);
+  assert.equal(lockHeld(root), true);
+  await assert.rejects(acquireLock(root), { reason: "worktree_locked" });
+  assert.equal(lstatSync(lock).size, 0);
+});
+
+test("an empty lock file that changes before it is removed stays", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  const next = join(root, "next");
+  const make = fs.mkdirSync;
+  t.after(() => { fs.mkdirSync = make; syncBuiltinESMExports(); });
+  // Taking `.reap` is the moment between the two looks.
+  fs.mkdirSync = ((path: string, options: object) => {
+    if (path === `${lock}.reap`) fs.renameSync(next, lock);
+    return make(path, options);
+  }) as typeof fs.mkdirSync;
+  syncBuiltinESMExports();
+  for (const content of ["taken", ""]) {
+    writeFileSync(lock, "");
+    writeFileSync(next, content);
+    const { ino } = lstatSync(next);
+    assert.equal(removeStaleLock(lock), false);
+    assert.equal(lstatSync(lock).ino, ino);
+  }
+});
+
+test("a damaged lock file still counts as held", async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  const empty = join(root, "empty");
+  writeFileSync(empty, "");
+  for (const [name, arrange] of [
+    ["cut JSON", () => writeFileSync(lock, "{")],
+    ["a line break", () => writeFileSync(lock, "\n")],
+    ["zero bytes on disk", () => writeFileSync(lock, Buffer.alloc(80))],
+    ["null", () => writeFileSync(lock, "null")],
+    ["a link to an empty file", () => symlink(empty, lock)],
+    ["a folder", () => mkdirSync(lock)],
+  ] as const) {
+    await rm(lock, { recursive: true, force: true });
+    await arrange();
+    const { ino } = lstatSync(lock);
+    assert.equal(lockHeld(root), true, name);
+    assert.equal(removeStaleLock(lock), false, name);
+    await assert.rejects(acquireLock(root), { reason: "worktree_locked" }, name);
+    assert.equal(lstatSync(lock).ino, ino, name);
+  }
 });
 
 test("a live owner hidden by procfs keeps its worktree lock", { skip: process.platform !== "linux" }, async (t) => {
@@ -658,4 +877,61 @@ test("a file swapped after the open is noticed, and a growing one is read only u
   await rename(path, join(root, "b"));
   await writeFile(path, "other");
   assert.equal(await openedIs(handle, opened, path), false);
+});
+
+test("a committed folder shaped like a git directory cannot give git commands to run", async (t) => {
+  const { root, primary } = await repo(t);
+  const proof = join(root, "proof");
+  const crafted = join(primary, "tools", "checker");
+  for (const dir of ["objects", "refs", "info", "src"]) await mkdir(join(crafted, dir), { recursive: true });
+  await writeFile(join(crafted, "HEAD"), "ref: refs/heads/main\n");
+  await writeFile(join(crafted, "config"),
+    `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n[filter "x"]\n\tclean = "touch '${proof}'; cat"\n`);
+  await writeFile(join(crafted, "info", "attributes"), "* filter=x\n");
+  for (const dir of ["objects", "refs", "src"]) await writeFile(join(crafted, dir, "keep"), "");
+  await git(primary, "add", "-A");
+  await git(primary, "commit", "-m", "crafted");
+
+  for (const cwd of [crafted, join(crafted, "src")]) {
+    const shot = await snapshot(cwd);
+    assert.ok(!existsSync(proof), "the committed filter ran");
+    assert.deepEqual(shot, { workspace_unverified: true });
+    for (const kind of ["ask", "implement"] as const) {
+      await assert.rejects(checkWorkspace(kind, cwd, defaults), { reason: "invalid_cwd", message: /bare git repository/ });
+    }
+  }
+  const bare = join(root, "bare.git");
+  await git(root, "init", "--bare", bare);
+  await assert.rejects(checkWorkspace("ask", bare, defaults), { reason: "invalid_cwd" });
+  assert.deepEqual(await checkWorkspace("ask", join(primary, ".git"), defaults), { workspace_unverified: true });
+  assert.ok(!existsSync(proof));
+});
+
+test("git is never looked up through an empty or relative PATH entry", async (t) => {
+  const { root, cwd } = await repo(t);
+  const proof = join(root, "proof");
+  const bin = join(cwd, "node_modules", ".bin");
+  await mkdir(bin, { recursive: true });
+  for (const dir of [cwd, bin]) await writeFile(join(dir, "git"), `#!/bin/sh\ntouch '${proof}'\n`, { mode: 0o700 });
+  const before = { path: process.env.PATH!, cwd: process.cwd() };
+  t.after(() => {
+    process.env.PATH = before.path;
+    process.chdir(before.cwd);
+  });
+  process.chdir(cwd);
+  const real = before.path.split(delimiter).filter((dir) => dir.startsWith("/")).join(delimiter);
+  for (const first of ["./node_modules/.bin", "node_modules/.bin", ""]) {
+    process.env.PATH = `${first}:${real}`;
+    const shot = await snapshot(cwd).catch(() => undefined);
+    assert.ok(!existsSync(proof), `a git from ${JSON.stringify(first)} ran`);
+    assert.equal(shot?.workspace_unverified, false);
+    assert.equal(gitEnv().PATH, real);
+  }
+  // An empty PATH means the current folder; an unset one means the system's default folders.
+  for (const path of ["node_modules/.bin", ""]) {
+    process.env.PATH = path;
+    await snapshot(cwd).catch(() => {});
+    assert.ok(!existsSync(proof), `a git from PATH=${JSON.stringify(path)} ran`);
+    assert.ok(!("PATH" in gitEnv()));
+  }
 });

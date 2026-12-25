@@ -202,6 +202,19 @@
       "batch_id"
     ]
   },
+  "batch_cancel": {
+    "type": "object",
+    "properties": {
+      "batch_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      }
+    },
+    "required": [
+      "batch_id"
+    ]
+  },
   "run_status": {
     "type": "object",
     "properties": {
@@ -225,7 +238,8 @@
         "type": "string",
         "enum": [
           "event",
-          "terminal"
+          "terminal",
+          "any"
         ]
       }
     },
@@ -298,13 +312,28 @@
           "succeeded",
           "failed",
           "cancelled",
-          "timed_out"
+          "timed_out",
+          "active"
         ]
       },
       "limit": {
         "type": "integer",
         "minimum": 1,
         "maximum": 200
+      },
+      "cwd": {
+        "type": "string"
+      },
+      "backend": {
+        "type": "string"
+      },
+      "kind": {
+        "type": "string",
+        "enum": [
+          "implement",
+          "review",
+          "ask"
+        ]
       }
     }
   },

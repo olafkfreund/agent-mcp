@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { execFile, fork, spawn } from "node:child_process";
+import { execFile, fork, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,7 +14,11 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, loadConfig } from "../src/config.ts";
-import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
+import { capFor, processIdentity, resolveModel, selfOwner } from "../src/policy.ts";
+import { readAll } from "../src/route-memory.ts";
+import { aggregate } from "../src/report.ts";
+import { diffSize } from "../src/diff.ts";
+import { progress } from "../src/report.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
@@ -42,6 +48,7 @@ const live = (pid: number) => {
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
   ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta"
+  | "unsavedRetryMs" | "onFinished" | "killAfterMs"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -53,7 +60,8 @@ async function setup(t: TestContext, adapter: Adapter, options: Pick<
     for (const run of await manager.list(deadline())) {
       await manager.cancel(run.run_id, deadline());
     }
-    await rm(root, { recursive: true, force: true });
+    // A late write must not fail this hook: the hooks after it would be skipped, and a timer of theirs keeps the file alive.
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const request = { backend: "agy", kind: "ask", prompt: "run manager test", cwd, wait_s: 0 } satisfies RunRequest;
   return { root, stateDir, cwd, manager, adapters, request };
@@ -369,7 +377,7 @@ test("a refused run retains only metadata and is excluded from usage reports", a
     run_id, request: { backend: "agy", kind: "ask", cwd: await realpath(request.cwd), role: "explorer", timeout_s: config.policy.default_timeout_s },
     model: "", state: "failed", reason: "backend_unverified", refused: true, gate,
     created_at: meta.created_at, finished_at: meta.created_at,
-    owner: { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null }, server_id: "first",
+    owner: selfOwner(), server_id: "first",
   });
   const listed = await manager.list(deadline());
   assert.equal(listed.length, 1);
@@ -973,13 +981,30 @@ test("terminal status waits a second through a queued run's start and first even
   assert.equal(queued.state, "queued");
 
   const started = performance.now();
-  const poll = manager.status(idOf(queued), { ...deadline(), wait_s: 1, until: "terminal" });
+  const poll = manager.status(idOf(queued), { ...deadline(), after_event: 0, wait_s: 1, until: "terminal" });
   await sleep(50);
   manager.useConfig(config, adapters);
   const status = await poll;
   assert.equal(status?.state, "running");
   assert.ok(performance.now() - started >= 950);
   assert.deepEqual(status.events, [{ t: 1, type: "message_delta" }]);
+});
+
+test("usage report counts the models that answered, and only names that pass the stored test", () => {
+  const record = (model_used?: string) => ({
+    state: "succeeded", finished_at: 1, model: "opus", request: { backend: "claude" }, result: { model_used },
+  }) as unknown as Meta;
+  const [group, ...rest] = aggregate(
+    [record("claude-opus-a"), record("claude-opus-b"), record("not a name")], 0, 2,
+  ).groups;
+  assert.deepEqual([rest.length, group?.model, group?.runs, group?.models_used],
+    [0, "opus", 3, Object.assign(Object.create(null), { "claude-opus-a": 1, "claude-opus-b": 1 })]);
+  // Names every object inherits pass the stored test too.
+  for (const name of ["constructor", "__proto__"]) {
+    const used = aggregate([record(name), record(name)], 0, 2).groups[0]?.models_used;
+    assert.equal(JSON.stringify(used), `{"${name}":2}`);
+  }
+  assert.ok(!("models_used" in aggregate([record()], 0, 2).groups[0]!));
 });
 
 test("usage report aggregates the whole retained window by backend, model and tier", async (t) => {
@@ -1005,7 +1030,7 @@ test("usage report aggregates the whole retained window by backend, model and ti
   const oldest = await write("oldest", {
     tier: "economy", escalated_from: "absent-parent", finished_at: since,
     request: { ...meta.request, prompt: "PRIVATE-PROMPT" },
-    result: { usage: { input_tokens: 0, total_tokens: 8 } },
+    result: { usage: { input_tokens: 0, total_tokens: 8, cached_input_tokens: 4 } },
   });
   await writeFile(join(oldest, "final.md"), "PRIVATE-ANSWER");
   await writeFile(join(oldest, "events.ndjson"), "PRIVATE-EVENT");
@@ -1038,7 +1063,7 @@ test("usage report aggregates the whole retained window by backend, model and ti
   const absent = { sum: null, observed_runs: 0 };
   const single = (backend: string, model: string, tier: string | null) => ({
     backend, model, tier, runs: 1, passed: 1, escalations: 0, pass_rate: 1, escalation_rate: 0,
-    tokens: { input_tokens: absent, output_tokens: absent, total_tokens: absent },
+    tokens: { input_tokens: absent, output_tokens: absent, total_tokens: absent, cached_input_tokens: absent },
   });
   const zero = single("agy", "fake-model", "Z");
   assert.deepEqual(report, {
@@ -1052,7 +1077,7 @@ test("usage report aggregates the whole retained window by backend, model and ti
         runs: 4, passed: 1, escalations: 1, pass_rate: 0.25, escalation_rate: 0.25,
         tokens: {
           input_tokens: { sum: 7, observed_runs: 2 }, output_tokens: { sum: 2, observed_runs: 2 },
-          total_tokens: { sum: 8, observed_runs: 1 },
+          total_tokens: { sum: 8, observed_runs: 1 }, cached_input_tokens: { sum: 4, observed_runs: 1 },
         },
       },
       single("codex", "fake-model", null),
@@ -1134,6 +1159,39 @@ for (const leaderGone of [false, true]) test(`reconciliation terminates an orpha
   await keepAlive;
 });
 
+const UNSHARE = ["--user", "--pid", "--fork", "--mount-proc"];
+test("a reader in another PID namespace leaves a live run alone", {
+  skip: !linux || spawnSync("unshare", [...UNSHARE, "true"]).status !== 0,
+}, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const { root, cwd, manager, stateDir, request } = await setup(t, adapter);
+  const implement = { ...request, kind: "implement", cwd: await linkedWorktree(root, cwd) } satisfies RunRequest;
+  const id = idOf(await manager.start(implement, deadline()));
+  await until(() => attempts.length, (count) => count === 1);
+  await statusIs(manager, id, "running");
+  const files = [join(stateDir, "runs", id, "meta.json"), join(stateDir, "active", id), (await metaOf(stateDir, id)).worktree_lock as string];
+  const read = () => Promise.all(files.map((path) => readFile(path, "utf8").catch(() => "missing")));
+  const before = await read();
+  const module = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const script = `
+    import { RunManager } from ${module("../src/runs.ts")};
+    import { fakeAdapter } from ${module("./fake-adapter.ts")};
+    const [stateDir, config, request] = process.argv.slice(1);
+    const manager = new RunManager({ config: JSON.parse(config), adapters: new Map([["agy", fakeAdapter()]]), stateDir });
+    await manager.reconcile();
+    const started = await manager.start(JSON.parse(request), { deadlineAt: Date.now() + 20_000 });
+    process.stdout.write(JSON.stringify(started), () => process.exit(0));
+  `;
+  const { stdout } = await exec("unshare", [
+    ...UNSHARE, process.execPath, "--input-type=module", "-e", script, stateDir, JSON.stringify(config), JSON.stringify(implement),
+  ], { env: { PATH: process.env.PATH, HOME: root, XDG_STATE_HOME: root }, timeout: 30_000 });
+  assert.equal(JSON.parse(stdout).reason, "worktree_locked", stdout);
+  assert.deepEqual(await read(), before);
+  attempts[0]!.end(SUCCESS);
+  await until(async () => (await metaOf(stateDir, id)).state, (state) => state !== "running");
+  assert.equal(existsSync(files[2]!), false);
+});
+
 test("implement takes a worktree lock, rejects concurrent access and replaces a stale lock", { skip: !linux }, async (t) => {
   const adapter = fakeAdapter({ args: ["--replay", replay, "--sleep", "250"] });
   const start = adapter.start;
@@ -1152,7 +1210,7 @@ test("implement takes a worktree lock, rejects concurrent access and replaces a 
   const input = { ...request, cwd: linked, kind: "implement" };
   const id = idOf(await manager.start(input, deadline()));
   const lockOwner = JSON.parse(await readFile(lock, "utf8"));
-  assert.deepEqual(lockOwner, { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: id });
+  assert.deepEqual(lockOwner, { ...selfOwner(), run_id: id });
   const refused = await manager.start(input, deadline());
   assert.deepEqual(refused, { run_id: idOf(refused), state: "failed", reason: "worktree_locked", refused: true });
   await statusIs(manager, id, "succeeded");
@@ -1228,12 +1286,12 @@ test("an inline result persists privately without leaking the prompt to metadata
   assert.deepEqual({ tier: listed.tier, escalated_from: listed.escalated_from }, labels);
   assert.equal(listed.model, "fake-model");
   assert.equal(listed.retried, undefined);
-  assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start({ ...request, prompt: "" }, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
   for (const invalid of [{ tier: "" }, { tier: "pro/fast" }, { tier: "x".repeat(65) },
     { escalated_from: "" }, { escalated_from: "../previous" }, { escalated_from: "x".repeat(129) },
     { resume_session: "--dangerously-bypass-approvals-and-sandbox" }, { resume_session: "a b" },
     { resume_session: "x\ny" }, { resume_session: "a".repeat(129) }]) {
-    assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request" });
+    assert.deepEqual(await manager.start({ ...request, ...invalid }, deadline()), { state: "failed", reason: "invalid_request", field: Object.keys(invalid)[0] });
   }
   assert.equal(start.mock.calls.length, 1);
   assert.equal((await manager.list(deadline())).length, 1);
@@ -1295,6 +1353,88 @@ test("only transient failures retry, at most once", async (t) => {
   }
 });
 
+function usageAdapter(attempts: { tokens?: number; event?: number; error?: string; hang?: boolean; throws?: boolean }[]) {
+  const adapter = fakeAdapter();
+  const calls = { count: 0 };
+  adapter.start = async (_spec, sink) => {
+    const attempt = attempts[Math.min(calls.count++, attempts.length - 1)];
+    const reported = attempt.event ?? attempt.tokens;
+    if (reported !== undefined) sink({ t: 1, type: "usage", usage: { total_tokens: reported } });
+    const done = deferred<BackendOutcome>();
+    if (!attempt.hang) {
+      done.resolve({
+        status: attempt.error ? "failed" : "succeeded", exit_code: attempt.error ? 1 : 0, signal: null, final_text: "done",
+        denied_actions: [], error: attempt.error, usage: attempt.tokens === undefined ? undefined : { total_tokens: attempt.tokens },
+      });
+    }
+    return {
+      pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: attempt.throws ? Promise.reject(new Error("adapter broke")) : done.promise,
+    };
+  };
+  return { adapter, calls };
+}
+
+test("a run's usage covers the attempt before a transient retry, and only what an outcome reported", async (t) => {
+  const failed = { tokens: 1200, error: "connecting to sandbox server" };
+  for (const [attempts, total, state = "succeeded"] of [
+    [[failed, { tokens: 15 }], 1215],
+    [[failed, {}], 1200],
+    // An adapter that throws returns no outcome, so its last report stands.
+    [[{ event: 900, throws: true }], 900, "failed"],
+    // Codex drops wrong figures on purpose: the event log never patches an outcome the adapter returned.
+    [[{ event: 900 }], undefined],
+  ] as const) {
+    const { manager, request, stateDir } = await setup(t, usageAdapter([...attempts]).adapter);
+    const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    assert.equal(meta.state, state);
+    assert.equal(meta.result.usage?.total_tokens, total);
+  }
+});
+
+test("a cancelled run the backend did not answer keeps its last reported usage", async (t) => {
+  for (const [attempts, total] of [
+    [[{ event: 900, hang: true }], 900],
+    // A retry that reported nothing yet: the first attempt counts once.
+    [[{ tokens: 1200, error: "connecting to sandbox server" }, { hang: true }], 1200],
+  ] as const) {
+    const { adapter, calls } = usageAdapter([...attempts]);
+    const { manager, request, stateDir } = await setup(t, adapter);
+    const id = idOf(await manager.start(request, deadline()));
+    await until(async () => calls.count, (count) => count === attempts.length);
+    await manager.cancel(id, deadline());
+    const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+    assert.deepEqual(meta.result.usage, { total_tokens: total });
+  }
+});
+
+test("a stop before the retry launches counts the failed attempt's usage once", async (t) => {
+  const { adapter, calls } = usageAdapter([{ tokens: 1200, error: "connecting to sandbox server" }]);
+  const version = adapter.version;
+  const entered = deferred<void>();
+  const released = deferred<void>();
+  adapter.version = async (binary) => {
+    if (calls.count === 1) {
+      entered.resolve();
+      await released.promise;
+    }
+    return version(binary);
+  };
+  const { root, cwd, manager, request, stateDir } = await setup(t, adapter);
+  const linked = join(root, "worker");
+  await git(cwd, "init", "-b", "base");
+  await git(cwd, "commit", "--allow-empty", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await entered.promise;
+  await manager.cancel(id, deadline(500));
+  released.resolve();
+  const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+  assert.equal(calls.count, 1);
+  assert.deepEqual(meta.result.usage, { total_tokens: 1200 });
+});
+
 test("a fork that got its session is not retried, one that never did is (#202), a compacting run never is (#209)", async (t) => {
   for (const [session, expected, extra] of [
     ["copy", 1, { fork: true }], [undefined, 2, { fork: true }], [undefined, 1, { compact: true }],
@@ -1341,7 +1481,8 @@ test("known adapter errors keep their code and everything else becomes backend_e
   const fixture = join(root, "error.ndjson");
   args.push("--replay", fixture);
   for (const [error, code] of [
-    ["approval_unanswered", "approval_unanswered"], ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
+    ["approval_unanswered", "approval_unanswered"], ["backend_start_timeout", "backend_start_timeout"],
+    ["cleanup_failed", "cleanup_failed"], ["interrupted", "interrupted"],
     ["owner_action: accept it once", "owner_action"], ["agent selection could not be verified", "agent_selection"],
     ["unknown agy agent: someone", "agent_selection"],
     ["unsupported: agy acp cannot resume", "unsupported"],
@@ -1447,7 +1588,7 @@ test("an output schema that doesn't compile is refused as invalid_request (#64)"
   const start = t.mock.method(adapter, "start");
   const { manager, request } = await setup(t, adapter);
   const refused = await manager.start({ ...request, output_schema: { $ref: "#/nope" } }, deadline());
-  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field: "output_schema" });
   assert.equal(start.mock.callCount(), 0);
   assert.equal((await manager.list(deadline())).length, 0);
 });
@@ -1474,7 +1615,7 @@ async function pruneStore(t: TestContext) {
 }
 
 async function waitStore(t: TestContext) {
-  const { runs, plant, manage } = await pruneStore(t);
+  const { runs, plant, manage, at } = await pruneStore(t);
   await plant("wait", { state: "running", created_at: 0 });
   const dir = join(runs, "wait");
   const finish = async () => {
@@ -1482,10 +1623,48 @@ async function waitStore(t: TestContext) {
     await rename(join(dir, "terminal.tmp"), join(dir, "meta.json"));
   };
   const manager = manage();
-  const wait = (after_event: number, wait_s = 0, until: "event" | "terminal" = "event") =>
-    manager.status("wait", { after_event, wait_s, until, deadlineAt: Infinity });
-  return { wait, finish, log: join(dir, "events.ndjson") };
+  const wait = (after_event?: number, wait_s = 0, until: "event" | "terminal" = "event", deadlineAt = Infinity) =>
+    manager.status("wait", { after_event, wait_s, until, deadlineAt });
+  return { wait, finish, manager, log: join(dir, "events.ndjson"), now: at(0) };
 }
+
+test("until terminal without a cursor returns the line count and no events", async (t) => {
+  const { log, wait } = await waitStore(t);
+  await writeFile(log, (JSON.stringify({ t: 1, type: "text" }) + "\n").repeat(250));
+  const bare = await wait(undefined, 0, "terminal");
+  assert.deepEqual([bare?.events, bare?.after_event], [[], 250]);
+  const first = await wait(0, 0, "terminal");
+  assert.deepEqual([first?.events.length, first?.after_event], [100, 100]);
+});
+
+test("a tick reads only the log lines it has not read", async (t) => {
+  const { log, manager } = await waitStore(t);
+  const call = JSON.stringify({ t: 1, type: "tool_call", name: "read" }) + "\n";
+  await writeFile(log, call + call);
+  const tail = { cursor: { offset: 0, partial: Buffer.alloc(0) }, activity: progress() };
+  assert.equal(await manager.describe("wait", tail), "running, 2 tool calls, last read");
+  await writeFile(log, "x".repeat(2 * call.length - 1) + "\n" + call);
+  assert.equal(await manager.describe("wait", tail), "running, 3 tool calls, last read");
+  // A page counts a damaged line and leaves out a partial last one.
+  await writeFile(log, call + "{torn\n" + call + '{"t":2');
+  const page = await manager.events("wait", 1, 10);
+  assert.deepEqual([page?.events.length, page?.total, page?.next], [1, 3, undefined]);
+});
+
+test("consecutive message deltas are one counted entry", async (t) => {
+  const { log, wait } = await waitStore(t);
+  const types = ["message_delta", "message_delta", "message_delta", "tool_call", "message_delta"];
+  await writeFile(log, types.map((type, t) => JSON.stringify({ t, type }) + "\n").join(""));
+  const status = await wait(0);
+  assert.deepEqual(status?.events, [{ t: 0, type: "message_delta", n: 3 }, { t: 3, type: "tool_call" }, { t: 4, type: "message_delta" }]);
+  assert.equal(status?.after_event, 5);
+});
+
+test("a poll ends before the tool deadline and keeps progress", async (t) => {
+  const { wait, now } = await waitStore(t);
+  const status = await wait(undefined, 3, "terminal", now + 2000);
+  assert.deepEqual(status?.progress, { tool_calls: 0 });
+});
 
 test("incremental wait reads an idle log less than twice", { skip: !linux }, async (t) => {
   const { log, wait } = await waitStore(t);
@@ -1548,6 +1727,14 @@ test("incremental wait sees a terminal state within 400ms after two idle seconds
   assert.ok(performance.now() - published < 400);
 });
 
+test("a record whose rename fails leaves no .tmp file", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-record-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, "meta.json"));
+  await assert.rejects(atomicMeta(dir, { run_id: "r" } as Meta), { code: "EISDIR" });
+  assert.deepEqual(await readdir(dir), ["meta.json"]);
+});
+
 test("prune removes only old runs in a persisted terminal state", async (t) => {
   const { root, runs, at, plant, manage, left } = await pruneStore(t);
   for (const state of ["succeeded", "failed", "cancelled", "timed_out"]) {
@@ -1603,6 +1790,46 @@ test("prune follows a reloaded retain_days, and two pruners count one run once",
   const counts = await Promise.all([manage(30, "a").prune(), manage(30, "b").prune()]);
   assert.equal(counts[0].runs + counts[1].runs, 20);
   assert.deepEqual(await left(), []);
+});
+
+test("a symlinked runs folder is not pruned", async (t) => {
+  const { root, runs, at, plant, manage, left } = await pruneStore(t);
+  for (const id of ["one", "two"]) await plant(id, { state: "succeeded", created_at: at(41), finished_at: at(40) });
+  const outside = join(root, "outside");
+  await rename(runs, outside);
+  await symlink(outside, runs);
+  assert.equal((await manage().prune({ dryRun: true })).runs, 0);
+  assert.equal((await manage().prune()).runs, 0);
+  assert.deepEqual(await left(), ["one", "two"]);
+  await rm(runs);
+  assert.equal((await manage().prune()).runs, 0, "a missing runs folder counts nothing");
+});
+
+test("a prune past its deadline claims nothing", async (t) => {
+  const { stateDir, at, plant, left } = await pruneStore(t);
+  for (let i = 0; i < 40; i++) await plant(`old-${i}`, { state: "succeeded", created_at: at(41), finished_at: at(40) });
+  let clock = at(0);
+  const manager = new RunManager({
+    config, adapters: new Map(), stateDir, now: () => clock, reconcileOnStart: false, createStore: false,
+  });
+  const reader = manager as unknown as { expired(...args: unknown[]): Promise<unknown> };
+  const expired = reader.expired;
+  let reads = 0;
+  reader.expired = function (...args) {
+    reads++;
+    return expired.apply(this, args);
+  };
+  assert.equal((await manager.prune({ deadlineAt: clock })).runs, 0);
+  assert.equal(reads, 0);
+  assert.equal((await left()).length, 40);
+
+  // The time runs out during the first claim: that run goes, and no other run of its group is claimed.
+  const claims: string[] = [];
+  const hooks = { afterClaim: async (id: string) => { claims.push(id); clock += 1000; } };
+  assert.equal((await manager.prune({ deadlineAt: clock + 1000, hooks })).runs, 1);
+  assert.equal(claims.length, 1);
+  assert.equal(reads, 17, "one group of 16, and the second look at the claimed run");
+  assert.equal((await left()).length, 39);
 });
 
 test("a dry run leaves an orphaned running record untouched", async (t) => {
@@ -1982,6 +2209,110 @@ test("an implement run that changes files stores its diff; one that changes noth
   assert.equal(await manager.diffText("bad.id"), undefined);
 });
 
+test("an implement result gives the size of its change (features-caller:7)", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let change: (cwd: string) => Promise<unknown> = async () => {};
+  adapter.start = async (spec, sink) => {
+    await change(spec.cwd);
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, request, stateDir } = await setup(t, adapter);
+  const linked = join(root, "linked");
+  await git(cwd, "init", "-b", "base");
+  await writeFile(join(cwd, "a.txt"), "1\n2\n3\n");
+  await writeFile(join(cwd, "moved"), "same content\n");
+  await writeFile(join(cwd, "blob"), Buffer.from([0, 1, 2]));
+  await git(cwd, "add", ".");
+  await git(cwd, "commit", "-m", "base");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const run = async (next: typeof change, state: RunState = "succeeded") => {
+    change = next;
+    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+    await statusIs(manager, id, state);
+    const result = await manager.result(id, deadline());
+    const file = join(stateDir, "runs", id, "diff.patch");
+    const bytes = result?.diff ? (await stat(file)).size : 0;
+    await git(linked, "add", ".");
+    await git(linked, "commit", "--allow-empty", "-m", "keep");
+    return { id, file, bytes, size: result?.diff_size };
+  };
+
+  const edit = await run((at) => writeFile(join(at, "a.txt"), "1\n3\n4\n5\n6\n"));
+  assert.deepEqual(edit.size, { added: 3, deleted: 1, bytes: edit.bytes });
+  const binary = await run(async (at) => {
+    await rename(join(at, "moved"), join(at, "renamed"));
+    await writeFile(join(at, "blob"), Buffer.from([0, 9, 9, 9]));
+  });
+  assert.deepEqual(binary.size, { added: 0, deleted: 0, bytes: binary.bytes });
+  const big = await run((at) => writeFile(join(at, "big"), `${"x".repeat(60)}\n`.repeat(20_000)));
+  assert.deepEqual(big.size, { added: 20_000, deleted: 0, bytes: big.bytes, cut: true });
+  assert.equal((await run(async () => {}, "failed")).size, undefined);
+
+  // A file of exactly 1 MiB is whole; a failed read or git call gives no size.
+  const tree = await git(linked, "rev-parse", "HEAD^{tree}");
+  const same = { workspace_unverified: false as const, branch: null, head: null, tree, indexTree: tree, indexEmpty: true };
+  const exact = join(root, "exact.patch");
+  await writeFile(exact, "x".repeat(1_048_576));
+  assert.deepEqual(await diffSize(linked, same, same, exact), { added: 0, deleted: 0, bytes: 1_048_576 });
+  assert.equal(await diffSize(linked, same, same, join(root, "missing")), undefined);
+  assert.equal(await diffSize(root, same, same, exact), undefined);
+
+  const metaFile = join(stateDir, "runs", edit.id, "meta.json");
+  const { diff_size, ...older } = JSON.parse(await readFile(metaFile, "utf8"));
+  assert.deepEqual(diff_size, edit.size);
+  await writeFile(metaFile, JSON.stringify(older));
+  const read = await manager.result(edit.id, deadline());
+  assert.ok(read?.diff && !("diff_size" in read));
+});
+
+/** Every name in a repository's object store. */
+const storedObjects = async (cwd: string) => (await readdir(join(cwd, ".git", "objects"), { recursive: true })).sort();
+
+test("a run adds no object to the repository and leaves no objects folder", { skip: !linux }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  const during: boolean[] = [];
+  adapter.start = async (spec, sink) => {
+    during.push(existsSync(join(spec.runDir, "objects")));
+    if (spec.kind === "implement") await writeFile(join(spec.cwd, "new.txt"), "NEW-LINE\n");
+    return start(spec, sink);
+  };
+  const { root, cwd, manager, stateDir, request } = await setup(t, adapter);
+  const linked = await linkedWorktree(root, cwd);
+  await writeFile(join(cwd, "untracked.txt"), "untracked\n");
+  const before = await storedObjects(cwd);
+  const ask = idOf(await manager.start(request, deadline()));
+  await statusIs(manager, ask, "succeeded");
+  assert.deepEqual(await storedObjects(cwd), before, "ask");
+  const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  assert.deepEqual(await storedObjects(cwd), before, "implement");
+  assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [{ status: "A", path: "new.txt" }]);
+  assert.match(await readFile(join(stateDir, "runs", id, "diff.patch"), "utf8"), /^\+NEW-LINE$/m);
+  assert.deepEqual(during, [true, true]);
+  for (const run of [ask, id]) assert.equal(existsSync(join(stateDir, "runs", run, "objects")), false);
+});
+
+test("an objects folder that cannot be removed does not cost the run its result", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = adapter.start;
+  let locked = "";
+  adapter.start = async (spec, sink) => {
+    locked = join(spec.runDir, "objects", "locked");
+    await mkdir(join(locked, "child"), { recursive: true });
+    await chmod(locked, 0o500);
+    return start(spec, sink);
+  };
+  const { cwd, manager, request } = await setup(t, adapter);
+  await git(cwd, "init", "-b", "base");
+  const id = idOf(await manager.start(request, deadline()));
+  const { state } = await until(async () => (await manager.get(id))!, ({ state }) => !["queued", "running"].includes(state));
+  assert.equal(existsSync(join(locked, "child")), true);
+  await chmod(locked, 0o700);
+  assert.equal(state, "succeeded");
+});
+
 test("captureDiff keeps exactly 1 MiB whole, cuts more with a marker, and leaves nothing on failure", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-diff-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2292,6 +2623,7 @@ test("web access follows the role, also into a chained review, and agy's block r
   await statusIs(manager, idOf(await manager.start({ ...input, backend: "claude", role: "explorer", kind: "ask", review_by: undefined }, deadline())), "succeeded");
   assert.deepEqual(own.map((spec) => spec.web), [true, undefined]);
   assert.ok(!Object.hasOwn(own[1], "web"));
+  assert.ok(!Object.hasOwn(own[1], "project_settings"));
   assert.deepEqual(specs.map((spec) => spec.web), [false]);
   assert.equal(parse({ worker: { agy: { model: "m", web: true } } }).success, false);
 });
@@ -2449,6 +2781,101 @@ test("reconcile stops an orphaned review before ending its reviewing parent with
   const [parent, child] = [await read("parent"), await read("child")];
   assert.deepEqual([parent.state, parent.review.state, parent.review.reason], ["succeeded", "failed", "server_exited"]);
   assert.deepEqual([child.state, child.reason], ["failed", "server_exited"]);
+});
+
+/** A shell that leads its own session, with a job in another process group of that session, both carrying a run id. */
+async function taggedSession(t: TestContext, run_id: string) {
+  const shell = spawn("bash", ["-c", "set -m; sleep 300 >/dev/null & echo $!; wait"], {
+    env: { PATH: process.env.PATH, AGENT_MCP_RUN_ID: run_id }, detached: true, stdio: ["ignore", "pipe", "ignore"],
+  });
+  const [line] = await once(shell.stdout.setEncoding("utf8"), "data") as [string];
+  const job = Number(line);
+  t.after(() => {
+    for (const group of [shell.pid!, job]) {
+      try { process.kill(-group, "SIGKILL"); } catch { /* gone */ }
+    }
+  });
+  return { shell: shell.pid!, job };
+}
+
+test("a record without owner.boot is recovered as before although a process with its id lives", { skip: !linux }, async (t) => {
+  const { runs, plant, manage } = await pruneStore(t);
+  const { shell, job } = await taggedSession(t, "old");
+  const owner = { pid: 2 ** 22 - 3, start_time: "1" };
+  const lock = join(runs, "..", "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ ...owner, run_id: "old" }));
+  await plant("old", {
+    state: "running", owner, created_at: 1, started_at: 1, worktree_lock: lock, request: { backend: "agy", kind: "implement", cwd: "/x" },
+  });
+  await manage().reconcile(deadline(8000));
+  const meta = JSON.parse(await readFile(join(runs, "old", "meta.json"), "utf8"));
+  assert.deepEqual([meta.state, meta.reason, existsSync(lock)], ["failed", "server_exited", false]);
+  assert.deepEqual([live(shell), live(job)], [true, true]);
+});
+
+for (const reviewing of [false, true]) {
+  test(`a dead server's ${reviewing ? "review" : "run"} whose process cannot be stopped keeps its record and the worktree`, { skip: !linux }, async (t) => {
+    const { root, stateDir, cwd, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+    const linked = await linkedWorktree(root, cwd);
+    const implement = { ...request, kind: "implement", cwd: linked } satisfies RunRequest;
+    const { job } = await taggedSession(t, reviewing ? "child" : "parent");
+    const owner = { ...selfOwner(), pid: 2 ** 22 - 3, start_time: "1" };
+    const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+    await writeFile(lock, JSON.stringify({ ...owner, run_id: "parent" }));
+    const plant = async (id: string, meta: Record<string, unknown>) => {
+      await mkdir(join(stateDir, "runs", id), { mode: 0o700 });
+      await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({ run_id: id, owner, created_at: 1, started_at: 1, ...meta }));
+      await mkdir(join(stateDir, "active"), { recursive: true, mode: 0o700 });
+      await writeFile(join(stateDir, "active", id), "");
+    };
+    await plant("parent", {
+      state: reviewing ? "reviewing" : "running", worktree_lock: lock, request: { ...implement, ...(reviewing && { review_by: "agy" }) },
+      ...(reviewing && { verdict: { status: "succeeded", workspace_unverified: false } }),
+    });
+    if (reviewing) await plant("child", { state: "running", review_of: "parent", request: { ...request, kind: "review", cwd: linked } });
+    const states = () => Promise.all((reviewing ? ["parent", "child"] : ["parent"]).map(async (id) => (await metaOf(stateDir, id)).state));
+
+    const refused = await manager.start(implement, deadline(8000));
+    assert.equal("reason" in refused && refused.reason, "worktree_locked");
+    assert.deepEqual([await states(), existsSync(lock), live(job)], [reviewing ? ["reviewing", "running"] : ["running"], true, true]);
+    process.kill(job, "SIGKILL");
+    await until(() => live(job), (alive) => !alive);
+    idOf(await manager.start(implement, deadline(8000)));
+    assert.deepEqual(await states(), reviewing ? ["succeeded", "failed"] : ["failed"]);
+  });
+}
+
+test("a dead server's run whose recorded group cannot be signalled holds only its own worktree", { skip: !linux }, async (t) => {
+  const { root, stateDir, cwd, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const linked = await linkedWorktree(root, cwd);
+  const free = join(root, "free");
+  await git(cwd, "worktree", "add", "-b", "free", free);
+  const sleeper = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
+  await once(sleeper, "spawn");
+  const kill = process.kill.bind(process);
+  t.after(() => { try { kill(-sleeper.pid!, "SIGKILL"); } catch { /* gone */ } });
+  const owner = { ...selfOwner(), pid: 2 ** 22 - 3, start_time: "1" };
+  const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ ...owner, run_id: "orphan" }));
+  await mkdir(join(stateDir, "runs", "orphan"), { mode: 0o700 });
+  await writeFile(join(stateDir, "runs", "orphan", "meta.json"), JSON.stringify({
+    run_id: "orphan", owner, created_at: 1, started_at: 1, state: "running", worktree_lock: lock,
+    pgid: sleeper.pid, pgid_start_time: processIdentity(sleeper.pid!)!.start_time, request: { ...request, kind: "implement", cwd: linked },
+  }));
+  await mkdir(join(stateDir, "active"), { recursive: true, mode: 0o700 });
+  await writeFile(join(stateDir, "active", "orphan"), "");
+  const denied = t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid === -sleeper.pid!) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    return kill(pid, signal);
+  });
+
+  idOf(await manager.start({ ...request, kind: "implement", cwd: free }, deadline(8000)));
+  const refused = await manager.start({ ...request, kind: "implement", cwd: linked }, deadline(8000));
+  assert.equal("reason" in refused && refused.reason, "worktree_locked");
+  assert.deepEqual([(await metaOf(stateDir, "orphan")).state, existsSync(lock), live(sleeper.pid!)], ["running", true, true]);
+  denied.mock.restore();
+  idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline(8000)));
+  assert.deepEqual([(await metaOf(stateDir, "orphan")).state, live(sleeper.pid!)], ["failed", false]);
 });
 
 test("long answers are capped separately for the implementer and its review", { skip: !linux }, async (t) => {
@@ -2811,6 +3238,52 @@ test("server exit announces a reviewing parent alone (#40)", { skip: !linux }, a
   assert.deepEqual(heard, [id]);
 });
 
+test("batch_cancel ends a batch's running members and keeps finished results; another server's member keeps running", async t => {
+  const { manager, cwd, adapters, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  adapters.set("codex", fakeAdapter({ args: ["--sleep", "60000"] }));
+  const roles = { explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } };
+  manager.useConfig(configSchema.parse({ ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, roles }), adapters);
+  const started = await manager.startBatch({ kind: "ask", prompt: "batch", cwd, backends: ["agy", "codex"], wait_s: 0 }, deadline());
+  assert.ok("batch_id" in started);
+  const [quick, slow] = started.members.map((m) => m.run_id!);
+  await statusIs(manager, quick!, "succeeded");
+  await statusIs(manager, slow!, "running");
+
+  const other = new RunManager({ config, adapters, stateDir, serverId: "second" });
+  const theirs = await other.cancelBatch(started.batch_id, deadline());
+  assert.ok("members" in theirs);
+  assert.equal(theirs.state, "running");
+  assert.deepEqual(theirs.members.map((m) => [m.state, m.reason]), [["succeeded", undefined], ["running", "run_not_owned"]]);
+
+  const mine = await manager.cancelBatch(started.batch_id, deadline());
+  assert.ok("members" in mine);
+  assert.equal(mine.state, "done");
+  assert.deepEqual(mine.members.map((m) => m.state), ["succeeded", "cancelled"]);
+  assert.ok(mine.members[0]!.result?.final_text);
+  assert.deepEqual(await manager.cancelBatch("missing", deadline()), { state: "failed", reason: "not_found" });
+});
+
+test("batch_cancel still answers with its members when a stop outlasts the deadline", async t => {
+  const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
+  const start = adapter.start;
+  const gate = deferred<void>();
+  const reached = deferred<void>();
+  adapter.start = async (...args) => { reached.resolve(); await gate.promise; return start(...args); };
+  t.after(() => gate.resolve());
+  const { manager, cwd } = await setup(t, adapter);
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  const started = await manager.startBatch({ kind: "ask", prompt: "batch", cwd, backends: ["agy", "unknown"], wait_s: 0 }, deadline());
+  assert.ok("batch_id" in started);
+  // A stop before the launch ends at once; this one has to wait for the launch.
+  await reached.promise;
+  const answer = await manager.cancelBatch(started.batch_id, deadline(2000));
+  assert.ok("members" in answer);
+  assert.equal(answer.state, "running");
+  gate.resolve();
+  await statusIs(manager, started.members[0]!.run_id!, "cancelled");
+});
+
 test("batch members use ordinary slots and results, in order, across managers", async t => {
   const args: string[] = [];
   const adapter = fakeAdapter({ args, startDelayMs: 250 });
@@ -2867,6 +3340,47 @@ test("a batch member with off-schema findings fails as schema_mismatch (#64)", a
   assert.ok("members" in started);
   assert.deepEqual(started.members.map(m => [m.state, m.reason]), [["succeeded", undefined], ["failed", "schema_mismatch"]]);
 });
+
+for (const [failing, reasons] of [["agy", [undefined, "deadline_exceeded"]], ["codex", [undefined, undefined]]] as const) {
+  test(`a batch whose record write fails still names its runs (at ${failing})`, { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+    const { manager, adapters, stateDir, cwd } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), {
+      config: configSchema.parse({ roles: { explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } } }),
+    });
+    adapters.set("codex", fakeAdapter({ args: ["--replay", replay] }));
+    const batches = join(stateDir, "batches");
+    const adapter = adapters.get(failing)!;
+    const version = adapter.version;
+    let broken = false;
+    // The member's lookup runs after the record's first write and before the write that names its run.
+    adapter.version = async (...args) => {
+      if (!broken) await chmod(batches, 0o500);
+      broken = true;
+      return version(...args);
+    };
+    try {
+      const batch = await manager.startBatch(
+        { kind: "ask", prompt: "inspect", cwd, backends: ["agy", "codex"], wait_s: 10 }, deadline(20_000));
+      assert.ok(broken);
+      assert.ok("members" in batch, JSON.stringify(batch));
+      assert.deepEqual(batch.members.map((member) => member.reason), reasons);
+      const admitted = batch.members.filter((member) => !member.reason);
+      assert.deepEqual(admitted.map((member) => member.state), admitted.map(() => "succeeded"));
+      assert.deepEqual(admitted.map((member) => member.run_id).sort(),
+        (await manager.list(deadline())).map((run) => run.run_id).sort());
+      const named = (answer: Awaited<ReturnType<RunManager["batchStatus"]>>) => {
+        assert.ok("members" in answer, JSON.stringify(answer));
+        return answer.members.map(({ run_id, state, reason }) => ({ run_id, state, reason }));
+      };
+      assert.deepEqual(named(await manager.batchStatus(batch.batch_id, 0, deadline())), named(batch));
+      await chmod(batches, 0o700);
+      await manager.reconcile(deadline());
+      const other = new RunManager({ config, adapters, stateDir, serverId: "second" });
+      assert.deepEqual(named(await other.batchStatus(batch.batch_id, 0, deadline())), named(batch), "written by the next pass");
+    } finally {
+      await chmod(batches, 0o700);
+    }
+  });
+}
 
 test("batch validates the whole request before admission", async t => {
   const { manager, cwd } = await setup(t, fakeAdapter());
@@ -3444,7 +3958,7 @@ test("timeout_s above 2 147 483 s is refused in single and batch input (#59)", a
     ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, policy: { ...config.policy, max_timeout_s: 2_147_483 },
     roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
   }), adapters);
-  assert.deepEqual(await manager.start({ ...request, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start({ ...request, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request", field: "timeout_s" });
   assert.equal((await manager.start({ ...request, timeout_s: 2_147_483, wait_s: 3 }, deadline())).state, "succeeded");
   const batch = { kind: "ask", prompt: "batch timeout", cwd, backends: ["agy", "codex"], wait_s: 3 };
   assert.deepEqual(await manager.startBatch({ ...batch, timeout_s: 2_147_484 }, deadline()), { state: "failed", reason: "invalid_request" });
@@ -3473,7 +3987,7 @@ test("the run's git diff commands disable hooks and fsmonitor (#59)", { skip: !l
   const started = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
   assert.equal(started.state, "succeeded", JSON.stringify(started));
   const lines = (await readFile(log, "utf8")).split("\n");
-  const safe = /^-C \S+ -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false diff /;
+  const safe = /^-C \S+ -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c safe\.bareRepository=explicit diff /;
   for (const command of ["diff --name-status", "diff --no-ext-diff --no-textconv"]) {
     const found = lines.filter((line) => line.includes(command));
     assert.equal(found.length, 1, command);
@@ -3826,8 +4340,8 @@ test("the late rechecks stop a dry admission (#65)", { skip: !linux }, async (t)
 test("a prompt is required unless dry_run (#65)", async (t) => {
   const { manager, request } = await setup(t, fakeAdapter());
   const { prompt: _prompt, ...noPrompt } = request;
-  assert.deepEqual(await manager.start(noPrompt, deadline()), { state: "failed", reason: "invalid_request" });
-  assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(await manager.start(noPrompt, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
+  assert.deepEqual(await manager.start({ ...noPrompt, dry_run: false }, deadline()), { state: "failed", reason: "invalid_request", field: "prompt" });
   const { backend: _backend, ...shared } = noPrompt;
   assert.deepEqual(await manager.startBatch({ ...shared, backends: ["agy", "codex"] }, deadline()), { state: "failed", reason: "invalid_request" });
 });
@@ -3836,6 +4350,9 @@ test("a prompt is required unless dry_run (#65)", async (t) => {
 type Wire = Record<string, unknown>;
 const metaOf = async (stateDir: string, id: string) =>
   JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as Wire;
+
+const loggedEvents = async (stateDir: string, id: string) =>
+  (await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).trimEnd().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Wire);
 
 /** A first run holding its slot and a second one queued behind it under `policy`. */
 async function queuedBehind(t: TestContext, policy: object, inProject = false) {
@@ -4331,6 +4848,25 @@ test("index reconcile reaps indexed orphans, skips mismatched run_ids and symlin
   assert.equal(await stateOf("mismatched"), "running");
 });
 
+test("a reaped orphan keeps the last usage its log reported", { skip: !linux }, async (t) => {
+  const { runs, plant } = await pruneStore(t);
+  const stateDir = join(runs, "..");
+  const orphan = {
+    state: "running", owner: { pid: 2 ** 22 - 3, start_time: "1" }, created_at: 1,
+    request: { backend: "agy", kind: "ask", cwd: "/" },
+  };
+  await plant("counted", orphan);
+  await plant("uncounted", orphan);
+  const used = (total_tokens: number) => `${JSON.stringify({ t: 0, type: "usage", usage: { total_tokens } })}\n`;
+  await writeFile(join(runs, "counted", "events.ndjson"), `${used(400)}${used(900)}{"t":0,"type":"usa`);
+
+  await new RunManager({ config, adapters: new Map(), stateDir, reconcileOnStart: false }).reconcile(deadline());
+  const counted = await readJson<Meta>(join(runs, "counted", "meta.json"));
+  const uncounted = await readJson<Meta>(join(runs, "uncounted", "meta.json"));
+  assert.deepEqual([counted?.reason, counted?.result?.usage], ["server_exited", { total_tokens: 900 }]);
+  assert.deepEqual([uncounted?.reason, uncounted?.result], ["server_exited", undefined]);
+});
+
 test("a failed review rescan leaves the reviewing parent's lock in place", { skip: !linux }, async (t) => {
   const { runs, plant } = await pruneStore(t);
   const stateDir = join(runs, "..");
@@ -4528,7 +5064,7 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   const lean = { tools: ["Read", "Edit"] };
   const claudeConfig = configSchema.parse({
     backends: { claude: { enabled: true } },
-    roles: { worker: { allow_delegate: true, claude: { model: "fake-model", lean } } },
+    roles: { worker: { allow_delegate: true, claude: { model: "fake-model", lean, project_settings: true } } },
   });
   const adapter = fakeAdapter({ id: "claude", args: ["--replay", replay] });
   const start = adapter.start;
@@ -4549,6 +5085,7 @@ test("a Claude run gets its role's lean config, on resume too, and keeps its kin
   for (const spec of specs) {
     assert.equal(spec.kind, "review");
     assert.deepEqual(spec.lean, lean);
+    assert.equal(spec.project_settings, true);
     assert.equal(spec.allow_delegate, true);
   }
   assert.equal(specs[1]!.resume_session, "session-1");
@@ -4937,6 +5474,46 @@ test("routing: an automatic run records route, root, rung and picked, and runs l
   assert.deepEqual([listed.rung, listed.label?.outcome], ["r0", "pass"]);
 });
 
+test("routing: a run that ended for quota or sign-in refuses model-fail and takes the other labels", async (t) => {
+  const { manager, request, adapters, stateDir } = await routed(t);
+  const base = adapters.get("agy")!;
+  for (const failure of ["quota_exhausted", "auth_required"] as const) {
+    adapters.set("agy", { ...base, start: async (spec, sink) => {
+      const handle = await base.start(spec, sink);
+      return { ...handle, done: handle.done.then((outcome) => ({ ...outcome, status: "failed" as const, failure })) };
+    } });
+    const id = idOf(await manager.start({ ...request, route: "ask", tier: "light" }, deadline()));
+    await statusIs(manager, id, "failed");
+    assert.equal((await manager.result(id, deadline()))?.error, failure);
+    const before = await readAll(stateDir);
+    await assert.rejects(manager.label(id, "model-fail"), { reason: "label_conflicts_with_failure" }, failure);
+    assert.deepEqual(await readAll(stateDir), before, failure);
+    assert.equal((await manager.label(id, "env-fail")).outcome, "env-fail");
+    assert.equal((await manager.label(id, "pass")).outcome, "pass");
+  }
+});
+
+test("routing: a refused run is no attempt: a routed retry cannot name it and runs next refuses it", async (t) => {
+  const { manager, request, starts } = await routed(t, { floors: { roles: { explorer: "r2" } } });
+  const first = idOf(await manager.start({ ...request, route: "ask" }, deadline()));
+  await statusIs(manager, first, "succeeded");
+  await manager.label(first, "brief-fail");
+  const refused = wire(await manager.start({ ...request, route: "ask", model: "cheap", escalated_from: first }, deadline()));
+  assert.equal(refused.reason, "below_floor");
+  const retry = { ...request, route: "ask", escalated_from: refused.run_id as string };
+  for (const pair of [{}, { model: "big" }]) {
+    assert.equal((await dryStart(manager, { ...retry, ...pair })).reason, "escalated_from_refused");
+    const real = wire(await manager.start({ ...retry, ...pair }, deadline()));
+    assert.deepEqual([real.reason, real.refused], ["escalated_from_refused", true]);
+  }
+  assert.equal(starts(), 1, "no retry started");
+  // Without a route a run is in no task, so its link stays a plain link.
+  const unrouted = await dryStart(manager, { ...request, tier: "light", model: "big", escalated_from: refused.run_id as string });
+  assert.equal(unrouted.admitted, true);
+  await assert.rejects(manager.routeNext(refused.run_id as string), { reason: "run_refused" });
+  assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: first })).admitted, true);
+});
+
 test("routing: retries follow the chain by root, rise to a raised floor and stop after model failures", async (t) => {
   const { manager, request, stateDir } = await routed(t, { floors: { tiers: { heavy: "r3" } } });
   const plant = async (id: string, meta: Partial<Meta>) => {
@@ -4964,6 +5541,47 @@ test("routing: retries follow the chain by root, rise to a raised floor and stop
   assert.deepEqual([raised.model, raised.rung], ["big", "r3"]);
   await remember(stateDir, "gone-c", { root: "gone-a", outcome: "model-fail", rung: "r1" });
   assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: "gone-c" })).reason, "routing_blocked");
+});
+
+test("routing: one automatic retry of a task is admitted at a time", async (t) => {
+  const { manager, adapters, request, stateDir, starts } = await routed(t);
+  const adapter = adapters.get("agy")!;
+  const reading = deferred<void>();
+  const quota = deferred<[]>();
+  let checked = 0;
+  adapters.set("agy", {
+    ...adapter,
+    capabilities: (spec) => { checked++; return adapter.capabilities(spec); },
+    quota: () => { reading.resolve(); return quota.promise; },
+  });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await remember(stateDir, "gone-a", { outcome: "brief-fail" });
+  await remember(stateDir, "gone-b", { outcome: "brief-fail" });
+  const retry = { ...request, route: "ask", escalated_from: "gone-a" };
+  const first = manager.start(retry, deadline(20_000));
+  await reading.promise;
+  // The quota read is still held, so this answer did not wait for the first retry.
+  assert.equal(wire(await manager.start(retry, deadline(20_000))).reason, "retry_in_progress");
+  assert.equal(wire(await manager.start(retry, deadline(20_000))).reason, "retry_in_progress", "a refused retry frees no claim");
+  // Both wait on the same cached quota read, past the routing step.
+  const dry = dryStart(manager, retry, deadline(20_000));
+  const other = manager.start({ ...retry, escalated_from: "gone-b" }, deadline(20_000));
+  await until(() => checked, (count) => count === 3);
+  quota.resolve([]);
+  await statusIs(manager, idOf(await first), "succeeded");
+  assert.equal((await dry).admitted, true);
+  await statusIs(manager, idOf(await other), "succeeded");
+  assert.equal(wire(await manager.start(retry, deadline())).reason, "label_missing");
+  assert.equal(starts(), 2);
+});
+
+test("routing: a retry refused after its claim leaves the task free for the next one", async (t) => {
+  const { manager, adapters, request, stateDir } = await routed(t);
+  adapters.set("agy", { ...adapters.get("agy")!, quota: async () => [{ name: "weekly", used_percent: 100 }] });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await remember(stateDir, "gone-a", { outcome: "brief-fail" });
+  const retry = { ...request, route: "ask", escalated_from: "gone-a" };
+  for (let i = 0; i < 2; i++) assert.equal(wire(await manager.start(retry, deadline())).reason, "quota_exhausted");
 });
 
 test("routing: batch members, routed or tier-only, meet the floor", async (t) => {
@@ -5138,6 +5756,26 @@ test("an abandoned run keeps its logged denials (#123)", { skip: !linux }, async
   const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
   assert.equal(meta.state, "cancelled");
   assert.deepEqual(meta.result.denials, [{ name: "tool0", kind: "command", program: "git" }]);
+});
+
+test("an abandoned run keeps its last reported usage", { skip: !linux }, async (t) => {
+  for (const [attempts, total] of [
+    [[{ event: 900, hang: true }], 900],
+    // The attempt before a transient retry counts too.
+    [[{ tokens: 1200, error: "connecting to sandbox server" }, { event: 300, hang: true }], 1500],
+  ] as const) {
+    const { adapter, calls } = usageAdapter([...attempts]);
+    const start = adapter.start;
+    // A backend that never answers the stop either: nothing is decided when shutdown gives up.
+    adapter.start = async (spec, sink) => ({ ...await start(spec, sink), cancel: () => new Promise<void>(() => {}) });
+    const { manager, request, stateDir } = await setup(t, adapter, { killAfterMs: 2000 });
+    const id = idOf(await manager.start(request, deadline()));
+    await until(async () => calls.count, (count) => count === attempts.length);
+    await manager.shutdown({ deadlineAt: Date.now() + 100 });
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    assert.equal(meta.state, "cancelled");
+    assert.deepEqual(meta.result?.usage, { total_tokens: total });
+  }
 });
 
 test("a denial whose event append fails is not listed (#123)", async (t) => {
@@ -5357,12 +5995,126 @@ for (const broken of ["stop", "lock release"] as const) {
       const internals = manager as unknown as Internals;
       const run = internals.active.get(id)!;
       run.release = async () => { throw new Error("injected lock failure"); };
-      await assert.rejects(internals.dispose(run), /injected lock failure/);
+      await internals.dispose(run);
+      assert.deepEqual((await debugEntries(stateDir, "lock_release")).map((entry) => entry.error), ["Error: injected lock failure"]);
     }
-    const log = await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => "");
-    assert.equal(log, '{"t":1,"type":"message_delta","text":"last words"}\n');
+    const log = (await loggedEvents(stateDir, id)).map(({ type, text }) => [type, text]);
+    assert.deepEqual(log, [["message_delta", "last words"], ...(broken === "stop" ? [["error", "cleanup_unverified"]] : [])]);
   });
 }
+
+for (const end of ["cancelled", "timed_out", "retried"] as const) {
+  test(`a run whose group stop fails still ends (${end})`, { skip: !linux }, async (t) => {
+    const { adapter, attempts } = heldAdapter();
+    const { root, cwd, manager, adapters, stateDir, request } = await setup(t, adapter, {
+      stopGroup: async () => { throw new Error("stop failed"); },
+    });
+    manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["busy"] } }, adapters);
+    const implement: RunRequest = { ...request, kind: "implement", cwd: await linkedWorktree(root, cwd) };
+    const id = idOf(await manager.start({ ...implement, ...(end === "timed_out" && { timeout_s: 3 }) }, deadline()));
+    await until(() => attempts.length, (count) => count === 1);
+    if (end === "cancelled") assert.equal((await manager.cancel(id, deadline()))?.state, end);
+    if (end === "retried") attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+    const state = end === "retried" ? "failed" : end;
+    await statusIs(manager, id, state);
+    assert.equal((await metaOf(stateDir, id)).state, state);
+    const result = await manager.result(id, deadline());
+    assert.deepEqual([result?.verdict?.status, result?.error], [state, end === "retried" ? "cleanup_failed" : undefined]);
+    assert.equal((await loggedEvents(stateDir, id)).filter(({ text }) => text === "cleanup_unverified").length, 1);
+    assert.deepEqual((await debugEntries(stateDir)).map((entry) => [entry.site, entry.run_id, entry.error]),
+      [["group_stop", id, "Error: stop failed"]]);
+    assert.equal(attempts.length, 1, "no second launch");
+    // The worktree is free again.
+    idOf(await manager.start(implement, deadline()));
+    await until(() => attempts.length, (count) => count === 2);
+  });
+}
+
+for (const end of ["finished", "refused", "shutdown"] as const) {
+  test(`a failed lock release keeps the verdict (${end})`, { skip: !linux }, async (t) => {
+    const { adapter, attempts } = heldAdapter();
+    const stopped = deferred<boolean>();
+    const { root, cwd, manager, stateDir, request } = await setup(t, adapter, {
+      ...(end === "shutdown" && { stopGroup: () => stopped.promise }),
+    });
+    const linked = await linkedWorktree(root, cwd);
+    const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
+    // A folder cannot be unlinked.
+    const spoil = () => { rmSync(lock); mkdirSync(lock); };
+    const implement: RunRequest = { ...request, kind: "implement", cwd: linked };
+    if (end === "refused") {
+      const { capabilities } = adapter;
+      adapter.capabilities = (spec) => {
+        if (!existsSync(lock)) return capabilities(spec);
+        spoil();
+        throw new Error("admission failed");
+      };
+      assert.deepEqual(await manager.start(implement, deadline()), { state: "failed", reason: "preflight_failed" });
+    } else {
+      const id = idOf(await manager.start(implement, deadline()));
+      await until(() => attempts.length, (count) => count === 1);
+      spoil();
+      await writeFile(join(linked, "own.txt"), "own\n");
+      if (end === "finished") attempts[0]!.end(SUCCESS);
+      else await manager.shutdown(deadline(50));
+      const state = end === "finished" ? "succeeded" : "cancelled";
+      await statusIs(manager, id, state);
+      assert.deepEqual([(await metaOf(stateDir, id)).state, (await manager.result(id, deadline()))?.verdict?.status], [state, state]);
+    }
+    assert.equal((await debugEntries(stateDir, "lock_release")).length, 1);
+    stopped.resolve(false);
+  });
+}
+
+test("a run whose group stop fails while the server stops is still recorded", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  await once(child, "spawn");
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => ({ ...await start(spec, sink), pid: child.pid });
+  const stopped = deferred<boolean>();
+  const { manager, stateDir, request } = await setup(t, adapter, { stopGroup: () => stopped.promise });
+  const id = idOf(await manager.start(request, deadline()));
+  await until(async () => (await metaOf(stateDir, id)).pgid, Boolean);
+  assert.equal(attempts.length, 1);
+  const kill = t.mock.method(process, "kill", () => { throw Object.assign(new Error("not permitted"), { code: "EPERM" }); });
+  t.after(() => { kill.mock.restore(); child.kill("SIGKILL"); });
+  await manager.shutdown(deadline(50));
+  assert.ok(kill.mock.callCount() > 0);
+  assert.equal((await metaOf(stateDir, id)).state, "cancelled");
+  stopped.resolve(false);
+});
+
+test("a stop with 12 stubborn runs saves 12 records and reads /proc once", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const adapter = fakeAdapter();
+  const children: ReturnType<typeof spawn>[] = [];
+  t.after(() => { for (const child of children) child.kill("SIGKILL"); });
+  adapter.start = async () => {
+    // An ignored signal stays ignored after exec.
+    const child = spawn("sh", ["-c", "trap '' TERM; exec sleep 60"], { detached: true, stdio: "ignore" });
+    children.push(child);
+    const done = once(child, "exit").then(() => ({ ...SUCCESS, status: "cancelled" as const }));
+    await until(() => readFileSync(`/proc/${child.pid}/comm`, "utf8"), (name) => name === "sleep\n");
+    return { pid: child.pid, sessionId: () => undefined, done, send: async () => {}, cancel: async () => { await done; } };
+  };
+  const { manager, stateDir, request } = await setup(t, adapter, {
+    config: configSchema.parse({ ...config, policy: { ...config.policy, max_concurrent_runs: 12 } }), killAfterMs: 10_000,
+  });
+  const ids = (await Promise.all(Array.from({ length: 12 }, () => manager.start(request, deadline(10_000))))).map(idOf);
+  await until(async () => (await Promise.all(ids.map((id) => metaOf(stateDir, id)))).every(({ pgid }) => pgid), Boolean);
+  const list = fsPromises.readdir;
+  let walks = 0;
+  t.after(() => { fsPromises.readdir = list; syncBuiltinESMExports(); });
+  fsPromises.readdir = ((path: string, ...rest: []) => {
+    if (path === "/proc") walks++;
+    return list(path, ...rest);
+  }) as typeof list;
+  syncBuiltinESMExports();
+  await manager.shutdown(deadline(100));
+  assert.deepEqual(await Promise.all(ids.map(async (id) => (await metaOf(stateDir, id)).state)), ids.map(() => "cancelled"));
+  assert.ok(children.every(({ pid }) => !live(pid!)));
+  assert.equal(walks, 1);
+});
 
 test("Claude's text blocks are whole, so blocks of side-by-side subagents are masked apart", async (t) => {
   const github = "gh" + "p_" + "a".repeat(36);
@@ -5782,6 +6534,25 @@ test("fork needs a session and a backend that can, and reaches the adapter and t
   assert.equal((wire(await manager.start(fork, deadline()))).reason, "fork_unsupported");
 });
 
+test("deep dive refusal: an output schema or a resume the run cannot have is refused at admission", async (t) => {
+  const adapter = fakeAdapter({ capabilities: { output_schema: false, resume: false, fork: false } });
+  let starts = 0;
+  adapter.start = async () => { starts++; throw new Error("must not start"); };
+  const { manager, request } = await setup(t, adapter);
+  const schema = { type: "object" };
+  for (const [extra, reason] of [
+    [{ output_schema: schema }, "output_schema_unsupported"],
+    [{ resume_session: "source-1" }, "resume_unsupported"],
+    [{ resume_session: "source-1", fork: true }, "fork_unsupported"],
+  ] as const) {
+    const dry = await manager.start({ ...request, ...extra, dry_run: true }, deadline());
+    assert.ok("admitted" in dry);
+    assert.deepEqual([dry.admitted, dry.reason], [false, reason]);
+    assert.equal((wire(await manager.start({ ...request, ...extra }, deadline()))).reason, reason);
+  }
+  assert.equal(starts, 0);
+});
+
 const PNG = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(600, 7)]);
 
 test("images are read once, checked, sent and never stored (#207)", async (t) => {
@@ -6058,16 +6829,240 @@ test("the branch and index are checked again after a held handshake and before a
   }
 });
 
+/** Waits for a run to be refused or launched, and gives the refused run's result. */
+async function neverStarted(manager: RunManager, id: string, attempts: unknown[], before: number) {
+  await until(async () => attempts.length > before || (await manager.get(id))?.state === "failed", Boolean);
+  assert.equal(attempts.length, before, "the backend was not started");
+  return manager.result(id, deadline());
+}
+
+/** `config` with this policy on top of one slot, and more top-level settings. */
+const oneSlotConfig = (policy: Record<string, unknown>, rest: Record<string, unknown> = {}) =>
+  configSchema.parse({ ...config, ...rest, policy: { ...config.policy, max_concurrent_runs: 1, ...policy } });
+
+test("a queued run does not start in a folder that is now protected", { skip: !linux }, async (t) => {
+  for (const [reason, folder] of [["protected_path", "linked"], ["protected_path_unresolved", "missing"]] as const) {
+    for (const kind of ["ask", "implement"] as const) {
+      const { root, lock, manager, adapters, implement, attempts } = await oneSlot(t);
+      const id = idOf(await manager.start({ ...implement, kind }, deadline()));
+      manager.useConfig(oneSlotConfig({ protected_paths: [join(root, folder)] }), adapters);
+      attempts[0]!.end(SUCCESS);
+      const result = await neverStarted(manager, id, attempts, 1);
+      assert.deepEqual([result?.verdict?.reason, result?.error, result?.changed_files], [reason, reason, []], kind);
+      assert.equal(existsSync(lock), false, `${kind}: the lock is free`);
+    }
+  }
+});
+
+test("a queued run does not start on a backend that is now disabled", { skip: !linux }, async (t) => {
+  const off = oneSlotConfig({ transient_errors: ["busy"] }, { backends: { agy: { enabled: false } } });
+  const { manager, adapter, adapters, request, implement, attempts } = await oneSlot(t, { transient_errors: ["busy"] });
+  const ids = [idOf(await manager.start(implement, deadline())), idOf(await manager.start(request, deadline()))];
+  const version = t.mock.method(adapter, "version");
+  manager.useConfig(off, adapters);
+  // The running one is not stopped, but its retry is a launch too.
+  attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+  for (const id of [attempts[0]!.spec.runDir.split("/").at(-1)!, ...ids]) {
+    const result = await neverStarted(manager, id, attempts, 1);
+    assert.deepEqual([result?.verdict?.reason, result?.error], ["backend_unavailable", "backend_unavailable"]);
+  }
+  assert.equal(version.mock.callCount(), 0, "the disabled backend's binary is not executed");
+});
+
+test("a queued run does not start when the folder its worktree was made from is now protected", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const { cwd, trees, manager, adapters, request } = await mainCheckout(t, adapter, { max_concurrent_runs: 1 });
+  await manager.start(request, deadline());
+  await until(() => attempts.length, (count) => count === 1);
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline()));
+  manager.useConfig(oneSlotConfig({ protected_paths: [cwd] }, { worktrees: { root: trees } }), adapters);
+  attempts[0]!.end(SUCCESS);
+  assert.equal((await neverStarted(manager, id, attempts, 1))?.verdict?.reason, "protected_path");
+});
+
+test("a chained review, like a queued run, does not start when the folder of its created worktree is now protected", { skip: !linux }, async (t) => {
+  const [implementer, reviewer] = [heldAdapter(), heldAdapter()];
+  const { cwd, trees, manager, adapters, request } = await mainCheckout(t, implementer.adapter);
+  adapters.set("codex", reviewer.adapter);
+  const both = (policy: Record<string, unknown>) => manager.useConfig(oneSlotConfig(policy, {
+    backends: { agy: { enabled: true }, codex: { enabled: true } }, worktrees: { root: trees },
+    roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+  }), adapters);
+  both({});
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD", review_by: "codex" }, deadline()));
+  await until(() => implementer.attempts.length, (count) => count === 1);
+  await writeFile(join(implementer.attempts[0]!.spec.cwd, "changed.txt"), "work\n");
+  both({ protected_paths: [cwd] });
+  implementer.attempts[0]!.end(SUCCESS);
+  // An unwanted review would never end by itself: let it, so that the result is what fails.
+  await until(async () => { reviewer.attempts[0]?.end(SUCCESS); return manager.get(id); }, (meta) => meta?.state === "succeeded");
+  assert.equal(reviewer.attempts.length, 0, "the review was not started");
+  const review = (await manager.result(id, deadline()))?.review;
+  assert.deepEqual([review?.state, review?.reason], ["failed", "protected_path"]);
+});
+
+test("a second run on a session in use is refused", { skip: !linux }, async (t) => {
+  const [held, other] = [heldAdapter(), heldAdapter()];
+  const { root, cwd, stateDir, manager, adapters, request, branches, records } = await mainCheckout(t, held.adapter);
+  adapters.set("codex", other.adapter);
+  manager.useConfig(configSchema.parse({
+    ...config, backends: { agy: { enabled: true }, codex: { enabled: true } }, worktrees: { root: join(root, "trees") },
+    roles: { ...config.roles, explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } },
+  }), adapters);
+  const resume = { ...request, resume_session: "session-1" };
+  const both = await Promise.all([manager.start(resume, deadline()), manager.start(resume, deadline())]);
+  const refused = both.filter((started) => "reason" in started && started.reason === "session_busy");
+  const admitted = both.filter(({ state }) => state === "running");
+  assert.deepEqual([refused.length, admitted.length], [1, 1], JSON.stringify(both));
+  const first = idOf(admitted[0]!);
+
+  const linked = join(root, "linked");
+  await git(cwd, "worktree", "add", "-b", "worker", linked);
+  const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
+  for (const place of [{ cwd: linked }, { worktree: "HEAD" }]) {
+    const started = await manager.start({ ...resume, kind: "implement", ...place }, deadline());
+    assert.equal("reason" in started && started.reason, "session_busy");
+  }
+  assert.equal(existsSync(lock), false);
+  assert.deepEqual([await branches(), await records()], ["", 0]);
+  assert.deepEqual(await readdir(join(stateDir, "active")), [first]);
+
+  // The fork reports its source's id, as Codex and Claude do until the copy exists: that id is not its own.
+  assert.equal((await manager.start({ ...resume, fork: true }, deadline())).state, "running");
+  assert.equal((await manager.start({ ...resume, backend: "codex" }, deadline())).state, "running");
+  await until(() => held.attempts.length, (count) => count === 2);
+  held.attempts[0]!.end(SUCCESS);
+  await statusIs(manager, first, "succeeded");
+  // A new session is in use once its backend has named it.
+  idOf(await manager.start(resume, deadline()));
+  await until(() => held.attempts.length, (count) => count === 3);
+  held.attempts[2]!.end(SUCCESS);
+  await until(async () => (await readdir(join(stateDir, "active"))).length, (count) => count === 2);
+  assert.equal((await manager.start(request, deadline())).state, "running");
+  await until(() => held.attempts.length, (count) => count === 4);
+  const last = await manager.start(resume, deadline());
+  assert.equal("reason" in last && last.reason, "session_busy");
+});
+
+test("a session in use by a queued run is refused, and free again while its ended run is still being saved", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const gate = deferred<void>();
+  t.after(() => gate.resolve());
+  const { finals, writeMeta } = watchedWrites(async ({ proceed }) => {
+    if (finals.length) await gate.promise;
+    return proceed();
+  });
+  const { manager, adapters, request } = await setup(t, adapter, { writeMeta });
+  manager.useConfig(oneSlotConfig({}), adapters);
+  const first = idOf(await manager.start({ ...request, resume_session: "a" }, deadline()));
+  const resume = { ...request, resume_session: "b" };
+  assert.equal((await manager.start(resume, deadline())).state, "queued");
+  const refused = await manager.start(resume, deadline());
+  assert.equal("reason" in refused && refused.reason, "session_busy");
+  await until(() => attempts.length, (count) => count === 1);
+  attempts[0]!.end(SUCCESS);
+  await until(() => finals.length, (count) => count === 1);
+  assert.equal((await manager.status(first, deadline()))?.state, "running", "not saved yet");
+  assert.equal((await manager.start({ ...request, resume_session: "a" }, deadline())).state, "queued");
+});
+
+test("a run is not retried on a session in use by a run admitted meanwhile", async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const [entered, gate] = [deferred<void>(), deferred<void>()];
+  t.after(() => gate.resolve());
+  const { manager, adapters, request } = await setup(t, adapter, {
+    stopGroup: async () => { entered.resolve(); await gate.promise; return true; },
+  });
+  manager.useConfig(configSchema.parse({ ...config, policy: { transient_errors: ["busy"] } }), adapters);
+  const resume = { ...request, resume_session: "session-1" };
+  const id = idOf(await manager.start(resume, deadline()));
+  await until(() => attempts.length, (count) => count === 1);
+  attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+  await entered.promise;
+  assert.equal((await manager.start(resume, deadline())).state, "running");
+  gate.resolve();
+  await statusIs(manager, id, "failed");
+  assert.equal((await manager.result(id, deadline()))?.error, "busy");
+  await until(() => attempts.length, (count) => count === 2);
+  assert.notEqual(attempts[1]!.spec.runDir.split("/").at(-1), id);
+});
+
+for (const failing of ["start", "done"] as const) {
+  test(`a resumed run is retried on its own session when ${failing} throws a transient error`, async (t) => {
+    const { adapter, attempts } = heldAdapter();
+    const { start } = adapter;
+    let starts = 0;
+    adapter.start = async (...args) => {
+      if (++starts > 1) return start(...args);
+      const error = new Error("busy");
+      if (failing === "start") throw error;
+      return { ...await start(...args), done: Promise.reject(error) };
+    };
+    const { manager, adapters, request } = await setup(t, adapter);
+    manager.useConfig(configSchema.parse({ ...config, policy: { transient_errors: ["busy"] } }), adapters);
+    const id = idOf(await manager.start({ ...request, resume_session: "session-1" }, deadline()));
+    await until(() => starts, (count) => count === 2);
+    await until(() => attempts.length, (count) => count === (failing === "start" ? 1 : 2));
+    attempts.at(-1)!.end(SUCCESS);
+    await statusIs(manager, id, "succeeded");
+  });
+}
+
+test("a full queue refuses a run and a dry run", { skip: !linux }, async (t) => {
+  const { manager, request } = await oneSlot(t, { max_queued_runs: 1 });
+  assert.equal((await manager.start(request, deadline())).state, "queued");
+  const refused = await manager.start(request, deadline());
+  assert.deepEqual([refused.state, "reason" in refused && refused.reason], ["failed", "queue_full"]);
+  const dry = await manager.start({ ...request, dry_run: true }, deadline());
+  assert.deepEqual(["admitted" in dry && dry.admitted, "reason" in dry && dry.reason], [false, "queue_full"]);
+});
+
+test("a chained review still queues in a full queue, and waits as long as it takes", { skip: !linux }, async (t) => {
+  const [implementer, reviewer] = [heldAdapter(), heldAdapter()];
+  const { trees, manager, adapters, request } = await mainCheckout(t, implementer.adapter);
+  adapters.set("codex", reviewer.adapter);
+  const both = (policy: Record<string, unknown>) => manager.useConfig(oneSlotConfig(policy, {
+    backends: { agy: { enabled: true }, codex: { enabled: true } }, worktrees: { root: trees },
+    roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+  }), adapters);
+  both({});
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD", review_by: "codex" }, deadline()));
+  await until(() => implementer.attempts.length, (count) => count === 1);
+  for (let i = 0; i < 2; i++) assert.equal((await manager.start(request, deadline())).state, "queued");
+  both({ max_queued_runs: 1, queue_timeout_s: 1 });
+  await writeFile(join(implementer.attempts[0]!.spec.cwd, "changed.txt"), "work\n");
+  implementer.attempts[0]!.end(SUCCESS);
+  const review = async () => (await manager.list(deadline())).find((run) => run.review_of === id)?.state;
+  assert.equal(await until(review, Boolean), "queued");
+  await sleep(1_300);
+  assert.equal(await review(), "queued");
+});
+
+test("a run that waits too long ends timed_out", { skip: !linux }, async (t) => {
+  const { stateDir, lock, manager, implement, attempts } = await oneSlot(t, { queue_timeout_s: 1 });
+  const first = attempts[0]!.spec.runDir.split("/").at(-1)!;
+  const id = idOf(await manager.start(implement, deadline()));
+  await statusIs(manager, id, "timed_out");
+  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as Meta;
+  assert.deepEqual([meta.reason, meta.started_at], ["timed_out", undefined]);
+  assert.equal(existsSync(lock), false);
+  assert.equal((await manager.status(first, deadline()))?.state, "running", "a run that started in time is left alone");
+  assert.equal(attempts.length, 1);
+});
+
 test("a run cancelled while it waits reports no changes (#224)", { skip: !linux }, async (t) => {
-  const { cwd, linked, lock, manager, request, implement, attempts } = await oneSlot(t);
+  const { cwd, linked, lock, manager, request, implement, attempts, stateDir } = await oneSlot(t);
   const ids = [idOf(await manager.start(request, deadline())), idOf(await manager.start(implement, deadline()))];
   await writeFile(join(cwd, "foreign.txt"), "foreign\n");
   await writeFile(join(linked, "foreign.txt"), "foreign\n");
+  const stored = await storedObjects(cwd);
   for (const id of ids) {
     assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
     const result = await manager.result(id, deadline());
     assert.deepEqual([result?.changed_files, result?.diff], [[], undefined]);
+    assert.equal(existsSync(join(stateDir, "runs", id, "objects")), false);
   }
+  assert.deepEqual(await storedObjects(cwd), stored);
   assert.equal(attempts.length, 1);
   assert.equal(existsSync(lock), false);
 });
@@ -6480,6 +7475,72 @@ test("a review whose answer is in but whose record is still being written counts
   assert.equal(finals.filter((final) => final.run_id === parentId).length, 1, "one final write");
 });
 
+test("a final record that fails twice is answered from memory and written later", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const held = deferred<void>();
+  t.after(() => held.resolve());
+  // The run's own two writes and the first retry fail; the second retry waits.
+  const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+    if (meta.state === "failed" || meta.state === "succeeded") {
+      if (finals.length <= 3) throw new Error("injected write failure");
+      await held.promise;
+    }
+    await proceed();
+  });
+  const heard: string[] = [];
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), {
+    writeMeta, unsavedRetryMs: 20, onFinished: ({ run_id }) => heard.push(run_id),
+  });
+  const id = idOf(await manager.start(request, deadline()));
+  const status = await manager.status(id, { ...deadline(8_000), wait_s: 6, until: "terminal" });
+  assert.deepEqual([status?.state, status?.reason], ["failed", "run_store_failed"]);
+  assert.equal((await manager.result(id, deadline()))?.verdict?.reason, "run_store_failed");
+  assert.deepEqual(await manager.cancel(id, deadline()), { run_id: id, state: "failed" });
+  assert.equal((await manager.send(id, "more", "steer", deadline()))?.error, "run_finished");
+  await until(() => finals.length, (count) => count === 4);
+  await manager.reconcile(deadline(50));
+  assert.equal(finals.length, 4, "one writer at a time");
+  assert.equal((await metaOf(stateDir, id)).state, "running");
+  assert.ok(existsSync(join(stateDir, "active", id)), "the marker stays");
+  assert.deepEqual(heard, []);
+
+  held.resolve();
+  await until(() => existsSync(join(stateDir, "active", id)), (marked) => !marked);
+  const meta = await metaOf(stateDir, id) as unknown as Meta;
+  assert.deepEqual([meta.state, meta.verdict?.reason], ["failed", "run_store_failed"]);
+  assert.equal((await manager.get(id, deadline()))?.state, "failed");
+  await sleep(100);
+  assert.equal(finals.length, 4, "no write after the record is saved");
+  assert.deepEqual(heard, [id]);
+});
+
+test("a run whose folder vanished before its end is answered from memory by status too", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+    if (meta.state === "failed" || meta.state === "succeeded") throw new Error("injected write failure");
+    await proceed();
+  });
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), { writeMeta });
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => manager.busy(), (busy) => !busy);
+  await rm(join(stateDir, "runs", id), { recursive: true });
+  assert.equal((await manager.get(id, deadline()))?.state, "failed");
+  const status = await manager.status(id, deadline());
+  assert.deepEqual([status?.state, status?.reason], ["failed", "run_store_failed"]);
+});
+
+test("a server stop writes a final record that could not be written before", { skip: !linux }, async (t) => {
+  const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+    if ((meta.state === "failed" || meta.state === "succeeded") && finals.length <= 2) throw new Error("injected write failure");
+    await proceed();
+  });
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), { writeMeta });
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => manager.busy(), (busy) => !busy);
+  assert.equal((await metaOf(stateDir, id)).state, "running");
+  await manager.shutdown(deadline());
+  assert.equal((await metaOf(stateDir, id)).state, "failed");
+  assert.equal(existsSync(join(stateDir, "active", id)), false);
+});
+
 test("a server stop keeps the verdict and the changed files the run had already worked out (#224)", { skip: !linux }, async (t) => {
   const { adapter, attempts } = heldAdapter();
   const { root, cwd, manager, stateDir, request } = await setup(t, adapter);
@@ -6530,4 +7591,87 @@ test("a reviewed run's final write that hangs frees the worktree within a second
   assert.deepEqual(order.slice(0, 2), ["hung", "hung done"]);
   assert.equal((await metaOf(stateDir, parentId)).state, "succeeded");
   assert.equal(existsSync(join(stateDir, "active", parentId)), false, "the marker is gone");
+});
+
+test("deep dive listing: a listing is kept for a minute, a failed or empty one is asked again", async (t) => {
+  const { stateDir } = await setup(t, fakeAdapter());
+  let now = Date.now();
+  const manager = new RunManager({ config, adapters: new Map(), stateDir, now: () => now, reconcileOnStart: false });
+  const listings: (string[] | undefined)[] = [undefined, [], ["a"], ["b"]];
+  let asked = 0;
+  const adapter: Adapter = {
+    ...fakeAdapter(),
+    async describe() {
+      const models = listings[asked++];
+      if (!models) throw new Error("listing failed");
+      return { models, efforts: [], modes: [], agents: [] };
+    },
+  };
+  await assert.rejects(manager.info(adapter), /listing failed/);
+  assert.deepEqual((await manager.info(adapter)).models, []);
+  assert.deepEqual((await manager.info(adapter)).models, ["a"]);
+  now += 59_999;
+  assert.deepEqual((await manager.info(adapter)).models, ["a"]);
+  now += 1;
+  assert.deepEqual((await manager.info(adapter)).models, ["b"]);
+  assert.equal(asked, 4);
+});
+
+test("a refusing rule names its own field", async (t) => {
+  const { manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  for (const [extra, field] of [
+    [{ images: ["gone.png"], read_dirs: ["relative"] }, "read_dirs"],
+    [{ images: ["gone.png"], read_dirs: [request.cwd] }, "images"],
+    [{ kind: "implement", read_dirs: [request.cwd] }, "read_dirs"],
+  ] as const) {
+    const reply = wire(await manager.start({ ...request, ...extra }, deadline()));
+    assert.deepEqual(reply, { state: "failed", reason: "invalid_request", field });
+  }
+});
+
+test("runs_list filters by directory, backend, kind and active before the limit", async (t) => {
+  const { root, stateDir, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  await manager.list(); // startup recovery first, so the records below stay as written
+  const repo = join(await realpath(root), "repo");
+  await mkdir(join(repo, "sub"), { recursive: true });
+  await symlink(repo, join(root, "link"));
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  let at = 0;
+  const write = async (id: string, cwd: string | undefined, fields: { state?: string; backend?: string; kind?: string } = {}) => {
+    await mkdir(join(stateDir, "runs", id), { recursive: true });
+    await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
+      run_id: id, state: fields.state ?? "succeeded", model: "m", created_at: ++at,
+      request: { ...request, cwd, backend: fields.backend ?? "agy", kind: fields.kind ?? "ask" },
+    }));
+  };
+  await write("top", repo, { state: "running", backend: "codex" });
+  await write("sub", join(repo, "sub"), { kind: "review" });
+  // Runs in a linked worktree elsewhere; only the worktree record of the run that made it ties them to the repository.
+  await write("tree", join(root, "elsewhere"), { state: "queued", kind: "implement" });
+  await writeFile(join(stateDir, "worktrees", "tree.json"), JSON.stringify({
+    path: join(root, "elsewhere"), common_dir: join(repo, ".git"),
+  }));
+  await write("tree-review", join(root, "elsewhere"), { kind: "review" });
+  await write("tree-resumed", join(root, "elsewhere", "sub"));
+  await write("other-tree", join(root, "elsewhere-2"));
+  await writeFile(join(stateDir, "worktrees", "other-tree.json"), JSON.stringify({
+    path: join(root, "elsewhere-2"), common_dir: join(`${repo}-other`, ".git"),
+  }));
+  await write("damaged", join(root, "elsewhere-3"));
+  await writeFile(join(stateDir, "worktrees", "damaged.json"), "{");
+  await write("sibling", `${repo}-other`);
+  await write("no-cwd", undefined);
+
+  const ids = async (options: Parameters<RunManager["list"]>[0]) =>
+    (await manager.list(options)).map((run) => run.run_id);
+  const all = ["tree-resumed", "tree-review", "tree", "sub", "top"];
+  assert.deepEqual(await ids({ cwd: repo }), all);
+  assert.deepEqual(await ids({ cwd: join(root, "link") }), all);
+  assert.deepEqual(await ids({ cwd: join(repo, "sub") }), ["sub"]);
+  assert.deepEqual(await ids({ cwd: `${repo}-other` }), ["sibling", "other-tree"], "a directory that is gone still matches");
+  assert.deepEqual(await ids({ backend: "codex", limit: 1 }), ["top"]);
+  assert.deepEqual(await ids({ kind: "review", limit: 1 }), ["tree-review"]);
+  assert.deepEqual(await ids({ state: "active" }), ["tree", "top"]);
+  assert.deepEqual(await ids({ cwd: repo, limit: 4 }), all.slice(0, 4));
+  assert.deepEqual(await ids({ cwd: join(repo, "sub"), limit: 1 }), ["sub"]);
 });

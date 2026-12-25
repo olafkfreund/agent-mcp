@@ -176,6 +176,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -489,6 +492,9 @@
                   "additionalProperties": false
                 },
                 "web": {
+                  "type": "boolean"
+                },
+                "project_settings": {
                   "type": "boolean"
                 },
                 "fallback_models": {
@@ -806,6 +812,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -1121,6 +1130,9 @@
                 "web": {
                   "type": "boolean"
                 },
+                "project_settings": {
+                  "type": "boolean"
+                },
                 "fallback_models": {
                   "minItems": 1,
                   "maxItems": 3,
@@ -1286,7 +1298,8 @@
             },
             "binary": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^(\\/|~\\/|[^/]+$)"
             },
             "extra_env": {
               "default": [],
@@ -1313,7 +1326,8 @@
             },
             "binary": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^(\\/|~\\/|[^/]+$)"
             },
             "extra_env": {
               "default": [],
@@ -1348,7 +1362,8 @@
             },
             "binary": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^(\\/|~\\/|[^/]+$)"
             },
             "extra_env": {
               "default": [],
@@ -1383,7 +1398,8 @@
           },
           "binary": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^(\\/|~\\/|[^/]+$)"
           },
           "extra_env": {
             "default": [],
@@ -1428,6 +1444,14 @@
             "~/.npmrc",
             "~/.pypirc",
             "~/.vault-token",
+            "~/.config/sops/age",
+            "~/.config/op",
+            "~/.password-store",
+            "~/.local/share/keyrings",
+            "~/.config/rclone/rclone.conf",
+            "~/.terraform.d/credentials.tfrc.json",
+            "~/.cargo/credentials.toml",
+            "~/.config/glab-cli",
             "~/.codex/auth.json",
             "~/.claude.json",
             "~/.claude/.credentials.json",
@@ -1487,6 +1511,17 @@
           "type": "integer",
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
+        },
+        "max_queued_runs": {
+          "default": 100,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "queue_timeout_s": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483
         },
         "retain_days": {
           "default": 30,

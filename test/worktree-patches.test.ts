@@ -1,4 +1,4 @@
-import { capture, compare, refusals } from "../src/worktree-patches.ts";
+import { capture, compare, digest, refusals, untouched } from "../src/worktree-patches.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -16,7 +16,7 @@ function fixture(t: TestContext) {
   const gitBinary = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const bin = join(root, "bin");
   mkdirSync(bin);
-  writeFileSync(join(bin, "git"), '#!/bin/sh\nexport GIT_CONFIG_NOSYSTEM=1\nexec "$PATCH_TEST_GIT" "$@"\n', { mode: 0o700 });
+  writeFileSync(join(bin, "git"), '#!/bin/sh\nexport GIT_CONFIG_NOSYSTEM=1\n[ -f /dev/stdout ] && echo "$*" >> "$HOME/to-file.log"\nexec "$PATCH_TEST_GIT" "$@"\n', { mode: 0o700 });
   const env = { ...gitEnv(), HOME: root, XDG_CONFIG_HOME: root, GIT_CONFIG_NOSYSTEM: "1",
     PATCH_TEST_GIT: gitBinary, PATH: bin + ":" + process.env.PATH };
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env });
@@ -195,4 +195,73 @@ test("refuses patch and scratch locations resolving inside the tree", async t =>
   await assert.rejects(capture(...dirs, path), { message: "state directory inside a worktree" });
   assert.deepEqual(await compare(...dirs, path), { ok: false, reason: "state directory inside a worktree" });
   assert.equal(lstatSync(join(tree, "missing"), { throwIfNoEntry: false }), undefined);
+});
+
+test("untouched: a placed entry counts only below real folders, with the same target or hash", async t => {
+  const root = mkdtempSync(join(tmpdir(), "placed-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const tree = join(root, "tree");
+  mkdirSync(join(tree, "sub"), { recursive: true });
+  writeFileSync(join(tree, "sub", "copy"), "secret");
+  symlinkSync("/target", join(tree, "sub", "link"));
+  const sha256 = await digest(join(tree, "sub", "copy"));
+  const copy = { path: "sub/copy", sha256 };
+  const link = { path: "sub/link", link: "/target" };
+  assert.deepEqual(await untouched(tree, [copy, { path: "sub/gone", sha256 }, link]), ["sub/copy", "sub/link"]);
+  assert.deepEqual(await untouched(tree, [{ ...copy, sha256: "0".repeat(64) }, { ...link, link: "/other" }]), []);
+  assert.deepEqual(await untouched(tree, [{ path: "sub/link", sha256 }, { path: "sub/copy", link: "/target" }, { path: "sub", sha256 }]), []);
+
+  // The same copy behind a link: neither a linked file nor a linked parent folder is the entry that was placed.
+  symlinkSync(join(tree, "sub", "copy"), join(tree, "alias"));
+  symlinkSync(join(tree, "sub"), join(tree, "folder"));
+  assert.deepEqual(await untouched(tree, [{ path: "alias", sha256 }, { path: "folder/copy", sha256 }, { path: "folder/link", link: "/target" }]), []);
+  // A FIFO must not make the check wait for a writer.
+  execFileSync("mkfifo", [join(tree, "pipe")]);
+  assert.deepEqual(await untouched(tree, [{ path: "pipe", sha256 }]), []);
+});
+
+test("placed: only an untouched entry that git ignores is left out, by its raw name", async t => {
+  const { tree, dirs, out } = fixture(t);
+  writeFileSync(join(tree, ".gitignore"), "copy\nodd*\n");
+  writeFileSync(join(tree, "copy"), "secret");
+  symlinkSync("/target", join(tree, "link"));
+  const placed = [{ path: "copy", sha256: await digest(join(tree, "copy")) }, { path: "link", link: "/target" }];
+  assert.equal(await refusals(...dirs), "ignored files");
+  assert.equal(await refusals(...dirs, placed), undefined);
+  await capture(...dirs, out);
+  assert.match(readFileSync(join(out, "worktree.patch"), "utf8"), /^diff --git a\/link b\/link$/m);
+  const inexact = { ok: false, reason: "work can't be saved exactly" };
+  assert.deepEqual(await compare(...dirs, out), inexact);
+  assert.deepEqual(await compare(...dirs, out, undefined, placed), { ok: true });
+  writeFileSync(join(tree, "copy"), "edited");
+  assert.equal(await refusals(...dirs, placed), "ignored files");
+  assert.deepEqual(await compare(...dirs, out, undefined, placed), inexact);
+  writeFileSync(join(tree, "copy"), "secret");
+
+  // A name that is not UTF-8 decodes to the placed one.
+  if (process.platform !== "linux") return;
+  writeFileSync(join(tree, "odd\uFFFD"), "secret");
+  placed.push({ path: "odd\uFFFD", sha256: placed[0].sha256! });
+  assert.equal(await refusals(...dirs, placed), undefined);
+  writeFileSync(Buffer.concat([Buffer.from(join(tree, "odd")), Buffer.from([0xff])]), "work");
+  assert.equal(await refusals(...dirs, placed), "ignored files");
+  assert.deepEqual(await compare(...dirs, out, undefined, placed), inexact);
+});
+
+test("capture stops a patch at the cap, and git never writes one to a file", async t => {
+  const { root, tree, repo, out, dirs, git } = fixture(t);
+  const log = () => readFileSync(join(root, "to-file.log"), { encoding: "utf8", flag: "a+" });
+  writeFileSync(join(tree, "big"), randomBytes(100_000));
+  await assert.rejects(capture(...dirs, out, 1_000), { message: "too large to save" });
+  assert.equal(log(), "");
+  assert.deepEqual(readdirSync(out), ["staged.patch"]);
+
+  // Git warns about the line endings: only the patch counts towards the cap.
+  git(repo, "config", "core.autocrlf", "input");
+  writeFileSync(join(tree, "tracked"), "crlf\r\n");
+  const size = statSync((await capture(...dirs, out)).worktree).size;
+  await capture(...dirs, out, size);
+  assert.equal(statSync(join(out, "worktree.patch")).size, size);
+  await assert.rejects(capture(...dirs, out, size - 1), { message: "too large to save" });
+  assert.equal(log(), "");
 });

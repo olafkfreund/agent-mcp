@@ -30,6 +30,8 @@ export interface Adapter {
   describe(): Promise<BackendInfo>;
   /** Quota windows, read without a model turn (#201); a launch reads the account that run would use. May reject. */
   quota?(launch?: QuotaLaunch): Promise<QuotaWindow[]>;
+  /** quota() only knows what this process's own runs reported, so a fresh process such as doctor cannot read it. */
+  quotaFromRuns?: true;
   /** Without a spec: the configured defaults. With one: what that run would get (e.g. exec mode). */
   capabilities(spec?: RunSpec): Capabilities;
   /** Spawns the backend; rejects if it cannot be started. */
@@ -86,6 +88,8 @@ export interface RunSpec {
   timeout_s: number;
   /** The complete child environment; nothing else is inherited. */
   env: Record<string, string>;
+  /** Only for launch(), which tags the child with it: a helper that stays in the server's session must not carry it. */
+  run_id?: string;
   /** MCP servers the child may use (A1). */
   child_mcp: string[] | "inherit";
   /** Per-tool rules for those servers, after delegation filtering (#114); absent when there are none. */
@@ -102,6 +106,8 @@ export interface RunSpec {
   skill_dirs?: string[];
   /** Claude only: the role's lean start settings (#106), from config, never from the request. */
   lean?: ClaudeLean;
+  /** Claude only: load the checkout's own settings, hooks and .mcp.json, from the role's config only. */
+  project_settings?: true;
   /** Claude only: the role's fallback models, from config only and never on a routed run (#208).
    *  Empty turns off a fallback from the owner's own Claude settings; absent leaves it. */
   fallback_models?: string[];
@@ -169,6 +175,8 @@ export interface Usage {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  /** A part of `input_tokens`, not an addition to it. */
+  cached_input_tokens?: number;
 }
 /** A backend event in common form; `t` is Unix time in milliseconds. */
 export type RunEvent = { t: number } & (

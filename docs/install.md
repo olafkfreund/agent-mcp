@@ -32,6 +32,39 @@ nix run . -- doctor
 To put it on your `PATH`, use `nix profile add .` or add the flake to your
 Home Manager or NixOS configuration.
 
+## Home Manager
+
+The flake has a module for the package, `config.json` and the skill links.
+
+```nix
+# flake inputs: agent-mcp.url = "github:olafkfreund/agent-mcp";
+imports = [ inputs.agent-mcp.homeManagerModules.default ];
+
+programs.agent-mcp = {
+  enable = true;
+  settings.policy.max_concurrent_runs = 2;
+  skills = [ "claude" "codex" ];
+};
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `enable` | `false` | Adds `package` to `home.packages`. |
+| `package` | this flake's package | The build of agent-mcp to use. |
+| `settings` | `{}` | When not empty, becomes `~/.config/agent-mcp/config.json`. |
+| `skills` | `[]` | Any of `claude`, `codex`, `agy`: links the package's skills into `~/.claude/skills`, `~/.codex/skills` or `~/.gemini/config/skills`. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are not followed. |
+
+The build runs `agent-mcp config show` on `settings` and fails when agent-mcp
+refuses them. The message does not name the setting.
+
+- The module does not register clients. Run `agent-mcp install` for that:
+  Codex and agy write their own config files.
+- `settings` is stored in the Nix store, which every user of the host can read.
+  Keep `policy.coder_markers` values out of it.
+- Home Manager will not replace a `config.json` or a skill link that already
+  exists, such as one made by `agent-mcp install --yes`. Remove it first.
+- `config apply` cannot change the managed file. Change `settings` instead.
+
 ## Check the backends
 
 ```sh
@@ -42,18 +75,36 @@ agent-mcp doctor --backend codex --json
 `doctor` prints one line per check (`ok`, `warn` or `fail`) and exits nonzero
 if any check fails. It checks the binary and its version, a handshake, the
 model list, API-key variables, the login method, the vendor terms (`terms`),
-guards, herdr when enabled, the skill directory and the version gate.
+guards, herdr when enabled, the skill directory, the version gate, quota
+windows, whether any role is usable and whether configured models are listed.
 
 - An API-key variable in your environment is a warning, because children never
   receive it. A CLI that is logged in with an API key is a failure.
 - agy has no status command, so its login is always a warning.
+- `quota` shows each window of a backend that can report one (Codex, agy):
+  `weekly 14% used (resets 2026-12-28T06:00Z), 5h 3% used`. It warns when a
+  window is used up or the quota cannot be read. With
+  `policy.quota_check: false` it is never a warning, and an unreadable quota
+  prints nothing. `--probe-if-changed` and a Codex without a ChatGPT login read
+  no quota.
+- `roles` fails when no role names a model for any enabled backend, since every
+  run would be refused. Start from `examples/config.example.json`.
+- `role-models` warns about each `roles.<role>.<backend>.model` or
+  `routing.ladder[<index>].<backend>.model` of Codex and agy that the CLI does
+  not list.
 - A backend whose CLI is not installed is a failure. Turn it off with
   `backends.<name>.enabled: false`.
 - `agent-mcp doctor --probe` also runs your configured `guard_probe` commands
   and, for an untested version, one read-only model turn. It records the
   results in `probes.json`, one entry per version, so probing a new version
   keeps an older one that a running server still uses verified (#59). The
-  model turn only runs when no other check for that backend failed.
+  model turn only runs when no other check for that backend failed. A model
+  turn that ran out of quota, was signed out, timed out, got no answer from
+  Codex in time at its start (`backend_start_timeout`) or found the backend
+  unavailable fails and is not recorded. Neither is a probe that agy settings
+  over the [bound](security.md#agy-settings) kept from starting, nor one that a
+  credential or skill path that cannot be written as a Claude rule did
+  (`claude_rule_path`): correct the path and probe again.
 - After that model turn, a `tools` line says whether the reply carried the
   contents of a file in the probe's temporary directory. A warning means it
   didn't: most often the model skipped its tools, which a low-effort model
@@ -70,6 +121,8 @@ guards, herdr when enabled, the skill directory and the version gate.
   `--json` the reply adds `probed`: per backend its `version`, a `result`
   (`probed`, `not_run` or `skipped`) and each probe's result (`ok`, `failed`,
   `not_run` or `recorded`). The exit status is as for `--probe` (#124).
+- Ctrl-C (or SIGTERM, SIGHUP) during a model probe stops its run, removes the
+  temporary directory, records nothing for that probe and exits 130.
 
 ## Register with a client
 
@@ -83,7 +136,9 @@ With `--yes`:
 - an existing file is first copied to `<file>.<timestamp>.bak`; an existing
   backup path is never overwritten;
 - the new file replaces the old one atomically, keeping its mode;
-- the client's directory must already exist (run the client once);
+- the client's directory must already exist (run the client once); every
+  target is checked before the first file is written, so one missing directory
+  means nothing is written. Without `--yes` this is not checked;
 - targets under a protected path (your `protected_paths` entries, and a
   built-in one for a NixOS configuration checkout) or in the Nix store are
   refused: declare the registration in your own configuration instead.
@@ -110,7 +165,7 @@ $HOME/.codex/config.toml:
 command = "agent-mcp"
 args = ["serve"]
 tool_timeout_sec = 60
-env_vars = ["AGENT_MCP_DEPTH"]
+env_vars = ["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"]
 
 --- $HOME/.codex/config.toml
 +++ $HOME/.codex/config.toml
@@ -119,7 +174,7 @@ env_vars = ["AGENT_MCP_DEPTH"]
 +command = "agent-mcp"
 +args = ["serve"]
 +tool_timeout_sec = 60
-+env_vars = ["AGENT_MCP_DEPTH"]
++env_vars = ["AGENT_MCP_DEPTH", "AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"]
 
 Skills:
   $HOME/.codex/skills does not exist; skills skipped
@@ -129,12 +184,20 @@ Nothing was written. Run again with --yes to apply.
 
 `CODEX_HOME` is honoured. The table is only ever appended:
 
-- if an identical table is there, nothing changes;
+- if an identical table is there, or the one an older version wrote, nothing
+  changes;
 - if a different one is there, or `agent_mcp` is spelled another way, install
   leaves the file alone, prints the wanted table and exits nonzero.
 
-`env_vars` matters: Codex passes no environment to MCP servers by default, and
-the delegation depth must reach a nested agent-mcp.
+`env_vars` matters: Codex passes no environment to MCP servers by default.
+Without these names, an agent-mcp that Codex starts begins at delegation depth
+0, does not load your `AGENT_MCP_CONFIG` overlay (its guards, protected paths
+and `retain_days`), and looks for its config and state in the default folders.
+
+Older versions wrote only `AGENT_MCP_DEPTH`. Install leaves such a table alone
+and says so; replace its `env_vars` line by hand with the one above. `agent-mcp doctor`
+warns (`mcp-entry`) and names the missing variables; it checks this only when
+Codex has a ChatGPT login.
 
 ### agy
 
@@ -319,6 +382,9 @@ if that directory exists:
 | Claude Code | `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`) |
 | Codex | `~/.codex/skills` (or `$CODEX_HOME/skills`) |
 | agy | `~/.gemini/config/skills` |
+
+A link that would land under a protected path or in the Nix store is reported
+as `skipped (protected or managed by Nix)`; the other files are still written.
 
 Something already at that name is left alone, with one exception: a link into
 an older Nix store build of agent-mcp is replaced. Links made from a Nix build

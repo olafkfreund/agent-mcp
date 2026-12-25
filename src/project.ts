@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { absolutePath, credentialPath, type Config } from "./config.ts";
 import { git, PolicyError } from "./policy.ts";
+import { escapeChar } from "./terminal.ts";
 
 const name = z.string().min(1);
 const positive = z.int().positive();
@@ -46,8 +47,7 @@ export function effectiveConfig(config: Config, value: Value, top: string): Conf
 /** Repository text made safe for the owner's terminal: control, C1 and bidi characters escaped. */
 export function displayText(text: string): string {
   return JSON.stringify(text).slice(1, -1)
-    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,
-      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, escapeChar);
 }
 
 // JSON Pointer segments, escaped and bounded for display on a terminal.

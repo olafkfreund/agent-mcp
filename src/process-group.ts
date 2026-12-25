@@ -2,20 +2,24 @@ import { readdir } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { processIdentity } from "./policy.ts";
 
+type ProcessTable = ({ pid: number } & Partial<NonNullable<ReturnType<typeof processIdentity>>>)[];
+
+/** Every process in /proc with its identity, read once. */
+export async function processTable(): Promise<ProcessTable> {
+  const pids = (await readdir("/proc")).filter((entry) => /^\d+$/.test(entry)).map(Number);
+  return pids.map((pid) => ({ pid, ...processIdentity(pid) }));
+}
+
 // If TERM takes out the leader, verify surviving members before sending KILL. null: another process leads this ID.
-async function groupMembers(pgid: number, leader: string) {
+async function groupMembers(pgid: number, leader: string, table = processTable) {
   const identity = processIdentity(pgid);
   if (identity && (identity.start_time !== leader || identity.pgid !== pgid || identity.session !== pgid)) return null;
   const members: { pid: number; start_time: string }[] = [];
-  for (const entry of await readdir("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
-    const pid = Number(entry);
-    const member = processIdentity(pid);
+  for (const { pid, start_time, ...member } of await table()) {
+    if (!start_time) continue;
     // The leader read again during the walk: a reused ID shows up here, not only in the check above.
-    if (pid === pgid && member && member.start_time !== leader) return null;
-    if (member?.pgid === pgid && member.session === pgid && member.state !== "Z" && member.start_time) {
-      members.push({ pid, start_time: member.start_time });
-    }
+    if (pid === pgid && start_time !== leader) return null;
+    if (member.pgid === pgid && member.session === pgid && member.state !== "Z") members.push({ pid, start_time });
   }
   return members;
 }
@@ -33,8 +37,11 @@ function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
 /**
  * TERM, then KILL, the group's members. With `confirm` (#159), resolves true only once no process of the group is
  * left, zombies included: a scan of /proc can miss a member forked during the stop. Otherwise resolves false.
+ * `table` answers the first scan, so that stops made together can share one.
  */
-export async function stopGroup(pgid: number | undefined, startTime: string | undefined, grace: number, confirm = false): Promise<boolean> {
+export async function stopGroup(
+  pgid: number | undefined, startTime: string | undefined, grace: number, confirm = false, table?: typeof processTable,
+): Promise<boolean> {
   if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 1) return false;
   const linux = process.platform === "linux";
   if (linux && !startTime) return false;
@@ -43,12 +50,21 @@ export async function stopGroup(pgid: number | undefined, startTime: string | un
   const foreign = leader !== undefined && (leader.start_time !== startTime || leader.pgid !== pgid || leader.session !== pgid);
   // Before any scan: that leader may exit before the scan reads it, leaving its group's members looking like ours.
   if (confirm && foreign) return false;
-  const members = linux ? await groupMembers(pgid, startTime!) : undefined;
+  if (linux) {
+    try {
+      process.kill(-pgid, 0);
+    } catch (error) {
+      // No process is left in the group. Any other error says nothing about that: the scan decides.
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return confirm;
+    }
+  }
+  const members = linux ? await groupMembers(pgid, startTime!, table) : undefined;
   // A mismatch seen by either scan ends a confirmed stop: that leader's later exit must not make its group look ours.
   if (confirm && members === null) return false;
   await round(pgid, members === null ? [] : members, grace);
   if (!confirm || !linux) return false;
   if (await gone(pgid, grace)) return true;
+  // Read anew: these members were born during the stop.
   const late = await groupMembers(pgid, startTime!);
   if (late === null) return false;
   await round(pgid, late, grace);

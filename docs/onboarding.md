@@ -88,6 +88,12 @@ ok    -  project-policy  no .agent-mcp.json
 A `warn` for `api-key` is fine: it says the key is in your environment and
 is stripped before any child starts.
 
+A `fail` for `roles` means no role names a model for an enabled backend, so
+every run would be refused: start from
+[`examples/config.example.json`](../examples/config.example.json). A
+`role-models` warning names a configured model the CLI does not list, and
+`quota` shows how much of each window is used.
+
 **If it goes wrong:** a `version-gate` that isn't `ok` usually means the CLI
 updated itself to a version agent-mcp hasn't verified, or its last probe
 failed. Run one probe, which spends one model turn:
@@ -225,6 +231,12 @@ From a session, on the main checkout. `cwd` must be an absolute path:
  "prompt":"In calc.py, make average() raise ValueError(\"average of an empty list\") on an empty input, and use statistics.fmean so large floats don't overflow. Keep the change minimal."}
 ```
 
+The same from a shell, waiting for both runs:
+
+```bash
+agent-mcp run --kind implement --worktree HEAD --review-by codex --prompt "In calc.py, make average() raise ValueError on an empty input."
+```
+
 `worktree: "HEAD"` makes agent-mcp create a new branch and a linked
 worktree (a second checkout of the same repository, in its own folder) from
 `HEAD`. The agent works there, not in your checkout. The first reply comes at once:
@@ -290,7 +302,7 @@ Read it as: **both** found the iterator and empty-list bugs, they
 **disagree** on how much those matter, and only Codex found the overflow.
 Each also said what it **couldn't check**: the repository has no tests or
 callers that define the intended behaviour. See
-[`run_batch`](tools.md#run_batch-and-batch_status).
+[`run_batch`](tools.md#run_batch-batch_status-and-batch_cancel).
 
 **If it goes wrong:** each member is an ordinary run with its own verdict.
 One failing, for example on quota, doesn't stop the others; read each
@@ -473,6 +485,9 @@ agent-mcp runs --follow
 09:00:08 9391e56c succeeded in 49s, 193601 tokens, review codex succeeded
 ```
 
+**Stop a run** from any terminal: `agent-mcp runs cancel <run-id>`, whichever
+session started it.
+
 **Usage:** `agent-mcp runs report --since 2026-12-06T00:00:00Z` groups
 runs by backend and model, with pass rates and token sums. See
 [usage reports](tools.md#usage-reports).
@@ -497,7 +512,8 @@ exactly what was listed. `worktree clean` never removes a worktree with
 uncommitted changes. Git-ignored files (build output, a local `.env`) go with
 the tree: the preview line names them, as in
 `would remove <path> (2 ignored: dist/, notes.db)`, without the files that
-`worktrees.copy` and `worktrees.symlink` put there.
+`worktrees.copy` and `worktrees.symlink` put there. A copy that the run
+changed is named, because it goes with the tree as well.
 
 **Upgrades.** After `agent-mcp` is upgraded, a running server reports
 `"stale": true` in `agents_list`. Reconnect your client to load the new

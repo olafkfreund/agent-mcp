@@ -162,6 +162,10 @@ test("runs news sets its marker on first use and then lists only this project's 
   await plant(made, finished(20, { worktree: { path: "/wt", branch: "agent/implement-x" }, request: { cwd: "/wt" } }), false);
   await mkdir(join(stateDir, "worktrees"), { recursive: true });
   await writeFile(join(stateDir, "worktrees", `${made}.json`), JSON.stringify({ common_dir: join(real, ".git") }));
+  // A resumed run works in a worktree another run created.
+  const resumed = id();
+  await plant(resumed, finished(30, { request: { cwd: "/wt2/sub" } }), false);
+  await writeFile(join(stateDir, "worktrees", `${id()}.json`), JSON.stringify({ common_dir: join(real, ".git"), path: "/wt2" }));
   await plant(id(), finished(90), false); // before the marker
   await plant(id(), finished(5, { request: { cwd: "/elsewhere" } }), false);
   await plant(id(), finished(5, { request: { cwd: `${real}-other` } }), false);
@@ -169,10 +173,11 @@ test("runs news sets its marker on first use and then lists only this project's 
   await plant(id(), finished(5, { review_of: listed, request: { backend: "codex", kind: "review" } }), false);
   const output = await news();
   assert.equal(output, [
-    "agent-mcp: 3 runs finished since your last session in this project:",
+    "agent-mcp: 4 runs finished since your last session in this project:",
     `- ${listed} claude implement succeeded, review codex succeeded, 5m ago`,
     `- ${skipped} claude implement failed, review skipped, 10m ago`,
     `- ${made} claude implement succeeded, 20m ago`,
+    `- ${resumed} claude implement succeeded, 30m ago`,
     "Use /agent-mcp:result <id> (or agent-mcp runs result <id>) to read one.",
     "",
   ].join("\n"));
@@ -248,6 +253,31 @@ test("runs news keeps its marker when a read fails, and a second session at the 
   assert.deepEqual((await readdir(sessions)).filter((name) => name.endsWith(".tmp")), []);
 });
 
+test("runs news keeps its marker while a run's own worktree record is damaged", { skip: !linux }, async (t) => {
+  const { stateDir, plant, real, sessions, markers, setMarker, news, finished } = await newsStore(t);
+  await news();
+  await setMarker(Date.now() - 60 * 60_000);
+  const path = join(sessions, (await markers())[0]!);
+  const saved = await readFile(path, "utf8");
+  const made = randomUUID();
+  await plant(made, finished(5, { worktree: { path: "/wt", branch: "b" }, request: { cwd: "/wt" } }), false);
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  const record = join(stateDir, "worktrees", `${made}.json`);
+  for (const damaged of ["{SENTINEL", "null"]) {
+    await writeFile(record, damaged);
+    assert.equal(await news(), "", damaged);
+    assert.equal(await readFile(path, "utf8"), saved, damaged);
+  }
+  await writeFile(record, JSON.stringify({ common_dir: join(real, ".git") }));
+  if (process.getuid?.() !== 0) {
+    await chmod(join(stateDir, "worktrees"), 0);
+    assert.equal(await news(), "", "a folder that cannot be listed");
+    await chmod(join(stateDir, "worktrees"), 0o700);
+    assert.equal(await readFile(path, "utf8"), saved);
+  }
+  assert.match(await news(), new RegExp(`^- ${made} `, "m"), "listed once the record is repaired");
+});
+
 test("runs news reports a run that publishes an earlier finish after a scan, once", { skip: !linux }, async (t) => {
   const { stateDir, plant, setMarker, news, finished } = await newsStore(t);
   await news();
@@ -294,6 +324,20 @@ test("runs observe lists every run and pages through the events of one (#234)", 
   assert.deepEqual(await observe("old", "--after-event", "104"), [{ ...old, events: [], after_event: 104 }]);
   assert.deepEqual(await observe("new"), [{ ...done, events: [], after_event: 0 }]);
   assert.deepEqual(await observe("unknown"), []);
+});
+
+test("runs observe --limit 2 keeps the newest two of five runs", async (t) => {
+  const { plant, run } = await store(t);
+  for (const at of [3, 1, 5, 2, 4]) {
+    await plant(`run-${at}`, { state: "succeeded", created_at: at, finished_at: at, request: { backend: "codex", kind: "ask" } }, false);
+  }
+  const ids = async (...args: string[]) =>
+    (JSON.parse((await run(["runs", "observe", ...args])).stdout) as { run_id: string }[]).map((row) => row.run_id);
+  assert.deepEqual(await ids("--limit", "2"), ["run-5", "run-4"]);
+  assert.deepEqual(await ids(), ["run-5", "run-4", "run-3", "run-2", "run-1"]);
+  for (const args of [["--limit", "0"], ["--limit", "1.5"], ["--limit"], ["run-1", "--limit", "1"]]) {
+    await assert.rejects(run(["runs", "observe", ...args]), { code: 2 }, args.join(" "));
+  }
 });
 
 test("runs observe reads nothing but valid values and changes nothing (#234)", async (t) => {
@@ -354,12 +398,30 @@ test("runs observe reads nothing but valid values and changes nothing (#234)", a
 test("runs observe refuses bad arguments and reports a store it can't read (#234)", async (t) => {
   const { stateDir, run } = await store(t);
   for (const args of [["../x"], ["a", "b"], ["--after-event", "1"], ["a", "--after-event", "-1"], ["a", "--after-event", "1.5"],
-    ["a", "--after-event", "9007199254740993"], ["a", "--after-event"], ["a", "--SENTINEL"]]) {
+    ["a", "--after-event", "9007199254740993"], ["a", "--after-event"], ["a", "--SENTINEL"], ["--limit", "0"], ["a", "--limit", "5"]]) {
     const { code, stdout, stderr } = await failed(run(["runs", "observe", ...args]));
-    assert.deepEqual([code, stdout, stderr], [2, "", "agent-mcp runs observe: usage: runs observe [<id> [--after-event N]]\n"], args.join(" "));
+    assert.deepEqual([code, stdout, stderr], [2, "", "agent-mcp runs observe: usage: runs observe [--limit N | <id> [--after-event N]]\n"], args.join(" "));
   }
   await mkdir(stateDir, { recursive: true });
   await writeFile(join(stateDir, "runs"), "");
   const { code, stdout, stderr } = await failed(run(["runs", "observe"]));
   assert.deepEqual([code, stdout, stderr], [1, "", "agent-mcp runs observe: could not read the run store\n"]);
+});
+
+test("--active adds idle_s from a regular event log, never for a queued run", { skip: !linux }, async (t) => {
+  const { root, stateDir, plant, run } = await store(t);
+  const log = (id: string) => join(stateDir, "runs", id, "events.ndjson");
+  const old = new Date(Date.now() - 100_000);
+  for (const [id, state, created_at] of [["busy", "running", 3], ["waiting", "queued", 2], ["linked", "running", 1]] as const) {
+    await plant(id, { state, created_at });
+  }
+  await writeFile(log("busy"), "");
+  await writeFile(log("waiting"), "");
+  await writeFile(join(root, "elsewhere"), "");
+  await symlink(join(root, "elsewhere"), log("linked"));
+  for (const path of [log("busy"), log("waiting"), join(root, "elsewhere")]) await utimes(path, old, old);
+  const [busy, waiting, linked] = (await run(["runs", "--active"])).stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(Number.isInteger(busy.idle_s) && busy.idle_s >= 100 && busy.idle_s < 160, `idle_s ${busy.idle_s}`);
+  assert.equal("idle_s" in waiting, false);
+  assert.equal("idle_s" in linked, false);
 });

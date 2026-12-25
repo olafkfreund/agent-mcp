@@ -51,9 +51,12 @@ test("base compares the merge base with the feature worktree", async (t) => {
   await writeFile(join(dir, "main-only"), "main change\n");
   await commit(dir, "advance main");
   await writeFile(join(feature, "tracked"), "pending change\n");
+  await writeFile(join(feature, "feature-new"), "private base contents");
   const diff = await reviewDiff(feature, "base:main");
   assert.match(diff, /^\+feature change$/m);
   assert.match(diff, /^\+pending change$/m);
+  assert.match(diff, /content.*not included[^\n]*\nfeature-new/im);
+  assert.doesNotMatch(diff, /private base contents/);
   assert.doesNotMatch(diff, /main-only|main change/);
 });
 
@@ -87,7 +90,8 @@ test("all targets scope changes and untracked names to the workspace", async (t)
     const diff = await reviewDiff(sub, target);
     assert.match(diff, target.startsWith("commit:") ? /\+sub committed/ : /\+sub edit/);
     assert.doesNotMatch(diff, /sibling/);
-    if (target === "uncommitted") assert.match(diff, /sub-new/);
+    if (target.startsWith("commit:")) assert.doesNotMatch(diff, /sub-new/);
+    else assert.match(diff, /sub-new/);
   }
 });
 

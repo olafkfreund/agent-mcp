@@ -76,6 +76,7 @@ export function aggregate(metas: Meta[], since: number, until: number) {
           input_tokens: { sum: null, observed_runs: 0 },
           output_tokens: { sum: null, observed_runs: 0 },
           total_tokens: { sum: null, observed_runs: 0 },
+          cached_input_tokens: { sum: null, observed_runs: 0 },
         },
       };
       groups.set(key, group);
@@ -83,6 +84,12 @@ export function aggregate(metas: Meta[], since: number, until: number) {
     group.runs++;
     if (state === "succeeded") group.passed++;
     if (escalated_from !== undefined) group.escalations++;
+    // Read from disk: only a name that passes the stored test may become a key, and `constructor` passes it.
+    const answered = meta.result?.model_used;
+    if (typeof answered === "string" && toolName.test(answered)) {
+      group.models_used ??= Object.create(null) as Record<string, number>;
+      group.models_used[answered] = (group.models_used[answered] ?? 0) + 1;
+    }
     for (const field of tokenFields) {
       const value = meta.result?.usage?.[field];
       if (typeof value !== "number" || !Number.isInteger(value) || value < 0) continue;

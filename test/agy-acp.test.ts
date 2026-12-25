@@ -4,7 +4,7 @@ import { existsSync, symlinkSync, unlinkSync } from "node:fs";
 import { mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agyAdapter } from "../src/backends/agy.ts";
@@ -51,7 +51,16 @@ test("command guard checks relative fixture paths", async (t) => {
     assert.equal(ownHome(line), false, line);
   }
   assert.equal(ownHome("inspect ~/work/file"), true);
+  // These answers come from the walk to the nearest real parent; the long ones are over PATH_MAX and still resolve.
+  for (const path of ["alias//new/deep/file", "alias/a/b/", "'../private folder/a/b/'", "alias/" + "new/".repeat(3_000) + "file",
+    "./".repeat(3_000) + "alias/file", "alias/" + "./".repeat(3_000) + "file"]) {
+    assert.equal(decide("inspect " + path), false, path.slice(0, 40));
+  }
+  assert.equal(decide("inspect " + "./".repeat(3_000) + "plain/file"), true);
+  const started = performance.now();
   assert.equal(decide("inspect " + "x/".repeat(30_000)), true);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 2_000, `the guard took ${Math.round(elapsed)} ms`);
   // A whole script is one word, longer than any path can be.
   assert.equal(decide(`node -e '${"let a = 1; ".repeat(1_000)}'`), true);
   assert.equal(decide(`node -e '${"x/".repeat(3_000)}'`), true);
@@ -89,6 +98,16 @@ for (const [label, name, childMcp, reason] of [
     }
   });
 }
+
+test("agy acp warns once when MCP discovery fails and the run may use a server", async (t) => {
+  for (const [child_mcp, mcpListFails, warnings] of [[["allowed"], true, 1], ["inherit", true, 1], [[], true, 0], [["allowed"], false, 0]] as const) {
+    const fake = await harness(t, { mcpListFails });
+    const out = await (await fake.start({ child_mcp: child_mcp === "inherit" ? child_mcp : [...child_mcp] })).done;
+    assert.equal(out.status, "succeeded", out.error);
+    assert.deepEqual(fake.events.flatMap(e => e.type === "warning" ? [e.text] : []), Array(warnings).fill("mcp_discovery_failed"),
+      JSON.stringify([child_mcp, mcpListFails]));
+  }
+});
 
 test("eager MCP permission (#144) allows a server listed both globally and in the workspace", async (t) => {
   const name = "mcp_foo_get_info";
@@ -195,7 +214,7 @@ test("only slash follow-ups receive the literal message prefix (#144)", async (t
     ["/first", "agent-mcp: the next line is a message, not a command.\n  /help", "ordinary"]);
 });
 
-async function harness(t: TestContext, scenario: object) {
+async function harness(t: TestContext, scenario: object, policy?: { transient_errors: string[] }) {
   const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-acp-"));
   const handles: RunHandle[] = [];
   t.after(async () => {
@@ -207,7 +226,7 @@ async function harness(t: TestContext, scenario: object) {
   await writeFile(join(cwd, "scenario.json"), JSON.stringify(scenario));
   await writeFile(binary, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fakeAcp)} ${quote(join(cwd, "scenario.json"))} ${quote(transcript)} "$@"\n`,
     { mode: 0o700 });
-  const config = configSchema.parse({ backends: { agy: { binary, transport: "acp" } } });
+  const config = configSchema.parse({ backends: { agy: { binary, transport: "acp" } }, ...(policy && { policy }) });
   const adapter = agyAdapter(config);
   const spec: RunSpec = {
     kind: "ask", cwd, runDir: cwd, prompt: "Test prompt", model: "gemini-4-hydrogen-low", role: "worker",
@@ -412,6 +431,35 @@ test("agy acp implement allows commands, refuses auto mode and unknown effort be
   await assert.rejects(fake.start({ effort: "max" }), /effort max is not supported/);
 });
 
+test("agy acp implement in plan mode is read-only: no shell and no delegation, MCP by the allowlist", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, { sessionModes: ["default", "accept-edits", "plan"],
+    turns: [{ permissions: [command("touch x"), mcp("allowed"), mcp("other")], chunks: ["done"] }] });
+  const out = await (await fake.start({ kind: "implement", mode: "plan" })).done;
+  assert.equal(out.status, "succeeded", out.error);
+  const lines = await fake.transcript();
+  assert.equal(lines.find(line => line.method === "session/set_mode").params.modeId, "plan");
+  assert.ok(lines.find(line => line.method === "session/prompt").params.prompt[0].text.startsWith(noShellNote + "\n\n"));
+  assert.deepEqual(lines.filter(line => line.permission).map(line => line.reply.result.outcome.optionId), ["deny", "allow", "deny"]);
+  assert.deepEqual(out.denied_actions, ["run_command", "call_mcp_tool"]);
+  assert.deepEqual(fake.events.filter(e => e.type === "permission_denied").map(e => [e.name, e.reason]),
+    [["run_command", "read_only"], ["call_mcp_tool", "server_not_allowed"]]);
+
+  // Not even a role that may delegate does so in plan mode.
+  const delegating = await harness(t, { turns: [{ permissions: [{ name: "invoke_subagent", kind: "other" }] }] });
+  const delegated = await (await delegating.start({ kind: "implement", mode: "plan", allow_delegate: true })).done;
+  // Stopped when agy announces the call; its request after that is cancelled, which counts as a second denial.
+  assert.deepEqual(delegated.denied_actions, ["invoke_subagent", "invoke_subagent"]);
+  assert.deepEqual(delegating.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["read_only", undefined]);
+  assert.deepEqual((await delegating.transcript()).find(line => line.permission).reply.result.outcome, { outcome: "cancelled" });
+
+  // agy starts a subagent without asking: the turn is stopped.
+  const unasked = await harness(t, { turns: [{ frames: [{ typeName: "research" }] }] });
+  const stopped = await (await unasked.start({ kind: "implement", mode: "plan", allow_delegate: true })).done;
+  assert.deepEqual(stopped.denied_actions, ["invoke_subagent"]);
+  assert.deepEqual(unasked.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["read_only"]);
+  assert.equal((await unasked.transcript()).filter(line => line.method === "session/cancel").length, 1);
+});
+
 for (const [kind, sessionModes, resume_session] of [
   ["implement", ["default", "plan"], undefined],
   ["ask", ["default", "accept-edits"], undefined],
@@ -494,6 +542,31 @@ test("answerPermission protects agy settings under the child's HOME (#149)", () 
   for (const line of ["ls ~/.gemini/config/skills", "ls ~/.gemini/antigravity-cli/brain", "cat README.md"]) {
     assert.equal(decide(line).allowed, true, line);
   }
+});
+
+test("answerPermission knows ~user and the folders that hold agy's settings", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agy-folders-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "owner");
+  await mkdir(join(root, "dotfiles"));
+  await mkdir(join(home, ".gemini"), { recursive: true });
+  await symlink(join(root, "dotfiles"), join(home, ".gemini/config"));
+  const options = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+  const decide = (line: string, cwd = root) => answerPermission("implement", { toolCall: command(line), options }, [],
+    [join(home, ".ssh")], home, undefined, [], home, false, cwd);
+  for (const line of ["cat ~owner/.ssh/id", `cat ~${userInfo().username}/.ssh/id`, "cat ~owner/x/../.ssh/id",
+    "sh -c 'echo x >> ~owner/.gemini/config/hooks.json'", "rm -rf ~/.gemini/config", "tar czf x ~/.gemini", "rm -rf ~owner/.gemini/",
+    'mv "$HOME/.gemini/antigravity-cli" x', "rm -rf owner/.gemini", "rm -rf dotfiles"]) {
+    const decision = decide(line);
+    assert.equal(decision.allowed, false, line);
+    assert.equal(decision.reason, "credential_path", line);
+  }
+  for (const line of ["ls ~/.gemini/config/skills/x", "cat ~other/notes", "ls ~/.config", "cat ~owner2/.ssh/id", "ls ~owner/projects"]) {
+    assert.equal(decide(line).allowed, true, line);
+  }
+  // The folders are matched as words only: working inside one is not a denial by itself.
+  assert.equal(decide("git status", join(home, ".gemini")).allowed, true);
+  assert.equal(decide("rm -rf config", join(home, ".gemini")).allowed, false);
 });
 
 test("agy acp denies settings commands with empty credential_paths (#149)", async (t) => {
@@ -604,7 +677,7 @@ test("agy acp includes cache reads and writes in input and thoughts in output (#
     inputTokens: 100, outputTokens: 10, cachedReadTokens: 20, cachedWriteTokens: 5, thoughtTokens: 3, totalTokens: 135,
   } }] });
   const out = await (await fake.start()).done;
-  assert.deepEqual(out.usage, { input_tokens: 125, output_tokens: 13, total_tokens: 138 });
+  assert.deepEqual(out.usage, { input_tokens: 125, output_tokens: 13, total_tokens: 138, cached_input_tokens: 20 });
 });
 
 test("agy acp records only the first completed update for a tool call (#142)", async (t) => {
@@ -830,10 +903,11 @@ async function imageManager(t: TestContext, scenario: object, options: {
     }) };
     return options.wrap ? options.wrap(wrapped) : wrapped;
   };
-  const manager = new RunManager({ config, adapters: new Map([["agy", adapter]]), stateDir: join(fake.cwd, "manager"),
+  const server = () => new RunManager({ config, adapters: new Map([["agy", adapter]]), stateDir: join(fake.cwd, "manager"),
     reconcileOnStart: false, ...options.manager });
-  return { fake, cwd, denied: () => denied, manager, async run(kind: RunSpec["kind"] = "implement", resume_session?: string) {
-    const reply = await manager.start({ backend: "agy", kind, cwd, role: "worker", prompt: "make image", resume_session,
+  const manager = server();
+  return { fake, cwd, denied: () => denied, manager, server, async run(kind: RunSpec["kind"] = "implement", resume_session?: string, by = manager) {
+    const reply = await by.start({ backend: "agy", kind, cwd, role: "worker", prompt: "make image", resume_session,
       wait_s: 10, ...(resume_session && { worktree: "HEAD" }), ...options.request }, { deadlineAt: Date.now() + 15_000 });
     assert.ok("result" in reply && reply.result, JSON.stringify(reply));
     return reply.result;
@@ -865,6 +939,29 @@ test("image copy accepts JPEG and PNG and warns on refused files", async (t) => 
     await readFile(join(h.fake.cwd, ".gemini/antigravity-cli/brain", out.session_id!, name)));
   assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes("bad.jpg")));
   assert.deepEqual(h.denied(), []);
+});
+
+const refusedImages = (events: RunEvent[]) =>
+  events.flatMap(e => e.type === "warning" && e.text.startsWith("refused image") ? [e.text] : []).sort();
+
+test("image copy is silent about an image an earlier turn delivered", { skip: !procFd }, async (t) => {
+  const h = await imageManager(t, { turns: [{ ...turn, files: [{ name: "first.jpg" }] }, { ...turn, files: [{ name: "second.jpg" }] }] },
+    { launched: handle => handle.send("again", "follow_up") });
+  const out = await h.run();
+  assert.equal(out.verdict?.status, "succeeded", JSON.stringify(out));
+  assert.deepEqual(out.changed_files.map(f => f.path).sort(), ["agy-images/first.jpg", "agy-images/second.jpg"]);
+  assert.deepEqual(refusedImages(h.fake.events), []);
+});
+
+test("image copy still warns about an old image that was not delivered, or a fresh one whose name is taken", { skip: !procFd }, async (t) => {
+  const h = await imageManager(t, { turns: [{ ...turn, files: [{ name: "old.jpg", mtime: "old" }, { name: "link.jpg", mtime: "old" }, image] }] },
+    { seed: async repo => {
+      await mkdir(join(repo, "agy-images"));
+      await writeFile(join(repo, "agy-images/x.jpg"), "earlier");
+      await symlink("x.jpg", join(repo, "agy-images/link.jpg"));
+    } });
+  await h.run();
+  assert.deepEqual(refusedImages(h.fake.events), ["refused image link.jpg", "refused image old.jpg", "refused image x.jpg"]);
 });
 
 for (const [name, frames] of Object.entries({
@@ -1010,7 +1107,8 @@ test("a concurrent resume cannot copy while the first turn holds the session loc
     }
     assert.ok(session);
     await writeFile(join(h.fake.cwd, "scenario.json"), JSON.stringify({ turns: [turn], delayOn: "session/prompt", delayMs: 30 }));
-    const second = await h.run("implement", session);
+    // From another server: one server refuses it with session_busy.
+    const second = await h.run("implement", session, h.server());
     assert.equal(second.verdict?.reason, "empty_diff");
     assert.deepEqual(second.changed_files, []);
     assert.ok(h.fake.events.some(e => e.type === "warning" && e.text.includes(`agy-image-sessions/${session}`)));
@@ -1311,7 +1409,7 @@ test("agy detects a repointed hooks root", async t => {
 });
 
 for (const linked of [false, true]) {
-  test(`agy fails a skills tree over 2000 entries (linked=${linked})`, async t => {
+  test(`agy refuses a skills tree over 2000 entries before launch (linked=${linked})`, async t => {
     const fake = await harness(t, {});
     const skills = join(fake.cwd, ".gemini/config/skills");
     await mkdir(skills, { recursive: true });
@@ -1321,9 +1419,20 @@ for (const linked of [false, true]) {
       await symlink(target, join(skills, "example"));
     }
     for (let i = 0; i < 2001; i++) await writeFile(join(linked && i < 1000 ? target : skills, String(i)), "");
-    assertSettingsChanged(fake.events, await (await fake.start()).done, "skills/");
+    await assert.rejects(fake.start(), /^Error: unsupported: agy settings too large to verify: skills\/$/);
+    assert.deepEqual(await fake.transcript(), []);
+    // The fake logs every launch here, `agy mcp list` included.
+    assert.equal(existsSync(join(fake.cwd, "transcript.ndjson.env")), false);
   });
 }
+
+test("agy fails a skills tree that grows past 2000 entries during the run", async t => {
+  const fake = await harness(t, { turns: [{ settingsWrite: { path: "config/skills/new", op: "write" } }] });
+  const skills = join(fake.cwd, ".gemini/config/skills");
+  await mkdir(skills, { recursive: true });
+  for (let i = 0; i < 2000; i++) await writeFile(join(skills, String(i)), "");
+  assertSettingsChanged(fake.events, await (await fake.start({ kind: "implement" })).done, "skills/");
+});
 
 test("settingsFingerprint hashes a symlinked config file's target", async t => {
   const fake = await harness(t, {});
@@ -1932,4 +2041,34 @@ test("agy capabilities report images true for acp and false for print (#207)", (
   const print = agyAdapter(configSchema.parse({ backends: { agy: { transport: "print" } } }));
   assert.equal(acp.capabilities().images, true);
   assert.equal(print.capabilities().images, false);
+});
+
+test("agy acp keeps a fixed failure and no stale answer, and records the RPC error code", { timeout: 40_000 }, async t => {
+  // A failed follow-up turn must not answer with the turn before it.
+  for (const second of [{ promptError: true }, { exitEarly: true }]) {
+    const fake = await harness(t, { turns: [{ chunks: ["first answer"] }, second] });
+    const handle = await fake.start();
+    await handle.send("again", "follow_up");
+    const out = await handle.done;
+    assert.deepEqual([out.status, out.final_text], ["failed", ""], JSON.stringify(second));
+  }
+  const cut = await harness(t, { turns: [{ chunks: ["a"] }, { chunks: ["part"], stopReason: "max_tokens" }] });
+  const handle = await cut.start();
+  await handle.send("again", "follow_up");
+  assert.equal((await handle.done).final_text, "part");
+
+  const policy = { transient_errors: ["SENTINEL_SECRET"] };
+  for (const [scenario, overrides, error] of [
+    [{ turns: [{ chunks: ["x"], stopReason: "max_tokens" }] }, {}, "agy acp turn ended: max_tokens"],
+    [{ capabilities: {} }, { resume_session: "old-session" }, "unsupported: agy acp cannot resume"],
+    [{ turns: [{ promptError: true }] }, {}, "SENTINEL_SECRET"],
+  ] as const) {
+    const fake = await harness(t, { ...scenario, stderrSentinel: true }, policy);
+    assert.equal((await (await fake.start(overrides)).done).error, error);
+  }
+
+  const rpc = await harness(t, { turns: [{ promptError: true }] });
+  const out = await (await rpc.start()).done;
+  assert.equal(out.diagnostic, "agy acp error code -32603 on session/prompt");
+  assert.ok(!JSON.stringify([out, rpc.events]).includes("SENTINEL"));
 });

@@ -2,10 +2,219 @@
 
 ## Unreleased
 
+- **After updating:** Claude runs no longer load the checkout's own settings: its hooks, `env`, permission rules,
+  plugins, `.mcp.json` servers, agents, skills, commands and `CLAUDE.local.md`. The checkout's `CLAUDE.md` with its
+  imports, `.claude/rules/`, your user settings and managed settings still load. `CLAUDE.md` files above the checkout do
+  not, and an `implement` run in a subfolder loads only that folder's. A role that needs the old behaviour sets
+  `roles.<role>.claude.project_settings: true`; it then runs the hooks of any checkout it is pointed at.
+- **After updating:** `herdr.wrapper`, a backend's `binary` and the first word of a `policy.guard_probe` command must be
+  a command name, an absolute path or a `~/` path. A config with a relative path there, such as `./tools/herdr-run`, no
+  longer loads until you change it.
+- **After updating:** replace the `env_vars` line of the `agent_mcp` table in Codex's `config.toml` by hand with the one
+  in `docs/install.md`; `install codex` writes it for a new table only. Without it, an agent-mcp that you use from Codex
+  does not load your `AGENT_MCP_CONFIG` overlay and looks for its config and state in the default folders. When Codex
+  has a ChatGPT login, `agent-mcp doctor` warns (`mcp-entry`) and names the missing variables.
+- **After updating:** children are kept from eight more secret stores by default (`policy.credential_paths`, now 31
+  entries): `~/.config/sops/age`, `~/.config/op`, `~/.password-store`, `~/.local/share/keyrings`,
+  `~/.config/rclone/rclone.conf`, `~/.terraform.d/credentials.tfrc.json`, `~/.cargo/credentials.toml` and
+  `~/.config/glab-cli`. A tool that needs one, such as a Cargo build with a private registry, fails in a child, and a
+  `read_dirs` folder that contains one is refused. On agy a command that names `~/.config/opencode` is denied too,
+  because it starts like `~/.config/op`. An explicit `credential_paths` list gets none of these;
+  `extra_credential_paths` adds to the defaults.
+- **After updating:** agy runs are refused with `unsupported` (`agy settings too large to verify: <name>`) when an agy
+  settings folder has over 2,000 entries or a settings file is over 16 MiB. Reduce the named folder or file. Before,
+  such a run started and then failed with `agy_settings_changed`.
+- **After updating:** at most 100 runs may wait in one server's queue; a further one is refused with `queue_full`. Set
+  `policy.max_queued_runs` if you queue more. A chained review is never refused for it.
+- **After updating:** a run that resumes a session which an unfinished run of the same backend and server uses is
+  refused with `session_busy`. Use `run_send` for that run, or `fork: true`.
+- **After updating:** a `runs/` folder that is a symlink is no longer pruned, so its old runs stay. Link the whole
+  `agent-mcp` state folder or set `XDG_STATE_HOME` instead.
+- **After updating:** `policy.quota_check` can now refuse a Claude run too, with `quota_exhausted`. Claude's figures
+  come from the server's last Claude run and count for up to an hour, so after a change of account or limit, restart the
+  server or set `quota_check: false` to run at once.
+- **After updating:** callers that poll get less by default. `run_status` with `until: "terminal"` and no `after_event`
+  returns no events (pass `after_event: 0` to read them from the start), streamed text is one event with a count `n`,
+  and `run_batch` and `batch_status` carry the members' results only once the batch is `done`.
+- **After updating:** `agent-mcp doctor` fails (`roles`, exit 1) when no role names a model for an enabled backend,
+  since every run would be refused.
+- **After updating:** if a server is killed inside a container, its worktree lock stays after the container restarts and
+  must be removed by hand; `docs/tools.md` says how.
+- Security: agent-mcp's own git commands take no configuration from a bare git repository, or a folder shaped like one,
+  that they find in a checkout, and a `cwd` inside one is refused with `invalid_cwd`. This needs git 2.38 or newer.
+  `git`, the herdr wrapper and guard probes are looked up only in the absolute entries of `PATH`.
+- Security: an agent-mcp server that a child starts applies the parent's `AGENT_MCP_CONFIG` overlay: guards, protected
+  paths and depth limit. In Codex runs, agent-mcp's own MCP entry also gets the XDG config, state and data folders,
+  unless its `env` sets them.
+- Security: such a nested server no longer prunes the shared run store. A server that prunes writes to stderr how many
+  runs and batches it removed.
+- Security: a run that waited in the queue, a retry and a chained review are checked again right before they start. If
+  the backend was disabled or the folder became protected meanwhile, they end `failed` with `backend_unavailable`,
+  `protected_path` or `protected_path_unresolved`. The folder a created worktree was made from counts too.
+- Security: Claude's permission rules now cover a credential path or skill folder with `[` or `]` in its name. A path
+  that cannot be written as a rule (a backslash, a control character, white space at the end) refuses the run.
+- Security: the command guard for agy over ACP treats `~user` like `~`, and denies a command that names `~/.gemini`,
+  `~/.gemini/config` or `~/.gemini/antigravity-cli` itself.
+- Security: event logs also mask PGP and age private keys, passwords in URLs, `Basic` credentials after `Authorization`,
+  and GitLab, npm, Hugging Face, Stripe, 1Password and Google OAuth tokens. Masking hostile text no longer stalls the
+  server.
+- Security: a signed-out or out-of-quota reply of Claude, which may name the account, is also withheld from a cancelled
+  or timed-out run.
+- Security: config approval text and diffs show invisible characters as escapes, and a `review_target` ref that starts
+  with `-` is refused.
+- Security: the Claude plugin's read commands may run only `runs list`, `runs show` and `runs result` without a prompt.
 - Added: `agent-mcp runs observe [<id> [--after-event N]]` prints all runs, or one run's event times and types in pages, as
   JSON for a viewer. It reads the store only (#234).
+- Added: `runs observe --limit <n>` prints only the newest `n` runs.
+- Added: `agent-mcp runs cancel <id>` stops a run from any terminal, whichever server started it, and waits for its end.
+  The server must be of this version or newer. A delegated agent is refused.
+- Added: `agent-mcp runs wait <id>... [--any]` waits for runs to end. It exits 0 when they succeeded, 1 when one ended
+  otherwise, 2 on a usage error and 3 when a run is unknown or its server died.
+- Added: `agent-mcp runs diff <id>` prints a run's stored diff, raw in a pipe and escaped on a terminal, and
+  `runs result <id> --full` prints the whole answer when `policy.max_result_chars` cut it.
+- Added: `runs list` filters by `--backend`, `--kind`, `--project <dir>`, `--since` and `--unlabelled`. `--project`
+  includes runs in worktrees that agent-mcp made from that repository. `runs list --since` and `runs report --since` and
+  `--until` also take an age such as `30m`, `24h` or `7d`.
+- Added: `agent-mcp runs labels export` and `runs labels import <file|->` move route-memory labels between hosts with
+  the same routing ladder. Importing twice is harmless.
+- Added: `agent-mcp run` takes `--worktree`, `--review-by` and `--read-dir`, and its JSON line reports the worktree and
+  the review's state. `-h`, `help` and `<command> --help` print the usage; for `run`, only as its first argument.
+- Added: `runs --follow <id> --replay` prints a finished run's events, and `runs --active` reports `idle_s`, the seconds
+  since a run's last event. `runs --follow` prints one `message` line per 10 s of streamed text.
+- Added: `agent-mcp worktree clean --json` prints the preview and its token as one line of JSON.
+- Added: `worktree clean` lists worktrees under `worktrees.root` that no record names, as `kept (no record)`, with what
+  to do. It never removes them.
+- Added: the tool `batch_cancel` cancels every unfinished run of a batch. A run that another server owns keeps running
+  and says `run_not_owned`.
+- Added: `run_status` takes `until: "any"`. It waits like `terminal`, and also answers when another run of the same
+  server finishes, which `finished` names.
+- Added: `runs_list` filters by `cwd`, `backend`, `kind` and `state: "active"`. With a repository's top folder as `cwd`
+  it includes runs in worktrees that agent-mcp made from it.
+- Added: `policy.queue_timeout_s` ends a run that waits too long in the queue as `timed_out`. It is unset by default,
+  and chained reviews are exempt.
+- Added: a result with a diff has `diff_size`: lines added and deleted, the stored diff's bytes, and `cut: true` when it
+  was cut at 1 MiB.
+- Added: token usage and `runs report` have `cached_input_tokens`, the part of `input_tokens` read from the provider's
+  cache, for Claude, Codex and agy over ACP. agy's print transport never has it.
+- Added: `runs report` shows `models_used`, how many of a group's runs each model answered.
+- Added: `agents_list` shows Claude's five-hour and seven-day quota windows, as the server's last Claude run reported
+  them.
+- Added: `doctor` shows the quota windows of Codex and agy, and warns about configured Codex and agy models that the CLI
+  does not list.
+- Added: Codex sub-agents show as `subagent` events and collaboration calls as tool events on the app-server transport.
+  The sub-agents' own tool calls are not reported, and tokens reported on their own threads are not added to the run.
+- Added: agy over ACP accepts `mode: "plan"` for `implement`, without shell commands or delegation. File edits are not
+  blocked, and a run that changes nothing still ends `failed` with `empty_diff`; use `ask` for a read-only answer.
+- Added: a run warns `mcp_inventory_unexpected` when Claude Code loads an MCP server that the role's `child_mcp` list
+  does not name, and `mcp_discovery_failed` when agy's MCP servers cannot be listed over ACP.
+- Added: a failed Claude API call can be retried through `policy.transient_errors`: its text is
+  `claude api error: <class> <status>`.
+- Added: the flake has a Home Manager module, `homeManagerModules.default`, for the package, `config.json` (checked at
+  build time) and the skill links.
+- Added: the server sends short usage instructions on connect: which tools to call, in what order, and to check a run's
+  verdict yourself.
 - Changed: the tested Claude Code version is 2.1.357. Its interrupt was checked live, during a command and during a file
   write (#236).
+- Changed: route memory counts only a rung's ten newest `pass` and `model-fail` labels for its current model and effort.
+  Labels from earlier versions, which store no model, still count.
+- Changed: passes on dearer rungs alone no longer raise a pick above the tier's start rung, and model failures on the
+  top rung no longer refuse a work class with `no_rung`.
+- Changed: `runs label --outcome model-fail` is refused (`label_conflicts_with_failure`) on a run that ended for quota
+  or sign-in; use `env-fail`.
+- Changed: a retry with a `route` must name the attempt itself in `escalated_from`, not a refused run
+  (`escalated_from_refused`), and `runs next` on a refused run answers `run_refused`. One server admits one automatic
+  retry of a task at a time; a second is refused with `retry_in_progress`.
+- Changed: `run_status`, `run_result`, `run_send` and `run_cancel` set `isError` when the tool itself fails. An
+  `invalid_request` of `run_start` names the refused input in `field`, and `run_start` and `run_batch` report
+  `config_error` while the config files do not load.
+- Changed: a Codex run with a `review_target` and an `output_schema` is refused as `output_schema_unsupported`, resuming
+  a review without a schema in exec mode as `resume_unsupported`, and a steer in a review without a schema as
+  `unsupported`.
+- Changed: a Codex app-server that does not answer `initialize` within 30 s, or the thread request within 300 s, fails
+  the run with `backend_start_timeout` instead of holding it until its timeout.
+- Changed: Codex errors that Codex retries itself show as warnings (`backend_retrying`, `backend_error_reported`); an
+  `error` event means the run failed. Exec runs report `total_tokens`.
+- Changed: one output line of a backend may hold 64 MiB; a longer one fails its run with `backend_event_unhandled`.
+- Changed: Claude runs refuse an `output_schema` over 128 KiB with a clear error instead of failing to spawn.
+- Changed: `runs report --by route` includes the tokens of unlabelled attempts.
+- Changed: `agents_list` keeps each backend's models and agents for up to a minute. A failed or empty listing is asked
+  again.
+- Changed: less waiting: the command line and Claude's tool-rule check start faster, Codex runs with `child_mcp_tools`
+  rules on several servers discover their tools through one app-server, and `runs why`, pruning, progress updates and
+  the `worktree clean` preview do less work on large stores and logs.
+- Changed: `worktree clean --include-dirty` stops a patch at the 64 MiB cap instead of writing it to disk first.
+- Fixed: a run whose processes could not be stopped, or whose worktree lock could not be released, ends with its real
+  state instead of staying `cancelling` or ending as `run_store_failed`. After a failed stop its event log says
+  `cleanup_unverified`, and the worktree is free again.
+- Fixed: when a run's final record cannot be written, its server answers `run_status`, `run_result` and `run_cancel`
+  from memory and tries the write again every 30 seconds and once when it stops. `run_batch` names every admitted run
+  even when its batch record cannot be written.
+- Fixed: a server in another container or on another machine that shares the state directory no longer takes a live run
+  for dead, ends its record or frees its worktree. Releasing a lock removes only the run's own lock.
+- Fixed: a lock file that a power loss left empty no longer blocks its worktree. `docs/tools.md` says how to clean up
+  the other leftovers of a crash.
+- Fixed: a server that stops with many running runs saves a final record for each of them.
+- Fixed: after a server is killed outright, the next one also finds and stops an agent whose process group was never
+  recorded, before it frees the worktree. While the agent cannot be shown to be gone, the run and its lock stay (Linux
+  only).
+- Fixed: a wrongly typed field in a backend's result no longer breaks a run. A session id or structured answer that
+  cannot be used is dropped; a malformed answer, error or denial list ends the run with `backend_event_unhandled`.
+- Fixed: a Codex record that cannot be handled after an approval reply fails only its own run; it could end the server.
+- Fixed: helper commands that ignore SIGTERM, such as a version check, are killed at their time limit, and processes
+  that a short-lived Codex app-server leaves behind after a probe, listing or quota read are stopped where possible.
+- Fixed: the server stops and cancels its runs whenever the connection closes, also on a broken stdout pipe or a request
+  over 10 MiB. It stayed up with unsupervised agents while stdin was open.
+- Fixed: cancelling a tool call no longer loses the finish notices its reply would have carried; they arrive with the
+  next reply. A cancelled `run_start` keeps its run.
+- Fixed: a `run_status` poll ends just before the tool deadline, so a long wait keeps its `progress`.
+- Fixed: clients that declare a bare `elicitation: {}` get the configuration forms on the 2026-07-28 protocol too. A
+  config load that failed is tried again on the next check, and `config_preview` and `config_apply` answer
+  `invalid_config` for a broken base or overlay file, not `internal_error`.
+- Fixed: replies no longer fail on records with fields from a newer server, and `runs_list` leaves out records it cannot
+  show.
+- Fixed: `agents_list` no longer counts an answered confirmation in `waiting_on.held`.
+- Fixed: token usage is complete in more cases. An interrupted Claude turn reports its real figures instead of zeros, a
+  run includes the attempt before a transient retry, and a run that was stopped, or whose server closed or died, keeps
+  the tokens it last reported.
+- Fixed: Claude runs find local-scope MCP servers where Claude Code does: under the main checkout, also from a subfolder
+  or a linked worktree. Such a run was refused or got the user-scope server of the same name.
+- Fixed: a Claude run that reached a limit of its own (`error_max_*`) is no longer retried for a match in stderr, and a
+  cancel right after a steer closes Claude at once instead of after several seconds.
+- Fixed: agy over ACP: a failed follow-up no longer returns the previous turn's answer, a match in stderr no longer
+  hides an `unsupported:` or `agy acp turn ended:` failure, and an image that an earlier turn delivered gives no
+  `refused image` warning. The error code of a failed request goes to `debug.log`.
+- Fixed: the command guard for agy over ACP no longer stalls the server on a command with a very long path.
+- Fixed: agy's print transport: a late second result no longer replaces a run's answer, status or usage, and a follow-up
+  that never answers keeps the usage already reported.
+- Fixed: an agy review (ACP) of `base:<ref>` names untracked files, without their content, as `uncommitted` already did.
+- Fixed: `doctor --probe` no longer records a model probe against the version when it ran out of quota, was signed out,
+  timed out, found the backend unavailable or never started because of your settings. Interrupting it stops the probe
+  run, records nothing for that probe and exits 130.
+- Fixed: `agent-mcp run` no longer waits forever when its run record is removed: it stops the backend and ends with
+  `run_not_found`, or with `run_store_failed` when the run had already ended.
+- Fixed: piping a command into a reader that closes early, such as `| head`, no longer crashes.
+- Fixed: `install --yes` writes nothing when a client's folder is missing, and reports a protected skill link as skipped
+  instead of failing.
+- Fixed: `runs show` and `runs list` report the runs of a dead server as ended on the first call, and `runs news`
+  includes runs that worked in a worktree another run made, such as chained reviews.
+- Fixed: a run's before and after snapshots no longer leave objects in the repository. They go to the run's folder in
+  the state directory and are deleted once the diff is written. Only a repository whose path holds a control character
+  still gets them.
+- Fixed: an interrupted `worktree clean --confirm` can be recovered, also when no worktree was dirty. The next preview
+  lists its worktrees as `would recover` with what will happen, and one `--confirm` puts back the record of each that is
+  still there. A dirty one already moved aside and unchanged since is removed; its patches are kept.
+- Fixed: `worktree clean` keeps a worktree that holds another worktree of the same repository, for example in an ignored
+  `.claude/worktrees/`, as `kept (nested repository)`. Before, the inner one was deleted with its unsaved files.
+- Fixed: a worktree whose path cannot be read no longer stops the whole `worktree clean` preview; it is
+  `kept (path unreadable)`. One that git would refuse to remove is kept as `locked` or `submodules` instead of being
+  offered, and a failed removal shows the first line of git's message.
+- Fixed: files that agent-mcp copied or linked into a worktree no longer keep it while they are unchanged, also with
+  `--include-dirty` and for a link git does not ignore. The preview names a changed copy, which goes with a clean
+  worktree; `--include-dirty` keeps a dirty one that has it. Worktrees created before this update lack the needed list.
+- Fixed: when a worktree's base was a commit, or its branch is gone, `worktree clean` counts it as merged if another
+  local or remote-tracking branch, `agent/` branches aside, contains its commits. A squash merge is not detected.
+- Documented: a Codex review without an output schema, chained reviews included, records no token usage, so usage totals
+  leave it out unless it took a follow-up. This rests on one recording, of Codex 0.172.
 
 ## 0.2.0 — 2026-12-23
 

@@ -14,9 +14,14 @@ completion and shows the mistake.
 The server reloads the config when the files change. The reload happens on the
 next call that starts or continues a run (`run_start`, `run_batch`, `run_send`),
 and on `agents_list`, `config_preview` or `config_apply`, for these checked at
-most every 2 s. Runs already started keep their settings. An invalid file is
-ignored: the previous config stays in force, and `agents_list` reports
-`server.config_error: "invalid_config"` until the files load again. See
+most every 2 s. Runs already started keep their settings. So do queued runs,
+except that right before each launch the newest loaded config decides whether
+the backend is disabled, the folder is protected and an implement run's branch
+is protected (see [reasons](tools.md#reasons-and-error-codes)). An invalid file is
+ignored: the previous config stays in force, `agents_list` reports
+`server.config_error: "invalid_config"`, and `run_start` and `run_batch` answers
+carry `config_error: "invalid_config"`, until the files load again. A failed
+load is tried again on the next check, even when the files did not change. See
 [guided setup](guided-setup.md) for configuration through the MCP client or
 CLI.
 
@@ -252,6 +257,34 @@ a caller picks the role. A chained review uses the `reviewer` role's setting.
 Any change is **loosening**. See
 [security.md](security.md) before turning it on.
 
+#### `project_settings`
+
+Claude only: whether a run loads the settings of the checkout it runs in.
+Default `false`. Those settings hold hooks and `env`, which run outside every
+sandbox, on `review` and `ask` runs too. A role with `true` runs the hooks of
+**any** checkout it is pointed at.
+
+Left out or `false` (`--setting-sources user`), a run
+
+- **drops** the checkout's `.claude/settings.json` and
+  `.claude/settings.local.json` with their hooks, `env`, permission rules and
+  plugins, its `.mcp.json` servers, its agents, skills and commands, and
+  `CLAUDE.local.md`. Permission rules you saved in
+  `.claude/settings.local.json` yourself are dropped too, and an `agent`
+  defined by the project needs `true`;
+- **keeps** the checkout's `CLAUDE.md` with its `@` imports,
+  `.claude/CLAUDE.md` and `.claude/rules/`, your own user settings, agents,
+  skills and `CLAUDE.md`, and managed settings in `/etc/claude-code`.
+
+A `review` or `ask` run in a subfolder also loads the `CLAUDE.md` files from
+the checkout's top down. An `implement` run in a subfolder loads only its own
+folder's and logs a warning: Claude may edit an added folder without asking.
+`CLAUDE.md` files above the checkout are not loaded. With
+`child_mcp: "inherit"` your local-scope MCP servers are still passed on.
+
+Config only: neither a run request nor a project file can set it. Turning it
+on is **loosening**; turning it off or removing it is **safe**.
+
 #### `fallback_models`
 
 Claude only: 1 to 3 models Claude Code tries in order when the role's model
@@ -284,10 +317,11 @@ from `true` to `false` is **safe**. Other changes are **loosening**.
 
 ### `binary`
 
-An absolute path is resolved once to a real file; a bare name is looked up
-on `PATH` again at most every 5 seconds, and each run uses the file whose
-version passed the gate. Defaults to the backend's name. Changes are
-**loosening**.
+A bare name, an absolute path or a path that starts with `~/`. A relative path
+(`./x`, `bin/x`) is refused, and the config does not load. A path or a bare name
+(looked up on `PATH`) is resolved to a real file again at most every 5 seconds,
+and each run uses the file whose version passed the gate. Defaults to the
+backend's name. Changes are **loosening**.
 
 ### `extra_env`
 
@@ -328,10 +362,14 @@ protections is **safe**. Removing protections or deleting the setting is
 ### `credential_paths`
 
 Credential files and directories a child must not read, specified as
-absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
+absolute or `~/` paths (#88). Defaults to 31 entries: `~/.ssh`, `~/.aws`,
 `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`,
 `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
 `~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
+`~/.config/sops/age`, `~/.config/op`, `~/.password-store`,
+`~/.local/share/keyrings`, `~/.config/rclone/rclone.conf`,
+`~/.terraform.d/credentials.tfrc.json`, `~/.cargo/credentials.toml`,
+`~/.config/glab-cli`,
 `~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json`,
 `~/.gemini/oauth_creds.json`, and agy's settings:
 `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
@@ -341,8 +379,10 @@ absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
 default list, `auth.json` under a set `CODEX_HOME` (the server's, or one from
 `coder_markers`) is protected too; a relative `CODEX_HOME` resolves against the
 run's cwd and `~` in it is not expanded (#150). Setting it replaces the default; `[]` turns
-the feature off. How each backend enforces it is in
-[security](security.md#credential-paths). Adding entries while retaining
+the feature off. A tool that needs one of these files fails in a child, such as a
+Cargo build with a private registry. On agy a command naming a folder that only
+starts like an entry is denied too (`~/.config/opencode` for `~/.config/op`). How
+each backend enforces it is in [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is
 **loosening**. So is making the default list explicit while a `CODEX_HOME` is
 set, even as a copy of the defaults, since an explicit list ends the generated
@@ -382,6 +422,23 @@ numeric value is **safe**. Other changes are **loosening**.
 Number of active runs before further runs queue. Defaults to `4`.
 Changes are **loosening**.
 
+### `max_queued_runs`
+
+Number of runs that may wait in one server's queue. A further `run_start`, or a
+dry run of it, is refused with `queue_full`, also when the new run could start
+at once under its own caps. Runs admitted at the same moment can pass the limit
+by their own number. Defaults to `100`. Changes are **loosening**.
+
+### `queue_timeout_s`
+
+Longest time in seconds a run may wait in the queue, set when it is admitted
+and at most `2147483`. A run that waits longer ends `timed_out` without a
+`started_at`. Unset by default: a run waits as long as it takes. Changes are
+**loosening**.
+
+A chained review (`review_by`) is exempt from `max_queued_runs` and
+`queue_timeout_s`.
+
 ### `max_concurrent_per_backend` and `max_concurrent_per_role`
 
 Extra caps under `max_concurrent_runs`: a map from a configured backend id,
@@ -395,7 +452,9 @@ or removing one is **loosening**.
 
 Days a finished run's directory is kept before it is pruned. Pruning runs
 at server start, once a day, and on `agent-mcp runs prune --confirm <token>`
-after a preview (#178).
+after a preview (#178). A nested server, one whose `AGENT_MCP_DEPTH` is not
+`0`, never prunes. A server that removes runs or batches says so on stderr:
+`agent-mcp: pruned <n> runs, <m> batches`.
 A confirm checks this value again, so raising it after the preview refuses
 the confirm. Only finished
 runs are removed. Batch records older than this are removed once all their
@@ -414,9 +473,15 @@ Defaults to `20000`. Changes are **loosening**.
 
 Whether a run is refused with `quota_exhausted` when its backend reports that
 the quota for its model is used up (#201). Codex and agy report it without a
-model turn; Claude does not, so its runs are never refused here. The answer is
-reused for 60 seconds, and a quota that cannot be read within 5 seconds lets
-the run through. A run already in the queue is not checked again.
+model turn. Claude does not: its windows come from its last run, at most an
+hour old, and are unknown before the first run and after a server restart.
+So after a used-up window, signing in to another account or raising the limit
+does not help at once: Claude runs can be refused for up to an hour more, or
+until the window resets if that is sooner. Restart the server, or set
+`quota_check: false`, to run before that.
+The answer is reused for 60 seconds, and a quota that cannot be read within
+5 seconds lets the run through. A run already in the queue is not checked
+again.
 Defaults to `true`. Changes are **loosening**.
 
 ### `required_guards`
@@ -437,7 +502,10 @@ a blocking `PreToolUse` hook on `Bash`.
 Per-backend command arguments for testing a guard. Defaults to `{}`.
 When configured, `implement` requires a passed probe for the current
 backend version or returns `guard_unprobed`. The command runs with the
-child environment during `agent-mcp doctor --probe`. Exit 0 means passed.
+child environment, without empty and relative `PATH` entries, during
+`agent-mcp doctor --probe`. Exit 0 means passed.
+The first word is a command name, an absolute path or a `~/` path. A relative
+path such as `./guard` is refused: the config does not load until it is changed.
 The result belongs to this exact command: after a change, and once after an
 update from a version that did not record the command, `implement` returns
 `guard_unprobed` until `agent-mcp doctor --probe` has run again.
@@ -449,6 +517,13 @@ previews and logs name the setting without its value.
 
 Error text patterns that get one retry. Defaults to
 `["connecting to sandbox server"]`. Changes are **loosening**.
+
+For a failed Claude API call the text is `claude api error: <class> <status>`,
+for example `claude api error: server_error 529`; a part Claude Code did not
+report is left out. No default pattern matches it. A match in stderr does not
+retry a Claude run that reached a limit of its own (`error_max_*`), nor an agy
+ACP run that ended with one of agent-mcp's fixed failures (`unsupported: …`,
+`agy acp turn ended: …`).
 
 ### `coder_markers`
 
@@ -478,7 +553,10 @@ the child. Defaults to `[]`. Changes are **loosening**.
 ### `symlink`
 
 Paths linked into a new worktree, such as `node_modules`. The child sees the
-live source. Defaults to `[]`. Changes are **loosening**.
+live source. Git-ignore them with a pattern without a trailing slash:
+`node_modules/` matches only a folder, never a link, so git shows the link as
+untracked and the child can commit it. Defaults to `[]`. Changes are
+**loosening**.
 
 ### `retain_days`
 
@@ -567,7 +645,10 @@ Defaults to `false`. Changes are **loosening**.
 
 ### `wrapper`
 
-Wrapper command. Defaults to `"herdr-run"`. Changes are **loosening**.
+Wrapper command: a command name, an absolute path or a `~/` path. Defaults to
+`"herdr-run"`. A name is looked up in the absolute entries of `PATH` only. A
+relative path such as `./tools/herdr-run` is refused: the config does not load
+until it is changed. Changes are **loosening**.
 
 ## `routing`
 
@@ -578,13 +659,17 @@ no route memory, and runs behave as before.
 
 2 to 16 rungs, cheapest first. Each rung has a unique `id` and a pair
 `{ "model", "effort" }` for at least one of `claude`, `codex` and `agy`.
-`effort` is optional (agy puts the effort in the model name); a rung without
-it matches its model at any effort. Rung order is the cost order.
+`effort` is optional (agy puts the effort in the model name). A pair is on the
+ladder only when its effort matches the rung's exactly, so a rung without an
+effort matches only a run without one, and a role's default `effort` counts as
+the run's. Rung order is the cost order.
 
 ### `start`
 
 The cold-start rung per tier: `light`, `standard` and `heavy`. A run with
-no tier, or a tier without an entry, starts at `standard`.
+no tier, or a tier without an entry, starts at `standard`. History picks below
+the start rung freely, but above it only on model failures: passes on dearer
+rungs alone do not raise a pick.
 
 ### `floors`
 
@@ -596,6 +681,8 @@ is **loosening**.
 ### `memory_days`
 
 How far back route memory is read when picking a rung. Defaults to `90`.
+Within that window only a rung's ten newest `pass` and `model-fail` labels
+count, and only those of the rung's current pair.
 Retries count every label of their task whatever its age.
 
 A worked example: the managed role table as a ladder. Every model the roles
@@ -626,8 +713,11 @@ use is on it, so no current role pair is `off_ladder`.
 ```
 
 Labels go to `route-memory.ndjson` in the state directory (mode 0600), one line
-per `agent-mcp runs label`, with no prompt, path or cause text. Run pruning
-never touches it. See [routing](tools.md#routing).
+per `agent-mcp runs label`, with the run's model and effort and no prompt, path
+or cause text. Changing a rung's pair retires its labels; a line from an earlier
+version names no model and always counts. Run pruning never touches it.
+`runs labels export` and `runs labels import` move labels between hosts with the
+same `ladder`. See [routing](tools.md#routing).
 
 ## Per-project policy (`.agent-mcp.json`)
 
@@ -678,11 +768,16 @@ Under `$XDG_STATE_HOME/agent-mcp/` (`~/.local/state/agent-mcp/` by default):
 - `config-previews/<id>.json`: saved merge patches and their base hashes.
   Preview files are private (mode 0600) and expire after one hour.
 
+To keep the state on another disk, make the whole `agent-mcp` folder a symlink or
+set `XDG_STATE_HOME`. Do not link `runs/` alone: a symlinked `runs/` is never
+pruned, so its old runs stay.
+
 ## Environment variables
 
 | Variable | Use |
 | --- | --- |
 | `AGENT_MCP_CONFIG` | overlay file |
 | `AGENT_MCP_DEPTH` | delegation depth; set by agent-mcp on children |
+| `AGENT_MCP_RUN_ID` | the run's id; set by agent-mcp on the backends it starts, so that the next server finds them after a crash |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | locations; relative values are ignored |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | passed to that backend's children |

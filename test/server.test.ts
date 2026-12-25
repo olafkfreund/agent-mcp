@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -12,8 +12,10 @@ import { fileURLToPath } from "node:url";
 import { Client, isInputRequiredResult, type ElicitResult } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { configSchema } from "../src/config.ts";
+import { prepareConfigApply, previewConfig, writeConfigPreview } from "../src/configure.ts";
 import { doctor } from "../src/doctor.ts";
 import { processIdentity } from "../src/policy.ts";
+import { runRequestSchema } from "../src/run-schemas.ts";
 import { fallbackText, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
@@ -32,7 +34,9 @@ async function setup(
     env = {} as Record<string, string>, mode = "legacy" as "legacy" | "auto", backendExtra = {} as Record<string, Output>,
     shutdownMs = undefined as number | undefined, serve = {} as Output,
     elicit = undefined as ((message: string) => ElicitResult | Promise<ElicitResult>) | undefined,
-    advertiseForm = Boolean(elicit), clientName = "test" } = {},
+    advertiseForm = Boolean(elicit), /** The declared capability; `{}` means form support too. */ elicitation = { form: {} } as Output,
+    clientName = "test",
+    /** The test seeds records a newer server wrote, so the server may drop or leave out what it cannot show. */ drops = false } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-server-"));
   const cwd = join(root, "workspace");
@@ -62,7 +66,7 @@ async function setup(
   let stderr = "";
   transport.stderr!.on("data", (chunk) => { stderr += chunk; });
   const client = new Client({ name: clientName, version: "0" }, {
-    versionNegotiation: { mode }, capabilities: advertiseForm ? { elicitation: { form: {} } } : undefined,
+    versionNegotiation: { mode }, capabilities: advertiseForm ? { elicitation } : undefined,
   });
   const forms: string[] = [];
   if (elicit) client.setRequestHandler("elicitation/create", ({ params }) => {
@@ -72,7 +76,9 @@ async function setup(
   });
   t.after(async () => {
     await client.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
+    // Outside such a test, a dropped key is a reply field that is missing from its output schema.
+    if (!drops) assert.doesNotMatch(stderr, /dropped reply fields|runs_list left out/);
   });
   let exited = false;
   /** Resolves when the server process has gone away. */
@@ -130,6 +136,15 @@ async function setup(
     closeStderr: () => (transport as unknown as { _process: { stderr: { destroy(): void } } })._process.stderr.destroy() };
 }
 
+test("one recovery pass at start", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { serve: { logRecovery: true } });
+  const passes = () => server.stderr().split("recovery pass\n").length - 1;
+  while (!passes()) await sleep(25);
+  await server.call("agents_list");
+  await sleep(200);
+  assert.equal(passes(), 1);
+});
+
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
   const server = await setup(t, { serve: { pruneIntervalMs: 100 } });
   const runs = join(server.root, "state", "agent-mcp", "runs");
@@ -154,6 +169,37 @@ test("the prune timer reloads retain_days from disk first, without a tool call",
   assert.ok(!existsSync(join(runs, "old-run")), "the timer prunes once retain_days allows it");
 });
 
+test("a nested server never prunes, and a top-level one says what it removed", { timeout: 60_000 }, async (t) => {
+  // The store is planted before any server starts, so the start-up prune sees it as well as the timer.
+  const state = await mkdtemp(join(tmpdir(), "agent-mcp-prune-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const old = Date.now() - 60 * 86_400_000;
+  const runs = join(state, "agent-mcp", "runs");
+  const batch = join(state, "agent-mcp", "batches", "old-batch.json");
+  await mkdir(join(runs, "old-run"), { recursive: true });
+  await writeFile(join(runs, "old-run", "meta.json"),
+    JSON.stringify({ run_id: "old-run", state: "succeeded", created_at: old, finished_at: old }));
+  await mkdir(dirname(batch));
+  await writeFile(batch, JSON.stringify({ batch_id: "old-batch", created_at: old, members: [{ run_id: "old-run" }] }));
+  const start = (env: Record<string, string>, serve: Output) => setup(t, { env: { XDG_STATE_HOME: state, ...env }, serve });
+  // A depth that is not a number must not delete either.
+  for (const AGENT_MCP_DEPTH of ["1", "x"]) {
+    const nested = await start({ AGENT_MCP_DEPTH }, { pruneIntervalMs: 50 });
+    await sleep(500);
+    assert.ok(existsSync(join(runs, "old-run")) && existsSync(batch), `a server at depth ${AGENT_MCP_DEPTH} pruned the store`);
+    assert.doesNotMatch(nested.stderr(), /prune/);
+    await nested.client.close();
+  }
+  // Its start-up prune only: a timer pass beside it could take the batch and split the counts.
+  const top = await start({}, {});
+  for (let i = 0; i < 200 && !/pruned/.test(top.stderr()); i++) await sleep(50);
+  assert.ok(!existsSync(join(runs, "old-run")) && !existsSync(batch));
+  assert.deepEqual(top.stderr().match(/.*prune.*/g), ["agent-mcp: pruned 1 runs, 1 batches"]);
+  const idle = await start({}, { pruneIntervalMs: 50 });
+  await sleep(500);
+  assert.doesNotMatch(idle.stderr(), /prune/, "a prune that removes nothing is silent");
+});
+
 test("run_start reloads policy and agents_list reports invalid config until recovery", async (t) => {
   const { call, request, configPath } = await setup(t, { serve: { configTtlMs: 0 } });
   const original = await readFile(configPath, "utf8");
@@ -174,6 +220,36 @@ test("run_start reloads policy and agents_list reports invalid config until reco
   assert.equal(valid.server.config_error, undefined);
   assert.deepEqual(valid.backends.map((b: Output) => b.id), ["claude"]);
   assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
+});
+
+test("a config read that failed once is tried again on the next run", { timeout: 15_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-fault-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [fault, flag] = [join(root, "fault.mjs"), join(root, "flag")];
+  await writeFile(fault, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const read = fs.readFileSync;
+    fs.readFileSync = (path, ...rest) => {
+      if (String(path).endsWith("/agent-mcp/config.json") && fs.existsSync(${JSON.stringify(flag)})) {
+        fs.rmSync(${JSON.stringify(flag)});
+        throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+      }
+      return read(path, ...rest);
+    };
+    syncBuiltinESMExports();
+  `);
+  // The long check interval keeps agents_list from reloading, so only run_start does.
+  const { call, request, configPath } = await setup(t, {
+    env: { NODE_OPTIONS: `--import=${fault}` }, serve: { configTtlMs: 60_000 },
+  });
+  await writeFile(configPath, JSON.stringify({ backends: { claude: { enabled: false } } }));
+  await writeFile(flag, "");
+  assert.equal((await call("run_start", request("claude", { wait_s: 4 }))).state, "succeeded", "the old policy stays in force");
+  assert.ok(!existsSync(flag), "the fault was injected");
+  assert.equal((await call("agents_list")).server.config_error, "invalid_config");
+  assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
+  assert.equal((await call("agents_list")).server.config_error, undefined);
 });
 
 test("a stricter config with the same time and size applies to the very next run", async (t) => {
@@ -219,6 +295,16 @@ test("a stricter config with the same time and size applies to the very next run
   assert.deepEqual(await listed(), { error: undefined, claude: true });
 });
 
+test("the server sends instructions that name its tools, within 700 characters", { timeout: 10_000 }, async (t) => {
+  const { client } = await setup(t);
+  const instructions = client.getInstructions() ?? "";
+  assert.ok(instructions.length > 0 && instructions.length <= 700, `${instructions.length} characters`);
+  for (const name of ["agents_list", "run_start", "run_status", "run_result", "run_batch", "runs_list"]) {
+    assert.match(instructions, new RegExp(`\\b${name}\\b`));
+  }
+  assert.match(instructions, /until: "terminal"/);
+});
+
 test("the tools carry exact annotations, output schemas and small input schemas", { timeout: 10_000 }, async (t) => {
   const { tools } = await setup(t);
   const hints = (readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean) =>
@@ -227,6 +313,7 @@ test("the tools carry exact annotations, output schemas and small input schemas"
     agents_list: hints(true, false, true, true),
     run_batch: hints(false, false, false, true),
     batch_status: hints(true, false, true, false),
+    batch_cancel: hints(false, true, true, false),
     run_start: hints(false, true, false, true),
     run_status: hints(true, false, true, false),
     run_result: hints(true, false, true, false),
@@ -383,7 +470,84 @@ for (const mode of ["legacy", "auto"] as const) {
     });
     assert.equal(await readFile(server.configPath, "utf8"), changed);
   });
+
+  test(`a bare elicitation capability gets the forms with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+    let answer: ElicitResult = { action: "decline" };
+    const server = await setup(t, { mode, elicitation: {}, elicit: () => answer, config: { policy: { max_depth: 2 } } });
+    const { preview_id, loosening } = await server.call("config_preview", { patch: '{"policy":{"max_depth":1}}' });
+    assert.deepEqual(loosening, []);
+    const original = await readFile(server.configPath, "utf8");
+    assert.equal((await server.call("config_apply", { preview_id })).reason, "owner_action");
+    assert.equal(server.forms.length, 1, "a safe change is confirmed too");
+    assert.equal(await readFile(server.configPath, "utf8"), original);
+    answer = { action: "accept", content: { confirm: true } };
+    assert.ok((await server.call("config_apply", { preview_id })).backup);
+    assert.equal(server.forms.length, 2);
+  });
+
+  test(`guided setup names a broken base instead of asking with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+    const broken = '{"policy":{"max_depth":"two"}}';
+    const server = await setup(t, { mode, elicit: async () => {
+      await writeFile(server.configPath, broken);
+      return { action: "accept", content: { max_depth: 1 } };
+    } });
+    const refused = { reason: "invalid_config", target: server.configPath };
+    assert.deepEqual(await server.call("config_preview"), refused, "broken while the form was open");
+    assert.equal(server.forms.length, 1);
+    assert.deepEqual(await server.call("config_preview"), refused);
+    assert.equal(server.forms.length, 1, "no question about a base that cannot be used");
+  });
 }
+
+test("configuration apply names a file broken after the preview", { timeout: 10_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-overlay-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const overlay = join(root, "overlay.json");
+  await writeFile(overlay, "{}");
+  const server = await setup(t, { env: { AGENT_MCP_CONFIG: overlay }, config: { policy: { max_depth: 2 } } });
+  const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":1}}' });
+  const original = await readFile(server.configPath, "utf8");
+  await writeFile(server.configPath, original.slice(0, -1));
+  assert.deepEqual(await server.call("config_apply", { preview_id }), { reason: "invalid_config" });
+  await writeFile(server.configPath, original);
+  await writeFile(overlay, "{SENTINEL");
+  assert.deepEqual(await server.call("config_apply", { preview_id }), { reason: "invalid_config" });
+  assert.equal(await readFile(server.configPath, "utf8"), original);
+  assert.ok(!server.seen.join().includes("SENTINEL"));
+  // The hash is compared before the overlay is read, so a different valid base is still the first answer.
+  await writeFile(server.configPath, '{"policy":{"max_depth":3}}');
+  assert.deepEqual(await server.call("config_apply", { preview_id }), { reason: "target_changed" });
+});
+
+test("a file broken between the confirmation and the write counts as changed", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-write-"));
+  const overlay = join(root, "overlay.json");
+  const target = join(root, "agent-mcp", "config.json");
+  const env = { HOME: root, XDG_CONFIG_HOME: root, XDG_STATE_HOME: join(root, "state"), AGENT_MCP_CONFIG: overlay, AGENT_MCP_DEPTH: "0" };
+  const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
+  t.after(async () => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  Object.assign(process.env, env);
+  await mkdir(dirname(target));
+  const base = '{"policy":{"max_depth":2}}';
+  await writeFile(target, base);
+  await writeFile(overlay, "{}");
+  const { preview_id } = await previewConfig({ policy: { max_depth: 1 } });
+  const prepared = await prepareConfigApply(preview_id!);
+  assert.ok(!("reason" in prepared));
+  for (const path of [target, overlay]) {
+    const good = await readFile(path, "utf8");
+    await writeFile(path, "{");
+    assert.deepEqual(await writeConfigPreview(prepared), { reason: "target_changed" });
+    await writeFile(path, good);
+  }
+  assert.equal(await readFile(target, "utf8"), base);
+});
 
 test("legacy elicitation failures return the owner's command", { timeout: 10_000 }, async (t) => {
   const server = await setup(t, { advertiseForm: true });
@@ -702,6 +866,60 @@ test("closing the client stops the server's runs", { timeout: 15_000 }, async (t
   assert.equal(state, "cancelled");
 });
 
+// Both leave stdin open, so only the transport's own close can stop the server.
+for (const [cause, breakWire] of [
+  ["a broken stdout", (child) => {
+    child.stdout.destroy();
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })}\n`);
+  }],
+  ["a request over 10 MiB", (child) => { child.stdin.write(`${"x".repeat(11 * 1024 * 1024)}\n`); }],
+] as [string, (child: ChildProcessWithoutNullStreams) => void][]) {
+  test(`${cause} stops the server and its runs while stdin stays open`, { timeout: 30_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "agent-mcp-wire-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, "config", "agent-mcp"), { recursive: true });
+    await writeFile(join(root, "config", "agent-mcp", "config.json"), JSON.stringify({ roles: { explorer: { claude: { model: "m" } } } }));
+    const child = spawn(process.execPath, [
+      file("fake-server.ts"), JSON.stringify({ fakes: [fake("claude", { args: ["--sleep", "60000"] })] }),
+    ], { env: { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state") } });
+    t.after(() => { child.kill("SIGKILL"); });
+    // The server may be gone before it has read everything.
+    child.stdin.on("error", () => {});
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    const send = (message: object) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    send({ id: 1, method: "initialize", params: {
+      protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" },
+    } });
+    send({ method: "notifications/initialized" });
+    send({ id: 2, method: "tools/call", params: { name: "run_start", arguments: {
+      backend: "claude", kind: "ask", prompt: "p", cwd: root, wait_s: 0,
+    } } });
+    const until = async <T>(read: () => T | Promise<T>): Promise<NonNullable<T>> => {
+      for (let i = 0; i < 400; i++, await sleep(25)) {
+        const value = await read();
+        if (value) return value;
+      }
+      assert.fail(`timed out: ${stdout}${stderr}`);
+    };
+    const reply = await until(() => stdout.split("\n").slice(0, -1).map((line) => JSON.parse(line)).find(({ id }) => id === 2));
+    const { run_id } = reply.result.structuredContent;
+    const record = async () => JSON.parse(await readFile(join(root, "state", "agent-mcp", "runs", run_id, "meta.json"), "utf8"));
+    const pgid: number = await until(async () => (await record()).pgid);
+    t.after(() => { try { process.kill(-pgid, "SIGKILL"); } catch { /* already gone */ } });
+
+    const exit = once(child, "exit");
+    breakWire(child);
+    const code = await Promise.race([exit.then(([code]) => code), sleep(8_000, "still running", { ref: false })]);
+    assert.equal(code, 0, stderr);
+    assert.throws(() => process.kill(pgid, 0), { code: "ESRCH" });
+    assert.equal((await record()).state, "cancelled");
+    assert.doesNotMatch(stderr, /Unhandled|\n\s+at /);
+  });
+}
+
 test("backend errors reach a caller as fixed codes; the raw text stays in the event log", { timeout: 20_000 }, async (t) => {
   const agy = await recording(t, "agy-error", [{ event: "result",
     result: { status: "ERROR", response: "", error: "quota for ACCOUNT-ID-42 exhausted" } }]);
@@ -813,11 +1031,13 @@ test("run_result advertises a stored diff, and the diff resource serves it as te
   await writeFile(join(dir, "meta.json"), JSON.stringify({
     run_id: "with-diff", state: "succeeded", verdict, created_at: 1, finished_at: 2, has_diff: true, model: "m",
     request: { backend: "claude", kind: "implement", cwd: "/x", timeout_s: 60 }, result: { changed_files: [{ status: "A", path: "a" }] },
+    diff_size: { added: 1, deleted: 0, bytes: 31 },
   }));
   await writeFile(join(dir, "final.md"), "done");
   await writeFile(join(dir, "diff.patch"), "diff --git a/a b/a\n+DIFF-LINE\n", { mode: 0o600 });
   const result = await call("run_result", { run_id: "with-diff" });
   assert.equal(result.diff, "agent-mcp://runs/with-diff/diff");
+  assert.deepEqual(result.diff_size, { added: 1, deleted: 0, bytes: 31 });
   const [content] = (await client.readResource({ uri: result.diff })).contents as { uri: string; mimeType: string; text: string }[];
   assert.deepEqual([content.uri, content.mimeType], [result.diff, "text/x-diff"]);
   assert.match(content.text, /^\+DIFF-LINE$/m);
@@ -837,6 +1057,47 @@ test("a finished run read from disk names the model that answered on run_result 
   await writeFile(join(dir, "final.md"), "done");
   assert.equal((await call("run_result", { run_id: "fell-back" })).model_used, "other-model");
   assert.equal((await call("run_status", { run_id: "fell-back" })).result.model_used, "other-model");
+});
+
+test("replies drop the keys a newer server wrote, and runs_list leaves out records it cannot show", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { drops: true });
+  const { call, root } = server;
+  const extra = { zz_newer: "x" };
+  const seed = async (run_id: string, over: Output = {}) => {
+    const dir = join(root, "state", "agent-mcp", "runs", run_id);
+    await mkdir(dir, { recursive: true });
+    // Recent, so the server's start-up prune leaves it.
+    await writeFile(join(dir, "meta.json"), JSON.stringify({
+      run_id, state: "succeeded", created_at: Date.now(), finished_at: Date.now(), model: "m",
+      request: { backend: "claude", kind: "ask", cwd: "/x", timeout_s: 60 }, result: { changed_files: [] }, ...over,
+    }));
+    await writeFile(join(dir, "final.md"), "done");
+  };
+  await seed("newer", {
+    request: { backend: "claude", kind: "ask", cwd: "/x", timeout_s: 60, ...extra },
+    label: { outcome: "pass", at: 1, ...extra },
+    result: { changed_files: [{ status: "A", path: "a", ...extra }], usage: { total_tokens: 1, ...extra }, ...extra },
+    verdict: { status: "succeeded", workspace_unverified: false, ...extra },
+    worktree: { path: "/w", branch: "b", ...extra },
+    review: { state: "skipped", ...extra },
+  });
+  await seed("odd-state", { state: "zz_state", created_at: Date.now() + 1000 });
+  await seed("no-model", { model: undefined, created_at: Date.now() + 1000 });
+
+  const listed = await call("runs_list");
+  assert.deepEqual(listed.runs.map((run: Output) => run.run_id), ["newer"]);
+  // The two hidden records are newer, and must not use up the limit.
+  assert.deepEqual((await call("runs_list", { limit: 1 })).runs.map((run: Output) => run.run_id), ["newer"]);
+  const status = await call("run_status", { run_id: "newer", wait_s: 0, until: "terminal" });
+  const result = await call("run_result", { run_id: "newer" });
+  assert.deepEqual([status.result.usage, result.usage], [{ total_tokens: 1 }, { total_tokens: 1 }]);
+  assert.deepEqual(result.changed_files, [{ status: "A", path: "a" }]);
+  await call("run_result", { run_id: "newer" });
+  assert.doesNotMatch(server.seen.join(), /zz_/);
+  assert.doesNotMatch(server.stderr(), /zz_/);
+  // One line per tool and server process.
+  assert.equal(server.stderr().match(/run_result: dropped reply fields/g)?.length, 1);
+  assert.equal(server.stderr().match(/runs_list left out 2 /g)?.length, 2);
 });
 
 test("a terminal run_status carries the run_result payload; a deadline during the read omits it", { timeout: 60_000 }, async (t) => {
@@ -916,6 +1177,13 @@ test("agents_list reports delegation and drops listings that are not names", { t
 
   const deep = await setup(t, { env: { AGENT_MCP_DEPTH: "2" } });
   assert.equal((await deep.call("agents_list")).backends[0].delegation_allowed, false);
+});
+
+test("deep dive listing: a second agents_list within the minute asks the backend for no new listing", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude", { numberListings: true })] });
+  for (let call = 0; call < 2; call++) {
+    assert.deepEqual((await server.call("agents_list")).backends[0].models, ["listing-1"]);
+  }
 });
 
 test("agents_list reports per-model efforts and tiers and filters unsafe names", { timeout: 20_000 }, async (t) => {
@@ -1024,6 +1292,9 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
   const unavailable = await server.call("run_start", server.request("absent", { "SENTINEL-KEY": 1 }), undefined, true);
   assert.deepEqual([unavailable.state, unavailable.reason, unavailable.ignored_input], ["failed", "backend_unavailable", true]);
   assert.equal((await server.call("agents_list", { constructor: 1 })).ignored_input, true);
+  const relativeCwd = await server.client.callTool({ name: "runs_list", arguments: { cwd: "SENTINEL-VALUE" } });
+  assert.equal(relativeCwd.isError, true);
+  assert.ok(!JSON.stringify(relativeCwd).includes("SENTINEL"), JSON.stringify(relativeCwd));
   // An own __proto__ key is removed by the SDK's request parsing: never flagged, never reaches a handler.
   const proto = await server.call("run_status", JSON.parse('{"run_id":"absent","__proto__":{"polluted":1}}'), undefined, true);
   assert.deepEqual([proto.reason, proto.ignored_input], ["not_found", undefined]);
@@ -1044,7 +1315,7 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
     assert.ok(!JSON.stringify(result).includes("SENTINEL"), JSON.stringify(result));
   }
   const refused = await server.call("run_start", server.request("claude", { cwd: "SENTINEL-VALUE" }), undefined, true);
-  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field: "cwd" });
   assert.ok(!server.text().includes("SENTINEL"));
   const how = await server.client.callTool({
     name: "run_send", arguments: { run_id: "x", message: "SENTINEL-VALUE", how: "SENTINEL-VALUE" },
@@ -1055,7 +1326,7 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
 test("run_start refuses an output schema that doesn't compile without echoing it (#64)", { timeout: 20_000 }, async (t) => {
   const server = await setup(t);
   const refused = await server.call("run_start", server.request("claude", { output_schema: { $ref: "#/SENTINEL-VALUE" } }), undefined, true);
-  assert.deepEqual(refused, { state: "failed", reason: "invalid_request" });
+  assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field: "output_schema" });
   assert.ok(!server.text().includes("SENTINEL"));
   assert.equal((await server.call("runs_list", {})).runs.length, 0);
 });
@@ -1065,7 +1336,7 @@ test("a read past the deadline is not an unknown run, and run_status pages at 10
   for (const [name, input] of [
     ["run_status", {}], ["run_result", {}], ["run_cancel", {}], ["run_send", { message: "m", how: "steer" }],
   ] as const) {
-    assert.equal((await late.call(name, { run_id: "any", ...input })).reason, "deadline_exceeded", name);
+    assert.equal((await late.call(name, { run_id: "any", ...input }, undefined, true)).reason, "deadline_exceeded", name);
   }
 
   const server = await setup(t);
@@ -1252,6 +1523,8 @@ test("a text-only client sees a chained review next to the implementer's answer"
   // The run_result output schema accepts the review field and the reviewing state.
   outputSchemas.run_result.parse({ run_id: "i1", state: "reviewing", review });
   outputSchemas.run_status.parse({ run_id: "i1", state: "reviewing", review: { run_id: "r1" } });
+  outputSchemas.run_result.parse({ run_id: "i1", state: "succeeded",
+    usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6, cached_input_tokens: 4 } });
 });
 
 test("a stale reply carries the reconnect hint; runs_list says why it is empty while exiting (#80)", () => {
@@ -1292,6 +1565,81 @@ test("the next reply announces a finished run once, and never one a reply alread
   assert.ok(seenIn(carried, second.run_id), "an unrelated reply carries it");
   assert.match(text(), new RegExp(`\\nagent-mcp: run ${second.run_id} succeeded \\(claude ask\\)`));
   assert.ok(!seenIn(await call("agents_list"), second.run_id), "only once");
+});
+
+test("a cancelled call keeps its finish notices, and a cancelled run_start keeps its run", { timeout: 20_000 }, async (t) => {
+  const { client, call, request } = await setup(t, { fakes: [fake("claude", { startDelayMs: 800 })] });
+  const cancelled = async (name: string, args: Output) => {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 200);
+    await assert.rejects(client.callTool({ name, arguments: args }, { signal: abort.signal }));
+  };
+  const announcedOnce = async (id?: string) => {
+    const seen: Output[] = [];
+    let run: Output | undefined;
+    for (let i = 0, after = 0; i < 400 && after < 5; i++) {
+      await sleep(25);
+      const listed = await call("runs_list");
+      run = listed.runs.find((entry: Output) => !id || entry.run_id === id);
+      seen.push(...(listed.finished ?? []).filter((entry: Output) => entry.run_id === run?.run_id));
+      if (run?.state === "succeeded") after++;
+    }
+    assert.equal(run?.state, "succeeded");
+    assert.equal(seen.length, 1, "one reply carries it, once");
+    return run.run_id as string;
+  };
+
+  await cancelled("run_start", request("claude", { wait_s: 20 }));
+  const first = await announcedOnce();
+
+  const second = await call("run_start", request("claude", { wait_s: 0 }));
+  assert.notEqual(second.run_id, first);
+  await cancelled("run_status", { run_id: second.run_id, wait_s: 20, until: "terminal" });
+  await announcedOnce(second.run_id);
+});
+
+test("until any answers when another run of this server finishes", { timeout: 30_000 }, async (t) => {
+  const { call, request, read } = await setup(t, {
+    fakes: [fake("claude", { args: ["--sleep", "60000"] }), fake("codex", { startDelayMs: 700 })],
+  });
+  const slow = (await call("run_start", request("claude"))).run_id as string;
+  const startFast = async () => (await call("run_start", request("codex"))).run_id as string;
+  const waitAny = async (run_id: string, wait_s: number) => {
+    const from = performance.now();
+    const status = await call("run_status", { run_id, wait_s, until: "any" });
+    return { status, ms: performance.now() - from, ids: (status.finished ?? []).map((run: Output) => run.run_id) as string[] };
+  };
+  const quiet = async () => {
+    const { status, ms, ids } = await waitAny(slow, 1);
+    assert.deepEqual([status.state, ids], ["running", []]);
+    assert.ok(ms >= 900, `waited only ${ms} ms`);
+  };
+
+  const fast = await startFast();
+  const woken = await waitAny(slow, 4);
+  assert.deepEqual([woken.status.state, woken.status.events, woken.ids], ["running", [], [fast]]);
+  assert.ok(woken.ms < 3_500, `answered after ${woken.ms} ms`);
+  await quiet();
+
+  // A notice queued before the call. Resource reads take no notices.
+  const early = await startFast();
+  while ((await read(`agent-mcp://runs/${early}`)).state !== "succeeded") await sleep(25);
+  await sleep(200);
+  const queued = await waitAny(slow, 4);
+  assert.deepEqual([queued.status.state, queued.ids], ["running", [early]]);
+  assert.ok(queued.ms < 1_500, `answered after ${queued.ms} ms`);
+
+  // Two waits at once: both wake, one carries the notice.
+  const shared = await startFast();
+  const both = await Promise.all([waitAny(slow, 4), waitAny(slow, 4)]);
+  assert.deepEqual(both.flatMap(({ ids }) => ids), [shared]);
+  for (const { ms } of both) assert.ok(ms < 3_500, `answered after ${ms} ms`);
+
+  // The run's own end is its result, not a notice, and wakes no later wait.
+  const own = await waitAny(await startFast(), 4);
+  assert.deepEqual([own.status.state, own.ids], ["succeeded", []]);
+  assert.ok(own.status.result);
+  await quiet();
 });
 
 test("on_finish runs once for a run the server ends on exit, and its deadline outlives the server (#40)", { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
@@ -1454,6 +1802,31 @@ test("a stale server waiting on a confirmation counts it as held (#63)", { timeo
 });
 
 
+for (const mode of ["legacy", "auto"] as const) {
+  test(`held drops as soon as the form is answered with the ${mode} protocol`, { timeout: 15_000 }, async (t) => {
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
+    const server = await setup(t, {
+      mode, elicit: async (message): Promise<ElicitResult> => {
+        if (message.startsWith("Choose")) return { action: "accept", content: {} };
+        await answered;
+        return { action: "accept", content: { confirm: true } };
+      },
+    });
+    const held = async () => (await server.call("agents_list")).server.waiting_on.held;
+    const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":0}}' });
+    const applying = server.call("config_apply", { preview_id });
+    for (let i = 0; i < 100 && !server.forms.length; i++) await sleep(20);
+    assert.equal(await held(), 1);
+    answer();
+    assert.equal((await applying).reason, undefined);
+    assert.equal(await held(), 0);
+    await server.call("config_preview");
+    assert.equal(server.forms.length, 2);
+    assert.equal(await held(), 0);
+  });
+}
+
 test("a dry run_start is not an error and has no run_id (#65)", { timeout: 10_000 }, async (t) => {
   const server = await setup(t);
   const admitted = await server.call("run_start", { backend: "claude", kind: "ask", cwd: server.cwd, dry_run: true, model: "SENTINEL-model" });
@@ -1468,6 +1841,24 @@ test("a dry run_start is not an error and has no run_id (#65)", { timeout: 10_00
   assert.deepEqual([refused.dry_run, refused.admitted, refused.reason, refused.run_id], [true, false, "backend_unavailable", undefined]);
   assert.ok(server.text().startsWith("refused: backend_unavailable"), server.text());
   assert.equal((await server.call("runs_list")).runs.length, 0);
+});
+
+test("a review target cannot be read as an option", { timeout: 10_000 }, async (t) => {
+  const server = await setup(t);
+  const start = (review_target: string) => server.client.callTool({ name: "run_start",
+    arguments: { backend: "claude", kind: "review", role: "explorer", cwd: server.cwd, dry_run: true, review_target } });
+  const valid = (review_target: string) => runRequestSchema.shape.review_target.safeParse(review_target).success;
+  for (const bad of ["base:--output=/tmp/x", "commit:-p", "base:", "base:a b"]) {
+    const reply = await start(bad);
+    assert.equal(reply.isError, true, bad);
+    assert.match((reply.content as { text: string }[])[0].text, /^Input validation error: .*review_target/, bad);
+    // The CLI and library callers reach only this schema.
+    assert.equal(valid(bad), false, bad);
+  }
+  for (const good of ["uncommitted", "base:main", "base:feature-x", "base:m", "commit:abc"]) {
+    assert.equal(((await start(good)).structuredContent as { admitted?: boolean }).admitted, true, good);
+    assert.equal(valid(good), true, good);
+  }
 });
 
 test("run_start and run_status report the requested Codex service tier", { timeout: 10_000 }, async (t) => {
@@ -1657,6 +2048,17 @@ test("read_dirs run_batch forwards resolved folders to every adapter", async t =
   }
 });
 
+test("a batch carries its members' results only when it is done", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude"), fake("codex", { startDelayMs: 3_000 })] });
+  let batch = await server.call("run_batch", { backends: ["claude", "codex"], cwd: server.cwd, prompt: "p", kind: "ask", wait_s: 1 });
+  for (let i = 0; i < 100 && batch.members[0].state !== "succeeded"; i++) {
+    batch = await server.call("batch_status", { batch_id: batch.batch_id, wait_s: 0 });
+  }
+  assert.deepEqual([batch.state, batch.members[0].state, "result" in batch.members[0]], ["running", "succeeded", false]);
+  for (let i = 0; i < 100 && batch.state !== "done"; i++) batch = await server.call("batch_status", { batch_id: batch.batch_id, wait_s: 1 });
+  assert.deepEqual(batch.members.map((m: Output) => "result" in m), [true, true]);
+});
+
 test("read_dirs tool input accepts one entry and rejects empty and oversized arrays", async t => {
   const server = await setup(t);
   const valid = await server.call("run_start", server.request("claude", { read_dirs: [server.cwd], wait_s: 3 }));
@@ -1750,4 +2152,67 @@ test("every result envelope accepts denials and rejects an extra key or an unkno
     assert.throws(() => outputSchemas.run_result.parse({ ...result, denials: [bad] }), JSON.stringify(bad));
   }
   assert.throws(() => outputSchemas.run_result.parse({ ...result, denials: Array(21).fill(denials[1]) }));
+});
+
+test("a tool failure on a run is an error reply, not a failed run", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude", { args: ["--sleep", "60000"] })] });
+  const { run_id } = await server.call("run_start", server.request("claude", { wait_s: 1 }));
+  for (const name of ["run_status", "run_result"] as const) {
+    // Before each call: the live run may still write its record.
+    await writeFile(join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json"), "{ damaged");
+    assert.equal((await server.call(name, { run_id }, undefined, true)).reason, "internal_error", name);
+  }
+});
+
+test("a tool failure on a finished run still delivers its finish notice", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t);
+  const { run_id } = await server.call("run_start", server.request("claude", { wait_s: 0 }));
+  // Read as a resource, which takes no notices.
+  while ((await server.read(`agent-mcp://runs/${run_id}`)).state !== "succeeded") await sleep(25);
+  await writeFile(join(server.root, "state", "agent-mcp", "runs", run_id, "meta.json"), "{ damaged");
+  let finished: Output[] = [];
+  // The notice follows the final record by a moment.
+  for (let i = 0; i < 40 && !finished.length; i++) {
+    const failed = await server.call("run_status", { run_id, wait_s: 0 }, undefined, true);
+    assert.equal(failed.reason, "internal_error");
+    finished = failed.finished ?? [];
+    if (!finished.length) await sleep(25);
+  }
+  assert.deepEqual(finished.map((run) => [run.run_id, run.state]), [[run_id, "succeeded"]]);
+});
+
+test("invalid_request names the refused input, never its value", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t);
+  for (const [field, input] of [
+    ["service_tier", { service_tier: "SENTINEL VALUE" }], ["cwd", { cwd: "SENTINEL-VALUE" }],
+    ["skills", { skills: ["../SENTINEL"] }], ["images", { images: ["SENTINEL"] }],
+    ["read_dirs", { read_dirs: ["SENTINEL"] }], ["output_schema", { output_schema: { $ref: "#/SENTINEL-VALUE" } }],
+    ["fork", { fork: true }], ["compact", { compact: true }], ["prompt", { prompt: undefined }],
+  ] as const) {
+    const refused = await server.call("run_start", server.request("claude", input), undefined, true);
+    assert.deepEqual(refused, { state: "failed", reason: "invalid_request", field });
+    assert.ok(server.text().includes(`field: ${field}`) && !server.text().includes("SENTINEL"), server.text());
+  }
+});
+
+test("run_start and run_batch say when the config does not load", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude"), fake("codex")] });
+  const original = await readFile(server.configPath, "utf8");
+  const batch = (backends: string[]) => ({ backends, kind: "ask", prompt: "p", cwd: server.cwd, wait_s: 4 });
+  const hint = "\nhint: the config file does not load; the previous policy is in force";
+  const check = async (error: string | undefined) => {
+    for (const [name, input, isError] of [
+      ["run_start", server.request("claude", { wait_s: 4 }), false],
+      ["run_start", server.request("claude", { fork: true }), true],
+      ["run_batch", batch(["claude", "codex"]), false],
+      ["run_batch", batch(["claude"]), true],
+    ] as const) {
+      assert.equal((await server.call(name, input, undefined, isError)).config_error, error, name);
+      assert.equal(server.text().includes(hint), Boolean(error), server.text());
+    }
+  };
+  await writeFile(server.configPath, "{ not json");
+  await check("invalid_config");
+  await writeFile(server.configPath, original);
+  await check(undefined);
 });

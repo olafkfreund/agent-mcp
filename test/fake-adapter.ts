@@ -14,11 +14,15 @@ export interface FakeOptions {
   /** fake-backend.ts flags; fixture and capture paths must be absolute. */
   args?: string[];
   startDelayMs?: number;
+  /** Spawns the child, then never returns its handle: the server cannot record the run's process group. */
+  holdAfterSpawn?: boolean;
   cancelDelayMs?: number;
   sendDelayMs?: number;
   describeDelayMs?: number;
   versionDelayMs?: number;
   models?: string[];
+  /** Each listing names its one model by its number: "listing-1", "listing-2". */
+  numberListings?: boolean;
   modelTiers?: Record<string, string[]>;
   modelEfforts?: Record<string, { supported: string[]; default?: string }>;
   killAfterMs?: number;
@@ -43,6 +47,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     credential_paths: "partial",
     ...options.capabilities,
   };
+  let listings = 0;
   return {
     id: options.id ?? "fake",
     testedVersion: "0.0.0",
@@ -55,7 +60,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
     async describe() {
       if (options.describeDelayMs) await sleep(options.describeDelayMs, undefined, { ref: false });
       return {
-        models: options.models ?? ["fake-model"],
+        models: options.numberListings ? [`listing-${++listings}`] : options.models ?? ["fake-model"],
         efforts: ["low"],
         modes: [],
         agents: [],
@@ -70,7 +75,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
       if (options.toolCall) sink({ t: Date.now(), type: "tool_call", name: options.toolCall });
       const child = spawn(process.execPath, [fakeBackend, ...(options.args ?? [])], {
         cwd: spec.cwd,
-        env: spec.env,
+        env: { ...spec.env, ...(spec.run_id && { AGENT_MCP_RUN_ID: spec.run_id }) },
         detached: true,
         stdio: ["pipe", "pipe", "ignore"],
       });
@@ -94,6 +99,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
         }
       });
       await once(child, "spawn");
+      if (options.holdAfterSpawn) await new Promise(() => {});
       const done = once(child, "close").then(([code, signal]) => ({
         status: cancelled
           ? ("cancelled" as const)

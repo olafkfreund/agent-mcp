@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { codexHomes, ConfigError, configDir, configSchema, expandHome, loadRawBase, parseConfigJson, stateDir, type Config } from "./config.ts";
 import { apply, unifiedDiff, writable } from "./install.ts";
+import { escapeChar } from "./terminal.ts";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -88,6 +89,7 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
     }
     if (path.length === 4 && !["allow_delegate", "allowed_models", "child_mcp", "skills"].includes(field)) {
       if (leaf === "effort") return after === undefined || isString(after);
+      if (field === "claude" && leaf === "project_settings") return after !== true;
       // A model is safe only when the role's resulting list admits it; no list admits nothing.
       if (leaf === "model") {
         const roles = isObject(resulting) ? own(resulting, "roles") : undefined;
@@ -212,10 +214,9 @@ export async function loadPreview(id: string, now = new Date(), env = process.en
   }
 }
 
-/** Text a config value controls, made safe for a form or terminal: no control characters (C0, DEL, C1). */
+/** Text a config value controls, made safe for a form or terminal: every control or invisible character but a line feed is escaped. */
 export function printable(text: string): string {
-  // oxlint-disable-next-line no-control-regex -- this regex matches control characters so they can be escaped
-  return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return text.replace(/[^\P{Cc}\n]|[\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]/gu, escapeChar);
 }
 
 /** One line per loosening key; JSON quoting keeps a key with newlines on its own line. */
@@ -272,6 +273,15 @@ function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, over
     diff: unifiedDiff(target, settingsJson(redact(base.raw)), settingsJson(redact(raw))),
     loosening: [...new Set([...loosening(base.raw, raw, after.data), ...loosening(before.data, after.data)])],
   };
+}
+
+/** The parsed base config, or undefined when the file is unreadable or invalid. */
+export function baseConfig(): Config | undefined {
+  try {
+    return configSchema.safeParse(loadRawBase().raw).data;
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+  }
 }
 
 export async function previewConfig(patch: unknown) {
@@ -333,9 +343,15 @@ export async function prepareConfigApply(id: string) {
   const preview = await loadPreview(id);
   if (!preview) return { reason: "preview_expired" } as const;
   const target = join(configDir(), "config.json");
-  const base = loadRawBase();
-  if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" } as const;
-  const overlay = readOverlay();
+  let base, overlay;
+  try {
+    base = loadRawBase();
+    if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" } as const;
+    overlay = readOverlay();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return { reason: "invalid_config" } as const; // The reason only: the parser's message can quote the file.
+  }
   const change = configChange(base, preview.patch, overlay, target);
   if (!change) return { reason: "invalid_patch" } as const;
   const managed = { reason: "managed", config: settingsJson(redact(change.raw)) } as const;
@@ -362,9 +378,13 @@ export async function writeConfigPreview(
   if (cancelled()) return;
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   if (cancelled()) return;
-  if (!isDeepStrictEqual(readOverlay(), overlay) || sha256(loadRawBase().bytes) !== preview.sha256_of_base_bytes) {
-    return { reason: "target_changed" };
+  let unchanged = false;
+  try {
+    unchanged = isDeepStrictEqual(readOverlay(), overlay) && sha256(loadRawBase().bytes) === preview.sha256_of_base_bytes;
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
   }
+  if (!unchanged) return { reason: "target_changed" };
   const backup = await apply({
     path: target, before: base.bytes.toString("utf8"), after: change.text, snippet: "",
   }, destination, new Date());

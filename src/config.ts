@@ -7,6 +7,9 @@ import { serviceTier, skillName, waitSeconds } from "./run-schemas.ts";
 const name = z.string().min(1);
 // A relative protected or guard path would silently match nothing.
 export const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolute path or start with ~/");
+// A relative command would run a file of whatever folder the server or doctor is in.
+const isCommand = (path: string): boolean => !path.includes("/") || isAbsolute(path) || path.startsWith("~/");
+const commandRule = "must be a command name or an absolute path";
 
 export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
   const home = env.HOME || homedir();
@@ -65,6 +68,8 @@ const role = z
       sandbox: z.never().optional(),
       lean: claudeLean.optional(),
       web: z.boolean().optional(),
+      // Off, a run ignores the checkout's settings, hooks and .mcp.json and keeps its CLAUDE.md.
+      project_settings: z.boolean().optional(),
       // Tried in order when the model is overloaded, on unrouted runs only (#208). Claude Code splits the flag on commas.
       fallback_models: z.array(z.string().regex(/^\w[\w.:@/-]{0,63}$/)).min(1).max(3).optional(),
     }).optional(),
@@ -92,7 +97,7 @@ const role = z
 
 const backend = z.strictObject({
   enabled: z.boolean().default(true),
-  binary: name.optional(),
+  binary: name.regex(/^(\/|~\/|[^/]+$)/, "must be a bare name, an absolute path or start with ~/").optional(),
   extra_env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
   allow_unverified: z.boolean().default(false),
 });
@@ -118,6 +123,8 @@ const credentialDefaults = [
   "~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.git-credentials", "~/.kube/config",
   "~/.docker/config.json", "~/.config/gh/hosts.yml", "~/.config/gcloud", "~/.azure",
   "~/.npmrc", "~/.pypirc", "~/.vault-token",
+  "~/.config/sops/age", "~/.config/op", "~/.password-store", "~/.local/share/keyrings", "~/.config/rclone/rclone.conf",
+  "~/.terraform.d/credentials.tfrc.json", "~/.cargo/credentials.toml", "~/.config/glab-cli",
   "~/.codex/auth.json", "~/.claude.json", "~/.claude/.credentials.json", "~/.gemini/oauth_creds.json",
   "~/.gemini/antigravity-cli/settings.json", "~/.gemini/config/config.json", "~/.gemini/config/hooks.json",
   "~/.gemini/config/mcp_config.json", "~/.gemini/config/hooks", "~/.gemini/config/plugins",
@@ -132,13 +139,15 @@ const policy = z.strictObject({
   default_timeout_s: seconds.default(1200),
   max_timeout_s: seconds.default(3600),
   max_concurrent_runs: z.int().positive().default(4),
+  max_queued_runs: z.int().positive().default(100), // a run beyond it is refused
+  queue_timeout_s: seconds.optional(), // unset: a queued run waits as long as it takes
   retain_days: z.int().nonnegative().default(30), // 0 keeps runs forever (#33)
   max_result_chars: z.int().positive().default(20000),
   quota_check: z.boolean().default(true), // refuse a run whose quota is used up (#201)
   required_guards: z
     .record(name, z.array(z.strictObject({ path: absolutePath, kind: z.enum(["executable", "file"]) })))
     .default({}),
-  guard_probe: z.record(name, z.array(name).min(1)).default({}),
+  guard_probe: z.record(name, z.array(name).min(1).refine(([command]) => !command || isCommand(command), commandRule)).default({}),
   // An empty string would make every error transient.
   transient_errors: z.array(name).default(["connecting to sandbox server"]),
   coder_markers: z.record(name, z.record(name, z.string())).default({}),
@@ -232,7 +241,7 @@ export const configSchema = z
     notifications: notifications.prefault({}),
     skills: z.strictObject({ folders: z.array(absolutePath).min(1).optional() }).prefault({}),
     herdr: z
-      .strictObject({ enabled: z.boolean().default(false), wrapper: name.default("herdr-run") })
+      .strictObject({ enabled: z.boolean().default(false), wrapper: name.refine(isCommand, commandRule).default("herdr-run") })
       .prefault({}),
     routing: routing.optional(),
   })

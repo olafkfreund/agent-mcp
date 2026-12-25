@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { processIdentity } from "../src/policy.ts";
-import { stopGroup } from "../src/process-group.ts";
+import { processTable, stopGroup } from "../src/process-group.ts";
 
 const linux = process.platform === "linux";
 const gone = (pid: number) => {
@@ -89,4 +89,47 @@ test("#159 stopGroup with confirm reports an already-gone group as gone", { skip
   await new Promise((resolve) => child.once("exit", resolve));
   await until(() => gone(child.pid!));
   assert.equal(await stopGroup(child.pid, start, 200, true), true);
+});
+
+/** A reader of the process table that remembers its answer, as a server stop makes one, and counts the reads. */
+function sharedTable() {
+  let table: ReturnType<typeof processTable> | undefined;
+  const reader = { reads: 0, read: () => table ??= (reader.reads++, processTable()) };
+  return reader;
+}
+
+test("two stops share one table", { skip: !linux, timeout: 20_000 }, async (t) => {
+  const table = sharedTable();
+  const children = [1, 2].map(() => spawn("sleep", ["30"], { detached: true, stdio: "ignore" }));
+  t.after(() => { for (const child of children) child.kill("SIGKILL"); });
+  await Promise.all(children.map(({ pid }) => stopGroup(pid, processIdentity(pid!)!.start_time, 500, false, table.read)));
+  assert.equal(table.reads, 1);
+  for (const { pid } of children) assert.ok(gone(pid!));
+});
+
+test("the second scan of a confirmed stop does not use the shared table", { skip: !linux, timeout: 20_000 }, async (t) => {
+  const group = await forkOnTerm(t);
+  let calls = 0;
+  assert.equal(await stopGroup(group.pid, group.start, 500, true, () => { calls++; return processTable(); }), true);
+  assert.equal(calls, 1);
+  assert.ok(gone(Number(readFileSync(group.late, "utf8"))), "the member forked on TERM is stopped");
+});
+
+test("an empty group is not looked up in /proc", { skip: !linux, timeout: 20_000 }, async () => {
+  const table = sharedTable();
+  const child = spawn("true", [], { detached: true, stdio: "ignore" });
+  const start = processIdentity(child.pid!)?.start_time ?? "1";
+  await new Promise((resolve) => child.once("exit", resolve));
+  assert.equal(await stopGroup(child.pid, start, 200, true, table.read), true);
+  assert.equal(await stopGroup(child.pid, start, 200, false, table.read), false);
+  assert.equal(table.reads, 0);
+});
+
+test("an empty group whose ID another process has is not confirmed as gone", { skip: !linux, timeout: 20_000 }, async (t) => {
+  // Not detached: the process lives in this test's group, so the group with its own ID is empty.
+  const child = spawn("sleep", ["30"], { stdio: "ignore" });
+  t.after(() => child.kill("SIGKILL"));
+  assert.throws(() => process.kill(-child.pid!, 0), { code: "ESRCH" });
+  assert.equal(await stopGroup(child.pid, processIdentity(child.pid!)!.start_time, 200, true), false);
+  assert.ok(!gone(child.pid!));
 });

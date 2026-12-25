@@ -90,7 +90,7 @@ Poll with `run_status`, the `run_id` and `until: "terminal"`. It waits up to
 `failed`, `cancelled` or `timed_out`. `queued`, `running`, `cancelling` and
 `reviewing` are not final.
 
-`runs_list` finds earlier runs if you lost a `run_id`.
+`runs_list` finds a lost `run_id`. Shell: `agent-mcp runs wait <run_id>` in background.
 
 ## 5. Send a message or cancel
 
@@ -113,8 +113,8 @@ is missing.
   `staged_changes`, `head_moved`, `branch_changed`, `modified_workspace`,
   `denied_actions`, `empty_response` and `backend_failed`.
 - `error` is a short code such as `owner_action` (the user must approve
-  something in their own session), `approval_unanswered`, `agent_selection`
-  or `backend_error`. Details are in the event log named by `log`.
+  something in their own session), `approval_unanswered`, `agent_selection`,
+  `backend_start_timeout` or `backend_error`. Details are in the event log named by `log`.
 - `error: auth_required` (the backend is signed out) and
   `error: quota_exhausted` (its subscription is out of quota) come with a
   fixed `hint` and no answer. Neither is retried. Report the hint to the
@@ -126,8 +126,8 @@ is missing.
   to review an implement run's change.
 - `changed_files` lists what changed in the working directory.
 - `session_id` resumes the session: pass it as `resume_session` in a new
-  `run_start`. The new run gets the permissions of its own kind and role, not
-  those of the first run.
+  `run_start`. After a created worktree, set `cwd` to `result.worktree.path`
+  and leave out `worktree`. Permissions come from its own kind and role.
 
 ## Image work
 

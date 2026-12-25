@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { putBackDir, putBackFile } from "./cleanup.ts";
-import { ownerState, processIdentity, type ProcessOwner } from "./policy.ts";
+import { ownerState, selfOwner, type ProcessOwner } from "./policy.ts";
 
 export const PRUNE_CLAIM_STORES = ["runs", "batches", "config-previews", "cleanup-previews"] as const;
 export type PruneClaimStore = (typeof PRUNE_CLAIM_STORES)[number];
@@ -91,8 +91,7 @@ export async function publishOwner(stateDir: string): Promise<PublishedOwner> {
   const newDir = join(ownersDir, `.new-${uuid}`);
   const finalDir = join(ownersDir, uuid);
   const owner: PruneOwner = {
-    pid: process.pid,
-    start_time: processIdentity(process.pid)?.start_time ?? null,
+    ...selfOwner(),
     created_at: new Date().toISOString(),
   };
 
@@ -204,6 +203,9 @@ export async function readOwner(stateDir: string, uuid: string): Promise<"absent
     owner: {
       pid: record.pid,
       start_time: record.start_time,
+      ...(typeof record.boot === "string" && { boot: record.boot }),
+      ...(typeof record.ns === "string" && { ns: record.ns }),
+      ...(typeof record.machine === "string" && { machine: record.machine }),
       created_at: typeof record.created_at === "string" ? record.created_at : "",
     },
     committed,

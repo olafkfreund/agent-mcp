@@ -9,10 +9,12 @@ import { promisify } from "node:util";
 import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
-import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
+import { childEnv, git, processIdentity, stripSecrets, toolAllowed } from "../policy.ts";
+import { stopGroup } from "../process-group.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
-import { toolName } from "../states.ts";
+import { sessionIdOf } from "../run-schemas.ts";
+import { safeToolName, toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
 import type { ExecCommandApprovalResponse } from "./codex-protocol/0.178/ExecCommandApprovalResponse.ts";
@@ -150,7 +152,7 @@ export function failureOf(info: CodexErrorInfo | null | undefined): Failure | un
 export const execUnauthorized = /^unexpected status 401 Unauthorized\b/;
 
 /** `herdr` is set for runs only: they may be spawned through the herdr wrapper. */
-export type Launch = { cwd?: string; env: Record<string, string>; herdr?: { config: Config; label: string } };
+export type Launch = { cwd?: string; env: Record<string, string>; run_id?: string; herdr?: { config: Config; label: string } };
 type RpcId = string | number;
 type RpcMessage = {
   id?: RpcId;
@@ -315,18 +317,40 @@ function parseStructured(text: string, schema: RunSpec["output_schema"], sink: E
 /** How long after a backend exits its output may stay open before launch stops reading it (#63). */
 const CLOSE_GRACE_MS = 2_000;
 
-/** Lines end at \n only: readline also ends them at U+2028 and U+2029, which JSON allows inside a string (#221). */
-export function readLines(input: Readable, onLine: (line: string) => void): void {
+/** Between SIGTERM and SIGKILL for what an inspection's app-server left in its process group. */
+const INSPECT_KILL_MS = 500;
+
+/** The longest output line kept in memory; a backend that never ends its line would otherwise exhaust it. */
+const MAX_LINE_CHARS = 64 * 1024 * 1024;
+
+/**
+ * Lines end at \n only: readline also ends them at U+2028 and U+2029, which JSON allows inside a string (#221).
+ * A line over `maxChars` is dropped with everything after it, and `onTooLong` is called once.
+ */
+export function readLines(
+  input: Readable, onLine: (line: string) => void, onTooLong: () => void, maxChars = MAX_LINE_CHARS,
+): void {
   // Parts of the open line, joined once: searching one growing string again would be quadratic on a long line.
   let parts: string[] = [];
+  let length = 0;
+  let tooLong = false;
   const emit = () => {
     const line = parts.join("");
     parts = [];
+    length = 0;
     onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
   };
   input.setEncoding("utf8").on("data", (chunk: string) => {
+    if (tooLong) return;
     const pieces = chunk.split("\n");
     for (const [index, piece] of pieces.entries()) {
+      length += piece.length;
+      if (length > maxChars) {
+        tooLong = true;
+        parts = [];
+        onTooLong();
+        return;
+      }
       if (piece) parts.push(piece);
       if (index < pieces.length - 1) emit();
     }
@@ -338,11 +362,12 @@ export async function launch<T>(
   binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void,
   onStderr?: (text: string) => void,
 ) {
-  const { herdr, ...spawnOptions } = options;
+  const { herdr, run_id, ...spawnOptions } = options;
   async function spawned(command: string, args: string[], extra?: Record<string, string>) {
     const child = spawn(command, args, {
       // The exclusions apply to the final environment, whatever the wrapper's variables added.
-      ...spawnOptions, env: stripSecrets({ ...spawnOptions.env, ...extra }), detached: true,
+      // Recovery stops the whole session of a process with this id (stopTagged): only a detached child may carry it.
+      ...spawnOptions, env: stripSecrets({ ...spawnOptions.env, ...extra, ...(run_id && { AGENT_MCP_RUN_ID: run_id }) }), detached: true,
       stdio: ["pipe", "pipe", onStderr ? "pipe" : "ignore"],
     });
     if (onStderr) child.stderr!.setEncoding("utf8").on("data", onStderr);
@@ -384,6 +409,18 @@ export async function launch<T>(
     });
   });
   let unhandled: { error: unknown } | undefined;
+  // Also for the part of a record's handling that runs later, such as in a write callback.
+  function guarded(handle: () => void) {
+    if (unhandled) return;
+    try {
+      handle();
+    } catch (error) {
+      // Uncaught, it would end the server and every run in it (#224).
+      unhandled = { error };
+      sink({ t: Date.now(), type: "error", text: EVENT_UNHANDLED });
+      terminate();
+    }
+  }
   readLines(child.stdout!, (line) => {
     if (unhandled) return;
     let message: T;
@@ -395,15 +432,8 @@ export async function launch<T>(
       return;
     }
     if (!message || typeof message !== "object") return;
-    try {
-      receive(message);
-    } catch (error) {
-      // Uncaught, it would end the server and every run in it (#224).
-      unhandled = { error };
-      sink({ t: Date.now(), type: "error", text: EVENT_UNHANDLED });
-      terminate();
-    }
-  });
+    guarded(() => receive(message));
+  }, () => guarded(() => { throw new Error("backend output line too long"); }));
 
   // Whether the signal reached the group.
   function signalGroup(signal: NodeJS.Signals) {
@@ -433,15 +463,44 @@ export async function launch<T>(
   // Our SIGTERM ended it: by signal, or by the conventional 128+15 code a child that traps SIGTERM exits with (#158).
   const stoppedByUs = (exit: Pick<BackendOutcome, "exit_code" | "signal">) =>
     signalled && (exit.signal !== null || exit.exit_code === 143);
-  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs, unhandled: () => unhandled };
+  return { pid: child.pid, stdin: child.stdin!, closed, shutdown, signalGroup, terminate, stoppedByUs, guarded, unhandled: () => unhandled };
+}
+
+const deeper = (value: unknown, levels: number): boolean => typeof value === "object" && value !== null &&
+  (levels === 0 || Object.values(value).some((item) => deeper(item, levels - 1)));
+
+/** The outcome carries what a CLI sent: a wrong optional value is dropped, a wrong answer, error or denial list fails the run. */
+function checkOutcome(raw: BackendOutcome): [BackendOutcome, { error: string }?] {
+  const outcome = { ...raw };
+  const notes = raw.diagnostic ? [raw.diagnostic] : [];
+  if (raw.session_id !== undefined && !sessionIdOf(raw.session_id)) {
+    outcome.session_id = undefined;
+    notes.push("unusable session_id dropped");
+  }
+  // redactPrompt() recurses deeper than JSON.stringify, so the limit is well below both.
+  if (deeper(raw.structured_output, 200)) {
+    outcome.structured_output = undefined;
+    notes.push("structured_output nested deeper than 200 levels dropped");
+  }
+  const denials = Array.isArray(raw.denied_actions) && raw.denied_actions.every((item) => typeof item === "string");
+  const wrong = [
+    typeof raw.final_text !== "string" && "final_text",
+    raw.error != null && typeof raw.error !== "string" && "error",
+    !denials && "denied_actions",
+  ].filter(Boolean);
+  if (notes.length) outcome.diagnostic = notes.join("; ");
+  if (!wrong.length) return [outcome];
+  Object.assign(outcome, { final_text: "", structured_output: undefined }, !denials && { denied_actions: [] });
+  if (typeof outcome.error !== "string") outcome.error = undefined;
+  return [outcome, { error: [...notes, `unusable outcome fields: ${wrong.join(", ")}`].join("; ") }];
 }
 
 /** Wraps every adapter's `done`: a record that could not be handled fails the run, whatever was recorded before (#224). */
 export async function outcomeOf(
   child: Pick<Awaited<ReturnType<typeof launch>>, "unhandled">, done: Promise<BackendOutcome>,
 ): Promise<BackendOutcome> {
-  const outcome = await done;
-  const unhandled = child.unhandled();
+  const [outcome, unusable] = checkOutcome(await done);
+  const unhandled = child.unhandled() ?? unusable;
   if (!unhandled) return outcome;
   return {
     ...outcome, status: "failed", diagnostic: String(unhandled.error),
@@ -450,6 +509,20 @@ export async function outcomeOf(
     // A classified failure's answer can carry account text (#89): dropped with the class.
     ...(outcome.failure && { failure: undefined, final_text: "", structured_output: undefined }),
   };
+}
+
+// A Codex that does not answer its first requests would hold the run until its own timeout. turn/start has no limit.
+const START_LIMITS = { initializeMs: 30_000, threadMs: 300_000 };
+
+async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("backend_start_timeout")), ms).unref();
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function connect(
@@ -464,7 +537,7 @@ async function connect(
     } else if (msg.id !== undefined) {
       const request = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) request?.reject(new Error(msg.error.message));
+      if (msg.error) request?.reject(new Error(typeof msg.error.message === "string" ? msg.error.message : "Codex request failed"));
       else request?.resolve(msg.result);
     }
   });
@@ -519,7 +592,7 @@ const declineKinds = new Map<string, DenialKind>([
 
 async function startAppServer(
   binary: string, overrides: string[], spec: RunSpec, sink: EventSink, approvalTimeoutMs: number,
-  herdr: Launch["herdr"], enabled = new Map<string, string[]>(), timeoutMs = 15_000, disabled = new Set<string>(),
+  herdr: Launch["herdr"], enabled = new Map<string, string[]>(), timeoutMs = 15_000, disabled = new Set<string>(), startLimits = START_LIMITS,
 ): Promise<RunHandle> {
   const { sandbox, profile } = permissionsFor(spec);
   let sessionId: string | undefined;
@@ -541,20 +614,21 @@ async function startAppServer(
   let pendingFiles: number | undefined;
   let nextDiffAt = 0;
   let diffTimer: NodeJS.Timeout | undefined;
-  let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
+  let baseline: Pick<TokenUsageBreakdown, "inputTokens" | "cachedInputTokens" | "outputTokens" | "totalTokens"> | undefined = spec.resume_session
     ? undefined
-    : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    : { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 };
   // Usage belongs to a turn by id (#141): this run's own ids come from the start replies; an update for a turn
   // not yet known waits until the reply names it. A resumed or forked run's baseline is the highest earlier turn
   // total seen before its first own update, then frozen.
   const ownTurns = new Set<string>();
   let pendingUsage: ThreadTokenUsageUpdatedNotification[] = [];
   let ownUsageSeen = false;
+  let retrying = false;
   // Thread totals only grow, so an older snapshot arriving late never lowers the baseline or rewinds usage.
   let ownLatest = -1;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
-  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => receive(msg));
+  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, run_id: spec.run_id, herdr }, sink, (msg) => receive(msg));
 
   function sendDiff(files: number) {
     lastFiles = files;
@@ -568,6 +642,13 @@ async function startAppServer(
     const files = pendingFiles;
     pendingFiles = undefined;
     if (files !== undefined && files !== lastFiles) sendDiff(files);
+  }
+
+  // Fixed text, once per turn: a retried error is not a failure, and its message stays out of the log.
+  function warnRetry() {
+    if (retrying) return;
+    retrying = true;
+    sink({ t: Date.now(), type: "warning", text: "backend_retrying" });
   }
 
   function finish(status: BackendOutcome["status"], error?: string, failure?: Failure) {
@@ -597,7 +678,7 @@ async function startAppServer(
       if (error) return; // Failed writes leave the request unanswered.
       clearTimeout(timer);
       approvalTimers.delete(timer);
-      if (!terminal && !approvalTimers.size && completedTurn) completeTurn(completedTurn);
+      rpc.guarded(() => { if (!terminal && !approvalTimers.size && completedTurn) completeTurn(completedTurn); });
     });
   }
 
@@ -646,7 +727,8 @@ async function startAppServer(
         active.compact(turn);
       } else if (method === "error") {
         const { error, willRetry } = msg.params as ErrorNotification;
-        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
+        if (willRetry) warnRetry();
+        else finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
       }
       return;
     }
@@ -692,16 +774,20 @@ async function startAppServer(
           sink({ t, type: "message", text: item.text });
         }
         if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall"
-          || item.type === "webSearch") {
+          || item.type === "collabAgentToolCall" || item.type === "webSearch") {
           const name = item.type === "mcpToolCall" ? `${item.server}/${item.tool}` : item.type;
           if (method === "item/started") sink({ t, type: "tool_call", name, id: item.id });
           else sink({ t, type: "tool_result", name, id: item.id, ok: !("status" in item) || item.status === "completed" });
+        }
+        if (method === "item/completed" && item.type === "subAgentActivity") {
+          sink({ t, type: "subagent", name: safeToolName(item.agentPath), status: safeToolName(item.kind) });
         }
         break;
       }
       case "error": {
         const { error, willRetry } = msg.params as ErrorNotification;
-        if (!willRetry) finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
+        if (willRetry) warnRetry();
+        else finish(cancelled ? "cancelled" : "failed", error.message, failureOf(error.codexErrorInfo));
         break;
       }
       case "turn/completed": {
@@ -735,7 +821,7 @@ async function startAppServer(
   function usageUpdate({ turnId, tokenUsage: { total } }: ThreadTokenUsageUpdatedNotification) {
     if (!ownTurns.has(turnId)) {
       if (spec.resume_session && !ownUsageSeen && total.totalTokens > (baseline?.totalTokens ?? -1)) {
-        baseline = { inputTokens: total.inputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
+        baseline = { inputTokens: total.inputTokens, cachedInputTokens: total.cachedInputTokens, outputTokens: total.outputTokens, totalTokens: total.totalTokens };
       }
       return;
     }
@@ -750,11 +836,14 @@ async function startAppServer(
       outcome.usage = undefined;
       return;
     }
-    outcome.usage = { input_tokens, output_tokens, total_tokens };
+    const cached_input_tokens = total.cachedInputTokens - baseline.cachedInputTokens;
+    // absent unless the figure is known and not negative; a negative one must not hide the other figures
+    outcome.usage = { input_tokens, output_tokens, total_tokens, ...(cached_input_tokens >= 0 && { cached_input_tokens }) };
     sink({ t: Date.now(), type: "usage", usage: outcome.usage });
   }
 
   function startTurn(turnInput: TurnStartParams["input"], review = false) {
+    retrying = false;
     if (terminal || cancelled || !sessionId) return;
     const turn: ActiveTurn = { review };
     active = turn;
@@ -798,7 +887,7 @@ async function startAppServer(
   }
 
   void (async () => {
-    await rpc.initialize();
+    await bounded(rpc.initialize(), startLimits.initializeMs);
     if (terminal) return;
     const native = spec.kind === "review" && !spec.output_schema;
     const params: ThreadStartParams = {
@@ -813,10 +902,10 @@ async function startAppServer(
     };
     const resume: ThreadResumeParams | undefined = spec.resume_session
       ? { ...params, threadId: spec.resume_session, excludeTurns: true } : undefined;
-    const reply = resume && spec.fork
-      ? await rpc.request<ThreadForkResponse>("thread/fork", { ...resume, ephemeral: false } satisfies ThreadForkParams)
-      : resume ? await rpc.request<ThreadResumeResponse>("thread/resume", resume)
-      : await rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false });
+    const reply = await bounded(resume && spec.fork
+      ? rpc.request<ThreadForkResponse>("thread/fork", { ...resume, ephemeral: false } satisfies ThreadForkParams)
+      : resume ? rpc.request<ThreadResumeResponse>("thread/resume", resume)
+      : rpc.request<ThreadStartResponse>("thread/start", { ...params, ephemeral: false }), startLimits.threadMs);
     if (terminal) return;
     const { thread } = reply;
     const safeName = (value: unknown) => typeof value === "string" && toolName.test(value) ? value : undefined;
@@ -877,7 +966,7 @@ async function startAppServer(
         queued.push(message);
         return;
       }
-      if (!active?.id || active.compact || !sessionId || completedTurn) {
+      if (!active?.id || active.compact || active.review || !sessionId || completedTurn) {
         throw new UnsupportedError("steer requires an active Codex turn");
       }
       const params: TurnSteerParams = { threadId: sessionId, expectedTurnId: active.id, input: input(message) };
@@ -898,6 +987,13 @@ async function startAppServer(
   };
 }
 
+function execUsage(raw: BackendOutcome["usage"]): BackendOutcome["usage"] {
+  const { input_tokens, output_tokens, cached_input_tokens } = raw ?? {};
+  if (!Number.isFinite(input_tokens) || !Number.isFinite(output_tokens)) return undefined;
+  return { input_tokens: input_tokens!, output_tokens: output_tokens!, total_tokens: input_tokens! + output_tokens!,
+    ...(Number.isFinite(cached_input_tokens) && { cached_input_tokens }) };
+}
+
 type ExecEvent =
   | { type: "thread.started"; thread_id: string }
   | { type: "item.started" | "item.completed"; item: { id?: string; type: string; text?: string; status?: string; server?: unknown; tool?: unknown } }
@@ -910,8 +1006,8 @@ async function startExec(
 ): Promise<RunHandle> {
   const native = spec.kind === "review" && !spec.output_schema;
   const launchOptions = { cwd: spec.cwd, env: spec.env };
-  const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], launchOptions)
-    .then(({ stdout }) => stdout.trim() === "true", () => false);
+  // A stop is not raced against start(), so the check has its own limit.
+  const inGit = await git(spec.cwd, ["rev-parse", "--is-inside-work-tree"], undefined, undefined, 5_000).then((out) => out === "true", () => false);
   const last = join(spec.runDir, "last.md");
   const schema = join(spec.runDir, "schema.json");
   if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });
@@ -951,7 +1047,7 @@ async function startExec(
   let error: string | undefined;
   let turnFailed: string | undefined;
   let usage: BackendOutcome["usage"];
-  const child = await launch<ExecEvent>(binary, argv, { ...launchOptions, herdr }, sink, (event) => {
+  const child = await launch<ExecEvent>(binary, argv, { ...launchOptions, run_id: spec.run_id, herdr }, sink, (event) => {
     const t = Date.now();
     switch (event.type) {
       case "thread.started": sessionId = event.thread_id; break;
@@ -976,14 +1072,16 @@ async function startExec(
       }
       case "turn.completed":
         completed = true;
-        usage = event.usage;
+        usage = execUsage(event.usage);
         if (usage) sink({ t, type: "usage", usage });
         break;
       case "turn.failed":
+        error = turnFailed = event.error?.message;
+        break;
       case "error":
-        error = event.type === "error" ? event.message : event.error?.message;
-        if (event.type === "turn.failed") turnFailed = event.error?.message;
-        if (error) sink({ t, type: "error", text: error });
+        // Reconnect attempts arrive as `error` events; whether one was final is known only at the end.
+        error = event.message;
+        sink({ t, type: "warning", text: "backend_error_reported" });
         break;
     }
   });
@@ -991,7 +1089,8 @@ async function startExec(
   const done = outcomeOf(child, child.closed.then(async (exit): Promise<BackendOutcome> => {
     const status = cancelled ? "cancelled" : completed && exit.exit_code === 0 ? "succeeded" : "failed";
     if (status === "succeeded" && !finalText) finalText = await readFile(last, "utf8").catch(() => "");
-    // Reconnect attempts arrive as `error` events ("Reconnecting... (unexpected status 401 …)"); only the final failure counts.
+    if (status === "failed" && error) child.guarded(() => sink({ t: Date.now(), type: "error", text: error! }));
+    // Reconnect messages ("Reconnecting... (unexpected status 401 …)") don't classify; only the final failure counts.
     const failure = status === "failed" && typeof turnFailed === "string" && execUnauthorized.test(turnFailed)
       ? "auth_required" as const : undefined;
     return {
@@ -1012,9 +1111,27 @@ async function startExec(
   };
 }
 
-type McpServer = { name: string; transport: { type?: string; command?: string; args?: string[] } };
+export type McpServer = {
+  name: string;
+  enabled?: boolean;
+  transport: {
+    type?: string; command?: string; args?: string[]; env?: Record<string, string> | null;
+    env_vars?: (string | { name: string })[] | null;
+  };
+};
 
-export function codexAdapter(config: Config, options: { approvalTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Adapter {
+/** Whether an entry of `codex mcp list` starts agent-mcp. Only a stdio entry can: an HTTP one takes no `env`. */
+export function isAgentMcp({ name, transport: { command, args } }: McpServer): boolean {
+  return typeof command === "string" && (basename(command) === "agent-mcp" || /^agent[-_]mcp$/.test(name)
+    || Boolean(args?.some((arg) => arg.includes("agent-mcp"))));
+}
+
+/** What a nested server needs to find the owner's config, overlay and state: Codex passes MCP servers no environment. */
+export const NESTED_ENV = ["AGENT_MCP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
+
+export function codexAdapter(config: Config, options: {
+  approvalTimeoutMs?: number; discoveryTimeoutMs?: number; startLimits?: typeof START_LIMITS;
+} = {}): Adapter {
   const settings = config.backends.codex;
   const binary = pinnedBinary(settings.binary ?? "codex");
   const useExec = (spec?: RunSpec) => settings.profile_mode === "exec" || Boolean(spec?.profile);
@@ -1025,7 +1142,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     const rules = spec.child_mcp_tools ?? {};
     const ruled = Object.keys(rules);
     const servers = exec(spec.binary ?? binary(), [...login, ...profile, "mcp", "list", "--json"], {
-        cwd: spec.cwd, env: spec.env, timeout: 5_000,
+        cwd: spec.cwd, env: spec.env, timeout: 5_000, killSignal: "SIGKILL",
       }).then(({ stdout }) => {
         const entries = JSON.parse(stdout) as McpServer[];
         if (!Array.isArray(entries) || entries.some((entry) => !entry || typeof entry.name !== "string"
@@ -1038,15 +1155,22 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     const overrides = spec.child_mcp !== "inherit" && !spec.child_mcp.includes("codex_apps")
       ? ["--disable", "apps"] : [];
     const disabled = new Set<string>();
-    for (const { name, transport } of await servers) {
+    for (const server of await servers) {
+      const { name, transport } = server;
       const path = `mcp_servers.${name}`;
       if (spec.child_mcp !== "inherit" && !spec.child_mcp.includes(name)) {
         overrides.push("-c", `${path}.enabled=false`);
         // "disabled" was confirmed live for stdio and streamable_http servers only (#146); others are never exempt.
         if (name !== "codex_apps" && (transport.type === "stdio" || transport.type === "streamable_http")) disabled.add(name);
       }
-      if (basename(transport.command ?? "") === "agent-mcp" || transport.args?.some((arg) => arg.includes("agent-mcp"))) {
+      if (isAgentMcp(server)) {
         overrides.push("-c", `${path}.env.AGENT_MCP_DEPTH=${JSON.stringify(spec.env.AGENT_MCP_DEPTH ?? String(spec.depth))}`);
+        for (const key of NESTED_ENV) {
+          const value = spec.env[key];
+          if (value === undefined || Object.hasOwn(transport.env ?? {}, key)) continue;
+          // TOML needs DEL escaped too.
+          overrides.push("-c", `${path}.env.${key}=${JSON.stringify(value).replaceAll("\x7f", "\\u007f")}`);
+        }
       }
     }
     // Tool rules (#114): the positive enabled_tools list from each ruled server's own catalog, discovered in the
@@ -1056,11 +1180,21 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     const listed = new Set((await servers).map(({ name }) => name));
     for (const server of ruled) {
       if (!listed.has(server)) throw new Error(`tool_rules_unenforced: ${server} is not in codex mcp list`);
-      const rows = await inspect(spec.env, (rpc) => statusRows(rpc.request, { serverName: server, detail: "toolsAndAuthOnly" }),
-        { binary: spec.binary ?? binary(), args: [...profile, ...overrides], cwd: spec.cwd, timeoutMs: options.discoveryTimeoutMs ?? 15_000 })
-        .catch(() => {
-          throw new Error("tool_rules_unenforced: Codex tool discovery failed");
-        });
+    }
+    // One app-server answers for all of them; each server adds its share to the time limit.
+    const catalogs = !ruled.length ? new Map<string, StatusRow[]>() : await inspect(spec.env, async (rpc) => {
+      const found = new Map<string, StatusRow[]>();
+      for (const server of ruled) {
+        found.set(server, await statusRows(rpc.request, { serverName: server, detail: "toolsAndAuthOnly" }));
+      }
+      return found;
+    }, {
+      binary: spec.binary ?? binary(), args: [...profile, ...overrides], cwd: spec.cwd, run_id: spec.run_id,
+      timeoutMs: (options.discoveryTimeoutMs ?? 15_000) * ruled.length,
+    }).catch(() => {
+      throw new Error("tool_rules_unenforced: Codex tool discovery failed");
+    });
+    for (const [server, rows] of catalogs) {
       const [row] = rows;
       if (rows.length !== 1 || row.name !== server || row.toolsError !== null) {
         throw new Error("tool_rules_unenforced: Codex tool discovery failed");
@@ -1078,11 +1212,14 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   const probeEnv = () => childEnv(process.env, "codex", config, 0);
   async function inspect<T>(
     env: Launch["env"], read: (rpc: Awaited<ReturnType<typeof connect>>) => Promise<T>,
-    { binary: path = binary(), args = [], cwd, timeoutMs = 5_000 }: { binary?: string; args?: string[]; cwd?: string; timeoutMs?: number } = {},
+    { binary: path = binary(), args = [], cwd, run_id, timeoutMs = 5_000 }: { binary?: string; args?: string[]; cwd?: string; run_id?: string; timeoutMs?: number } = {},
   ) {
-    const rpc = await connect(path, args, { env, cwd }, () => {}, () => {});
+    const rpc = await connect(path, args, { env, cwd, run_id }, () => {}, () => {});
     const timeout = new AbortController();
+    let startTime: string | undefined;
     try {
+      // No await since connect(): until Node collects the child, its process id cannot belong to another process.
+      startTime = rpc.pid ? processIdentity(rpc.pid)?.start_time : undefined;
       return await Promise.race([
         rpc.initialize().then(() => read(rpc)),
         sleep(timeoutMs, undefined, { signal: timeout.signal, ref: false }).then(() => {
@@ -1093,13 +1230,20 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       timeout.abort();
       rpc.shutdown();
       await rpc.closed;
+      // stopGroup() waits on unref'd timers: without a ref'd handle `agent-mcp doctor` exits mid-await (#7).
+      const keepAlive = setInterval(() => {}, 60_000);
+      await stopGroup(rpc.pid, startTime, INSPECT_KILL_MS).catch(() => false);
+      clearInterval(keepAlive);
     }
   }
 
   async function version(path?: string) {
-    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env: probeEnv(), timeout: 5_000 }))
+    return Promise.resolve().then(() => exec(path ?? binary(), ["--version"], { env: probeEnv(), timeout: 5_000, killSignal: "SIGKILL" }))
       .then(({ stdout }) => /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1], () => undefined);
   }
+
+  /** The model listing under way: a probe that finds one needs no app-server of its own. */
+  let describing: Promise<unknown> | undefined;
 
   return {
     id: "codex",
@@ -1108,9 +1252,12 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     version,
     capabilities(spec) {
       const app = !useExec(spec);
+      const native = spec?.kind === "review" && !spec.output_schema;
       return {
-        steer: app, interrupt: app, follow_up: app, resume: true, fork: app, compact: app, native_review: true, output_schema: true,
-        images: app && !(spec?.kind === "review" && !spec.output_schema),
+        // A native review turn takes no steer, and exec cannot resume one.
+        steer: app && !native, interrupt: app, follow_up: app, resume: app || !native, fork: app, compact: app,
+        native_review: true, output_schema: !spec?.review_target,
+        images: app && !native,
         // Exec mode has no thread to check, so it cannot enforce tool rules (#114).
         mcp_allowlist: !app && Object.keys(spec?.child_mcp_tools ?? {}).length ? "unenforced" : "enforced",
         // Full access can't carry the deny profile; every other run is blocked but unsignalled.
@@ -1121,14 +1268,14 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       const found = await version();
       if (!found) return { available: false, problems: ["Codex version check failed"] };
       try {
-        await inspect(probeEnv(), async () => {});
+        if (!await describing?.then(() => true, () => false)) await inspect(probeEnv(), async () => {});
         return { available: true, version: found, auth: "unknown", problems: [] };
       } catch {
         return { available: false, version: found, problems: ["Codex initialize failed"] };
       }
     },
-    async describe() {
-      return inspect(probeEnv(), async (rpc) => {
+    describe() {
+      const listing = inspect(probeEnv(), async (rpc) => {
         const models = new Set<string>();
         const efforts = new Set<string>();
         const model_tiers: Record<string, string[]> = Object.create(null);
@@ -1150,6 +1297,10 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
         } while (cursor);
         return { models: [...models], efforts: [...efforts], modes: [], agents: [], model_efforts, model_tiers };
       });
+      describing = listing;
+      const settled = () => { if (describing === listing) describing = undefined; };
+      void listing.then(settled, settled);
+      return listing;
     },
     async quota(launch) {
       try {
@@ -1192,7 +1343,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       const path = spec.binary ?? binary();
       return execMode ? startExec(path, overrides, spec, sink, herdr)
         : startAppServer(path, overrides, spec, sink, options.approvalTimeoutMs ?? 30_000, herdr, enabled,
-          options.discoveryTimeoutMs ?? 15_000, disabled);
+          options.discoveryTimeoutMs ?? 15_000, disabled, options.startLimits);
     },
   };
 }

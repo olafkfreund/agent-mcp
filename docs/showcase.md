@@ -233,7 +233,7 @@ How to read it:
   had no tests or callers to show the intended behaviour. Treat that as a gap
   in the review, not as a pass.
 
-Reference: [`run_batch` and `batch_status`](tools.md#run_batch-and-batch_status).
+Reference: [`run_batch` and `batch_status`](tools.md#run_batch-batch_status-and-batch_cancel).
 
 ## 6. Watching runs
 
@@ -296,6 +296,8 @@ stateDiagram-v2
   [*] --> queued
   queued --> running
   queued --> cancelled
+  queued --> timed_out: queue_timeout_s
+  queued --> failed: refused right before launch
   running --> succeeded
   running --> failed
   running --> cancelling
@@ -573,7 +575,8 @@ agent-mcp run --dry-run --backend codex --kind ask --route docs/security --tier 
 
 The pick is the cheapest rung with at least two passes and more passes than
 model failures, one rung lower if that is untested, else the tier's start rung,
-always raised to the floor. A model failure moves the retry
+always raised to the floor. It goes above the start rung only when a rung in
+between is too weak on model failures. A model failure moves the retry
 (`agent-mcp runs next`) up to the next different pair.
 
 Without `route` there is no automatic pick. The given pair is still checked

@@ -16,6 +16,9 @@ export type RouteEntry = {
   rung: string;
   work_class: string;
   domain?: string;
+  /** The run's pair; lines from earlier versions have neither. */
+  model?: string;
+  effort?: string;
   outcome: RouteOutcome;
 };
 export type RouteAttempt = Omit<RouteEntry, "date" | "outcome"> & Partial<Pick<RouteEntry, "date" | "outcome">>;
@@ -77,27 +80,38 @@ function resolveChoice(
   return { reason: exhausted, floor, ...(skipped.length && { reasons: skipped }) };
 }
 
-function historyChoice(ladder: Ladder, backend: RoutingBackend, entries: readonly RouteEntry[]) {
+const RECENT_LABELS = 10;
+
+function historyChoice(ladder: Ladder, backend: RoutingBackend, entries: readonly RouteEntry[], cold: number) {
   const counts = ladder.map(() => ({ passes: 0, failures: 0 }));
-  for (const { rung, outcome } of entries) {
+  // File order is label order, so newest first is the reverse.
+  for (const { rung, outcome, model, effort } of entries.toReversed()) {
     const i = ladder.findIndex(({ id }) => id === rung);
-    if (!ladder[i]?.[backend]) continue;
+    const pair = ladder[i]?.[backend];
+    if (!pair || (model !== undefined && (model !== pair.model || effort !== pair.effort))) continue;
+    if (counts[i].passes + counts[i].failures >= RECENT_LABELS) continue;
     if (outcome === "pass") counts[i].passes++;
     if (outcome === "model-fail") counts[i].failures++;
   }
 
   const tooWeak = ({ passes, failures }: typeof counts[number]) => failures >= 2 && failures >= passes;
+  // Failures raise a pick above the start rung; passes on dearer rungs alone do not.
+  const answer = (index: number, reason: string) =>
+    index <= cold || counts.slice(cold, index).some(tooWeak) ? { index, reason } : undefined;
   const good = counts.findIndex(({ passes, failures }) => passes >= 2 && passes > failures);
   if (good >= 0) {
     const lower = differentPair(ladder, backend, good, -1);
     if (lower >= 0 && counts[lower].passes < 2 && !tooWeak(counts[lower])) {
-      return { index: lower, reason: `probe below ${ladder[good].id}` };
+      return answer(lower, `probe below ${ladder[good].id}`);
     }
-    return { index: good, reason: `passes at ${ladder[good].id}` };
+    return answer(good, `passes at ${ladder[good].id}`);
   }
   const weak = counts.findLastIndex(tooWeak);
   if (weak >= 0) {
-    return { index: differentPair(ladder, backend, weak, 1), reason: `model failures at ${ladder[weak].id}` };
+    const up = differentPair(ladder, backend, weak, 1);
+    return up < ladder.length
+      ? answer(up, `model failures at ${ladder[weak].id}`)
+      : answer(weak, `model failures at ${ladder[weak].id}, no higher rung`);
   }
 }
 
@@ -125,19 +139,21 @@ export function pick(
   const since = now - memory_days * 86_400_000;
   const recent = entries.filter((entry) =>
     entry.backend === backend && entry.work_class === work_class && Date.parse(entry.date) >= since);
+  const tierStart = tier === "light" || tier === "standard" || tier === "heavy" ? start[tier] : undefined;
+  const id = tierStart ?? start.standard ?? floor?.rung ?? ladder[0].id;
+  const startIndex = ladder.findIndex((rung) => rung.id === id);
+  const cold = Math.max(startIndex, ladder.findIndex((rung) => rung.id === floor?.rung));
   const domainChoice = domain === undefined ? undefined
-    : historyChoice(ladder, backend, recent.filter((entry) => entry.domain === domain));
+    : historyChoice(ladder, backend, recent.filter((entry) => entry.domain === domain), cold);
   if (domainChoice) {
     return resolveChoice(ladder, backend, domainChoice.index, floor, [`${work_class}/${domain}: ${domainChoice.reason}`], skipped, "no_rung");
   }
   if (domain === undefined || !Object.hasOwn(floors.domains, domain)) {
-    const choice = historyChoice(ladder, backend, recent);
+    const choice = historyChoice(ladder, backend, recent, cold);
     if (choice) return resolveChoice(ladder, backend, choice.index, floor, [`${work_class}: ${choice.reason}`], skipped, "no_rung");
   }
 
-  const tierStart = tier === "light" || tier === "standard" || tier === "heavy" ? start[tier] : undefined;
-  const id = tierStart ?? start.standard ?? floor?.rung ?? ladder[0].id;
-  return resolveChoice(ladder, backend, ladder.findIndex((rung) => rung.id === id), floor, [`cold start at ${id}`], skipped, "no_rung");
+  return resolveChoice(ladder, backend, startIndex, floor, [`cold start at ${id}`], skipped, "no_rung");
 }
 
 export function next(
