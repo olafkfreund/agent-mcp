@@ -1832,13 +1832,11 @@ test("a prune past its deadline claims nothing", async (t) => {
   const manager = new RunManager({
     config, adapters: new Map(), stateDir, now: () => clock, reconcileOnStart: false, createStore: false,
   });
-  const reader = manager as unknown as { expired(...args: unknown[]): Promise<unknown> };
-  const expired = reader.expired;
   let reads = 0;
-  reader.expired = function (...args) {
-    reads++;
-    return expired.apply(this, args);
-  };
+  patchFs(t, "readFile", (read) => ((path: string, ...rest: []) => {
+    if (path.endsWith("/meta.json")) reads++;
+    return read(path, ...rest);
+  }) as typeof read);
   assert.equal((await manager.prune({ deadlineAt: clock })).runs, 0);
   assert.equal(reads, 0);
   assert.equal((await left()).length, 40);
@@ -1871,6 +1869,16 @@ async function stateBytes(dir: string): Promise<Record<string, Buffer>> {
     }
   }
   return files;
+}
+
+/** Wraps one function of node:fs/promises for every module until the test ends: the prune functions have no seam of their own. */
+function patchFs<K extends "readFile" | "rename">(
+  t: TestContext, name: K, wrap: (original: typeof fsPromises[K]) => typeof fsPromises[K],
+) {
+  const original = fsPromises[name];
+  t.after(() => { fsPromises[name] = original; syncBuiltinESMExports(); });
+  fsPromises[name] = wrap(original);
+  syncBuiltinESMExports();
 }
 
 async function confirmedPruneStore(t: TestContext) {
@@ -2126,14 +2134,14 @@ for (const mode of ["confirmed", "automatic"] as const) {
         replacementInode = await inode("old");
       };
       if (timing === "before") {
-        const expired = manager["expired"].bind(manager);
-        // Swap after the eligibility read has bound the original inode.
-        t.mock.method(manager as unknown as { expired: typeof expired }, "expired", async (dir: string, id: string, cutoff: number) => {
-          const seen = await expired(dir, id, cutoff);
-          await rename(join(runs, "old"), join(stateDir, "previous"));
-          await replace();
-          return seen;
-        }, { times: 1 });
+        // Swap after the eligibility read has bound the original inode: just before the rename that claims the run.
+        patchFs(t, "rename", (move) => async (from, to) => {
+          if (from === join(runs, "old") && !replacementInode) {
+            await move(from, join(stateDir, "previous"));
+            await replace();
+          }
+          return move(from, to);
+        });
       }
       const hooks = { afterClaim: timing === "after" ? replace : undefined };
       const result = mode === "confirmed"
@@ -6394,17 +6402,17 @@ test("automatic prune keeps the batch when a hidden member is put back between i
   await mkdir(claim);
   await writeFile(join(claim, "meta.json"), JSON.stringify({ run_id: "member", state: "running" }));
   const manager = manage();
-  const reader = manager as unknown as { meta(id: string): Promise<Meta | undefined> };
-  const original = reader.meta.bind(manager);
   let restored = false;
-  t.mock.method(reader, "meta", async (id: string) => {
-    const found = await original(id);
-    if (id === "member" && !restored) {
-      restored = true;
-      await rename(claim, join(runs, "member"));
+  patchFs(t, "readFile", (read) => (async (path: string, ...rest: []) => {
+    try {
+      return await read(path, ...rest);
+    } finally {
+      if (path === join(runs, "member", "meta.json") && !restored) {
+        restored = true;
+        await rename(claim, join(runs, "member"));
+      }
     }
-    return found;
-  });
+  }) as typeof read);
   assert.equal((await manager.prune()).batches, 0);
   assert.ok(restored);
   assert.ok(existsSync(batch));

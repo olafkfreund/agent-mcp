@@ -3,6 +3,9 @@ import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promis
 import { join } from "node:path";
 import type { BatchRecord, Meta } from "./run-schemas.ts";
 
+/** How many run records one pass reads at once. */
+export const READ_CONCURRENCY = 16;
+
 /** No file at that path: nothing there, or a file where one of its folders should be. */
 export function isMissing(error: unknown): boolean {
   const { code } = error as NodeJS.ErrnoException;
