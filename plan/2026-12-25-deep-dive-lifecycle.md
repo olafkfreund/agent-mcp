@@ -222,7 +222,8 @@ Write the named test first and see it fail. After each step, besides its check, 
    Docs: none.
 
 6. **An agent whose group was never recorded, with two real servers** (gap-crash-recovery-e2e:0, gap-crash-recovery-e2e:3).
-   - `src/runs.ts`, right before the record is built (`:930`): `spec.env.AGENT_MCP_RUN_ID = run_id`.
+   - `src/runs.ts`, right before the record is built (`:930`): `spec.run_id = run_id`. `launch()` in `src/backends/codex.ts`, the one
+     place that starts a backend detached, puts it into the child's environment as `AGENT_MCP_RUN_ID`. Never in `spec.env`.
    - New `src/orphans.ts`, `stopTagged(runId, grace): Promise<boolean>`:
      1. Read `/proc/<pid>/environ` of every other process. A process that is gone, or whose environment the kernel hides
         (`EACCES`, `EPERM`), is skipped, as `src/process-scan.ts:17-22` does. A match has the whole entry
@@ -248,10 +249,11 @@ Write the named test first and see it fail. After each step, besides its check, 
    `test/runs.test.ts`: a record without `owner.boot` is recovered as today although a process with its id lives.
    → verify by `node --test test/crash-recovery.test.ts test/orphans.test.ts && node --test --test-name-pattern="owner.boot" test/runs.test.ts`
    Deps: 1, 3, 5
-   Traps: set the variable after the quota check (`:913`), whose cache key contains the environment; and not in `childEnv()`,
-   which has no run id. The boot check is what keeps 0.2.0 records, and records from before a restart of the machine,
+   Traps: do not put the variable into `spec.env` or `childEnv()`: helper commands (`codex mcp list`, `git rev-parse`, `agy agents`)
+   get that environment and stay in the server's session, so recovery would stop the user's terminal. The boot check is what keeps 0.2.0 records, and records from before a restart of the machine,
    on today's path: nothing of theirs can carry the variable or be alive. Every member of a session descends from its
-   leader, and that leader is the run's child or descends from it, so its group holds only processes of this run.
+   leader. Only a child that `launch()` started detached, so in a session of its own, carries the variable; the leader is
+   that child or descends from it, and its group holds only processes of this run.
    While a record is kept, each recovery pass reads every environment again; that is one `/proc` walk for each such run.
    Kill leftover groups in `t.after`. The graceful exits are covered in `test/server.test.ts:1085,1297`; do not repeat them.
    Docs: `docs/security.md:220` and the table at `docs/config.md:681` name the variable; `docs/security.md:638` "Crashes": a
@@ -432,6 +434,15 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
   claim. The second part also counts the reads (one group of 16), so it proves the grouping.
 - Step 11: the cancels get a deadline up to 500 ms before the call's own, so a slow stop still leaves time to read the answer; a second
   test covers it. The `docs/tools.md` section is renamed, so its links in `docs/workflow.md`, `onboarding.md` and `showcase.md` follow.
+- Review, step 1: a recorded group that cannot be signalled during recovery (`reapOne()`) is logged as `group_stop` and keeps that run's
+  record and lock for the next pass, like a run without a recorded group. Before, it ended the whole pass, and with it every
+  implement admission on the state directory.
+- Review, step 2: a batch record whose last write failed is kept in memory. `batch_status` and `batch_cancel` of that server read
+  it from there, and the pass that writes unsaved run records writes it too.
+- Review, step 6: the run id was in `spec.env`, which non-detached helper commands get too, so recovery could stop the session of
+  the killed server: the user's terminal. `launch()` now sets it; the step and its trap above are corrected.
+- Review, step 9: `sessionBusy()` leaves out the run that asks. A resumed run whose `start()` or `done` threw a transient error saw
+  itself as the other user of its session and was not retried.
 
 ## Evidence
 
@@ -456,7 +467,16 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 10 red: `node --test --test-name-pattern="symlinked runs folder|past its deadline claims" test/runs.test.ts` and `node --test --test-name-pattern="recovery pass at start" test/server.test.ts`, old sources → 2 and 1 failed: both runs behind the link counted for removal (2 instead of 0), 2 reads instead of 17, and 2 recovery passes instead of 1. The claim limit guards unchanged behaviour: with the deadline checked once per group only, 16 runs are claimed instead of 1
 - 10: `node --test test/prune-claims.test.ts` → 15 pass, `--test-name-pattern="prun" test/runs.test.ts` → 46 pass, `--test-name-pattern="recovery pass at start" test/server.test.ts` → 1 pass, 0 fail; `runs`, `server`, `follow`, `notify`, `crash-recovery`, `cli` and `package` → 350, 73, 14, 5, 3, 67 and 8 pass, 0 fail, none skipped; lint and both `tsc --noEmit` clean
 - 11: `node --test --test-name-pattern="batch" test/runs.test.ts test/server.test.ts test/package.test.ts` → 25 pass, 0 fail (before the change: `cancelBatch is not a function`, and the annotations differed); `runs`, `server`, `package`, `follow` and `notify` → 352, 73, 8, 14 and 5 pass, 0 fail, none skipped; lint and both `tsc --noEmit` clean
+- review fixes red: a copy with the four fixes taken out → 6 of 6 failed: the terminal and its other job killed, `preflight_failed` for an unrelated implement run, `batch_status` without the run ids, and one start instead of two for both transient throws
+- review fixes: `runs`, `crash-recovery`, `orphans`, `codex`, `claude`, `agy`, `agy-acp`, `server`, `follow`, `notify`, `offline-e2e` and `package` → 355, 4, 9, 116, 42, 32, 149, 73, 14, 5, 14 and 8 pass, 0 fail, 1 skipped (real binary); lint and both `tsc --noEmit` clean
 
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)
+- claude-diff r1: 4 findings
+- claude-diff r1 F1 Step 1 misses a sibling case: a rejected group stop in the recovery path is still not caught. In `reapOne()`, `stopGroup(pgid, pgid_start_time, …)` can throw (EPERM from kill, or a /proc read error). `settleAll()` rethrows it, so the whole recovery pass reject => fixed (review fixes commit)
+- claude-diff r1 F2 After a failed batch record write, only the `run_batch` reply names every run. The stale file is never written again, so `batch_status` shows an admitted, running member as `pending` without a `run_id`, and later as `deadline_exceeded`. The new `batch_cancel`  => fixed (review fixes commit)
+- claude-diff r1 F3 [blocker] `stopTagged()` can kill processes that do not belong to the run: the terminal shell or MCP client that started the dead server, and other jobs in its process group. It treats the session of every process carrying AGENT_MCP_RUN_ID as the run's own session ("Eve => fixed (review fixes commit)
+- claude-diff r1 F4 Step 9 regression: a resumed run whose adapter `start()` (or `handle.done`) throws a configured transient error is no longer retried. The new retry check calls `sessionBusy()`, which goes through every run in `this.active`, including the run that is asking. It => fixed (review fixes commit)
+- claude-diff r2: 0 findings
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)

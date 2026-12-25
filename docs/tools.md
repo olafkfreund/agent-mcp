@@ -305,6 +305,10 @@ answers like `batch_status`. Finished members keep their results. A member
 owned by another server keeps running and carries the reason `run_not_owned`.
 A member may still be `cancelling`; poll `batch_status` for the end state.
 
+If the batch's record cannot be written, the server that started the batch
+answers both tools from memory and tries the write again, as for
+[`run_store_failed`](#reasons-and-error-codes). Other servers see the old record until then.
+
 Whole-batch refusals have `state: failed` and a `reason`. Invalid backend
 counts, empty names and duplicates give `batch_backends_invalid`. An
 unsupported kind gives `batch_kind_unsupported`. Supplying `review_target`
@@ -483,7 +487,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 
 `session_busy` covers queued runs too, but only runs of the same server: a run of another server on the same session is
 not seen. A dry run does not check it. A run whose backend has ended no longer counts, so a follow-up can start at
-once. If one starts before the ended run is retried, that run keeps its failure and is not retried.
+once. If another run takes the session before the ended run is retried, that run keeps its failure and is not retried.
 
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
@@ -496,7 +500,8 @@ the newest config the server has loaded. It then ends as `failed` with `backend_
 from is checked as well. A backend that already runs is not stopped.
 
 `worktree_locked` is also the answer when agent-mcp cannot tell that the old holder is gone: `/proc` hides other
-processes (`hidepid`), or the record of the run that held the lock, or of its review, cannot be read. `agent-mcp doctor`
+processes (`hidepid`), the processes of a dead server's run cannot be stopped, or the record of the run that held the
+lock, or of its review, cannot be read. `agent-mcp doctor`
 warns about unreadable records and names their folder. Repair or remove the record once no agent works there.
 
 It is the answer too when the lock was taken in another container (PID namespace) or on another machine, because a

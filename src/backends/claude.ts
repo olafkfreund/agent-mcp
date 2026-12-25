@@ -262,7 +262,7 @@ export function claudeAdapter(config: Config): Adapter {
         if (value === undefined) delete env[key];
         else env[key] = value;
       }
-      const options = { cwd: spec.cwd, env, herdr: { config, label: "claude" } };
+      const options = { cwd: spec.cwd, env, run_id: spec.run_id, herdr: { config, label: "claude" } };
       child = await launch<ClaudeEvent>(spec.binary ?? binary(), argv, options, sink, receive, onStderr);
     } catch (error) {
       await removeMcp().catch(() => {

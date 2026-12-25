@@ -638,7 +638,9 @@ Assigned skills are instructions, not code, and only come from trusted folders (
 - **Crashes.** If the server is killed outright, children keep running until
   the next server start reaps them (Linux only). A run whose process group was
   not recorded yet is found by `AGENT_MCP_RUN_ID` in the environment of its
-  processes. When they can't be shown to be gone, the run stays `running` and
+  processes. Helper commands such as `codex mcp list` run in the server's own
+  session and never get it, so that session is not touched, and one that
+  outlives a crash is not stopped. When the processes can't be shown to be gone, the run stays `running` and
   its worktree locked, and the next recovery pass looks again. Accepted gap: a
   backend that hides its environment from `/proc`, as a hardened binary can, is
   not seen then, and a run in its worktree may start beside it.

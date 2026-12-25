@@ -2597,6 +2597,39 @@ for (const reviewing of [false, true]) {
   });
 }
 
+test("a dead server's run whose recorded group cannot be signalled holds only its own worktree", { skip: !linux }, async (t) => {
+  const { root, stateDir, cwd, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  const linked = await linkedWorktree(root, cwd);
+  const free = join(root, "free");
+  await git(cwd, "worktree", "add", "-b", "free", free);
+  const sleeper = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
+  await once(sleeper, "spawn");
+  const kill = process.kill.bind(process);
+  t.after(() => { try { kill(-sleeper.pid!, "SIGKILL"); } catch { /* gone */ } });
+  const owner = { ...selfOwner(), pid: 2 ** 22 - 3, start_time: "1" };
+  const lock = join(await git(linked, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  await writeFile(lock, JSON.stringify({ ...owner, run_id: "orphan" }));
+  await mkdir(join(stateDir, "runs", "orphan"), { mode: 0o700 });
+  await writeFile(join(stateDir, "runs", "orphan", "meta.json"), JSON.stringify({
+    run_id: "orphan", owner, created_at: 1, started_at: 1, state: "running", worktree_lock: lock,
+    pgid: sleeper.pid, pgid_start_time: processIdentity(sleeper.pid!)!.start_time, request: { ...request, kind: "implement", cwd: linked },
+  }));
+  await mkdir(join(stateDir, "active"), { recursive: true, mode: 0o700 });
+  await writeFile(join(stateDir, "active", "orphan"), "");
+  const denied = t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid === -sleeper.pid!) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    return kill(pid, signal);
+  });
+
+  idOf(await manager.start({ ...request, kind: "implement", cwd: free }, deadline(8000)));
+  const refused = await manager.start({ ...request, kind: "implement", cwd: linked }, deadline(8000));
+  assert.equal("reason" in refused && refused.reason, "worktree_locked");
+  assert.deepEqual([(await metaOf(stateDir, "orphan")).state, existsSync(lock), live(sleeper.pid!)], ["running", true, true]);
+  denied.mock.restore();
+  idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline(8000)));
+  assert.deepEqual([(await metaOf(stateDir, "orphan")).state, live(sleeper.pid!)], ["failed", false]);
+});
+
 test("long answers are capped separately for the implementer and its review", { skip: !linux }, async (t) => {
   const { manager, input } = await chained(t, { policy: { max_result_chars: 5 } });
   const started = await manager.start({ ...input, wait_s: 5 }, deadline(8000));
@@ -3086,6 +3119,15 @@ for (const [failing, reasons] of [["agy", [undefined, "deadline_exceeded"]], ["c
       assert.deepEqual(admitted.map((member) => member.state), admitted.map(() => "succeeded"));
       assert.deepEqual(admitted.map((member) => member.run_id).sort(),
         (await manager.list(deadline())).map((run) => run.run_id).sort());
+      const named = (answer: Awaited<ReturnType<RunManager["batchStatus"]>>) => {
+        assert.ok("members" in answer, JSON.stringify(answer));
+        return answer.members.map(({ run_id, state, reason }) => ({ run_id, state, reason }));
+      };
+      assert.deepEqual(named(await manager.batchStatus(batch.batch_id, 0, deadline())), named(batch));
+      await chmod(batches, 0o700);
+      await manager.reconcile(deadline());
+      const other = new RunManager({ config, adapters, stateDir, serverId: "second" });
+      assert.deepEqual(named(await other.batchStatus(batch.batch_id, 0, deadline())), named(batch), "written by the next pass");
     } finally {
       await chmod(batches, 0o700);
     }
@@ -6556,6 +6598,27 @@ test("a run is not retried on a session in use by a run admitted meanwhile", asy
   await until(() => attempts.length, (count) => count === 2);
   assert.notEqual(attempts[1]!.spec.runDir.split("/").at(-1), id);
 });
+
+for (const failing of ["start", "done"] as const) {
+  test(`a resumed run is retried on its own session when ${failing} throws a transient error`, async (t) => {
+    const { adapter, attempts } = heldAdapter();
+    const { start } = adapter;
+    let starts = 0;
+    adapter.start = async (...args) => {
+      if (++starts > 1) return start(...args);
+      const error = new Error("busy");
+      if (failing === "start") throw error;
+      return { ...await start(...args), done: Promise.reject(error) };
+    };
+    const { manager, adapters, request } = await setup(t, adapter);
+    manager.useConfig(configSchema.parse({ ...config, policy: { transient_errors: ["busy"] } }), adapters);
+    const id = idOf(await manager.start({ ...request, resume_session: "session-1" }, deadline()));
+    await until(() => starts, (count) => count === 2);
+    await until(() => attempts.length, (count) => count === (failing === "start" ? 1 : 2));
+    attempts.at(-1)!.end(SUCCESS);
+    await statusIs(manager, id, "succeeded");
+  });
+}
 
 test("a full queue refuses a run and a dry run", { skip: !linux }, async (t) => {
   const { manager, request } = await oneSlot(t, { max_queued_runs: 1 });

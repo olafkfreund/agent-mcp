@@ -151,7 +151,7 @@ export function failureOf(info: CodexErrorInfo | null | undefined): Failure | un
 export const execUnauthorized = /^unexpected status 401 Unauthorized\b/;
 
 /** `herdr` is set for runs only: they may be spawned through the herdr wrapper. */
-export type Launch = { cwd?: string; env: Record<string, string>; herdr?: { config: Config; label: string } };
+export type Launch = { cwd?: string; env: Record<string, string>; run_id?: string; herdr?: { config: Config; label: string } };
 type RpcId = string | number;
 type RpcMessage = {
   id?: RpcId;
@@ -339,11 +339,12 @@ export async function launch<T>(
   binary: string, argv: string[], options: Launch, sink: EventSink, receive: (message: T) => void,
   onStderr?: (text: string) => void,
 ) {
-  const { herdr, ...spawnOptions } = options;
+  const { herdr, run_id, ...spawnOptions } = options;
   async function spawned(command: string, args: string[], extra?: Record<string, string>) {
     const child = spawn(command, args, {
       // The exclusions apply to the final environment, whatever the wrapper's variables added.
-      ...spawnOptions, env: stripSecrets({ ...spawnOptions.env, ...extra }), detached: true,
+      // Recovery stops the whole session of a process with this id (stopTagged): only a detached child may carry it.
+      ...spawnOptions, env: stripSecrets({ ...spawnOptions.env, ...extra, ...(run_id && { AGENT_MCP_RUN_ID: run_id }) }), detached: true,
       stdio: ["pipe", "pipe", onStderr ? "pipe" : "ignore"],
     });
     if (onStderr) child.stderr!.setEncoding("utf8").on("data", onStderr);
@@ -584,7 +585,7 @@ async function startAppServer(
   let ownLatest = -1;
   const outcome: Omit<BackendOutcome, "exit_code" | "signal"> = { status: "failed", final_text: "", denied_actions: [] };
 
-  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, herdr }, sink, (msg) => receive(msg));
+  const rpc = await connect(binary, overrides, { cwd: spec.cwd, env: spec.env, run_id: spec.run_id, herdr }, sink, (msg) => receive(msg));
 
   function sendDiff(files: number) {
     lastFiles = files;
@@ -981,7 +982,7 @@ async function startExec(
   let error: string | undefined;
   let turnFailed: string | undefined;
   let usage: BackendOutcome["usage"];
-  const child = await launch<ExecEvent>(binary, argv, { ...launchOptions, herdr }, sink, (event) => {
+  const child = await launch<ExecEvent>(binary, argv, { ...launchOptions, run_id: spec.run_id, herdr }, sink, (event) => {
     const t = Date.now();
     switch (event.type) {
       case "thread.started": sessionId = event.thread_id; break;
@@ -1087,7 +1088,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
     for (const server of ruled) {
       if (!listed.has(server)) throw new Error(`tool_rules_unenforced: ${server} is not in codex mcp list`);
       const rows = await inspect(spec.env, (rpc) => statusRows(rpc.request, { serverName: server, detail: "toolsAndAuthOnly" }),
-        { binary: spec.binary ?? binary(), args: [...profile, ...overrides], cwd: spec.cwd, timeoutMs: options.discoveryTimeoutMs ?? 15_000 })
+        { binary: spec.binary ?? binary(), args: [...profile, ...overrides], cwd: spec.cwd, run_id: spec.run_id, timeoutMs: options.discoveryTimeoutMs ?? 15_000 })
         .catch(() => {
           throw new Error("tool_rules_unenforced: Codex tool discovery failed");
         });
@@ -1108,9 +1109,9 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   const probeEnv = () => childEnv(process.env, "codex", config, 0);
   async function inspect<T>(
     env: Launch["env"], read: (rpc: Awaited<ReturnType<typeof connect>>) => Promise<T>,
-    { binary: path = binary(), args = [], cwd, timeoutMs = 5_000 }: { binary?: string; args?: string[]; cwd?: string; timeoutMs?: number } = {},
+    { binary: path = binary(), args = [], cwd, run_id, timeoutMs = 5_000 }: { binary?: string; args?: string[]; cwd?: string; run_id?: string; timeoutMs?: number } = {},
   ) {
-    const rpc = await connect(path, args, { env, cwd }, () => {}, () => {});
+    const rpc = await connect(path, args, { env, cwd, run_id }, () => {}, () => {});
     const timeout = new AbortController();
     try {
       return await Promise.race([

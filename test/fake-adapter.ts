@@ -72,7 +72,7 @@ export function fakeAdapter(options: FakeOptions = {}): Adapter {
       if (options.toolCall) sink({ t: Date.now(), type: "tool_call", name: options.toolCall });
       const child = spawn(process.execPath, [fakeBackend, ...(options.args ?? [])], {
         cwd: spec.cwd,
-        env: spec.env,
+        env: { ...spec.env, ...(spec.run_id && { AGENT_MCP_RUN_ID: spec.run_id }) },
         detached: true,
         stdio: ["pipe", "pipe", "ignore"],
       });

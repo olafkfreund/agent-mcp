@@ -25,7 +25,8 @@ function taggedSessions(runId: string): Map<number, string> {
 
 /**
  * Stops the processes of a run whose process group was never recorded, found by AGENT_MCP_RUN_ID in their environment.
- * Every process of such a session descends from the run's child. True only when none is known to be left.
+ * Only a child that leads its own session gets the id (launch()), so every process of such a session descends from it: a
+ * helper that carried it in the server's session would bring down the user's terminal. True only when none is known to be left.
  */
 export async function stopTagged(runId: string, grace: number): Promise<boolean> {
   try {

@@ -2,10 +2,18 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
+import { agyAdapter } from "../src/backends/agy.ts";
+import { claudeAdapter } from "../src/backends/claude.ts";
+import { codexAdapter } from "../src/backends/codex.ts";
+import type { RunSpec } from "../src/backends/types.ts";
+import { configSchema } from "../src/config.ts";
 import { stopTagged } from "../src/orphans.ts";
 import { processIdentity } from "../src/policy.ts";
 
@@ -76,3 +84,36 @@ test("a server inside the run's own session stops nothing", { skip }, async () =
   `], { timeout: 20_000 });
   assert.deepEqual(JSON.parse(stdout), [false, null, null]);
 });
+
+for (const [name, id, settings, first] of [
+  ["Codex app-server", "codex", { profile_mode: "app-server" }, "mcp list"],
+  ["Codex exec", "codex", { profile_mode: "exec" }, "mcp list"],
+  ["Claude", "claude", {}, undefined],
+  ["agy print", "agy", { transport: "print" }, "agents"],
+  ["agy ACP", "agy", { transport: "acp" }, "agents"],
+] as const) {
+  test(`${name} carries the run id, its helper commands do not`, { skip }, async (t) => {
+    const cwd = await mkdtemp(join(tmpdir(), "agent-mcp-orphans-"));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const binary = join(cwd, "backend");
+    const log = join(cwd, "log");
+    await writeFile(binary, `#!/bin/sh
+echo "$AGENT_MCP_RUN_ID|$*" >> '${log}'
+case "$*" in *"mcp list"*) echo "[]";; agents) echo helper;; esac
+`, { mode: 0o755 });
+    const config = configSchema.parse({ backends: { [id]: { enabled: true, binary, ...settings } } });
+    const adapter = { agy: agyAdapter, claude: claudeAdapter, codex: codexAdapter }[id](config);
+    const spec: RunSpec = {
+      kind: "ask", prompt: "x", cwd, runDir: cwd, model: "m", timeout_s: 5, depth: 1, child_mcp: "inherit", run_id: "the-run",
+      env: { PATH: process.env.PATH ?? "", HOME: cwd }, ...(id === "agy" && { agent: "helper" }),
+    };
+    // The backend exits at once: only what it was started with counts.
+    await adapter.start(spec, () => {}).then((handle) => handle.done).catch(() => {});
+    const calls = (await readFile(log, "utf8")).trim().split("\n").map((line) => line.split("|") as [string, string]);
+    const helper = ([, args]: [string, string]) => /\bmcp list\b|^agents$/.test(args);
+    if (first) assert.ok(helper(calls[0]!) && calls[0]![1].includes(first), JSON.stringify(calls));
+    assert.deepEqual(calls.filter(helper).filter(([tag]) => tag), []);
+    // agy ACP lists the servers beside its launch: its own command may still be missing here.
+    assert.deepEqual(calls.filter((call) => !helper(call)).map(([tag]) => tag), ["the-run"], JSON.stringify(calls));
+  });
+}

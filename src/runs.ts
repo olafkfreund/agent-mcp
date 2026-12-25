@@ -396,6 +396,8 @@ export class RunManager {
   private readonly active = new Map<string, Run>();
   /** Final records whose write failed: answered from here and written by a timer, a reconcile or the shutdown (#224). */
   private readonly unsaved = new Map<string, Meta>();
+  /** Batch records whose last write failed, for batchView() until one succeeds. */
+  private readonly unsavedBatches = new Map<string, BatchRecord>();
   private readonly unsavedRetryMs: number;
   private unsavedTimer?: NodeJS.Timeout;
   private savingUnsaved?: Promise<void>;
@@ -604,6 +606,13 @@ export class RunManager {
       saved = await save(this.now() + 500);
       if (members.every(m => !m.run_id)) return batchFailure("deadline_exceeded");
     }
+    if (!saved) {
+      this.unsavedBatches.set(batch_id, record);
+      // The write may only be late: a retry must not land before it.
+      this.writing.add(batch_id);
+      void writing.catch(() => {}).finally(() => this.writing.delete(batch_id));
+      this.retryUnsaved();
+    }
     await this.within(Promise.all([...runs.values()].map(run => run.done)), Math.min(at, this.now() + (wait_s ?? this.setup.config.defaults.wait_s) * 1000), () => undefined);
     if (saved && this.now() < at) {
       try {
@@ -625,7 +634,7 @@ export class RunManager {
 
   async batchView(batch_id: string, options: Deadline) {
     if (!validId.test(batch_id)) return batchFailure("not_found");
-    const record = await this.bounded(readJson<BatchRecord>(join(this.stateDir, "batches", batch_id + ".json")), options);
+    const record = this.unsavedBatches.get(batch_id) ?? await this.bounded(readJson<BatchRecord>(join(this.stateDir, "batches", batch_id + ".json")), options);
     if (!record || record.batch_id !== batch_id || !Array.isArray(record.members)
       || record.members.some(m => m.run_id !== undefined && (typeof m.run_id !== "string" || !validId.test(m.run_id)))) return batchFailure("not_found");
     const members = await Promise.all(record.members.map(async (member): Promise<BatchMember> => {
@@ -975,8 +984,8 @@ export class RunManager {
       const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
       const source = link?.source ?? (resolved === cwd ? undefined : resolved);
       if (expired()) return;
-      // Recovery finds the run's processes by it when no process group was recorded (stopTagged).
-      spec.env.AGENT_MCP_RUN_ID = run_id;
+      // launch() tags the backend with it: recovery finds it by that when no process group was recorded (stopTagged).
+      spec.run_id = run_id;
       const meta: Meta = {
         run_id, request: { backend, kind, cwd, role, timeout_s, ...(review_by && { review_by }) }, ...model, ...service,
         ...(request.fork && { forked_from: request.resume_session }),
@@ -1079,11 +1088,13 @@ export class RunManager {
     }
   }
 
-  /** Whether an unfinished run of this server uses the session. A fork uses its copy, not its source. */
-  private sessionBusy(backend: string, session: string): boolean {
-    return [...this.active.values()].some(({ meta, spec, handle, settled, finishing }) =>
-      meta.request.backend === backend && !settled && !finishing
-      && (spec.resume_session === session ? !spec.fork : handle?.sessionId() === session));
+  /** Whether an unfinished run of this server, other than `except`, uses the session. A fork uses its copy, not its source. */
+  private sessionBusy(backend: string, session: string, except?: Run): boolean {
+    return [...this.active.values()].some((run) => {
+      const { meta, spec, handle, settled, finishing } = run;
+      return run !== except && meta.request.backend === backend && !settled && !finishing
+        && (spec.resume_session === session ? !spec.fork : handle?.sessionId() === session);
+    });
   }
 
   /** The quota windows of the account a launch would use, cached for a short time; undefined when they cannot be read (#201). */
@@ -1399,7 +1410,7 @@ export class RunManager {
         await this.persist(run, { retried: true, pgid: undefined, pgid_start_time: undefined });
         // A settled run frees its session, so another run may have resumed it since.
         const { resume_session, fork } = run.spec;
-        const taken = resume_session !== undefined && !fork && this.sessionBusy(run.meta.request.backend, resume_session);
+        const taken = resume_session !== undefined && !fork && this.sessionBusy(run.meta.request.backend, resume_session, run);
         if (run.stop || run.reviewStop || taken) {
           run.meta.retried = undefined;
           break;
@@ -1673,9 +1684,9 @@ export class RunManager {
     }
   }
 
-  /** Tries again after a pause, for as long as a final record is unsaved. */
+  /** Tries again after a pause, for as long as a final or batch record is unsaved. */
   private retryUnsaved(): void {
-    if (this.unsavedTimer || !this.unsaved.size) return;
+    if (this.unsavedTimer || !(this.unsaved.size + this.unsavedBatches.size)) return;
     this.unsavedTimer = setTimeout(() => {
       void this.writeUnsaved().finally(() => {
         this.unsavedTimer = undefined;
@@ -1697,6 +1708,10 @@ export class RunManager {
       this.unsaved.delete(id);
       await clearActive(this.stateDir, id).catch(() => {});
       this.announce(meta);
+    }
+    for (const [id, record] of this.unsavedBatches) {
+      if (this.writing.has(id)) continue;
+      await atomicMeta(join(this.stateDir, "batches"), record, id + ".json").then(() => this.unsavedBatches.delete(id), () => {});
     }
   }
 
@@ -2788,17 +2803,24 @@ export class RunManager {
 
   private async reapOne(meta: Meta, scope: ReconcileScope): Promise<void> {
     const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
-    // stopGroup checks a live leader's start time and finds survivors when the leader is gone.
-    if (pgid && pgid_start_time) await stopGroup(pgid, pgid_start_time, this.killAfterMs);
+    let stopped = true;
+    // stopGroup checks a live leader's start time and finds survivors when the leader is gone. When it throws, only this
+    // run waits for the next pass: the others, and the admission behind this pass, go on.
+    if (pgid && pgid_start_time) {
+      stopped = await stopGroup(pgid, pgid_start_time, this.killAfterMs).then(() => true, async (error) => {
+        await debugLog(this.stateDir, "group_stop", error, run_id);
+        return false;
+      });
+    }
     // Started, but its group was never recorded. Only a child of this boot, started by a version that records the boot,
     // carries the run id and can still be alive.
     else if (meta.state !== "reviewing" && meta.started_at !== undefined
       && meta.owner.boot !== undefined && meta.owner.boot === this.owner.boot) {
-      if (!await stopTagged(run_id, this.killAfterMs)) {
-        this.keptParents.add(run_id);
-        return;
-      }
-      this.keptParents.delete(run_id);
+      stopped = await stopTagged(run_id, this.killAfterMs);
+    }
+    if (!stopped) {
+      this.keptParents.add(run_id);
+      return;
     }
     if (meta.state === "reviewing") {
       // A review may have started after the first listing: look again now that the owner is known to be gone (#35).
@@ -2811,8 +2833,8 @@ export class RunManager {
         this.keptParents.add(run_id);
         return;
       }
-      this.keptParents.delete(run_id);
     }
+    this.keptParents.delete(run_id);
     if (worktree_lock) removeStaleLock(worktree_lock, run_id);
     // The Claude adapter's MCP config may hold tokens; its own cleanup died with the owner.
     await rm(join(this.dir(run_id), "mcp.json"), { force: true });

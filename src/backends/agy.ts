@@ -142,7 +142,7 @@ export function agyAdapter(config: Config): Adapter {
     let textStep: number | undefined;
     const env = { ...spec.env, ...(implement && { AGY_WORKTREE: spec.cwd }) };
 
-    const options = { cwd: spec.cwd, env, herdr: { config, label: "agy" } };
+    const options = { cwd: spec.cwd, env, run_id: spec.run_id, herdr: { config, label: "agy" } };
     const child = await launch<AgyEvent>(spec.binary ?? binary(), argv, options, sink, receive, (text) => {
       // Only the configured pattern is kept: stderr may name accounts or paths.
       stderr = (stderr + text).slice(-4096);

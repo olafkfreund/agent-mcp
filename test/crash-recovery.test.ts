@@ -1,6 +1,7 @@
 // Two real servers on one state folder: what the second one does about the runs of a first one that was killed.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,7 +11,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { codexTestedVersion } from "../src/backends/codex.ts";
+import { configSchema } from "../src/config.ts";
 import { processIdentity } from "../src/policy.ts";
+import { RunManager } from "../src/runs.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
 
 type Output = Record<string, any>;
@@ -97,6 +101,52 @@ for (const [name, holdAfterSpawn] of [["while its run is running", false], ["bef
     assert.ok(started.run_id && started.run_id !== run_id, JSON.stringify(started));
   });
 }
+
+test("the next server leaves the terminal of a server alone that was killed during a helper command", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-crash-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // The helper runs before the backend, in the session of the server.
+  await writeFile(join(root, "codex"), `#!/bin/sh
+case "$*" in
+  *--version*) echo "codex-cli ${codexTestedVersion}";;
+  *"mcp list"*) echo $$ > "${root}/helper.tmp"; mv "${root}/helper.tmp" "${root}/helper"; exec sleep 300;;
+esac
+`, { mode: 0o755 });
+  const settings = {
+    backends: { codex: { enabled: true, binary: join(root, "codex") } }, policy: { quota_check: false },
+    roles: { explorer: { codex: { model: "m" } } },
+  };
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const server = `
+    import { RunManager } from ${url("../src/runs.ts")};
+    import { codexAdapter } from ${url("../src/backends/codex.ts")};
+    import { configSchema } from ${url("../src/config.ts")};
+    const config = configSchema.parse(${JSON.stringify(settings)});
+    const manager = new RunManager({ config, adapters: new Map([["codex", codexAdapter(config)]]), stateDir: ${JSON.stringify(join(root, "state"))} });
+    const started = await manager.start({ backend: "codex", kind: "ask", prompt: "x", cwd: ${JSON.stringify(root)}, wait_s: 0 }, { deadlineAt: Date.now() + 20_000 });
+    console.log(JSON.stringify({ ...started, pid: process.pid }));
+    setInterval(() => {}, 1000);`;
+  // The shell stands for the user's terminal: it leads the session, with another job beside the server.
+  const terminal = spawn("/bin/sh", ["-c", 'sleep 300 >/dev/null & echo $!; "$@" & wait', "sh", process.execPath, "--input-type=module", "-e", server], {
+    env: { PATH: process.env.PATH, HOME: root }, detached: true, stdio: ["ignore", "pipe", "ignore"],
+  });
+  t.after(() => { try { process.kill(-terminal.pid!, "SIGKILL"); } catch { /* gone */ } });
+  let output = "";
+  terminal.stdout.setEncoding("utf8").on("data", (text) => { output += text; });
+  await once(terminal, "spawn");
+  const [job, started] = await until(() => output.split("\n"), (lines) => lines.length === 3);
+  const { run_id, pid } = JSON.parse(started!);
+  assert.equal(JSON.parse(started!).state, "running", started);
+  const helper = Number(await until(() => readFile(join(root, "helper"), "utf8").catch(() => ""), Boolean));
+  assert.equal(processIdentity(helper)!.session, terminal.pid);
+  process.kill(pid, "SIGKILL");
+  await until(() => live(pid), (alive) => !alive);
+
+  const next = new RunManager({ config: configSchema.parse(settings), adapters: new Map(), stateDir: join(root, "state"), killAfterMs: 250 });
+  await next.reconcile({ deadlineAt: Date.now() + 15_000 });
+  assert.equal((await next.status(run_id, { deadlineAt: Date.now() + 5000 }))?.reason, "server_exited");
+  assert.deepEqual([live(terminal.pid!), live(Number(job))], [true, true], "the terminal and its other job");
+});
 
 test("a second server beside a live one leaves its run alone", { skip: !linux, timeout: 60_000 }, async (t) => {
   // The handle is held: without a recorded group, only the owner says that this run is not to be touched.
