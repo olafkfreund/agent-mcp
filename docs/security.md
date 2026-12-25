@@ -373,6 +373,9 @@ by the role's `allow_delegate` (#145):
 | agy (ACP) | a call to `invoke_subagent`, `run_workflow` or `swarm` is detected after the fact and fails the run (`denied_actions`, reason `delegation`); image generation on `implement` is allowed |
 | agy (`transport: "print"`) | not covered |
 
+With `allow_delegate`, Codex's sub-agents show as `subagent` events; their own
+tool calls and tokens are not reported.
+
 ### 7. Guards
 
 Configured guards must be present before `implement` starts, and a configured

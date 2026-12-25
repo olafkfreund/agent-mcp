@@ -1182,6 +1182,28 @@ test("deep dive retries: the app-server reports retried errors as one warning", 
   assert.ok(!fake.events.some((event) => event.type === "error"));
 });
 
+// Item shapes are from the pinned ThreadItem.ts and SubAgentActivityKind.ts, not from a recording.
+test("deep dive sub-agents: activity and collab calls show as events (shapes from the types)", { timeout: 20_000 }, async (t) => {
+  const completed = first[20].msg as Message & { params: { threadId: string; turn: { id: string } } };
+  const item = (method: "item/started" | "item/completed", value: Record<string, unknown>): RecordLine => ({ t: 0, dir: "in",
+    msg: { method, params: { threadId: completed.params.threadId, turnId: completed.params.turn.id, item: value } } as Message });
+  const call = { id: "collab", type: "collabAgentToolCall", tool: "spawnAgent" };
+  const activity = (id: string, kind: string, agentPath: string) =>
+    item("item/completed", { id, type: "subAgentActivity", kind, agentPath, agentThreadId: "child" });
+  const fake = await harness(t, [...setup, ...first.slice(0, 8),
+    item("item/started", { ...call, status: "inProgress" }), item("item/completed", { ...call, status: "completed" }),
+    activity("a1", "started", "/root/scout"), activity("a2", "completed", "bad name\n!"), ...first.slice(8)]);
+  assert.equal((await (await fake.start()).done).status, "succeeded");
+  assert.deepEqual(fake.events.flatMap((event) => event.type === "subagent"
+    || ((event.type === "tool_call" || event.type === "tool_result") && event.name === call.type)
+    ? [{ ...event, t: 0 }] : []), [
+    { t: 0, type: "tool_call", name: call.type, id: "collab" },
+    { t: 0, type: "tool_result", name: call.type, id: "collab", ok: true },
+    { t: 0, type: "subagent", name: "/root/scout", status: "started" },
+    { t: 0, type: "subagent", name: "unknown", status: "completed" },
+  ]);
+});
+
 test("deep dive retries: exec has an error event only when the run failed", { timeout: 20_000 }, async (t) => {
   const reconnect = { type: "error", message: "Reconnecting... 1/5" };
   const recovered = await harness(t, [], { mode: "exec", execEvents: [execEvents[0]!, reconnect, ...execEvents.slice(1)] });

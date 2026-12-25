@@ -13,7 +13,7 @@ import { childEnv, processIdentity, stripSecrets, toolAllowed } from "../policy.
 import { stopGroup } from "../process-group.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
-import { toolName } from "../states.ts";
+import { safeToolName, toolName } from "../states.ts";
 import type { CodexErrorInfo } from "./codex-protocol/0.178/v2/CodexErrorInfo.ts";
 import type { ApplyPatchApprovalResponse } from "./codex-protocol/0.178/ApplyPatchApprovalResponse.ts";
 import type { ExecCommandApprovalResponse } from "./codex-protocol/0.178/ExecCommandApprovalResponse.ts";
@@ -743,10 +743,13 @@ async function startAppServer(
           sink({ t, type: "message", text: item.text });
         }
         if (item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall"
-          || item.type === "webSearch") {
+          || item.type === "collabAgentToolCall" || item.type === "webSearch") {
           const name = item.type === "mcpToolCall" ? `${item.server}/${item.tool}` : item.type;
           if (method === "item/started") sink({ t, type: "tool_call", name, id: item.id });
           else sink({ t, type: "tool_result", name, id: item.id, ok: !("status" in item) || item.status === "completed" });
+        }
+        if (method === "item/completed" && item.type === "subAgentActivity") {
+          sink({ t, type: "subagent", name: safeToolName(item.agentPath), status: safeToolName(item.kind) });
         }
         break;
       }
