@@ -356,10 +356,14 @@ protections is **safe**. Removing protections or deleting the setting is
 ### `credential_paths`
 
 Credential files and directories a child must not read, specified as
-absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
+absolute or `~/` paths (#88). Defaults to 31 entries: `~/.ssh`, `~/.aws`,
 `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`,
 `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.config/gcloud`,
 `~/.azure`, `~/.npmrc`, `~/.pypirc`, `~/.vault-token`,
+`~/.config/sops/age`, `~/.config/op`, `~/.password-store`,
+`~/.local/share/keyrings`, `~/.config/rclone/rclone.conf`,
+`~/.terraform.d/credentials.tfrc.json`, `~/.cargo/credentials.toml`,
+`~/.config/glab-cli`,
 `~/.codex/auth.json`, `~/.claude.json`, `~/.claude/.credentials.json`,
 `~/.gemini/oauth_creds.json`, and agy's settings:
 `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
@@ -369,8 +373,10 @@ absolute or `~/` paths (#88). Defaults to 23 entries: `~/.ssh`, `~/.aws`,
 default list, `auth.json` under a set `CODEX_HOME` (the server's, or one from
 `coder_markers`) is protected too; a relative `CODEX_HOME` resolves against the
 run's cwd and `~` in it is not expanded (#150). Setting it replaces the default; `[]` turns
-the feature off. How each backend enforces it is in
-[security](security.md#credential-paths). Adding entries while retaining
+the feature off. A tool that needs one of these files fails in a child, such as a
+Cargo build with a private registry. On agy a command naming a folder that only
+starts like an entry is denied too (`~/.config/opencode` for `~/.config/op`). How
+each backend enforces it is in [security](security.md#credential-paths). Adding entries while retaining
 existing ones is **safe**. Removing entries or deleting the setting is
 **loosening**. So is making the default list explicit while a `CODEX_HOME` is
 set, even as a copy of the defaults, since an explicit list ends the generated

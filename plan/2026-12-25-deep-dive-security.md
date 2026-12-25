@@ -399,6 +399,8 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   only one, so a skill folder still never gets there. `test/runs.test.ts` also checks that the key reaches the run's spec.
 - Step 9: `docs/security.md` also says that one of the three folders inside a quoted script (`sh -c '…'`) is not seen, because they are
   matched as whole words only (measured). `test/denials.test.ts` gained two assertions for `~user`.
+- Step 11: `docs/security.md` names `/run/secrets` as an example for `extra_credential_paths`, not `/run/agenix`: `test/package.test.ts` refuses
+  that path in the docs. The example overlay, which that test does not read, has both; `test/config.test.ts` checks them.
 
 ## Evidence
 
@@ -457,6 +459,13 @@ data changes format. An owner can get the old Claude behaviour without a revert 
 - 10: `node --test` per file: secrets 53 pass (the two timed tests 24 ms and 691 ms), runs 321, package 8; no failures. 12,000 further random
   rounds of stream against whole text from another seed: no difference. `npm run lint` and both `npx tsc --noEmit` clean. gitleaks is not
   installed here, so the test file was not scanned.
+- 11 red: `node --test --test-name-pattern "password managers|both examples|credential paths: defaults|CODEX_HOME adds" test/config.test.ts`
+  (old src) → 4 fail (all eight stores missing, `23 !== 31`, the overlay without `extra_credential_paths`); `node --test
+  --test-name-pattern "each credential path in absolute" test/claude.test.ts` → 1 fail (`46 !== 62`). `resolveReadDirs()` is reached only after
+  the list check; called alone on a copy of `src` without the eight it allowed `~/.password-store`.
+- 11: `node --test` per file: config 25 pass, claude 46, policy 25, project 8, configure 21, codex 116 (1 skipped), agy-acp 150, doctor 5,
+  server 73, runs 321, cli 67, package 8, schema-check 3, offline-pins 5; no failures. `npm run schema` run, and a second run changes nothing.
+  `npm run lint` and both `npx tsc --noEmit` clean. `namesCredential()` with `~/.config/op` matches `ls ~/.config/opencode` (measured).
 
 ## Review triage
 

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { ConfigError, configFiles, configSchema, loadConfig, renderSchema, skillFolders, stateDir, worktreeRoot } from "../src/config.ts";
+import { resolveReadDirs } from "../src/policy.ts";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const example = JSON.parse(read("examples/config.example.json"));
@@ -31,6 +32,7 @@ test("both examples validate", () => {
   const owner = configSchema.parse(overlay);
   assert.equal(owner.roles.worker?.codex?.model, "gpt-6.2-sol");
   assert.equal(owner.roles.explorer?.agy?.model, "gemini-4-hydrogen-low");
+  assert.deepEqual(owner.policy.extra_credential_paths, ["/run/agenix", "/run/secrets"]);
 });
 
 test("configFiles returns the base followed by the optional overlay", (t) => {
@@ -115,7 +117,7 @@ test("bad configs are rejected, naming the file and path", (t) => {
 test("credential paths: defaults, additions and replacement expand ~; relative paths are refused (#88)", (t) => {
   const { home, env } = setup(t, example);
   const policy = loadConfig(env).policy;
-  assert.equal(policy.credential_paths.length, 23);
+  assert.equal(policy.credential_paths.length, 31);
   assert.ok(policy.credential_paths.includes(join(home, ".ssh")));
   assert.ok(policy.credential_paths.includes(join(home, ".gemini/oauth_creds.json")));
   for (const entry of ["antigravity-cli/settings.json", "config/config.json", "config/hooks.json",
@@ -130,7 +132,7 @@ test("credential paths: defaults, additions and replacement expand ~; relative p
   assert.deepEqual(policy.extra_credential_paths, []);
   const extra = setup(t, example, { policy: { extra_credential_paths: ["~/cred/", "/srv/cred//", "/"] } });
   const added = loadConfig(extra.env).policy;
-  assert.equal(added.credential_paths.length, 23);
+  assert.equal(added.credential_paths.length, 31);
   // A trailing slash is dropped, so a command naming the bare path still matches (#88 review).
   assert.deepEqual(added.extra_credential_paths, [join(extra.home, "cred"), "/srv/cred", "/"]);
   const replaced = loadConfig(setup(t, example, { policy: { credential_paths: [] } }).env).policy;
@@ -141,13 +143,25 @@ test("credential paths: defaults, additions and replacement expand ~; relative p
   }
 });
 
+test("password managers, keyrings and tool logins are credential paths by default", async (t) => {
+  const stores = ["~/.config/sops/age", "~/.config/op", "~/.password-store", "~/.local/share/keyrings",
+    "~/.config/rclone/rclone.conf", "~/.terraform.d/credentials.tfrc.json", "~/.cargo/credentials.toml", "~/.config/glab-cli"];
+  const paths = configSchema.parse({}).policy.credential_paths;
+  assert.deepEqual(stores.filter((path) => !paths.includes(path)), []);
+
+  const { home, env } = setup(t);
+  const store = join(home, ".password-store");
+  mkdirSync(store);
+  await assert.rejects(resolveReadDirs([store], tmpdir(), loadConfig(env)), /must not overlap credential paths/);
+});
+
 test("CODEX_HOME adds its auth.json only with the default credential list (#150)", (t) => {
   const plain = setup(t, example);
   assert.equal(loadConfig(plain.env).generated_credentials, undefined);
 
   const abs = setup(t, example, undefined, { CODEX_HOME: "/x/codex/" });
   const absConfig = loadConfig(abs.env);
-  assert.equal(absConfig.policy.credential_paths.length, 24);
+  assert.equal(absConfig.policy.credential_paths.length, 32);
   assert.ok(absConfig.policy.credential_paths.includes("/x/codex/auth.json"));
   assert.ok(absConfig.policy.credential_paths.includes(join(abs.home, ".codex/auth.json")));
   assert.deepEqual(absConfig.generated_credentials, ["/x/codex/auth.json"]);
@@ -159,7 +173,7 @@ test("CODEX_HOME adds its auth.json only with the default credential list (#150)
     { CODEX_HOME: "/parent" },
   );
   const markersConfig = loadConfig(markers.env);
-  assert.equal(markersConfig.policy.credential_paths.length, 25);
+  assert.equal(markersConfig.policy.credential_paths.length, 33);
   assert.ok(markersConfig.policy.credential_paths.includes("/parent/auth.json"));
   assert.ok(markersConfig.policy.credential_paths.includes("/child/auth.json"));
   assert.deepEqual(markersConfig.generated_credentials, ["/parent/auth.json", "/child/auth.json"]);
@@ -176,7 +190,7 @@ test("CODEX_HOME adds its auth.json only with the default credential list (#150)
 
   const rel = setup(t, example, undefined, { CODEX_HOME: "rel/codex" });
   const relConfig = loadConfig(rel.env);
-  assert.equal(relConfig.policy.credential_paths.length, 23);
+  assert.equal(relConfig.policy.credential_paths.length, 31);
   assert.deepEqual(relConfig.generated_credentials, ["rel/codex/auth.json"]);
 
   const dotdot = setup(t, example, undefined, { CODEX_HOME: "/a/link/../x" });
@@ -187,13 +201,13 @@ test("CODEX_HOME adds its auth.json only with the default credential list (#150)
 
   const literalTilde = setup(t, example, undefined, { CODEX_HOME: "~/.codex" });
   const tildeConfig = loadConfig(literalTilde.env);
-  assert.equal(tildeConfig.policy.credential_paths.length, 23);
+  assert.equal(tildeConfig.policy.credential_paths.length, 31);
   assert.ok(tildeConfig.policy.credential_paths.includes(join(literalTilde.home, ".codex/auth.json")));
   assert.deepEqual(tildeConfig.generated_credentials, ["~/.codex/auth.json"]);
 
   const defaultHome = setup(t, example);
   const defaultHomeConfig = loadConfig({ ...defaultHome.env, CODEX_HOME: join(defaultHome.home, ".codex") });
-  assert.equal(defaultHomeConfig.policy.credential_paths.length, 23);
+  assert.equal(defaultHomeConfig.policy.credential_paths.length, 31);
   assert.deepEqual(defaultHomeConfig.generated_credentials, [join(defaultHome.home, ".codex/auth.json")]);
 
   const explicitEmpty = setup(

@@ -471,9 +471,10 @@ owner, prints it.
 
 ## Credential paths
 
-Children are kept from the files in `policy.credential_paths` (23 defaults:
-SSH, cloud, Git, registry, the three agents' own logins and agy's six settings
-paths, `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
+Children are kept from the files in `policy.credential_paths` (31 defaults:
+SSH, cloud, Git, registry (npm, PyPI, Cargo), sops age keys, 1Password's CLI,
+`pass`, desktop keyrings, rclone, Terraform, `glab`, the three agents' own
+logins and agy's six settings paths, `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`,
 `hooks.json`, `mcp_config.json`, `hooks/` and `plugins/`; `~/.gemini/config/skills`
 is left out because it is agy's default skill folder, #149) plus
 `policy.extra_credential_paths` and any project `credential_paths` (#88).
@@ -495,6 +496,15 @@ reads text and does not run a shell. A path built by the command itself, from
 another variable, a `cd`, a script or a pattern such as `*`, is not seen. `~user`
 counts as the home folder for the login name and for the folder's own name. agy
 1.6.2 does not report a working directory, so the run's `cwd` is used.
+The check also matches a path as plain text, so a command naming a folder that
+only starts like an entry is denied too, such as `~/.config/opencode` for
+`~/.config/op`.
+
+A tool that needs one of these files fails in a child: a Cargo build that needs a
+private registry's token, as `npm` with a token in `~/.npmrc`. An explicit
+`credential_paths` replaces the whole list and gets none of the defaults; add
+paths of your own, such as `/run/secrets`, with `extra_credential_paths`.
+
 `.env` files in the workspace stay readable. `credential_paths: []` turns
 the feature off.
 

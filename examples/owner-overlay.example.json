@@ -63,6 +63,10 @@
     "protected_paths": [
       "~/.config/nixos"
     ],
+    "extra_credential_paths": [
+      "/run/agenix",
+      "/run/secrets"
+    ],
     "required_guards": {
       "claude": [
         {
