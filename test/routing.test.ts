@@ -107,6 +107,10 @@ test("failures on the top rung never refuse a pick", () => {
   const floor = { rung: "top", reasons: [] };
   const choice = selected(pick(routing, failed, { ...request, tier: "light", floor }, now), "top");
   assert.deepEqual(choice.reasons, ["implement: model failures at top, no higher rung"]);
+  // A too-weak start rung keeps the pick at the top, but not from below a higher floor.
+  const both = [...twice("light", "model-fail"), ...failed];
+  selected(pick(routing, both, { ...request, tier: "light" }, now), "top");
+  selected(pick(routing, both, { ...request, tier: "light", floor: { rung: "heavy", reasons: [] } }, now), "heavy");
 });
 
 test("only matching class and backend outcomes count toward a pick", () => {
@@ -122,6 +126,8 @@ test("only the ten newest passes and model failures of a rung count", () => {
   const many = (n: number, outcome: RouteOutcome) => Array.from({ length: n }, () => entry("light", outcome));
   selected(pick(routing, [...many(30, "pass"), ...many(10, "model-fail")], request, now), "standard");
   selected(pick(routing, [...many(10, "pass"), ...many(2, "model-fail")], request, now), "light");
+  // Exactly ten: nine would count 5 passes to 4 failures, eleven 6 to 5.
+  selected(pick(routing, [...many(1, "pass"), ...many(5, "model-fail"), ...many(5, "pass")], request, now), "standard");
   // brief and env failures do not use up the ten.
   selected(pick(routing, [...many(2, "pass"), ...many(10, "brief-fail"), ...many(10, "env-fail")], request, now), "light");
 });

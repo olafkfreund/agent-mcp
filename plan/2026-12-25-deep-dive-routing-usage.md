@@ -282,6 +282,8 @@ stay valid.
 
 - 3: step 2's test `a label counts only for the rung's current pair` relied on passes at `top` raising a `standard` start; it now picks with `tier: "heavy"`.
 - 8: the shutdown test's backend never answers the stop and uses `killAfterMs: 2000` (added to `setup`'s options): with a fake that answers, the run is decided before `abandon()` and already kept its usage.
+- 3: the fourth decision is worded too loosely, the code follows the spec: with model failures at the top rung the pick stays there when a rung from the start rung (or a higher floor) up is too weak as well, even if that rung itself is untested; a too-weak start rung below the floor does not count. `docs/tools.md` now says so.
+- 9: `models_used` has no prototype: `constructor` and `__proto__` pass `toolName`, and a plain object counted the first as text and dropped the second.
 
 ## Evidence
 
@@ -300,6 +302,7 @@ stay valid.
 - 8 red: before the change `node --test test/usage.test.ts` → 0 pass, 1 fail (`does not provide an export named 'loggedUsage'`); `node --test --test-name-pattern "reaped orphan keeps|abandoned run keeps its last" test/runs.test.ts` → 0 pass, 2 fail (`undefined` where `{ total_tokens: 900 }` was)
 - 8: `node --test test/usage.test.ts` → 2 pass; `--test-name-pattern "abandon|reap|orphan|shutdown|#123|#224" test/runs.test.ts` → 45 pass, 0 fail; `test/runs.test.ts` → 330 pass, `test/cli.test.ts` → 67 pass, 0 fail; `npm run lint` and both `tsc` clean
 - 9: `--test-name-pattern "usage report" test/runs.test.ts` → 3 pass, 0 fail (before the change 2 pass, 1 fail: no `models_used`); `--test-name-pattern "report --by route" test/cli.test.ts` → 1 pass (before: `sum: null` for the unlabelled rows); `test/runs.test.ts` → 331 pass, `test/cli.test.ts` → 67 pass, 0 fail; `npm run lint` and both `tsc` clean
+- diff review fixes: tests added for the window of exactly ten, the usage of an adapter that throws, a cancel during a silent retry, a shutdown after a retry and inherited names in `models_used`; each fails on a copy of the source with its line removed or changed. `node --test test/routing.test.ts test/usage.test.ts test/runs.test.ts` → 356 pass, 0 fail; `npm run lint` and both `tsc` clean
 
 ## Review triage
 
@@ -313,3 +316,13 @@ stay valid.
 - skeptic-plan r1 F5 step 9 made a stored `model_used` a report key unchecked => fixed (step 9: `toolName`)
 - skeptic-plan r1 F6 step 6's test awaited a dry run and another task's retry while the cached quota read was held => fixed (step 6)
 - skeptic-plan r1: steps 2 and 3 were tried again on a copy of the source: `test/routing.test.ts` changes only at line 93, and the `routing:` tests of `test/runs.test.ts` and the `runs pick` and `runs label` tests of `test/cli.test.ts` pass unchanged
+- claude-diff r1: 6 findings
+- claude-diff r1 F1 The new sentence about a too-weak top rung is untrue for one reachable case. It says the pick stays at the top, "or at the tier's start rung when that is not known to be weak". The code instead goes to the top whenever any rung from the start rung up to the to => fixed (review fixes commit)
+- claude-diff r1 F2 No test pins the number ten that the docs state (docs/config.md `memory_days`, docs/tools.md routing). The step 2 test passes with a window of 9 or 11, so a later change to RECENT_LABELS would not fail any test while the docs still say ten. => fixed (review fixes commit)
+- claude-diff r1 F3 The reset `run.lastUsage = undefined` after a transient retry has no test, and it is the only guard against one double count. Without it, a second attempt that reports nothing and is then stopped stores the first attempt's tokens twice. The code is correct tod => fixed (review fixes commit)
+- claude-diff r1 F4 The usage kept when an adapter throws (`outcome.usage = run.lastUsage` in the `catch`) has no test. The plan's work-item table assigns the adapter-error half of gap-usage-accounting-e2e:1 to step 7, and the step 7 report admits the gap. The behaviour itself is => fixed (review fixes commit)
+- claude-diff r1 F5 `abandon()` adds `run.carriedUsage` to the last reported usage, but no test covers a shutdown after a transient retry. If the carry were dropped there, an abandoned run would lose its first attempt's tokens without any test failing. The behaviour itself is cor => fixed (review fixes commit)
+- claude-diff r1 F6 `models_used` is a plain object keyed by a name read from disk, and `toolName` (`/^[\w.:@/-]{1,64}$/`) lets through names every object inherits. For `constructor`, `toString`, `valueOf` or `hasOwnProperty`, `group.models_used[answered] ?? 0` reads the inherite => fixed (review fixes commit)
+- claude-diff r2: 1 findings
+- claude-diff r2 F1 The reworded sentence about a too-weak top rung is still untrue in one reachable case: a floor above the tier's start rung. It says the pick stays at the top if a rung "from the start rung up" is too weak as well. The code counts from the higher of the start r => fixed (review fixes commit)
+- codex-diff r1: not obtained (quota_exhausted until 2026-12-27 16:23)

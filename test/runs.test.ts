@@ -992,7 +992,12 @@ test("usage report counts the models that answered, and only names that pass the
     [record("claude-opus-a"), record("claude-opus-b"), record("not a name")], 0, 2,
   ).groups;
   assert.deepEqual([rest.length, group?.model, group?.runs, group?.models_used],
-    [0, "opus", 3, { "claude-opus-a": 1, "claude-opus-b": 1 }]);
+    [0, "opus", 3, Object.assign(Object.create(null), { "claude-opus-a": 1, "claude-opus-b": 1 })]);
+  // Names every object inherits pass the stored test too.
+  for (const name of ["constructor", "__proto__"]) {
+    const used = aggregate([record(name), record(name)], 0, 2).groups[0]?.models_used;
+    assert.equal(JSON.stringify(used), `{"${name}":2}`);
+  }
   assert.ok(!("models_used" in aggregate([record()], 0, 2).groups[0]!));
 });
 
@@ -1309,7 +1314,7 @@ test("only transient failures retry, at most once", async (t) => {
   }
 });
 
-function usageAdapter(attempts: { tokens?: number; event?: number; error?: string; hang?: boolean }[]) {
+function usageAdapter(attempts: { tokens?: number; event?: number; error?: string; hang?: boolean; throws?: boolean }[]) {
   const adapter = fakeAdapter();
   const calls = { count: 0 };
   adapter.start = async (_spec, sink) => {
@@ -1323,34 +1328,46 @@ function usageAdapter(attempts: { tokens?: number; event?: number; error?: strin
         denied_actions: [], error: attempt.error, usage: attempt.tokens === undefined ? undefined : { total_tokens: attempt.tokens },
       });
     }
-    return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {}, done: done.promise };
+    return {
+      pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {},
+      done: attempt.throws ? Promise.reject(new Error("adapter broke")) : done.promise,
+    };
   };
   return { adapter, calls };
 }
 
 test("a run's usage covers the attempt before a transient retry, and only what an outcome reported", async (t) => {
   const failed = { tokens: 1200, error: "connecting to sandbox server" };
-  for (const [attempts, total] of [
+  for (const [attempts, total, state = "succeeded"] of [
     [[failed, { tokens: 15 }], 1215],
     [[failed, {}], 1200],
+    // An adapter that throws returns no outcome, so its last report stands.
+    [[{ event: 900, throws: true }], 900, "failed"],
     // Codex drops wrong figures on purpose: the event log never patches an outcome the adapter returned.
     [[{ event: 900 }], undefined],
   ] as const) {
     const { manager, request, stateDir } = await setup(t, usageAdapter([...attempts]).adapter);
     const id = idOf(await manager.start({ ...request, wait_s: 3 }, deadline()));
     const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
-    assert.equal(meta.state, "succeeded");
+    assert.equal(meta.state, state);
     assert.equal(meta.result.usage?.total_tokens, total);
   }
 });
 
 test("a cancelled run the backend did not answer keeps its last reported usage", async (t) => {
-  const { manager, request, stateDir } = await setup(t, usageAdapter([{ event: 900, hang: true }]).adapter);
-  const id = idOf(await manager.start(request, deadline()));
-  await until(() => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => ""), (log) => log.includes("usage"));
-  await manager.cancel(id, deadline());
-  const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
-  assert.deepEqual(meta.result.usage, { total_tokens: 900 });
+  for (const [attempts, total] of [
+    [[{ event: 900, hang: true }], 900],
+    // A retry that reported nothing yet: the first attempt counts once.
+    [[{ tokens: 1200, error: "connecting to sandbox server" }, { hang: true }], 1200],
+  ] as const) {
+    const { adapter, calls } = usageAdapter([...attempts]);
+    const { manager, request, stateDir } = await setup(t, adapter);
+    const id = idOf(await manager.start(request, deadline()));
+    await until(async () => calls.count, (count) => count === attempts.length);
+    await manager.cancel(id, deadline());
+    const meta = await until(async () => JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")), (m) => m.state === "cancelled");
+    assert.deepEqual(meta.result.usage, { total_tokens: total });
+  }
 });
 
 test("a stop before the retry launches counts the failed attempt's usage once", async (t) => {
@@ -5325,17 +5342,23 @@ test("an abandoned run keeps its logged denials (#123)", { skip: !linux }, async
 });
 
 test("an abandoned run keeps its last reported usage", { skip: !linux }, async (t) => {
-  const { adapter } = usageAdapter([{ event: 900, hang: true }]);
-  const start = adapter.start;
-  // A backend that never answers the stop either: nothing is decided when shutdown gives up.
-  adapter.start = async (spec, sink) => ({ ...await start(spec, sink), cancel: () => new Promise<void>(() => {}) });
-  const { manager, request, stateDir } = await setup(t, adapter, { killAfterMs: 2000 });
-  const id = idOf(await manager.start(request, deadline()));
-  await until(() => readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => ""), (log) => log.includes("usage"));
-  await manager.shutdown({ deadlineAt: Date.now() + 100 });
-  const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
-  assert.equal(meta.state, "cancelled");
-  assert.deepEqual(meta.result?.usage, { total_tokens: 900 });
+  for (const [attempts, total] of [
+    [[{ event: 900, hang: true }], 900],
+    // The attempt before a transient retry counts too.
+    [[{ tokens: 1200, error: "connecting to sandbox server" }, { event: 300, hang: true }], 1500],
+  ] as const) {
+    const { adapter, calls } = usageAdapter([...attempts]);
+    const start = adapter.start;
+    // A backend that never answers the stop either: nothing is decided when shutdown gives up.
+    adapter.start = async (spec, sink) => ({ ...await start(spec, sink), cancel: () => new Promise<void>(() => {}) });
+    const { manager, request, stateDir } = await setup(t, adapter, { killAfterMs: 2000 });
+    const id = idOf(await manager.start(request, deadline()));
+    await until(async () => calls.count, (count) => count === attempts.length);
+    await manager.shutdown({ deadlineAt: Date.now() + 100 });
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8"));
+    assert.equal(meta.state, "cancelled");
+    assert.deepEqual(meta.result?.usage, { total_tokens: total });
+  }
 });
 
 test("a denial whose event append fails is not listed (#123)", async (t) => {

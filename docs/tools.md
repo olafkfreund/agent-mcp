@@ -574,7 +574,8 @@ passes and more passes than model failures, one rung lower if that is untested. 
 the highest rung that is too weak (two or more model failures and no more passes than failures), else it takes
 the tier's start rung, always raised to the floor. History goes below the start rung freely, but above it (or
 above a higher floor) only when a rung in between is too weak. When the top rung is too weak the pick stays
-there, or at the tier's start rung when that is not known to be weak; model failures never make it `no_rung`,
+there if it is the start rung (or a higher floor), or if a rung from there up is too weak as well, else it takes
+the start rung (raised to the floor); model failures never make it `no_rung`,
 which means only that no rung from there up has a pair for this backend that the role allows. Only a rung's ten newest `pass` and `model-fail` labels of its current pair count;
 a label without a stored model, from an earlier version, always counts. A retry with `escalated_from` follows its task's attempts: a model failure climbs to
 the next different pair, a brief or environment failure stays, and the task stops (`routing_blocked`) after
