@@ -275,8 +275,7 @@ const INFO_TTL_MS = 60_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
 const BATCH_GRACE_MS = 5_000;
 /** How much longer a server stop may take for runs still being saved, and the last part of it, for taking them over (#224). */
-const STOP_SAVE_MS = 1_500;
-const TAKEOVER_MS = 500;
+const STOP_BUDGET = { save: 1_500, takeover: 500 };
 
 function emptyOutcome(status: BackendOutcome["status"], error?: string): BackendOutcome {
   return { status, error, final_text: "", exit_code: null, signal: null, denied_actions: [] };
@@ -414,6 +413,7 @@ export class RunManager {
   /** Batch records whose last write failed, for batchView() until one succeeds. */
   private readonly unsavedBatches = new Map<string, BatchRecord>();
   private readonly unsavedRetryMs: number;
+  private readonly stopBudget: typeof STOP_BUDGET;
   private unsavedTimer?: NodeJS.Timeout;
   private savingUnsaved?: Promise<void>;
   /** Unsaved records whose last write has not ended yet (#224). */
@@ -467,6 +467,8 @@ export class RunManager {
     writeMeta?: typeof atomicMeta;
     /** Tests only: the pause between tries to write a final record that failed. */
     unsavedRetryMs?: number;
+    /** Tests only: how long a stop saves records, and the end of it kept for taking runs over. */
+    stopBudget?: typeof STOP_BUDGET;
     readMeta?: (id: string) => Promise<Meta | undefined>;
     reconcileOnStart?: boolean;
     /** false: only read an existing store, never create it or change its mode (a dry-run prune). */
@@ -490,6 +492,7 @@ export class RunManager {
     this.appendEvents = options.appendEvents ?? appendFile;
     this.writeMeta = options.writeMeta ?? atomicMeta;
     this.unsavedRetryMs = options.unsavedRetryMs ?? 30_000;
+    this.stopBudget = options.stopBudget ?? STOP_BUDGET;
     this.readMeta = options.readMeta ?? ((id) => this.meta(id));
     this.owner = selfOwner();
     this.ready = options.createStore === false ? Promise.resolve()
@@ -2023,7 +2026,7 @@ export class RunManager {
     this.closed = true;
     // All stops are requested before any slot frees up, so no queued run starts.
     await Promise.allSettled([...this.active.keys()].map((id) => this.cancel(id, options)));
-    const until = this.now() + STOP_SAVE_MS;
+    const until = this.now() + this.stopBudget.save;
     const runs = [...this.active.values()];
     // Read at the first stop that needs it: one walk of /proc for each run could use up the time to save them.
     let table: ReturnType<typeof processTable> | undefined;
@@ -2031,7 +2034,7 @@ export class RunManager {
     const save = async () => {
       const abandon = (some: Run[]) => Promise.allSettled(some.map((run) => this.abandon(run, until, readTable)));
       // Reviewing parents last: their lock may go only after their review's process is gone (#35).
-      await this.within(abandon(runs.filter((run) => run.meta.state !== "reviewing")), until - TAKEOVER_MS / 2, () => undefined);
+      await this.within(abandon(runs.filter((run) => run.meta.state !== "reviewing")), until - this.stopBudget.takeover / 2, () => undefined);
       await abandon(runs.filter((run) => run.meta.state === "reviewing"));
       await Promise.allSettled(runs.filter((run) => run.writer === "run").map((run) => run.done));
       await this.writeUnsaved();
@@ -2049,7 +2052,7 @@ export class RunManager {
   private async abandon(run: Run, until: number, table: typeof processTable): Promise<void> {
     if (run.settled) {
       run.reviewStop ??= "cancelled";
-      await this.within(run.done, until - TAKEOVER_MS, () => undefined);
+      await this.within(run.done, until - this.stopBudget.takeover, () => undefined);
     }
     if (run.writer) return;
     const reviewing = run.meta.state === "reviewing";

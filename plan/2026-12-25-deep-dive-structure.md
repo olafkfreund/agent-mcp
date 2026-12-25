@@ -273,11 +273,13 @@ Each step is one commit. Revert from the last one back: 8 needs 7, 7 needs 6, 5 
 
 ## Deviations
 
-None yet.
+- Step 2: the delayed write is in "a settled run keeps its result when the server stops before it is saved" (`:7129`), not in the test at `:7529`. That one passes
+  today with a 700 ms delay: its write is the stop's only work and fits in 1.5 s. It still gets `PATIENT_STOP`, as `:7540` in the list says.
 
 ## Evidence
 
 - 1: tests only. Each branch was broken by hand, its new test failed, and the file was restored (`send()` answering the raw error; each `capFor` throw removed; the turn-status line removed; the ENOENT fallback rethrowing; each prune put-back skipped). With the code restored: the step's check 5/5, `runs.test.ts` 379/379, `policy.test.ts` 36/36, `codex.test.ts` 135 pass and 1 skipped, lint and both `tsc` clean. A first `runs.test.ts` run under load had 5 timing failures and did not finish; the rerun passed all.
+- 2: with a 700 ms write delay the settled-run test failed with `running`; with the option it passes. The 19-test loop: 20 of 20 clean after one failed first iteration (load average 19; `stop with 12` counted 3 `/proc` walks, not 1); that test then passed 8 of 8 alone with the option and 8 of 8 without. `runs.test.ts` 379/379, `policy.test.ts` 36/36, `server.test.ts` 96/96, lint and both `tsc` clean.
 
 ## Review triage
 

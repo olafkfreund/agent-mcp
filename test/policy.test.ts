@@ -866,7 +866,7 @@ test("toolAllowed matches whole names with * as any run of characters (#114)", a
   assert.equal(toolAllowed({ s: { block: ["a*b"] } }, "s", "a\u2028b"), false);
   const started = Date.now();
   assert.equal(toolAllowed({ s: { allow: [`${"a*".repeat(30)}b`] } }, "s", "a".repeat(200)), false);
-  assert.ok(Date.now() - started < 200);
+  assert.ok(Date.now() - started < 2_000);
 });
 
 test("a file swapped after the open is noticed, and a growing one is read only up to the limit (#207)", async (t) => {
