@@ -422,6 +422,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - Step 7: claude and agy print throw on a denial list that is a string; any other value that is not an array already throws in
   the loop, with the message the #224 test reads. `outcomeOf()` also counts a denial entry that is not a string as a wrong list.
 - Step 7: one check more than named: the Codex exec test sends a numeric error message, for the `[not text]` replacement.
+- Step 8: a chained review gets the `source` of the run it reviews, because it runs in the same created worktree; one test more
+  than named covers it. The three named tests also cover `protected_path_unresolved` and a retry on a disabled backend.
 
 ## Evidence
 
@@ -439,6 +441,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 6: `node --test test/crash-recovery.test.ts test/orphans.test.ts` → 7 pass, 0 fail, three times in a row; `--test-name-pattern="owner.boot"` → 1 pass; `runs` → 338 pass, 0 fail, none skipped (a first pass at load 52 had 4 timing failures, `deadline_exceeded` and a wait that ran out; the 4 pass alone and in the full repeat); `policy`, `process-group`, `server`, `follow`, `package`, `active`, `prune-claims` and `worktrees` → 30, 9, 72, 14, 8, 13, 15 and 108 pass, 0 fail; lint and both `tsc --noEmit` clean
 - 7 red: `node --test test/codex.test.ts test/claude.test.ts test/agy.test.ts`, old sources → 4 new tests failed (185 pass): a numeric `final_text` kept, the 6,000-deep answer ends `run_store_failed`, a string denial list is not refused (both backends); the helper test ran into its 20 s limit
 - 7: `codex`, `claude` and `agy` test files → 190 pass, 0 fail, 1 skipped (real binary) over the last full pass and the repeat of `codex` alone (116); `runs`, `agy-acp`, `server`, `follow`, `notify` and `crash-recovery` → 338, 149, 72, 14, 5 and 3 pass, 0 fail; lint and both `tsc --noEmit` clean
+- 8 red: `node --test --test-name-pattern="queued run (does|on)|like a queued run" test/runs.test.ts`, old sources → 4 failed: the backend was started for the protected folder, the disabled backend and the protected source folder (2 launches instead of 1), and the chained review was started (1 instead of 0)
+- 8: `node --test --test-name-pattern="queued run" test/runs.test.ts` → 7 pass, 0 fail; `runs` → 342 pass, 0 fail, none skipped; `policy`, `project`, `server`, `follow`, `notify`, `agy-acp`, `package` and `crash-recovery` → 30, 8, 72, 14, 5, 149, 8 and 3 pass, 0 fail; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

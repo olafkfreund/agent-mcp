@@ -6313,6 +6313,78 @@ test("the branch and index are checked again after a held handshake and before a
   }
 });
 
+/** Waits for a run to be refused or launched, and gives the refused run's result. */
+async function neverStarted(manager: RunManager, id: string, attempts: unknown[], before: number) {
+  await until(async () => attempts.length > before || (await manager.get(id))?.state === "failed", Boolean);
+  assert.equal(attempts.length, before, "the backend was not started");
+  return manager.result(id, deadline());
+}
+
+/** `config` with this policy on top of one slot, and more top-level settings. */
+const oneSlotConfig = (policy: Record<string, unknown>, rest: Record<string, unknown> = {}) =>
+  configSchema.parse({ ...config, ...rest, policy: { ...config.policy, max_concurrent_runs: 1, ...policy } });
+
+test("a queued run does not start in a folder that is now protected", { skip: !linux }, async (t) => {
+  for (const [reason, folder] of [["protected_path", "linked"], ["protected_path_unresolved", "missing"]] as const) {
+    for (const kind of ["ask", "implement"] as const) {
+      const { root, lock, manager, adapters, implement, attempts } = await oneSlot(t);
+      const id = idOf(await manager.start({ ...implement, kind }, deadline()));
+      manager.useConfig(oneSlotConfig({ protected_paths: [join(root, folder)] }), adapters);
+      attempts[0]!.end(SUCCESS);
+      const result = await neverStarted(manager, id, attempts, 1);
+      assert.deepEqual([result?.verdict?.reason, result?.error, result?.changed_files], [reason, reason, []], kind);
+      assert.equal(existsSync(lock), false, `${kind}: the lock is free`);
+    }
+  }
+});
+
+test("a queued run does not start on a backend that is now disabled", { skip: !linux }, async (t) => {
+  const off = oneSlotConfig({ transient_errors: ["busy"] }, { backends: { agy: { enabled: false } } });
+  const { manager, adapter, adapters, request, implement, attempts } = await oneSlot(t, { transient_errors: ["busy"] });
+  const ids = [idOf(await manager.start(implement, deadline())), idOf(await manager.start(request, deadline()))];
+  const version = t.mock.method(adapter, "version");
+  manager.useConfig(off, adapters);
+  // The running one is not stopped, but its retry is a launch too.
+  attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+  for (const id of [attempts[0]!.spec.runDir.split("/").at(-1)!, ...ids]) {
+    const result = await neverStarted(manager, id, attempts, 1);
+    assert.deepEqual([result?.verdict?.reason, result?.error], ["backend_unavailable", "backend_unavailable"]);
+  }
+  assert.equal(version.mock.callCount(), 0, "the disabled backend's binary is not executed");
+});
+
+test("a queued run does not start when the folder its worktree was made from is now protected", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const { cwd, trees, manager, adapters, request } = await mainCheckout(t, adapter, { max_concurrent_runs: 1 });
+  await manager.start(request, deadline());
+  await until(() => attempts.length, (count) => count === 1);
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD" }, deadline()));
+  manager.useConfig(oneSlotConfig({ protected_paths: [cwd] }, { worktrees: { root: trees } }), adapters);
+  attempts[0]!.end(SUCCESS);
+  assert.equal((await neverStarted(manager, id, attempts, 1))?.verdict?.reason, "protected_path");
+});
+
+test("a chained review, like a queued run, does not start when the folder of its created worktree is now protected", { skip: !linux }, async (t) => {
+  const [implementer, reviewer] = [heldAdapter(), heldAdapter()];
+  const { cwd, trees, manager, adapters, request } = await mainCheckout(t, implementer.adapter);
+  adapters.set("codex", reviewer.adapter);
+  const both = (policy: Record<string, unknown>) => manager.useConfig(oneSlotConfig(policy, {
+    backends: { agy: { enabled: true }, codex: { enabled: true } }, worktrees: { root: trees },
+    roles: { ...config.roles, reviewer: { codex: { model: "fake-model" } } },
+  }), adapters);
+  both({});
+  const id = idOf(await manager.start({ ...request, kind: "implement", worktree: "HEAD", review_by: "codex" }, deadline()));
+  await until(() => implementer.attempts.length, (count) => count === 1);
+  await writeFile(join(implementer.attempts[0]!.spec.cwd, "changed.txt"), "work\n");
+  both({ protected_paths: [cwd] });
+  implementer.attempts[0]!.end(SUCCESS);
+  // An unwanted review would never end by itself: let it, so that the result is what fails.
+  await until(async () => { reviewer.attempts[0]?.end(SUCCESS); return manager.get(id); }, (meta) => meta?.state === "succeeded");
+  assert.equal(reviewer.attempts.length, 0, "the review was not started");
+  const review = (await manager.result(id, deadline()))?.review;
+  assert.deepEqual([review?.state, review?.reason], ["failed", "protected_path"]);
+});
+
 test("a run cancelled while it waits reports no changes (#224)", { skip: !linux }, async (t) => {
   const { cwd, linked, lock, manager, request, implement, attempts } = await oneSlot(t);
   const ids = [idOf(await manager.start(request, deadline())), idOf(await manager.start(implement, deadline()))];

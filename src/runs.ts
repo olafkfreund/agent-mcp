@@ -201,6 +201,8 @@ type Run = {
   before?: Snapshot;
   /** Paths agent-mcp put into a created worktree; left out of both snapshots (#34). */
   exclude: string[];
+  /** The resolved folder a created worktree was asked for, checked again before each launch; its review has it too. */
+  source?: string;
   /** The backend version that passed the gate. */
   version?: string;
   /** The identity of the gated binary file (#59). */
@@ -678,7 +680,7 @@ export class RunManager {
   private async prepareRun(
     request: z.output<typeof runRequestSchema>, at: number, expired: () => boolean,
     link?: {
-      review_of: string; exclude: string[]; policy?: ProjectPolicy; project?: Run["project"]; project_policy?: Meta["project_policy"];
+      review_of: string; exclude: string[]; source?: string; policy?: ProjectPolicy; project?: Run["project"]; project_policy?: Meta["project_policy"];
       /** A chained review's labels, inherited from its parent: never an automatic pick (#118). */
       labels?: { work_class: string; domain?: string };
     },
@@ -945,6 +947,7 @@ export class RunManager {
       }
       // A chained review reads the parent's created worktree: its copied files stay out of these snapshots too (#35).
       const exclude = [...made?.placed ?? [], ...link?.exclude ?? []];
+      const source = link?.source ?? (resolved === cwd ? undefined : resolved);
       if (expired()) return;
       // Recovery finds the run's processes by it when no process group was recorded (stopTagged).
       spec.env.AGENT_MCP_RUN_ID = run_id;
@@ -977,7 +980,7 @@ export class RunManager {
       const done = new Promise<void>((resolve) => { resolveDone = resolve; });
       const stopStarted = new Promise<void>((resolve) => { resolveStopStarted = resolve; });
       const run: Run = {
-        meta, adapter, spec, originalPrompt, exclude, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, denials: [], policy, project,
+        meta, adapter, spec, originalPrompt, exclude, source, release, version: installed, binaryIdentity, acpUnprobed, transientErrors: [], toolCalls: 0, denials: [], policy, project,
         writes: Promise.resolve(), pending: [], pendingDenials: [], flushQueued: false, done, resolveDone, stopStarted, resolveStopStarted,
       };
       this.active.set(run_id, run);
@@ -1237,11 +1240,31 @@ export class RunManager {
         run.writes = run.writes.finally(() => debugLog(this.stateDir, "preflight", error, run.meta.run_id, run.originalPrompt));
         return emptyOutcome("failed", "preflight_failed");
       };
+      // The owner's newest config under the project policy the run was admitted with.
+      const current = () => {
+        const { config } = this.setup;
+        return run.policy ? effectiveConfig(config, run.policy.value, run.policy.top) : config;
+      };
+      const checkOwnerPolicy = async () => {
+        const config = current();
+        if (config.backends[run.meta.request.backend]?.enabled === false) {
+          throw new PolicyError("backend_unavailable", "backend is unavailable");
+        }
+        await checkProtected(run.spec.cwd, config);
+        if (run.source) await checkProtected(run.source, config);
+      };
       // Taken once: a retry keeps it, so the first attempt's changes still count (#224).
       const baseline = run.stop ? undefined
         : await snapshot(run.spec.cwd, run.exclude).catch((error) => { outcome = refused(error); });
       while (baseline && !run.stop) {
         try {
+          // First, so a backend disabled meanwhile is not even asked its version. A run keeps all other settings (#29).
+          const denied = await checkOwnerPolicy().then(() => undefined, refused);
+          if (run.stop) break;
+          if (denied) {
+            outcome = denied;
+            break;
+          }
           // The binary may have changed while the run was queued, or before a retry: a file replaced at the same path
           // is another program (#59).
           if ((run.spec.binary && fileIdentity(run.spec.binary) !== run.binaryIdentity) || (run.spec.kind === "implement"
@@ -1252,9 +1275,7 @@ export class RunManager {
             break;
           }
           if (run.spec.kind === "implement" && !run.stop) {
-            const { config } = this.setup;
-            const refusal = await checkBranchAndIndex(run.spec.cwd,
-              run.policy ? effectiveConfig(config, run.policy.value, run.policy.top) : config).then(() => undefined, refused);
+            const refusal = await checkBranchAndIndex(run.spec.cwd, current()).then(() => undefined, refused);
             if (refusal && !run.stop) {
               outcome = refusal;
               break;
@@ -1539,7 +1560,7 @@ export class RunManager {
         });
         // A stop asked for meanwhile counts as expiry, so the review is never queued.
         const prepared = await this.prepare(request, at, () => this.now() >= at || !!run.reviewStop, {
-          review_of: run.meta.run_id, exclude: run.exclude,
+          review_of: run.meta.run_id, exclude: run.exclude, source: run.source,
           policy: run.policy, project: run.project, project_policy: run.meta.project_policy,
           labels: { work_class: "review", ...(run.meta.domain && { domain: run.meta.domain }) },
         });

@@ -480,6 +480,11 @@ that waited while someone switched the worktree to a protected branch, detached 
 as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or with `preflight_failed` if the check
 itself failed.
 
+Every run, a chained review too, is checked again at the same moment for a disabled backend and a protected folder, by
+the newest config the server has loaded. It then ends as `failed` with `backend_unavailable`, `protected_path` or
+`protected_path_unresolved`. For a run in a worktree that agent-mcp created for it, the folder the worktree was made
+from is checked as well. A backend that already runs is not stopped.
+
 `worktree_locked` is also the answer when agent-mcp cannot tell that the old holder is gone: `/proc` hides other
 processes (`hidepid`), or the record of the run that held the lock, or of its review, cannot be read. `agent-mcp doctor`
 warns about unreadable records and names their folder. Repair or remove the record once no agent works there.

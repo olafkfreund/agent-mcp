@@ -925,7 +925,8 @@ export function schemaMatch(schema: Record<string, unknown>, value: unknown, lim
 
 /** Errors of agent-mcp's own checks before a launch: each is also the run's reason. */
 export const LAUNCH_REFUSALS: readonly (string | undefined)[] =
-  ["backend_unverified", "detached_head", "preflight_failed", "protected_branch", "staged_changes"];
+  ["backend_unavailable", "backend_unverified", "detached_head", "preflight_failed", "protected_branch", "protected_path",
+    "protected_path_unresolved", "staged_changes"];
 
 export function verdict(
   before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: SchemaMatch,
