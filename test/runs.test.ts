@@ -973,7 +973,7 @@ test("terminal status waits a second through a queued run's start and first even
   assert.equal(queued.state, "queued");
 
   const started = performance.now();
-  const poll = manager.status(idOf(queued), { ...deadline(), wait_s: 1, until: "terminal" });
+  const poll = manager.status(idOf(queued), { ...deadline(), after_event: 0, wait_s: 1, until: "terminal" });
   await sleep(50);
   manager.useConfig(config, adapters);
   const status = await poll;
@@ -1474,7 +1474,7 @@ async function pruneStore(t: TestContext) {
 }
 
 async function waitStore(t: TestContext) {
-  const { runs, plant, manage } = await pruneStore(t);
+  const { runs, plant, manage, at } = await pruneStore(t);
   await plant("wait", { state: "running", created_at: 0 });
   const dir = join(runs, "wait");
   const finish = async () => {
@@ -1482,10 +1482,34 @@ async function waitStore(t: TestContext) {
     await rename(join(dir, "terminal.tmp"), join(dir, "meta.json"));
   };
   const manager = manage();
-  const wait = (after_event: number, wait_s = 0, until: "event" | "terminal" = "event") =>
-    manager.status("wait", { after_event, wait_s, until, deadlineAt: Infinity });
-  return { wait, finish, log: join(dir, "events.ndjson") };
+  const wait = (after_event?: number, wait_s = 0, until: "event" | "terminal" = "event", deadlineAt = Infinity) =>
+    manager.status("wait", { after_event, wait_s, until, deadlineAt });
+  return { wait, finish, log: join(dir, "events.ndjson"), now: at(0) };
 }
+
+test("until terminal without a cursor returns the line count and no events", async (t) => {
+  const { log, wait } = await waitStore(t);
+  await writeFile(log, (JSON.stringify({ t: 1, type: "text" }) + "\n").repeat(250));
+  const bare = await wait(undefined, 0, "terminal");
+  assert.deepEqual([bare?.events, bare?.after_event], [[], 250]);
+  const first = await wait(0, 0, "terminal");
+  assert.deepEqual([first?.events.length, first?.after_event], [100, 100]);
+});
+
+test("consecutive message deltas are one counted entry", async (t) => {
+  const { log, wait } = await waitStore(t);
+  const types = ["message_delta", "message_delta", "message_delta", "tool_call", "message_delta"];
+  await writeFile(log, types.map((type, t) => JSON.stringify({ t, type }) + "\n").join(""));
+  const status = await wait(0);
+  assert.deepEqual(status?.events, [{ t: 0, type: "message_delta", n: 3 }, { t: 3, type: "tool_call" }, { t: 4, type: "message_delta" }]);
+  assert.equal(status?.after_event, 5);
+});
+
+test("a poll ends before the tool deadline and keeps progress", async (t) => {
+  const { wait, now } = await waitStore(t);
+  const status = await wait(undefined, 3, "terminal", now + 2000);
+  assert.deepEqual(status?.progress, { tool_calls: 0 });
+});
 
 test("incremental wait reads an idle log less than twice", { skip: !linux }, async (t) => {
   const { log, wait } = await waitStore(t);

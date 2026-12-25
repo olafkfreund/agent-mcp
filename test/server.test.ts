@@ -1918,6 +1918,17 @@ test("read_dirs run_batch forwards resolved folders to every adapter", async t =
   }
 });
 
+test("a batch carries its members' results only when it is done", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude"), fake("codex", { startDelayMs: 3_000 })] });
+  let batch = await server.call("run_batch", { backends: ["claude", "codex"], cwd: server.cwd, prompt: "p", kind: "ask", wait_s: 1 });
+  for (let i = 0; i < 100 && batch.members[0].state !== "succeeded"; i++) {
+    batch = await server.call("batch_status", { batch_id: batch.batch_id, wait_s: 0 });
+  }
+  assert.deepEqual([batch.state, batch.members[0].state, "result" in batch.members[0]], ["running", "succeeded", false]);
+  for (let i = 0; i < 100 && batch.state !== "done"; i++) batch = await server.call("batch_status", { batch_id: batch.batch_id, wait_s: 1 });
+  assert.deepEqual(batch.members.map((m: Output) => "result" in m), [true, true]);
+});
+
 test("read_dirs tool input accepts one entry and rejects empty and oversized arrays", async t => {
   const server = await setup(t);
   const valid = await server.call("run_start", server.request("claude", { read_dirs: [server.cwd], wait_s: 3 }));

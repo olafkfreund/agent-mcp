@@ -1923,8 +1923,9 @@ export class RunManager {
 
   async status(id: string, options: Deadline & { after_event?: number; wait_s?: number; until?: "event" | "terminal" }) {
     const at = this.deadline(options);
-    const duration = Math.min(at - this.now(), Math.min(50, Math.max(0, options.wait_s ?? 0)) * 1000);
-    const cursor = Math.max(0, Math.floor(options.after_event ?? 0));
+    // The poll ends 300 ms early, so that its last read, with progress, beats the deadline.
+    const duration = Math.max(0, Math.min(at - this.now() - 300, Math.min(50, Math.max(0, options.wait_s ?? 0)) * 1000));
+    const cursor = options.after_event === undefined ? undefined : Math.max(0, Math.floor(options.after_event));
     let latest: Status | undefined;
     const poll = this.poll(id, cursor, performance.now() + duration, options.until ?? "event", (status) => { latest = status; });
     return this.within(poll, at, () => latest);
@@ -1944,13 +1945,16 @@ export class RunManager {
     return `${meta.state}, ${tool_calls} tool calls${last_tool ? `, last ${last_tool}` : ""}${files}`;
   }
 
-  private async poll(id: string, after: number, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
+  private async poll(id: string, after: number | undefined, stop: number, mode: "event" | "terminal", update: (status: Status) => void) {
     const dir = this.dir(id);
     const metaPath = join(dir, "meta.json");
     const logPath = join(dir, "events.ndjson");
     const cursor = { offset: 0, partial: Buffer.alloc(0) };
     const activity = progress();
     const lines: string[] = [];
+    // A wait for the end that passes no cursor gets the line count, not the events.
+    const countOnly = mode === "terminal" && after === undefined;
+    const from = after ?? 0;
     let count = 0;
     let meta: Meta | undefined;
     let previousMeta: Awaited<ReturnType<typeof stat>> | undefined;
@@ -1966,7 +1970,7 @@ export class RunManager {
       if (!meta || changed) meta = await this.meta(id);
       if (!meta) return;
       const status: Status = {
-        run_id: id, state: meta.state, reason: meta.reason, after_event: after, events: [],
+        run_id: id, state: meta.state, reason: meta.reason, after_event: from, events: [],
         ...(meta.service_tier && { service_tier: meta.service_tier }),
         elapsed_s: ((meta.finished_at ?? this.now()) - meta.created_at) / 1000,
         ...(meta.review?.run_id && { review: { run_id: meta.review.run_id } }),
@@ -1980,7 +1984,7 @@ export class RunManager {
         if (snapshot && cursor.offset < snapshot.size) {
           await readNewLines(logPath, cursor, (line) => {
             activity.add(line);
-            if (count >= after && lines.length < 100) lines.push(line);
+            if (!countOnly && count >= from && lines.length < 100) lines.push(line);
             count++;
           }, undefined, snapshot.size).catch(missingFile);
         }
@@ -1988,21 +1992,28 @@ export class RunManager {
         previousLog = logStat;
       }
       if (mode === "event" || terminal(meta.state) || performance.now() >= stop) {
-        const events = lines.flatMap((line) => {
+        const events: Status["events"] = [];
+        for (const line of lines) {
           const event = parsed(line) as RunEvent | undefined;
-          if (!event) return [];
+          if (!event) continue;
           const { t } = event;
           // The type is shown only when it is a plain word, as in the follow view (#66).
           const type = typeof event.type === "string" && eventType.test(event.type) ? event.type : "?";
-          return {
+          const last = events.at(-1);
+          // Streamed text is one entry with a count; the cursor still counts lines.
+          if (type === "message_delta" && last?.type === type) {
+            last.n = (last.n ?? 1) + 1;
+            continue;
+          }
+          events.push({
             t, type,
             ...((event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_denied" || event.type === "tool_rules"
               || event.type === "permission_denied") &&
               typeof event.name === "string" && toolName.test(event.name) && { name: event.name }),
-          };
-        });
+          });
+        }
         status.events = events;
-        status.after_event += lines.length; // Damaged lines count too (#222).
+        status.after_event = countOnly ? count : from + lines.length; // Damaged lines count too (#222).
         if (ACTIVE.has(meta.state)) status.progress = activity.value();
         update(status);
         if (terminal(meta.state) || performance.now() >= stop ||

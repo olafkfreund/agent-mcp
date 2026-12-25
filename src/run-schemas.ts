@@ -98,7 +98,9 @@ export type BatchRecord = {
 };
 export const batchFailure = (reason: string) => ({ state: "failed" as const, reason });
 export function batchReply(batch_id: string, members: BatchMember[]) {
-  return { batch_id, state: members.every(m => FINAL_STATES.has(m.state)) ? "done" as const : "running" as const, members };
+  if (members.every(m => FINAL_STATES.has(m.state))) return { batch_id, state: "done" as const, members };
+  // Answers come once, with "done": a poll before that would repeat them each time.
+  return { batch_id, state: "running" as const, members: members.map(({ result: _result, ...member }): BatchMember => member) };
 }
 
 export type RunRequest = z.input<typeof runRequestSchema>;
@@ -187,7 +189,7 @@ export type Status = {
   state: RunState;
   reason?: string;
   after_event: number;
-  events: { t: number; type: string; name?: string }[];
+  events: { t: number; type: string; name?: string; n?: number }[];
   elapsed_s: number;
   review?: { run_id: string };
   project_policy?: "applied" | "invalid";

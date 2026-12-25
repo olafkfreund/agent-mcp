@@ -186,7 +186,7 @@ export const outputSchemas = {
   ] }),
   run_status: z.strictObject({ ...ignoredInput,
     run_id: text, state, reason: maybe, after_event: count, service_tier: serviceTier.optional(),
-    events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe })).optional(), elapsed_s: count,
+    events: z.array(z.strictObject({ t: z.number(), type: text, name: maybe, n: count })).optional(), elapsed_s: count,
     review: z.strictObject({ run_id: text }).optional(), project_policy: projectPolicy, waiting_on: waitingOn,
     // What a running run is doing, from its events log (#66).
     progress: z.strictObject({

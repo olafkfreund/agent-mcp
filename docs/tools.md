@@ -18,10 +18,12 @@ queued → running → succeeded | failed | cancelled | timed_out
   inline.
 - `run_status` is a long poll: it returns as soon as there are new events or
   the state changes, or after `wait_s`. With `until: "terminal"` it returns
-  only when the run is final, or after `wait_s`.
+  only when the run is final, or after `wait_s`; without `after_event` it
+  returns no events.
 - Every tool call has a budget of 45 s from the start of its handler, so it
   answers within 50 s of the request. A read that runs out of time reports
-  `deadline_exceeded`.
+  `deadline_exceeded`. A `run_status` poll ends 300 ms before that budget, so a
+  long `wait_s` still answers with the run's state and `progress`.
 - When the client sends a progress token, any tool that is still working sends
   a progress notification every 8 s. It carries no prompt or output. Most
   tools say `<tool>: waiting`. `run_status`, and `run_start` once the run is
@@ -294,13 +296,16 @@ Call `run_batch` with two to five distinct IDs in `backends`, a shared
 `kind` (`review` or `ask`), `prompt` and absolute `cwd`. Optional fields
 are `role`, `skills`, `timeout_s`, `wait_s`, `findings`, `tier` and `route`. Batch members all get the same skills.
 A `route` is an automatic pick for every member; a `tier` alone keeps the role's pair and is checked against the
-tier floor. A member refused by a floor carries `floor` in its `result`. Name the diff or plan
+tier floor. A member refused by a floor carries `floor` in its `result`, once
+the batch is `done`. Name the diff or plan
 in the prompt. Each provider runs independently and uses its own quota.
 
 The reply includes a `batch_id`, a state of `running` or `done`, and
 `members` in input order. Each member has a backend, state, and, when
-available, a run ID and a reason. A finished run carries its full
-`run_result` in `result`. A refused member leaves its peers running.
+available, a run ID and a reason. Once the batch is `done`, each run carries
+its full `run_result` in `result`; while it is `running`, no member does (use
+`run_result` to read one answer earlier). A refused member leaves its peers
+running.
 An unknown backend appears as `?` with reason `backend_unavailable`.
 
 Poll `batch_status` with `batch_id` and optional `wait_s`. Both tools
@@ -334,10 +339,15 @@ Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20),
 change up to 250 ms after it happens.
 
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
-`events` (time and type, at most 100 per call; tool events add a validated
-`name` of at most 64 characters), `elapsed_s`, `review?` (`run_id` of a
+`events` (time and type, from at most 100 log lines per call; tool events add a
+validated `name` of at most 64 characters, and consecutive `message_delta`
+entries are one entry with their number in `n`), `elapsed_s`, `review?` (`run_id` of a
 chained review, once it exists), `service_tier?` (the requested Codex tier),
 `waiting_on?`, `progress?` and `result?`.
+
+With `until: "terminal"` and no `after_event`, `events` is empty and
+`after_event` is the number of lines in the log. Pass `after_event: 0` to read
+from the start.
 
 - `waiting_on` (#66), on a `queued` run only, names the limit it waits on,
   the first that applies in this order: `global` (the server is at

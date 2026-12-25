@@ -301,6 +301,8 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
 ## Deviations
 
 - 5: the `setup()` check also fails a test on the `runs_list left out` line, so a row hidden by a schema gap is caught too.
+- 7: `test/runs.test.ts` "terminal status waits a second through a queued run's start and first event" reads events on a
+  `terminal` poll without a cursor, which the trap did not list: it now passes `after_event: 0`.
 
 ## Evidence
 
@@ -325,6 +327,10 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
   state, missing `model`).
 - 6: `node --test test/server.test.ts test/runs.test.ts test/cli.test.ts` 477 pass, 0 fail; lint and both tsc runs clean. The
   four new tests failed first: `internal_error` without `isError`, and replies without `field` or `config_error`.
+- 7: `node --test test/runs.test.ts test/server.test.ts` 414 pass, 0 fail; `node --test test/cli.test.ts test/doctor.test.ts`
+  70 pass, 0 fail; lint and both tsc runs clean. The four new tests failed first: events without a cursor, five unmerged
+  entries, no `progress` under a 2 s deadline, and `result` in a running batch. One earlier full run had one failure in "a
+  full queue returns promptly" (a `start()` with a 180 ms deadline, under load); it passed alone and in the last run.
 
 ## Review triage
 
