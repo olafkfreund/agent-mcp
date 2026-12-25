@@ -4,6 +4,8 @@ import { execFile, fork, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -42,7 +44,7 @@ const live = (pid: number) => {
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
   ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta"
-  | "unsavedRetryMs" | "onFinished"
+  | "unsavedRetryMs" | "onFinished" | "killAfterMs"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -5522,6 +5524,37 @@ test("a run whose group stop fails while the server stops is still recorded", { 
   assert.ok(kill.mock.callCount() > 0);
   assert.equal((await metaOf(stateDir, id)).state, "cancelled");
   stopped.resolve(false);
+});
+
+test("a stop with 12 stubborn runs saves 12 records and reads /proc once", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const adapter = fakeAdapter();
+  const children: ReturnType<typeof spawn>[] = [];
+  t.after(() => { for (const child of children) child.kill("SIGKILL"); });
+  adapter.start = async () => {
+    // An ignored signal stays ignored after exec.
+    const child = spawn("sh", ["-c", "trap '' TERM; exec sleep 60"], { detached: true, stdio: "ignore" });
+    children.push(child);
+    const done = once(child, "exit").then(() => ({ ...SUCCESS, status: "cancelled" as const }));
+    await until(() => readFileSync(`/proc/${child.pid}/comm`, "utf8"), (name) => name === "sleep\n");
+    return { pid: child.pid, sessionId: () => undefined, done, send: async () => {}, cancel: async () => { await done; } };
+  };
+  const { manager, stateDir, request } = await setup(t, adapter, {
+    config: configSchema.parse({ ...config, policy: { ...config.policy, max_concurrent_runs: 12 } }), killAfterMs: 10_000,
+  });
+  const ids = (await Promise.all(Array.from({ length: 12 }, () => manager.start(request, deadline(10_000))))).map(idOf);
+  await until(async () => (await Promise.all(ids.map((id) => metaOf(stateDir, id)))).every(({ pgid }) => pgid), Boolean);
+  const list = fsPromises.readdir;
+  let walks = 0;
+  t.after(() => { fsPromises.readdir = list; syncBuiltinESMExports(); });
+  fsPromises.readdir = ((path: string, ...rest: []) => {
+    if (path === "/proc") walks++;
+    return list(path, ...rest);
+  }) as typeof list;
+  syncBuiltinESMExports();
+  await manager.shutdown(deadline(100));
+  assert.deepEqual(await Promise.all(ids.map(async (id) => (await metaOf(stateDir, id)).state)), ids.map(() => "cancelled"));
+  assert.ok(children.every(({ pid }) => !live(pid!)));
+  assert.equal(walks, 1);
 });
 
 test("Claude's text blocks are whole, so blocks of side-by-side subagents are masked apart", async (t) => {

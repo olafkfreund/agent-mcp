@@ -29,7 +29,7 @@ import { within } from "./deadline.ts";
 import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
 import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
 import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
-import { stopGroup } from "./process-group.ts";
+import { processTable, stopGroup } from "./process-group.ts";
 import { aggregate, compare, parsed, progress, routeReport } from "./report.ts";
 import {
   batchFailure, batchReply, batchRequestSchema, FINDINGS_SCHEMA, parseRoute, runRequestSchema, tokenFields, validVersion,
@@ -1836,8 +1836,11 @@ export class RunManager {
     await Promise.allSettled([...this.active.keys()].map((id) => this.cancel(id, options)));
     const until = this.now() + STOP_SAVE_MS;
     const runs = [...this.active.values()];
+    // Read at the first stop that needs it: one walk of /proc for each run could use up the time to save them.
+    let table: ReturnType<typeof processTable> | undefined;
+    const readTable = () => table ??= processTable();
     const save = async () => {
-      const abandon = (some: Run[]) => Promise.allSettled(some.map((run) => this.abandon(run, until)));
+      const abandon = (some: Run[]) => Promise.allSettled(some.map((run) => this.abandon(run, until, readTable)));
       // Reviewing parents last: their lock may go only after their review's process is gone (#35).
       await this.within(abandon(runs.filter((run) => run.meta.state !== "reviewing")), until - TAKEOVER_MS / 2, () => undefined);
       await abandon(runs.filter((run) => run.meta.state === "reviewing"));
@@ -1854,7 +1857,7 @@ export class RunManager {
    * An implement run whose process (or whose review's) is not known to be gone keeps its lock and a record that is not final: the
    * next server's reconcile stops its group and recovers it (#224).
    */
-  private async abandon(run: Run, until: number): Promise<void> {
+  private async abandon(run: Run, until: number, table: typeof processTable): Promise<void> {
     if (run.settled) {
       run.reviewStop ??= "cancelled";
       await this.within(run.done, until - TAKEOVER_MS, () => undefined);
@@ -1866,7 +1869,7 @@ export class RunManager {
       run.finishing = true;
       if (!this.decisionOf(run)) run.stop ??= "cancelled";
       // The exited() check below decides about the lock.
-      await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0).catch((error) => this.logStop(run, error));
+      await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0, false, table).catch((error) => this.logStop(run, error));
       // The adapter's own cleanup may not get to run, and reaping skips finished runs.
       await rm(join(run.spec.runDir, "mcp.json"), { force: true }).catch(() => {});
     }

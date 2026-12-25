@@ -411,6 +411,9 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
   another namespace that is not recovered. Two whole-owner comparisons in `test/runs.test.ts` now expect `selfOwner()`.
 - Step 4: two checks more than named: an empty lock replaced between the two looks stays, and the recovery of one run refuses an
   empty lock. The docs section takes in the existing recipe for an empty `.reap`.
+- Step 5: two tests more than named: the second scan of a confirmed stop does not use the shared table, and an empty group whose id
+  another process has (the trap: asking before the `foreign` check confirms it). The 12-run test also counts the reads of
+  `/proc` during the stop (1), so it proves the wiring in `shutdown()` on any host.
 
 ## Evidence
 
@@ -422,6 +425,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 3: `policy`, `prune-claims`, `worktrees`, `probes` and `runs` test files → 26, 15, 108, 10 and 333 pass, 0 fail, none skipped (the `unshare` test ran); `active`, `process-scan`, `server`, `cli` and `package` → 13, 14, 72, 67 and 8 pass, 0 fail; lint and both `tsc --noEmit` clean
 - 4 red: `node --test test/policy.test.ts` and `node --test --test-name-pattern="tmp" test/runs.test.ts`, old sources → 1 failed each: the empty lock counts as held (`true` instead of `false`), and a `<uuid>.tmp` file is left; the damaged-lock and held-`.reap` tests guard unchanged behaviour and passed. With the second look taken out, "changes before it is removed" fails
 - 4: `policy` and `runs` test files → 30 and 334 pass, 0 fail, none skipped; `--test-name-pattern="tmp"` → 1 pass; `probes`, `prune-claims`, `worktrees`, `active`, `server`, `follow`, `cli` and `package` → 10, 15, 108, 13, 72, 14, 67 and 8 pass, 0 fail; lint and both `tsc --noEmit` clean
+- 5 red: `node --test test/process-group.test.ts` and `node --test --test-name-pattern="stubborn" test/runs.test.ts`, old behaviour (only `processTable()` exported) → 2 and 1 failed: the shared table read 0 times instead of 1, and all 12 records left `cancelling`; with the table argument but not the question, "an empty group" fails with 1 read instead of 0, and without the change to `src/runs.ts` the 12-run test fails with 12 reads instead of 1
+- 5: `process-group` and `runs` test files → 9 and 335 pass, 0 fail, none skipped; `--test-name-pattern="stubborn"` → 1 pass, three times in a row; `agy-acp`, `server`, `follow` and `notify` → 149, 72, 14 and 5 pass, 0 fail; lint and both `tsc --noEmit` clean
 
 ## Review triage
 
