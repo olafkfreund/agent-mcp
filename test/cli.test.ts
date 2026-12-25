@@ -15,7 +15,7 @@ import { configSchema } from "../src/config.ts";
 import { doctor, type Probed } from "../src/doctor.ts";
 import { probeHerdr } from "../src/herdr.ts";
 import { codexBlock, install, unifiedDiff } from "../src/install.ts";
-import { childEnv, PolicyError } from "../src/policy.ts";
+import { childEnv, PolicyError, processIdentity } from "../src/policy.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import { ACP_PROBE_KEY, guardFor, guardHash, probeFor, readProbes, recordHerdr, recordProbe, tryProbeLock, type BackendProbe } from "../src/probes.ts";
 import { RunManager } from "../src/runs.ts";
@@ -1580,6 +1580,77 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   child.kill("SIGINT");
   assert.equal(await closed, 1);
   assert.equal(JSON.parse(stdout).state, "cancelled");
+});
+
+test("runs --follow into a closed pipe exits 0 and says nothing", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir } = await home(t);
+  const id = randomUUID();
+  const run = join(stateDir, "runs", id);
+  await mkdir(run, { recursive: true });
+  await mkdir(join(stateDir, "active"), { recursive: true });
+  await writeFile(join(stateDir, "active", id), "");
+  await writeFile(join(run, "meta.json"), JSON.stringify({
+    run_id: id, state: "running", created_at: Date.now(), request: { backend: "agy", kind: "ask" },
+    owner: { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null },
+  }));
+  const code = join(root, "code");
+  const done = exec(["-c", `{ timeout 10 ${quote(process.execPath)} ${quote(cli)} runs --follow; echo $? > ${quote(code)}; } | head -n 1`],
+    env, root, undefined, "sh");
+  // Only a later line meets the closed pipe.
+  const more = setInterval(() => void appendFile(join(run, "events.ndjson"), '{"t":1,"type":"tool_call"}\n'), 100);
+  t.after(() => clearInterval(more));
+  const result = await done;
+  assert.equal(result.stderr, "");
+  assert.equal(readFileSync(code, "utf8"), "0\n");
+});
+
+test("run ends with run_not_found when its record vanished", { timeout: 30_000 }, async (t) => {
+  const { root, env, stateDir, script } = await home(t);
+  const capture = join(root, "capture");
+  await mkdir(capture);
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 1.5.18; exit 0; }
+[ "$1" = usage ] && exit 1
+export FAKE_BACKEND_ARGS=${quote(JSON.stringify(["--capture", capture, "--sleep", "60000"]))}
+exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  const child = execFile(process.execPath, [cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "p", "--cwd", root, "--wait-s", "0"], { env });
+  t.after(() => { child.kill("SIGKILL"); });
+  let stdout = "";
+  child.stdout!.on("data", (chunk) => { stdout += chunk; });
+  const closed = new Promise<number | null>((resolve) => child.on("close", resolve));
+  while (!existsSync(join(capture, "spawns"))) await new Promise((resolve) => setTimeout(resolve, 25));
+  const [id] = await readdir(join(stateDir, "runs"));
+  await rm(join(stateDir, "runs", id), { recursive: true, force: true, maxRetries: 3 });
+  const slow = setTimeout(() => child.kill("SIGKILL"), 10_000);
+  const code = await closed;
+  clearTimeout(slow);
+  assert.equal(code, 1);
+  assert.deepEqual(JSON.parse(stdout), { run_id: id, state: "failed", reason: "run_not_found" });
+});
+
+test("install agy --allow-tools checks every target folder before the first write", async (t) => {
+  const { root, run } = await installing(t);
+  const servers = join(root, ".gemini", "config", "mcp_config.json");
+  await mkdir(dirname(servers), { recursive: true });
+  // The preview does not check folders.
+  assert.match(await run("agy", { allowTools: true }), /Nothing was written/);
+  await assert.rejects(run("agy", { allowTools: true, yes: true }), /antigravity-cli does not exist/);
+  assert.equal(existsSync(servers), false);
+});
+
+test("install reports a skill it may not link as skipped and still writes the config", async (t) => {
+  const protectedDir = await mkdtemp(join(tmpdir(), "agent-mcp-protected-"));
+  t.after(() => rm(protectedDir, { recursive: true, force: true }));
+  const { root, run } = await installing(t, { policy: { protected_paths: [protectedDir] } });
+  await mkdir(join(root, ".codex"));
+  await symlink(protectedDir, join(root, ".codex", "skills"));
+  const printed = await run("codex", { yes: true });
+  assert.match(printed, /agent-mcp-delegate: skipped \(protected or managed by Nix\)/);
+  assert.equal(await readFile(join(root, ".codex", "config.toml"), "utf8"), `${codexBlock}\n`);
+  assert.deepEqual(await readdir(protectedDir), []);
 });
 
 test("worktree clean previews with a token, drops a stale record only on --confirm, and refuses an unknown action (#178)", { timeout: 30_000 }, async (t) => {

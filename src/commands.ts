@@ -186,17 +186,27 @@ async function runOnce(args: string[]): Promise<number> {
       return 1;
     }
     const { run_id } = started;
+    // The record was removed under us: nothing can finish it, so stop the backend and say so.
+    const vanished = async () => {
+      await manager.shutdown({ deadlineAt: Date.now() + 1_500 });
+      print({ run_id, state: "failed", reason: "run_not_found" });
+      return 1;
+    };
     for (;;) {
       const status = await manager.status(run_id, { ...deadline(), wait_s: 50, after_event: Number.MAX_SAFE_INTEGER });
-      if (status && !(UNFINISHED as readonly string[]).includes(status.state)) break;
+      if (status) {
+        if (!(UNFINISHED as readonly string[]).includes(status.state)) break;
+      // A slow disk gives no status for a live run too; only a record that reads as absent is gone.
+      } else if (await manager.get(run_id, deadline()).then((found) => !found, () => false)) return await vanished();
     }
     const result = await manager.result(run_id, deadline());
     const run = await manager.get(run_id, deadline());
+    if (!run) return await vanished();
     print({
-      run_id, state: run?.state, reason: run?.reason, error: result?.error, verdict: result?.verdict,
+      run_id, state: run.state, reason: run.reason, error: result?.error, verdict: result?.verdict,
       session_id: result?.session_id, changed_files: result?.changed_files ?? [],
     });
-    return run?.state === "succeeded" ? 0 : 1;
+    return run.state === "succeeded" ? 0 : 1;
   } finally {
     clearInterval(keepAlive);
     for (const signal of signals) process.off(signal, stop);

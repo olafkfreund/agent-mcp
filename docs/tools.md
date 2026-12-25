@@ -794,6 +794,8 @@ agent-mcp worktree clean --confirm <token>
   `--prompt-file`, `--cwd`, `--role`, `--model`, `--effort`, `--tier`,
   `--escalated-from`, `--mode`, `--agent`, `--review-target`,
   `--resume-session`, `--output-schema` (a file), `--skill` (repeatable), `--timeout-s` and `--wait-s`.
+  If the run's record disappears while it waits, the backend is stopped and
+  the line is `{"run_id":"…","state":"failed","reason":"run_not_found"}`.
 - `agent-mcp run --dry-run --kind ask --backend codex` checks admission only
   (#65): no prompt needed, no model turn, nothing written. It prints the
   answer as one JSON line and exits 0 when admitted, 1 when refused and 2 on

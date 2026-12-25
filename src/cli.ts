@@ -102,5 +102,10 @@ export function main(argv: string[]): number | Promise<number> {
 
 // realpath: npm and nix invoke the bin through a symlink.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = await main(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  // A reader that closes early (`| head`) is not a failure. The server's stdout is its protocol, so it keeps the default.
+  if (args[0] !== undefined && args[0] !== "serve") {
+    process.stdout.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") throw error; });
+  }
+  process.exitCode = await main(args);
 }

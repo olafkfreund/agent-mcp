@@ -147,6 +147,7 @@ export async function followCommand(args: string[], {
   const { signal } = controller;
   const interrupt = () => controller.abort();
   process.on("SIGINT", interrupt);
+  process.stdout.on("error", interrupt); // Nobody reads any more (`| head`).
   try {
     const runs = new Map<string, Cursor>();
     const done = new Set<string>();
@@ -208,6 +209,7 @@ export async function followCommand(args: string[], {
     return signal.aborted ? 0 : fail(1);
   } finally {
     process.off("SIGINT", interrupt);
+    process.stdout.off("error", interrupt);
   }
 }
 

@@ -83,7 +83,9 @@ With `--yes`:
 - an existing file is first copied to `<file>.<timestamp>.bak`; an existing
   backup path is never overwritten;
 - the new file replaces the old one atomically, keeping its mode;
-- the client's directory must already exist (run the client once);
+- the client's directory must already exist (run the client once); every
+  target is checked before the first file is written, so one missing directory
+  means nothing is written. Without `--yes` this is not checked;
 - targets under a protected path (your `protected_paths` entries, and a
   built-in one for a NixOS configuration checkout) or in the Nix store are
   refused: declare the registration in your own configuration instead.
@@ -319,6 +321,9 @@ if that directory exists:
 | Claude Code | `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`) |
 | Codex | `~/.codex/skills` (or `$CODEX_HOME/skills`) |
 | agy | `~/.gemini/config/skills` |
+
+A link that would land under a protected path or in the Nix store is reported
+as `skipped (protected or managed by Nix)`; the other files are still written.
 
 Something already at that name is left alone, with one exception: a link into
 an older Nix store build of agent-mcp is replaced. Links made from a Nix build

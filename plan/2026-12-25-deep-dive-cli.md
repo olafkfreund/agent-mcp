@@ -361,13 +361,14 @@ file before the first import to undo one.
 
 ## Deviations
 
-None yet.
+- Step 3: the vanished-record test passes `--wait-s 0`. Without it `manager.start` itself waits `defaults.wait_s` (20 s) before the wait loop, so a record removed early is reported only after that; `src/runs.ts` is outside this step.
 
 ## Evidence
 
 - 1: both new guards failed first with `unexpected import` (follow CLI loading `ajv`, `config show` loading the MCP SDK); after the change `test/follow.test.ts` 14/14, `test/schema-check.test.ts` 3/3, `--test-name-pattern="MCP SDK" test/cli.test.ts` 1/1; `active`, `cli`, `policy`, `server`, `doctor`, `package` tests 186/186; lint and both `tsc` runs clean.
 - 2 red: `node --test test/tool-gate.test.ts` against the old gate: 1 pass, 2 fail. The rule table failed on the `__proto__` server only (code 0, expected 2; zod drops that key), and the import guard failed with `unexpected import .../node_modules/zod/index.js`. The other bad rules already gave code 2 through zod, so those rows pin behaviour that must not change.
 - 2: `test/tool-gate.test.ts` 3/3; `--test-name-pattern="tool-gate" test/cli.test.ts` 1/1; `cli`, `claude`, `package`, `policy` tests 139/139; lint and both `tsc` runs clean.
+- 3: the four new tests failed first (`Error: write EPIPE` on stderr; `run` still running after 10 s; `mcp_config.json` written before the refusal; the skill link refusal aborting `install codex`); after the change `--test-name-pattern="closed pipe|vanished|install" test/cli.test.ts` 13/13, `cli` 72/72, `follow` 14/14, `active` 13/13, `package` 8/8, `tool-gate` 3/3; lint and both `tsc` runs clean.
 
 ## Review triage
 
