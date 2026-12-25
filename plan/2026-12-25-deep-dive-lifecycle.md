@@ -402,11 +402,16 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
   before (the comment in the `:1533` test allows it). `cleanup_failed` is the result's `error`; the verdict's reason is
   `backend_failed`, as for every other `cleanup_failed`.
 - Step 1: one test more than named: "a run whose group stop fails while the server stops is still recorded" (`abandon()`).
+- Step 2: one test more than named: "a server stop writes a final record that could not be written before". The batch test runs
+  twice, with the write failing at the first and at the last member. `poll()` also reads the event log again while the record
+  is unsaved, so the last events are not missed. `run.persisted` stays unset, so `on_finish` runs when the record is written.
 
 ## Evidence
 
 - 1 red: `node --test --test-name-pattern="group stop fails|lock release|held text" test/runs.test.ts`, old `src/runs.ts` → 9 failed: runs stay `cancelling` or never end, `cleanup_unverified` missing, `injected lock failure` and `EISDIR` thrown
 - 1: `node --test test/runs.test.ts` → 328 pass, 0 fail; `node --test --test-name-pattern="#159" test/agy-acp.test.ts` → 15 pass, 0 fail; `server`, `follow` and `notify` test files → 72, 14 and 5 pass, 0 fail; lint and both `tsc --noEmit` clean
+- 2 red: `node --test --test-name-pattern="fails twice|server stop writes|still names its runs" test/runs.test.ts`, `src/runs.ts` with the step's behaviour taken out → 4 failed: status `running` instead of `failed`, the record still `running` after a shutdown, members `pending` without a `run_id`
+- 2: `node --test test/runs.test.ts` → 332 pass, 0 fail; `server`, `follow`, `notify`, `active` and `prune-claims` test files → 72, 14, 5, 13 and 15 pass, 0 fail; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

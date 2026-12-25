@@ -498,6 +498,13 @@ git_dir=$(git rev-parse --absolute-git-dir) && rmdir -- "$git_dir/agent-mcp.lock
 `empty_diff`, `schema_mismatch`, `schema_timeout`, `cancelled`, `timed_out`, `server_exited`,
 `run_store_failed`, `agy_settings_changed`.
 
+`run_store_failed` means that the server could not write the run's record or
+its answer. If it cannot write this verdict either, it answers `run_status`,
+`run_result` and `run_cancel` from memory and tries the write again every 30
+seconds and once when it stops. Until a write succeeds, `runs_list`, the
+`final` and `diff` resources and other servers still see the run as not
+finished.
+
 **Tool calls**: `not_found`, `not_finished`, `deadline_exceeded`,
 `internal_error`.
 

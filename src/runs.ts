@@ -389,8 +389,11 @@ export class RunManager {
   private readonly owner: ProcessOwner;
   private readonly ready: Promise<void>;
   private readonly active = new Map<string, Run>();
-  /** Final records of reviewed runs whose write failed, for the next reconcile (#224). */
+  /** Final records whose write failed: answered from here and written by a timer, a reconcile or the shutdown (#224). */
   private readonly unsaved = new Map<string, Meta>();
+  private readonly unsavedRetryMs: number;
+  private unsavedTimer?: NodeJS.Timeout;
+  private savingUnsaved?: Promise<void>;
   /** Unsaved records whose last write has not ended yet (#224). */
   private readonly writing = new Set<string>();
   /** Reviewing parents of a dead server whose review may be in an unreadable record: their worktree stays locked (#224). */
@@ -433,6 +436,8 @@ export class RunManager {
     appendEvents?: (path: string, text: string) => Promise<void>;
     /** Tests only: the write of an accepted run's record (#224). */
     writeMeta?: typeof atomicMeta;
+    /** Tests only: the pause between tries to write a final record that failed. */
+    unsavedRetryMs?: number;
     readMeta?: (id: string) => Promise<Meta | undefined>;
     reconcileOnStart?: boolean;
     /** false: only read an existing store, never create it or change its mode (a dry-run prune). */
@@ -455,6 +460,7 @@ export class RunManager {
     this.schemaLimitMs = options.schemaLimitMs ?? SCHEMA_LIMIT_MS;
     this.appendEvents = options.appendEvents ?? appendFile;
     this.writeMeta = options.writeMeta ?? atomicMeta;
+    this.unsavedRetryMs = options.unsavedRetryMs ?? 30_000;
     this.readMeta = options.readMeta ?? ((id) => this.meta(id));
     this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
     this.ready = options.createStore === false ? Promise.resolve()
@@ -486,6 +492,11 @@ export class RunManager {
 
   private async meta(id: string): Promise<Meta | undefined> {
     return readJson<Meta>(join(this.dir(id), "meta.json"));
+  }
+
+  /** For answers about one run only: recovery, prune and labels need what the disk says, so they use meta(). */
+  private async current(id: string): Promise<Meta | undefined> {
+    return this.unsaved.get(id) ?? await this.meta(id);
   }
 
   private deadline(options?: Partial<Deadline>): number {
@@ -582,18 +593,18 @@ export class RunManager {
     if (members.some(m => m.state === "pending")) {
       for (const m of members) if (m.state === "pending") Object.assign(m, batchFailure("deadline_exceeded"));
       // Past the deadline by now: a short budget of its own, so other readers see the outcome, not "pending".
-      await save(this.now() + 500);
+      saved = await save(this.now() + 500);
       if (members.every(m => !m.run_id)) return batchFailure("deadline_exceeded");
     }
     await this.within(Promise.all([...runs.values()].map(run => run.done)), Math.min(at, this.now() + (wait_s ?? this.setup.config.defaults.wait_s) * 1000), () => undefined);
-    if (this.now() < at) {
+    if (saved && this.now() < at) {
       try {
         return await this.batchView(batch_id, { deadlineAt: at });
       } catch (error) {
         if (!(error instanceof PolicyError && error.reason === "deadline_exceeded")) throw error;
       }
     }
-    // Waiting or reading exhausted the deadline. Use only results already in memory.
+    // The record is out of date, or waiting or reading exhausted the deadline. Use only results already in memory.
     return batchReply(batch_id, members.map(member => {
       if (!member.run_id) return member;
       const run = runs.get(member.run_id);
@@ -1563,8 +1574,8 @@ export class RunManager {
   }
 
   /**
-   * At most three tries, within one second for writes and pauses together. After that the record waits in memory for a
-   * reconcile, and its active marker stays (#224).
+   * At most three tries, within one second for writes and pauses together. After that the record waits in memory for
+   * retryUnsaved() or a reconcile, and its active marker stays (#224).
    */
   private async saveReviewed(run: Run): Promise<void> {
     const meta = { ...run.meta };
@@ -1581,16 +1592,33 @@ export class RunManager {
           this.writing.add(meta.run_id);
           void write.catch(() => {}).finally(() => this.writing.delete(meta.run_id));
         }
+        this.retryUnsaved();
         throw failure === late ? new Error("run record write timed out") : failure;
       }
       await sleep(300);
     }
   }
 
-  private async writeUnsaved(): Promise<void> {
+  /** Tries again after a pause, for as long as a final record is unsaved. */
+  private retryUnsaved(): void {
+    if (this.unsavedTimer || !this.unsaved.size) return;
+    this.unsavedTimer = setTimeout(() => {
+      void this.writeUnsaved().finally(() => {
+        this.unsavedTimer = undefined;
+        this.retryUnsaved();
+      });
+    }, this.unsavedRetryMs).unref();
+  }
+
+  /** One pass at a time, so a record is written and announced once: a second caller waits for the first one's pass. */
+  private writeUnsaved(): Promise<void> {
+    return this.savingUnsaved ??= this.saveUnsaved().finally(() => { this.savingUnsaved = undefined; });
+  }
+
+  private async saveUnsaved(): Promise<void> {
     for (const [id, meta] of this.unsaved) {
       if (this.writing.has(id)) continue;
-      // The failure was logged when the run ended; the next reconcile tries again.
+      // The failure was logged when the run ended; the next pass tries again.
       if (!(await this.writeMeta(this.dir(id), meta).then(() => true, () => false))) continue;
       this.unsaved.delete(id);
       await clearActive(this.stateDir, id).catch(() => {});
@@ -1619,7 +1647,13 @@ export class RunManager {
           state: "failed", reason: decision.reason, verdict: decision, finished_at: this.now(),
         });
         run.writes = run.writes.catch(() => {}).then(() => this.writeMeta(run.spec.runDir, meta));
-        await run.writes;
+        try {
+          await run.writes;
+        } catch (error) {
+          this.unsaved.set(meta.run_id, { ...meta });
+          this.retryUnsaved();
+          throw error;
+        }
         run.persisted = true;
       }
     } finally {
@@ -1778,7 +1812,7 @@ export class RunManager {
   async get(id: string, options?: Partial<Deadline>) {
     if (!validId.test(id)) return;
     const read = async () => {
-      const meta = await this.meta(id);
+      const meta = await this.current(id);
       return meta && { ...summary(meta), caps: meta.caps, verdict: meta.verdict, session_id: meta.session_id };
     };
     return this.bounded(read(), options);
@@ -1808,6 +1842,7 @@ export class RunManager {
       await this.within(abandon(runs.filter((run) => run.meta.state !== "reviewing")), until - TAKEOVER_MS / 2, () => undefined);
       await abandon(runs.filter((run) => run.meta.state === "reviewing"));
       await Promise.allSettled(runs.filter((run) => run.writer === "run").map((run) => run.done));
+      await this.writeUnsaved();
     };
     // A disk that does not answer must not keep the server alive: the next one handles what is left (#224).
     await this.within(save(), until, () => undefined);
@@ -1982,10 +2017,10 @@ export class RunManager {
       const [metaStat, logStat] = await Promise.all([stat(metaPath).catch(missingFile), stat(logPath).catch(missingFile)]);
       if (!metaStat) return;
       // atomicMeta renames a new file in, so the inode catches a same-size rewrite within one mtime tick.
-      const changed = metaStat.ino !== previousMeta?.ino || metaStat.mtimeMs !== previousMeta?.mtimeMs || metaStat.size !== previousMeta?.size ||
+      const changed = this.unsaved.has(id) || metaStat.ino !== previousMeta?.ino || metaStat.mtimeMs !== previousMeta?.mtimeMs || metaStat.size !== previousMeta?.size ||
         logStat?.mtimeMs !== previousLog?.mtimeMs || logStat?.size !== previousLog?.size;
       const previousState: RunState | undefined = meta?.state;
-      if (!meta || changed) meta = await this.meta(id);
+      if (!meta || changed) meta = await this.current(id);
       if (!meta) return;
       const status: Status = {
         run_id: id, state: meta.state, reason: meta.reason, after_event: after, events: [],
@@ -2056,7 +2091,7 @@ export class RunManager {
 
   async result(id: string, options?: Deadline) {
     const read = async () => {
-      const meta = await this.meta(id);
+      const meta = await this.current(id);
       if (!meta || !terminal(meta.state)) return;
       const final_text = await readFile(join(this.dir(id), "final.md"), "utf8").catch((error) => {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

@@ -42,6 +42,7 @@ const live = (pid: number) => {
 
 async function setup(t: TestContext, adapter: Adapter, options: Pick<
   ConstructorParameters<typeof RunManager>[0], "schemaLimitMs" | "appendEvents" | "acpProbe" | "repoNote" | "stopGroup" | "writeMeta"
+  | "unsavedRetryMs" | "onFinished"
 > & { config?: typeof config } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
   const stateDir = join(root, "state");
@@ -2867,6 +2868,38 @@ test("a batch member with off-schema findings fails as schema_mismatch (#64)", a
   assert.ok("members" in started);
   assert.deepEqual(started.members.map(m => [m.state, m.reason]), [["succeeded", undefined], ["failed", "schema_mismatch"]]);
 });
+
+for (const [failing, reasons] of [["agy", [undefined, "deadline_exceeded"]], ["codex", [undefined, undefined]]] as const) {
+  test(`a batch whose record write fails still names its runs (at ${failing})`, { skip: !linux || process.getuid?.() === 0 }, async (t) => {
+    const { manager, adapters, stateDir, cwd } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), {
+      config: configSchema.parse({ roles: { explorer: { agy: { model: "fake-model" }, codex: { model: "fake-model" } } } }),
+    });
+    adapters.set("codex", fakeAdapter({ args: ["--replay", replay] }));
+    const batches = join(stateDir, "batches");
+    const adapter = adapters.get(failing)!;
+    const version = adapter.version;
+    let broken = false;
+    // The member's lookup runs after the record's first write and before the write that names its run.
+    adapter.version = async (...args) => {
+      if (!broken) await chmod(batches, 0o500);
+      broken = true;
+      return version(...args);
+    };
+    try {
+      const batch = await manager.startBatch(
+        { kind: "ask", prompt: "inspect", cwd, backends: ["agy", "codex"], wait_s: 10 }, deadline(20_000));
+      assert.ok(broken);
+      assert.ok("members" in batch, JSON.stringify(batch));
+      assert.deepEqual(batch.members.map((member) => member.reason), reasons);
+      const admitted = batch.members.filter((member) => !member.reason);
+      assert.deepEqual(admitted.map((member) => member.state), admitted.map(() => "succeeded"));
+      assert.deepEqual(admitted.map((member) => member.run_id).sort(),
+        (await manager.list(deadline())).map((run) => run.run_id).sort());
+    } finally {
+      await chmod(batches, 0o700);
+    }
+  });
+}
 
 test("batch validates the whole request before admission", async t => {
   const { manager, cwd } = await setup(t, fakeAdapter());
@@ -6564,6 +6597,58 @@ test("a review whose answer is in but whose record is still being written counts
   held.resolve();
   await until(() => manager.busy(), (busy) => !busy);
   assert.equal(finals.filter((final) => final.run_id === parentId).length, 1, "one final write");
+});
+
+test("a final record that fails twice is answered from memory and written later", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const held = deferred<void>();
+  t.after(() => held.resolve());
+  // The run's own two writes and the first retry fail; the second retry waits.
+  const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+    if (meta.state === "failed" || meta.state === "succeeded") {
+      if (finals.length <= 3) throw new Error("injected write failure");
+      await held.promise;
+    }
+    await proceed();
+  });
+  const heard: string[] = [];
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), {
+    writeMeta, unsavedRetryMs: 20, onFinished: ({ run_id }) => heard.push(run_id),
+  });
+  const id = idOf(await manager.start(request, deadline()));
+  const status = await manager.status(id, { ...deadline(8_000), wait_s: 6, until: "terminal" });
+  assert.deepEqual([status?.state, status?.reason], ["failed", "run_store_failed"]);
+  assert.equal((await manager.result(id, deadline()))?.verdict?.reason, "run_store_failed");
+  assert.deepEqual(await manager.cancel(id, deadline()), { run_id: id, state: "failed" });
+  assert.equal((await manager.send(id, "more", "steer", deadline()))?.error, "run_finished");
+  await until(() => finals.length, (count) => count === 4);
+  await manager.reconcile(deadline(50));
+  assert.equal(finals.length, 4, "one writer at a time");
+  assert.equal((await metaOf(stateDir, id)).state, "running");
+  assert.ok(existsSync(join(stateDir, "active", id)), "the marker stays");
+  assert.deepEqual(heard, []);
+
+  held.resolve();
+  await until(() => existsSync(join(stateDir, "active", id)), (marked) => !marked);
+  const meta = await metaOf(stateDir, id) as unknown as Meta;
+  assert.deepEqual([meta.state, meta.verdict?.reason], ["failed", "run_store_failed"]);
+  assert.equal((await manager.get(id, deadline()))?.state, "failed");
+  await sleep(100);
+  assert.equal(finals.length, 4, "no write after the record is saved");
+  assert.deepEqual(heard, [id]);
+});
+
+test("a server stop writes a final record that could not be written before", { skip: !linux }, async (t) => {
+  const { finals, writeMeta } = watchedWrites(async ({ meta, proceed }) => {
+    if ((meta.state === "failed" || meta.state === "succeeded") && finals.length <= 2) throw new Error("injected write failure");
+    await proceed();
+  });
+  const { manager, request, stateDir } = await setup(t, fakeAdapter({ args: ["--replay", replay] }), { writeMeta });
+  const id = idOf(await manager.start(request, deadline()));
+  await until(() => manager.busy(), (busy) => !busy);
+  assert.equal((await metaOf(stateDir, id)).state, "running");
+  await manager.shutdown(deadline());
+  assert.equal((await metaOf(stateDir, id)).state, "failed");
+  assert.equal(existsSync(join(stateDir, "active", id)), false);
 });
 
 test("a server stop keeps the verdict and the changed files the run had already worked out (#224)", { skip: !linux }, async (t) => {
