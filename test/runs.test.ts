@@ -6582,3 +6582,40 @@ test("a refusing rule names its own field", async (t) => {
     assert.deepEqual(reply, { state: "failed", reason: "invalid_request", field });
   }
 });
+
+test("runs_list filters by directory, backend, kind and active before the limit", async (t) => {
+  const { root, stateDir, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
+  await manager.list(); // startup recovery first, so the records below stay as written
+  const repo = join(await realpath(root), "repo");
+  await mkdir(join(repo, "sub"), { recursive: true });
+  await symlink(repo, join(root, "link"));
+  await mkdir(join(stateDir, "worktrees"), { recursive: true });
+  let at = 0;
+  const write = async (id: string, cwd: string, fields: { state?: string; backend?: string; kind?: string } = {}) => {
+    await mkdir(join(stateDir, "runs", id), { recursive: true });
+    await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
+      run_id: id, state: fields.state ?? "succeeded", model: "m", created_at: ++at,
+      request: { ...request, cwd, backend: fields.backend ?? "agy", kind: fields.kind ?? "ask" },
+    }));
+  };
+  await write("top", repo, { state: "running", backend: "codex" });
+  await write("sub", join(repo, "sub"), { kind: "review" });
+  // A run started in a linked worktree elsewhere; only its worktree record ties it to the repository.
+  await write("tree", join(root, "elsewhere"), { state: "queued", kind: "implement" });
+  await writeFile(join(stateDir, "worktrees", "tree.json"), JSON.stringify({ common_dir: join(repo, ".git") }));
+  await write("damaged", join(root, "elsewhere"));
+  await writeFile(join(stateDir, "worktrees", "damaged.json"), "{");
+  await write("sibling", `${repo}-other`);
+
+  const ids = async (options: Parameters<RunManager["list"]>[0]) =>
+    (await manager.list(options)).map((run) => run.run_id);
+  assert.deepEqual(await ids({ cwd: repo }), ["tree", "sub", "top"]);
+  assert.deepEqual(await ids({ cwd: join(root, "link") }), ["tree", "sub", "top"]);
+  assert.deepEqual(await ids({ cwd: join(repo, "sub") }), ["sub"]);
+  assert.deepEqual(await ids({ cwd: `${repo}-other` }), ["sibling"], "a directory that is gone still matches");
+  assert.deepEqual(await ids({ backend: "codex", limit: 1 }), ["top"]);
+  assert.deepEqual(await ids({ kind: "review", limit: 1 }), ["sub"]);
+  assert.deepEqual(await ids({ state: "active" }), ["tree", "top"]);
+  assert.deepEqual(await ids({ cwd: repo, limit: 2 }), ["tree", "sub"]);
+  assert.deepEqual(await ids({ cwd: join(repo, "sub"), limit: 1 }), ["sub"]);
+});

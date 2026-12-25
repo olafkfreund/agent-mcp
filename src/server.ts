@@ -1,7 +1,7 @@
 // The MCP surface over the run manager. stdout carries protocol traffic only.
 import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   acceptedContent, type CallToolResult, CLIENT_CAPABILITIES_META_KEY, inputRequired, isInputRequiredResult,
@@ -704,8 +704,12 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
     failedRun);
 
   tool("runs_list", "List recent runs, newest first.",
-    z.object({ state: state.optional(), limit: z.int().min(1).max(200).optional() }),
-    async ({ state, limit }, at) => ({ runs: await manager.list({ state, limit, deadlineAt: at }) }),
+    z.object({
+      state: z.enum([...RUN_STATES, "active"]).optional(), limit: z.int().min(1).max(200).optional(),
+      cwd: z.string().refine(isAbsolute, "must be an absolute path").optional(),
+      backend: runRequestSchema.shape.backend.optional(), kind: runRequestSchema.shape.kind.optional(),
+    }),
+    async (input, at) => ({ runs: await manager.list({ ...input, deadlineAt: at }) }),
     (_input, reason) => ({ runs: [], reason }));
 
   tool("config_preview", "Preview a JSON merge patch or ask for guided configuration.",

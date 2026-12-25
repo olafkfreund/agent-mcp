@@ -1229,6 +1229,9 @@ test("invalid arguments never echo unknown keys or rejected values", { timeout: 
   const unavailable = await server.call("run_start", server.request("absent", { "SENTINEL-KEY": 1 }), undefined, true);
   assert.deepEqual([unavailable.state, unavailable.reason, unavailable.ignored_input], ["failed", "backend_unavailable", true]);
   assert.equal((await server.call("agents_list", { constructor: 1 })).ignored_input, true);
+  const relativeCwd = await server.client.callTool({ name: "runs_list", arguments: { cwd: "SENTINEL-VALUE" } });
+  assert.equal(relativeCwd.isError, true);
+  assert.ok(!JSON.stringify(relativeCwd).includes("SENTINEL"), JSON.stringify(relativeCwd));
   // An own __proto__ key is removed by the SDK's request parsing: never flagged, never reaches a handler.
   const proto = await server.call("run_status", JSON.parse('{"run_id":"absent","__proto__":{"polluted":1}}'), undefined, true);
   assert.deepEqual([proto.reason, proto.ignored_input], ["not_found", undefined]);

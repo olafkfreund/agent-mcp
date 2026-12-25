@@ -338,6 +338,9 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
   option: expected one of "event"|"terminal"`; with only the enum added, `answered after 4015 ms`, the whole `wait_s: 4`.
 - 9: `node --test test/runs.test.ts test/server.test.ts` 416 pass, 0 fail; lint and both tsc runs clean. The new test failed
   first: the second `describe` with the same tail answered `1 tool calls`, not 3, because it read the whole log again.
+- 10: `node --test test/runs.test.ts test/server.test.ts test/cli.test.ts`: 482 of 484 pass; the two #224 stop tests timed
+  out at load average 63 and pass when run alone. lint and both tsc runs clean. Before the change the new filter test got every
+  run back and the relative `cwd` call was not refused.
 
 ## Review triage
 

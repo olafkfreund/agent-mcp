@@ -447,7 +447,12 @@ is still cleaning up, answers the current `state` with
 
 ### runs_list
 
-Input: `state?`, `limit?` (at most 200, default 50). Output: `runs`, newest
+Input: `state?`, `limit?` (at most 200, default 50), `cwd?`, `backend?`,
+`kind?`. `state` is one run state, or `active` for every run that is not
+final (`queued`, `running`, `reviewing`, `cancelling`). `cwd` is an absolute
+path: it lists the runs started in that directory or below it, and, when it is
+a repository's top folder, the runs started in that repository's worktrees.
+The filters apply before `limit`. Output: `runs`, newest
 first, each with `run_id`, `state`, `reason?`, `model`, `effort?`, `request`
 (`backend`, `kind`, `cwd`, `role`, `timeout_s`, `review_by?`), the times,
 `review_of?` (on a chained review: its `implement` run), `review_run?` (on an

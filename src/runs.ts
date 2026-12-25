@@ -26,6 +26,7 @@ import { ACP_PROBE_KEY, gateState, probeFor, readProbesOrEmpty, type BackendProb
 import { checkWorktreeBase, createWorktree, type Created } from "./worktrees.ts";
 import { effectiveConfig, loadProjectPolicy, type ProjectPolicy } from "./project.ts";
 import { within } from "./deadline.ts";
+import { inProject } from "./project-filter.ts";
 import type { QuotaLaunch, QuotaWindow } from "./backends/types.ts";
 import { maskEvent, maskSecrets, StreamMask } from "./secrets.ts";
 import { captureDiff, changedFiles, WHOLE_TREE } from "./diff.ts";
@@ -38,7 +39,7 @@ import {
 } from "./run-schemas.ts";
 import { atomicMeta, clearActive, markActive, readJson, readNewLines } from "./run-store.ts";
 import {
-  ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, validId, validWaiting,
+  ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
 } from "./states.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -2096,14 +2097,27 @@ export class RunManager {
     };
   }
 
-  async list(options: Partial<Deadline> & { state?: RunState; limit?: number } = {}) {
+  async list(options: Partial<Deadline> & {
+    state?: RunState | "active"; limit?: number; cwd?: string; backend?: string; kind?: string;
+  } = {}) {
     const read = async () => {
       await this.ready;
       const { records } = await this.records();
-      return records.filter((meta) => !options.state || meta.state === options.state)
-        .sort((a, b) => b.created_at - a.created_at)
-        .slice(0, Math.max(0, options.limit ?? 50))
-        .map(summary);
+      const { state, backend, kind } = options;
+      const states: readonly (string | undefined)[] = state === "active" ? UNFINISHED : [state];
+      const matching = records.filter((meta) => (!state || states.includes(meta.state))
+        && (!backend || meta.request?.backend === backend) && (!kind || meta.request?.kind === kind))
+        .sort((a, b) => b.created_at - a.created_at);
+      const limit = Math.max(0, options.limit ?? 50);
+      if (!options.cwd) return matching.slice(0, limit).map(summary);
+      // The directory check reads files, so it runs from the newest on and stops at the limit.
+      const belongs = await inProject(this.stateDir, options.cwd);
+      const found: typeof matching = [];
+      for (const meta of matching) {
+        if (found.length >= limit) break;
+        if (meta.request && await belongs(meta)) found.push(meta);
+      }
+      return found.map(summary);
     };
     return this.bounded(read(), options);
   }
