@@ -775,7 +775,8 @@ agent-mcp worktree clean --confirm <token>
   instant between that look and the move is the one thing it can replace. An
   item that can't go back stays at the path it prints (`<id>: left at <path>`).
   A failed delete exits 1 with `pruned <n> of <total>`. A running server also
-  prunes at start and once a day, with no token, and removes expired tokens.
+  prunes at start and once a day, with no token, and removes expired tokens;
+  a nested server never does.
 - Every claim (`.pruning-<id>-<uuid>`) has an owner record in
   `prune-owners/<uuid>/`: the pruning process, by pid and start time, and a
   `committed` marker written only after every check passed (#183). The next

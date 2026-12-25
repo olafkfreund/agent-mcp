@@ -154,6 +154,37 @@ test("the prune timer reloads retain_days from disk first, without a tool call",
   assert.ok(!existsSync(join(runs, "old-run")), "the timer prunes once retain_days allows it");
 });
 
+test("a nested server never prunes, and a top-level one says what it removed", { timeout: 60_000 }, async (t) => {
+  // The store is planted before any server starts, so the start-up prune sees it as well as the timer.
+  const state = await mkdtemp(join(tmpdir(), "agent-mcp-prune-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const old = Date.now() - 60 * 86_400_000;
+  const runs = join(state, "agent-mcp", "runs");
+  const batch = join(state, "agent-mcp", "batches", "old-batch.json");
+  await mkdir(join(runs, "old-run"), { recursive: true });
+  await writeFile(join(runs, "old-run", "meta.json"),
+    JSON.stringify({ run_id: "old-run", state: "succeeded", created_at: old, finished_at: old }));
+  await mkdir(dirname(batch));
+  await writeFile(batch, JSON.stringify({ batch_id: "old-batch", created_at: old, members: [{ run_id: "old-run" }] }));
+  const start = (env: Record<string, string>, serve: Output) => setup(t, { env: { XDG_STATE_HOME: state, ...env }, serve });
+  // A depth that is not a number must not delete either.
+  for (const AGENT_MCP_DEPTH of ["1", "x"]) {
+    const nested = await start({ AGENT_MCP_DEPTH }, { pruneIntervalMs: 50 });
+    await sleep(500);
+    assert.ok(existsSync(join(runs, "old-run")) && existsSync(batch), `a server at depth ${AGENT_MCP_DEPTH} pruned the store`);
+    assert.doesNotMatch(nested.stderr(), /prune/);
+    await nested.client.close();
+  }
+  // Its start-up prune only: a timer pass beside it could take the batch and split the counts.
+  const top = await start({}, {});
+  for (let i = 0; i < 200 && !/pruned/.test(top.stderr()); i++) await sleep(50);
+  assert.ok(!existsSync(join(runs, "old-run")) && !existsSync(batch));
+  assert.deepEqual(top.stderr().match(/.*prune.*/g), ["agent-mcp: pruned 1 runs, 1 batches"]);
+  const idle = await start({}, { pruneIntervalMs: 50 });
+  await sleep(500);
+  assert.doesNotMatch(idle.stderr(), /prune/, "a prune that removes nothing is silent");
+});
+
 test("run_start reloads policy and agents_list reports invalid config until recovery", async (t) => {
   const { call, request, configPath } = await setup(t, { serve: { configTtlMs: 0 } });
   const original = await readFile(configPath, "utf8");

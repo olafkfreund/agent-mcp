@@ -395,7 +395,9 @@ or removing one is **loosening**.
 
 Days a finished run's directory is kept before it is pruned. Pruning runs
 at server start, once a day, and on `agent-mcp runs prune --confirm <token>`
-after a preview (#178).
+after a preview (#178). A nested server, one whose `AGENT_MCP_DEPTH` is not
+`0`, never prunes. A server that removes runs or batches says so on stderr:
+`agent-mcp: pruned <n> runs, <m> batches`.
 A confirm checks this value again, so raising it after the preview refuses
 the confirm. Only finished
 runs are removed. Batch records older than this are removed once all their

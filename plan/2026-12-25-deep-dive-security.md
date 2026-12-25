@@ -385,6 +385,8 @@ data changes format. An owner can get the old Claude behaviour without a revert 
   #150 in `test/cli.test.ts` pins that nothing but `login status` is started without one. `codexEnvVars` takes its last four names from
   `NESTED_ENV` in `src/backends/codex.ts` (step 3), so that the two lists cannot differ. The fake Codex in `test/cli.test.ts` answers
   `mcp list --json` with an empty list; without that each doctor call there would wait for the 5 s limit.
+- Step 5: `docs/tools.md` (`runs prune`) also says that a nested server does not prune; its "a running server also prunes" was no longer true
+  for every server. No other prune test needed `AGENT_MCP_DEPTH` cleared: the servers in `test/server.test.ts` do not inherit it.
 
 ## Evidence
 
@@ -410,6 +412,10 @@ data changes format. An owner can get the old Claude behaviour without a revert 
 - 4: `node --test` per file: cli 67 pass, doctor 5, codex 116 (1 skipped), package 8, configure 20, offline-pins 5; no failures.
   `npm run lint` and both `npx tsc --noEmit` clean. codex-cli 0.180.0 lists `env_vars` under `transport`, as names or `{ name, source }`
   (checked offline in an empty `CODEX_HOME`).
+- 5 red: `node --test --test-name-pattern "never prunes" test/server.test.ts` (old src) → 1 fail ("a server at depth 1 pruned the store"). It
+  also fails when only the log line is taken out, and when the guard accepts a depth that is not a number ("depth x pruned the store").
+- 5: `node --test` per file: server 73 pass, cli 67, doctor 5, package 8, cleanup 13; no failures. The two prune tests in
+  `test/server.test.ts` also pass with `AGENT_MCP_DEPTH=1` in the shell. `npm run lint` and both `npx tsc --noEmit` clean.
 
 ## Review triage
 

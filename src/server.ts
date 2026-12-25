@@ -323,7 +323,7 @@ export interface ServeOptions {
   /** How long a launcher check stays valid, in milliseconds. */
   staleTtlMs?: number;
   configTtlMs?: number;
-  /** How often a running server prunes old runs (#33). */
+  /** How often a running server prunes old runs (#33); a nested server never does. */
   pruneIntervalMs?: number;
 }
 
@@ -971,13 +971,20 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       log("config reloaded");
     },
   };
-  void manager.reconcile().then(() => manager.prune()).catch(() => log("prune failed"));
+  // The store is the owner's: a server inside a child may run on another retain_days. An odd depth counts as nested.
+  const nested = (process.env.AGENT_MCP_DEPTH ?? "0") !== "0";
+  const prune = async () => {
+    if (nested) return;
+    const { runs, batches } = await manager.prune();
+    if (runs || batches) log(`pruned ${runs} runs, ${batches} batches`);
+  };
+  void manager.reconcile().then(prune).catch(() => log("prune failed"));
   // An uncached reload first, so a retain_days the owner just changed on disk applies even without a tool call.
   // A config that failed to load keeps the old policy, so no scheduled deletion runs on it.
   setInterval(() => {
     source.refresh(true);
     if (source.current().error) return;
-    void manager.prune().catch(() => log("prune failed"));
+    void prune().catch(() => log("prune failed"));
   }, options.pruneIntervalMs ?? 86_400_000).unref();
   const watch = staleness({ name: options.launcherName ?? "agent-mcp", ttlMs: options.staleTtlMs });
   let noticed = false;

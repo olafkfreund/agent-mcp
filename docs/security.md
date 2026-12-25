@@ -440,7 +440,11 @@ finished runs of the store: never a symlink, an unknown name or a running run.
 It also deletes batch records whose member runs have all finished or are
 gone, and config previews more than an hour old. It reads those only from
 real directories in the store, and deletes only files that parse as its own
-records (#59).
+records (#59). Only a server at depth 0 prunes: one that a child started may
+have loaded another `retain_days`, so with any other `AGENT_MCP_DEPTH`, a
+malformed one too, it deletes nothing. A server that does prune writes the
+number of runs and batches it removed to stderr. A child that removes the
+variable counts as depth 0 (section 6).
 
 The debug log (#67), `debug.log` in the state directory, holds the cause of
 each exception a run drops: admission and refusal-record failures (the
