@@ -76,6 +76,12 @@ type Result = {
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
   };
+  model_usage_since_last_result?: Record<string, {
+    inputTokens?: unknown;
+    outputTokens?: unknown;
+    cacheReadInputTokens?: unknown;
+    cacheCreationInputTokens?: unknown;
+  }>;
   permission_denials?: { tool_name?: string; tool_use_id?: string; tool_input?: unknown }[];
 };
 /** A Claude denial as fixed values and checked tokens; the tool's input text is never kept (#123). */
@@ -117,6 +123,22 @@ export function claudeFailure(error: unknown): Failure | undefined {
   if (error === "authentication_failed") return "auth_required";
   if (error === "rate_limit" || error === "billing_error") return "quota_exhausted";
   return undefined;
+}
+
+/** One turn's tokens, cached input counted in the input. An interrupted turn has zeros in `usage`, not in the per-model sum. */
+function turnUsage(result: Result): { input: number; output: number } | undefined {
+  const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  const { usage } = result;
+  let input = count(usage?.input_tokens) + count(usage?.cache_creation_input_tokens) + count(usage?.cache_read_input_tokens);
+  let output = count(usage?.output_tokens);
+  if (!input && !output) {
+    for (const model of Object.values(result.model_usage_since_last_result ?? {})) {
+      input += count(model?.inputTokens) + count(model?.cacheCreationInputTokens) + count(model?.cacheReadInputTokens);
+      output += count(model?.outputTokens);
+    }
+  }
+  // A success with zeros is a real zero; an error with zeros is a turn without figures.
+  return input || output || (usage && !result.is_error) ? { input, output } : undefined;
 }
 
 /** `-p` silently ignores an invalid file, so each one is read back before it is used. */
@@ -384,12 +406,11 @@ export function claudeAdapter(config: Config): Adapter {
           const logged = typeof denial.tool_use_id === "string" ? tools.get(denial.tool_use_id) : undefined;
           sink({ t, type: "permission_denied", ...claudeDenial(logged, denial.tool_input, ctx) });
         }
-        if (result.usage) {
-          // Claude reports each turn on its own, with cached input counted separately.
-          const { input_tokens = 0, output_tokens = 0, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 } =
-            result.usage;
-          const input = (usage?.input_tokens ?? 0) + input_tokens + cache_creation_input_tokens + cache_read_input_tokens;
-          const output = (usage?.output_tokens ?? 0) + output_tokens;
+        const turn = turnUsage(result);
+        if (turn) {
+          // Claude reports each turn on its own, so the turns are added.
+          const input = (usage?.input_tokens ?? 0) + turn.input;
+          const output = (usage?.output_tokens ?? 0) + turn.output;
           usage = { input_tokens: input, output_tokens: output, total_tokens: input + output };
           sink({ t, type: "usage", usage });
         }

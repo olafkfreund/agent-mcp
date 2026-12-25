@@ -420,6 +420,8 @@ None yet.
 
 ## Evidence
 
+- 1: `node --test --test-name-pattern="Claude" test/claude.test.ts` and `node --test test/claude.test.ts` pass
+
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted; weekly quota used up until 2026-12-27 16:23)

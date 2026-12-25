@@ -586,8 +586,20 @@ test("Claude interrupts through the protocol and reports cancelled", { timeout: 
   assert.equal(result.status, "cancelled");
   assert.equal(result.exit_code, 1);
   assert.equal(result.error, undefined);
+  // The interrupted turn's `usage` is all zeros; its figures are in `model_usage_since_last_result`.
+  assert.deepEqual(result.usage, { input_tokens: 76376, output_tokens: 476, total_tokens: 76852 });
   const { type, request } = (await fake.input()).at(-1);
   assert.deepEqual({ type, request }, { type: "control_request", request: { subtype: "interrupt" } });
+});
+
+test("Claude reports no usage for an interrupted turn without figures", { timeout: 10_000 }, async (t) => {
+  const zeros = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+  const fake = await harness(t, [
+    init(), { type: "result", subtype: "error_during_execution", is_error: true, usage: zeros },
+  ]);
+  const result = await (await fake.start()).done;
+  assert.equal(result.usage, undefined);
+  assert.equal(fake.events.filter(isUsage).length, 0);
 });
 
 test("Claude surfaces an unaccepted bypass and an unknown agent", { timeout: 10_000 }, async (t) => {
