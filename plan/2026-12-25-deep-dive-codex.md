@@ -281,6 +281,10 @@ Revert the merge. No stored format changes: older versions read the new records,
   run alone → 2 pass. `test/runs.test.ts` 322 pass, 0 fail. `npm run lint` and both type checks → exit 0.
 - 7: `node --test --test-name-pattern='deep dive sub-agents' test/codex.test.ts` → 1 pass, 0 fail (0 pass, 1 fail before the change: no
   events at all). `node --test test/codex.test.ts` → 126 tests, 125 pass, 1 skipped, 0 fail. Lint and both type checks pass.
+- 8: `node --test --test-name-pattern='deep dive listing' test/codex.test.ts test/runs.test.ts` → 2 pass, 0 fail (0 pass, 2 fail before the
+  change: `2 !== 1` app-server sessions, `manager.info is not a function`). `test/codex.test.ts` 126 pass, 1 skipped; `test/server.test.ts` 72,
+  `test/claude.test.ts` 41, `test/agy.test.ts` 31, `test/agy-acp.test.ts` 149, `test/runs.test.ts` 323 pass, 0 fail. `npm run lint` and both
+  type checks → exit 0.
 
 ## Review triage
 

@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { z } from "zod";
-import type { Adapter, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
+import type { Adapter, BackendInfo, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec } from "./backends/types.ts";
 import { EVENT_UNHANDLED, UnsupportedError } from "./backends/types.ts";
 import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
@@ -250,6 +250,7 @@ const QUOTA_TTL_MS = 60_000;
 const QUOTA_READ_MS = 5_000;
 const STATES = new Set<unknown>(RUN_STATES);
 const VERSION_TTL_MS = 30_000;
+const INFO_TTL_MS = 60_000;
 /** How long after a batch's admission deadline a reader still treats a pending member as being admitted (#36). */
 const BATCH_GRACE_MS = 5_000;
 /** How much longer a server stop may take for runs still being saved, and the last part of it, for taking them over (#224). */
@@ -415,6 +416,7 @@ export class RunManager {
   private readonly stateDir: string;
   private readonly quotas = new WeakMap<Adapter, Map<string, { until: number; value: Promise<QuotaWindow[] | undefined> }>>();
   private readonly versions = new WeakMap<Adapter, { key?: string; until: number; value: Promise<string | undefined> }>();
+  private readonly infos = new WeakMap<Adapter, { key: string; until: number; value: Promise<BackendInfo> }>();
 
   constructor(options: {
     config: Config;
@@ -1058,6 +1060,21 @@ export class RunManager {
       this.versions.set(adapter, entry);
       // A failed lookup is asked again.
       void entry.value.then((found) => { if (!found) this.versions.delete(adapter); });
+      cached = entry;
+    }
+    return cached.value;
+  }
+
+  /** The model and agent listing, kept for a minute; a failed listing, or one without models, is asked again. */
+  info(adapter: Adapter): Promise<BackendInfo> {
+    const path = adapter.binary();
+    const key = `${path}\0${fileIdentity(path)}`;
+    let cached = this.infos.get(adapter);
+    if (!cached || cached.key !== key || this.now() >= cached.until) {
+      const entry = { key, until: this.now() + INFO_TTL_MS, value: adapter.describe() };
+      this.infos.set(adapter, entry);
+      const drop = () => { if (this.infos.get(adapter) === entry) this.infos.delete(adapter); };
+      void entry.value.then((found) => { if (!found.models.length) drop(); }, drop);
       cached = entry;
     }
     return cached.value;

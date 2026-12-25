@@ -1182,6 +1182,9 @@ export function codexAdapter(config: Config, options: {
       .then(({ stdout }) => /^codex-cli\s+(\S+)/.exec(stdout.trim())?.[1], () => undefined);
   }
 
+  /** The model listing under way: a probe that finds one needs no app-server of its own. */
+  let describing: Promise<unknown> | undefined;
+
   return {
     id: "codex",
     testedVersion: codexTestedVersion,
@@ -1205,14 +1208,14 @@ export function codexAdapter(config: Config, options: {
       const found = await version();
       if (!found) return { available: false, problems: ["Codex version check failed"] };
       try {
-        await inspect(probeEnv(), async () => {});
+        if (!await describing?.then(() => true, () => false)) await inspect(probeEnv(), async () => {});
         return { available: true, version: found, auth: "unknown", problems: [] };
       } catch {
         return { available: false, version: found, problems: ["Codex initialize failed"] };
       }
     },
-    async describe() {
-      return inspect(probeEnv(), async (rpc) => {
+    describe() {
+      const listing = inspect(probeEnv(), async (rpc) => {
         const models = new Set<string>();
         const efforts = new Set<string>();
         const model_tiers: Record<string, string[]> = Object.create(null);
@@ -1234,6 +1237,10 @@ export function codexAdapter(config: Config, options: {
         } while (cursor);
         return { models: [...models], efforts: [...efforts], modes: [], agents: [], model_efforts, model_tiers };
       });
+      describing = listing;
+      const settled = () => { if (describing === listing) describing = undefined; };
+      void listing.then(settled, settled);
+      return listing;
     },
     async quota(launch) {
       try {

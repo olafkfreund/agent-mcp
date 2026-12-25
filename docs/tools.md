@@ -79,6 +79,10 @@ version: `model`, `guard` and, for agy on ACP, `acp`, each `ok`, `failed`,
 `missing` or `not_needed` (a tested version, an ACP backend's model, or no
 guard command) (#124).
 
+`models`, `efforts`, `model_efforts`, `model_tiers`, `modes` and `agents` can be
+up to a minute old; a failed listing, or one without models, is asked again.
+`available`, `version` and `problems` are read at each call.
+
 `server` has `version`, `stale`, `config_error?`, `notice?` and `waiting_on`.
 `notice` names each enabled backend with a `missing` or `failed` probe and the
 command that fixes it: `agent-mcp doctor --probe-if-changed`, or

@@ -2215,3 +2215,14 @@ test("deep dive start: a Codex that does not answer fails the run as backend_sta
     assert.match(String(result.error), /^backend_start_timeout/);
   }
 });
+
+test("deep dive listing: a probe shares a model listing that is under way", { timeout: 20_000 }, async (t) => {
+  // The sleep keeps the listing open until --version has answered.
+  const fake = await harness(t, recorded.slice(0, threadStart), { fakeFlags: ["--sleep", "1000"] });
+  const sessions = async () => (await fake.messages()).filter(({ method }) => method === "initialize").length;
+  const [probe] = await Promise.all([fake.adapter.probe(), fake.adapter.describe()]);
+  assert.equal(probe.available, true);
+  assert.equal(await sessions(), 1);
+  assert.equal((await fake.adapter.probe()).available, true);
+  assert.equal(await sessions(), 2);
+});

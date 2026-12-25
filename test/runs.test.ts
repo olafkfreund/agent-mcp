@@ -6551,3 +6551,27 @@ test("a reviewed run's final write that hangs frees the worktree within a second
   assert.equal((await metaOf(stateDir, parentId)).state, "succeeded");
   assert.equal(existsSync(join(stateDir, "active", parentId)), false, "the marker is gone");
 });
+
+test("deep dive listing: a listing is kept for a minute, a failed or empty one is asked again", async (t) => {
+  const { stateDir } = await setup(t, fakeAdapter());
+  let now = Date.now();
+  const manager = new RunManager({ config, adapters: new Map(), stateDir, now: () => now, reconcileOnStart: false });
+  const listings: (string[] | undefined)[] = [undefined, [], ["a"], ["b"]];
+  let asked = 0;
+  const adapter: Adapter = {
+    ...fakeAdapter(),
+    async describe() {
+      const models = listings[asked++];
+      if (!models) throw new Error("listing failed");
+      return { models, efforts: [], modes: [], agents: [] };
+    },
+  };
+  await assert.rejects(manager.info(adapter), /listing failed/);
+  assert.deepEqual((await manager.info(adapter)).models, []);
+  assert.deepEqual((await manager.info(adapter)).models, ["a"]);
+  now += 59_999;
+  assert.deepEqual((await manager.info(adapter)).models, ["a"]);
+  now += 1;
+  assert.deepEqual((await manager.info(adapter)).models, ["b"]);
+  assert.equal(asked, 4);
+});
