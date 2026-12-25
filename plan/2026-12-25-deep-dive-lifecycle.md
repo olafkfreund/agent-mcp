@@ -405,6 +405,10 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - Step 2: one test more than named: "a server stop writes a final record that could not be written before". The batch test runs
   twice, with the write failing at the first and at the last member. `poll()` also reads the event log again while the record
   is unsaved, so the last events are not missed. `run.persisted` stays unset, so `on_finish` runs when the record is written.
+- Step 3: `selfOwner()` also leaves the start time `null` when reading it throws, where the callers threw before; such an owner is
+  `unknown`, so never taken for dead. `releaseLock()` opens the lock without following a symlink or waiting on a pipe.
+- Step 3: three checks more than named: `selfOwner()` itself, a prune owner that keeps the three values, and a cleanup journal of
+  another namespace that is not recovered. Two whole-owner comparisons in `test/runs.test.ts` now expect `selfOwner()`.
 
 ## Evidence
 
@@ -412,6 +416,8 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 - 1: `node --test test/runs.test.ts` → 328 pass, 0 fail; `node --test --test-name-pattern="#159" test/agy-acp.test.ts` → 15 pass, 0 fail; `server`, `follow` and `notify` test files → 72, 14 and 5 pass, 0 fail; lint and both `tsc --noEmit` clean
 - 2 red: `node --test --test-name-pattern="fails twice|server stop writes|still names its runs" test/runs.test.ts`, `src/runs.ts` with the step's behaviour taken out → 4 failed: status `running` instead of `failed`, the record still `running` after a shutdown, members `pending` without a `run_id`
 - 2: `node --test test/runs.test.ts` → 332 pass, 0 fail; `server`, `follow`, `notify`, `active` and `prune-claims` test files → 72, 14, 5, 13 and 15 pass, 0 fail; lint and both `tsc --noEmit` clean
+- 3 red: `node --test test/policy.test.ts` and `node --test --test-name-pattern="another PID namespace" test/runs.test.ts`, `src/policy.ts` with a `selfOwner()` that only has pid and start time → 5 failed: `alive`/`gone` instead of `unknown`, the three values missing, no marker suffix, the second run's lock removed, and the `unshare` reader's implement run `running` instead of `worktree_locked`
+- 3: `policy`, `prune-claims`, `worktrees`, `probes` and `runs` test files → 26, 15, 108, 10 and 333 pass, 0 fail, none skipped (the `unshare` test ran); `active`, `process-scan`, `server`, `cli` and `package` → 13, 14, 72, 67 and 8 pass, 0 fail; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

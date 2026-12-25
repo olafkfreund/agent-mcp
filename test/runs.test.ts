@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { execFile, fork, spawn } from "node:child_process";
+import { execFile, fork, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type RunEvent, type RunSpec } from "../src/backends/types.ts";
 import { configSchema, loadConfig } from "../src/config.ts";
-import { capFor, processIdentity, resolveModel } from "../src/policy.ts";
+import { capFor, processIdentity, resolveModel, selfOwner } from "../src/policy.ts";
 import { FINDINGS_SCHEMA, RunManager, captureDiff, failureHint, resultWire, type Meta, type RunRequest, type RunState } from "../src/runs.ts";
 import { atomicMeta, readJson } from "../src/run-store.ts";
 import { CLEANUP_TOKEN_MS, saveCleanupToken, useCleanupToken } from "../src/cleanup.ts";
@@ -370,7 +370,7 @@ test("a refused run retains only metadata and is excluded from usage reports", a
     run_id, request: { backend: "agy", kind: "ask", cwd: await realpath(request.cwd), role: "explorer", timeout_s: config.policy.default_timeout_s },
     model: "", state: "failed", reason: "backend_unverified", refused: true, gate,
     created_at: meta.created_at, finished_at: meta.created_at,
-    owner: { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null }, server_id: "first",
+    owner: selfOwner(), server_id: "first",
   });
   const listed = await manager.list(deadline());
   assert.equal(listed.length, 1);
@@ -1135,6 +1135,39 @@ for (const leaderGone of [false, true]) test(`reconciliation terminates an orpha
   await keepAlive;
 });
 
+const UNSHARE = ["--user", "--pid", "--fork", "--mount-proc"];
+test("a reader in another PID namespace leaves a live run alone", {
+  skip: !linux || spawnSync("unshare", [...UNSHARE, "true"]).status !== 0,
+}, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const { root, cwd, manager, stateDir, request } = await setup(t, adapter);
+  const implement = { ...request, kind: "implement", cwd: await linkedWorktree(root, cwd) } satisfies RunRequest;
+  const id = idOf(await manager.start(implement, deadline()));
+  await until(() => attempts.length, (count) => count === 1);
+  await statusIs(manager, id, "running");
+  const files = [join(stateDir, "runs", id, "meta.json"), join(stateDir, "active", id), (await metaOf(stateDir, id)).worktree_lock as string];
+  const read = () => Promise.all(files.map((path) => readFile(path, "utf8").catch(() => "missing")));
+  const before = await read();
+  const module = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const script = `
+    import { RunManager } from ${module("../src/runs.ts")};
+    import { fakeAdapter } from ${module("./fake-adapter.ts")};
+    const [stateDir, config, request] = process.argv.slice(1);
+    const manager = new RunManager({ config: JSON.parse(config), adapters: new Map([["agy", fakeAdapter()]]), stateDir });
+    await manager.reconcile();
+    const started = await manager.start(JSON.parse(request), { deadlineAt: Date.now() + 20_000 });
+    process.stdout.write(JSON.stringify(started), () => process.exit(0));
+  `;
+  const { stdout } = await exec("unshare", [
+    ...UNSHARE, process.execPath, "--input-type=module", "-e", script, stateDir, JSON.stringify(config), JSON.stringify(implement),
+  ], { env: { PATH: process.env.PATH, HOME: root, XDG_STATE_HOME: root }, timeout: 30_000 });
+  assert.equal(JSON.parse(stdout).reason, "worktree_locked", stdout);
+  assert.deepEqual(await read(), before);
+  attempts[0]!.end(SUCCESS);
+  await until(async () => (await metaOf(stateDir, id)).state, (state) => state !== "running");
+  assert.equal(existsSync(files[2]!), false);
+});
+
 test("implement takes a worktree lock, rejects concurrent access and replaces a stale lock", { skip: !linux }, async (t) => {
   const adapter = fakeAdapter({ args: ["--replay", replay, "--sleep", "250"] });
   const start = adapter.start;
@@ -1153,7 +1186,7 @@ test("implement takes a worktree lock, rejects concurrent access and replaces a 
   const input = { ...request, cwd: linked, kind: "implement" };
   const id = idOf(await manager.start(input, deadline()));
   const lockOwner = JSON.parse(await readFile(lock, "utf8"));
-  assert.deepEqual(lockOwner, { pid: process.pid, start_time: processIdentity(process.pid)!.start_time, run_id: id });
+  assert.deepEqual(lockOwner, { ...selfOwner(), run_id: id });
   const refused = await manager.start(input, deadline());
   assert.deepEqual(refused, { run_id: idOf(refused), state: "failed", reason: "worktree_locked", refused: true });
   await statusIs(manager, id, "succeeded");

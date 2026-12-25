@@ -13,7 +13,7 @@ import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
   capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, LAUNCH_REFUSALS, ownerGone, PolicyError, versionAtLeast,
-  IMAGES_LIMIT, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, snapshot, verdict,
+  IMAGES_LIMIT, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, selfOwner, snapshot, verdict,
   type ProcessOwner, type SchemaMatch, type Snapshot,
 } from "./policy.ts";
 import { fileIdentity } from "./binary.ts";
@@ -462,7 +462,7 @@ export class RunManager {
     this.writeMeta = options.writeMeta ?? atomicMeta;
     this.unsavedRetryMs = options.unsavedRetryMs ?? 30_000;
     this.readMeta = options.readMeta ?? ((id) => this.meta(id));
-    this.owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
+    this.owner = selfOwner();
     this.ready = options.createStore === false ? Promise.resolve()
       : mkdir(this.directory, { recursive: true, mode: 0o700 }).then(() => chmod(this.directory, 0o700));
     // Inspection reconciles by default. A report counts only already-published terminal records.

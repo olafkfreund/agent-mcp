@@ -484,6 +484,18 @@ itself failed.
 processes (`hidepid`), or the record of the run that held the lock, or of its review, cannot be read. `agent-mcp doctor`
 warns about unreadable records and names their folder. Repair or remove the record once no agent works there.
 
+It is the answer too when the lock was taken in another container (PID namespace) or on another machine, because a
+process id means nothing there. A server that died in a container therefore keeps its lock after the container restarts.
+Once no server and no agent uses the worktree, run this from the worktree. It prints the lock, whose `run_id` names the
+run, and removes it.
+
+```sh
+git_dir=$(git rev-parse --absolute-git-dir) && cat -- "$git_dir/agent-mcp.lock" && rm -- "$git_dir/agent-mcp.lock"
+```
+
+Then remove that run's folder, `runs/<run_id>` in the state directory, with its log and answer: its record would stay
+`running` otherwise. The next recovery pass removes its marker in `active/`.
+
 For `worktree_locked` caused by an abandoned empty recovery directory, first
 confirm that no agent-mcp server is using it. Run this from the affected
 worktree.

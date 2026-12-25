@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { guardHash } from "../src/probes.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,8 +14,8 @@ import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
 import {
-  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
-  verdict,
+  acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, selfOwner, snapshot,
+  verdict, withReapLock,
   openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
@@ -459,6 +459,93 @@ test("ownerState distinguishes live, gone and unknown owners", { skip: process.p
   child.stdin.end();
   assert.deepEqual(await exited, [0, null]);
   assert.equal(ownerState({ pid, start_time: childStart }), "gone");
+});
+
+test("an owner from another PID namespace or machine is not judged by its pid", { skip: process.platform !== "linux" }, () => {
+  const live = { pid: process.pid, start_time: processIdentity(process.pid)!.start_time! };
+  const dead = { ...live, start_time: "0" };
+  const here = { boot: "b1", ns: "n1", machine: "m1" };
+  type Where = Partial<typeof here>;
+  // "pid": the answer follows the process, as for an owner without the three values.
+  const cases: [string, Where, Where, "pid" | "gone" | "unknown"][] = [
+    ["an older record", {}, here, "pid"],
+    ["the same place", here, here, "pid"],
+    ["the same place, a machine id on one side", { boot: "b1", ns: "n1" }, here, "pid"],
+    ["another namespace", { ...here, ns: "n2" }, here, "unknown"],
+    ["a namespace only in the record", here, { boot: "b1", machine: "m1" }, "unknown"],
+    ["a namespace only here", { boot: "b1", machine: "m1" }, here, "unknown"],
+    ["a boot only in the record", here, { ns: "n1", machine: "m1" }, "unknown"],
+    ["a boot only here", { ns: "n1", machine: "m1" }, here, "unknown"],
+    ["no boot on either side", { ns: "n1" }, { ns: "n1" }, "pid"],
+    ["no boot on either side, another namespace", { ns: "n2" }, { ns: "n1" }, "unknown"],
+    ["this machine before a restart", { ...here, boot: "b0" }, here, "gone"],
+    ["this machine before a restart, another namespace", { ...here, boot: "b0", ns: "n2" }, here, "gone"],
+    ["another boot, no machine on either side", { boot: "b0", ns: "n1" }, { boot: "b1", ns: "n1" }, "pid"],
+    ["another machine", { boot: "b0", ns: "n1", machine: "m2" }, here, "unknown"],
+    ["another boot, a machine only in the record", { ...here, boot: "b0" }, { boot: "b1", ns: "n1" }, "unknown"],
+    ["another boot, a machine only here", { boot: "b0", ns: "n1" }, here, "unknown"],
+  ];
+  for (const [name, record, self, expected] of cases) {
+    assert.deepEqual([live, dead].map((owner) => ownerState({ ...owner, ...record }, { ...live, ...self })),
+      expected === "pid" ? ["alive", "gone"] : [expected, expected], name);
+  }
+});
+
+test("selfOwner names the boot, the PID namespace and a hash of the machine id", { skip: process.platform !== "linux" }, () => {
+  const read = (path: string) => { try { return readFileSync(path, "utf8").trim() || undefined; } catch { return undefined; } };
+  const machine = read("/etc/machine-id");
+  assert.deepEqual(selfOwner(), {
+    pid: process.pid, start_time: processIdentity(process.pid)!.start_time,
+    boot: read("/proc/sys/kernel/random/boot_id"), ns: readlinkSync("/proc/self/ns/pid"),
+    ...(machine && { machine: createHash("sha256").update(`agent-mcp:${machine}`).digest("hex").slice(0, 32) }),
+  });
+});
+
+test("a .reap marker names its owner's boot, namespace and machine", { skip: process.platform !== "linux" }, async (t) => {
+  const root = await scratch(t);
+  const lock = join(root, "agent-mcp.lock");
+  const { start_time, boot, ns, machine } = selfOwner();
+  const suffix = (from: string | undefined, space = ns?.replace(/\D/g, "")) => `.${from ?? "-"}.${space}.${machine ?? "-"}`;
+  let names: string[] = [];
+  assert.equal(withReapLock(lock, () => { names = readdirSync(`${lock}.reap`); return true; }), true);
+  assert.equal(names.length, 1);
+  assert.ok(names[0]!.startsWith(`${process.pid}-${start_time}-`) && names[0]!.endsWith(suffix(boot)), names[0]);
+  for (const [name, start, end, taken] of [
+    ["older form, live", start_time, "", false],
+    ["older form, dead", "0", "", true],
+    ["live", start_time, suffix(boot), false],
+    ["dead", "0", suffix(boot), true],
+    ["dead here, but from another namespace", "0", suffix(boot, "1"), false],
+    ["dead here, but its boot is not known", "0", suffix(undefined), false],
+    ["before a restart", start_time, suffix(randomUUID()), machine !== undefined],
+    ["damaged", "0", ".x", false],
+  ] as const) {
+    await rm(`${lock}.reap`, { recursive: true, force: true });
+    mkdirSync(`${lock}.reap`);
+    writeFileSync(join(`${lock}.reap`, `${process.pid}-${start}-${randomUUID()}${end}`), "");
+    assert.equal(withReapLock(lock, () => true), taken, name);
+  }
+});
+
+test("a release leaves a lock that someone else took", { skip: process.platform !== "linux" }, async (t) => {
+  const { cwd } = await repo(t);
+  const lock = join(await git(cwd, "rev-parse", "--absolute-git-dir"), "agent-mcp.lock");
+  const take = async (run_id: string) => {
+    const workspace = await checkWorkspace("implement", cwd, defaults, { ...selfOwner(), run_id });
+    assert.ok(!workspace.workspace_unverified && workspace.release);
+    return workspace.release;
+  };
+  const first = await take("first");
+  await rm(lock);
+  const second = await take("second");
+  await first();
+  assert.equal(JSON.parse(await readFile(lock, "utf8")).run_id, "second");
+  await second();
+  await assert.rejects(readFile(lock), { code: "ENOENT" });
+  // A lock that is already gone is no error.
+  const third = await take("third");
+  await rm(lock);
+  await third();
 });
 
 test("a live owner hidden by procfs keeps its worktree lock", { skip: process.platform !== "linux" }, async (t) => {

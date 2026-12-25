@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
 import { worktreeRoot, type Config } from "./config.ts";
-import { acquireLock, checkProtected, git, lockHeld, ownerState, processIdentity, OFFLINE, PolicyError } from "./policy.ts";
+import { acquireLock, checkProtected, git, lockHeld, ownerState, OFFLINE, PolicyError, selfOwner } from "./policy.ts";
 import { scanTree } from "./process-scan.ts";
 import { capture, compare, fsyncDir, fsyncPublish, hiddenIndexEdits, readRestoreHead, refusals, resolvedParent, savedIndexMatches, writeRestoreMd } from "./worktree-patches.ts";
 import { validId } from "./states.ts";
@@ -654,7 +654,11 @@ const journalItem = z.discriminatedUnion("kind", [
   journalRemoval.extend({ kind: z.literal("remove-dirty"), to: z.string() }),
 ]);
 const journalSchema = z.object({
-  owner: z.object({ pid: z.number(), start_time: z.string().nullable() }), items: z.array(journalItem),
+  owner: z.object({
+    pid: z.number(), start_time: z.string().nullable(),
+    boot: z.string().optional(), ns: z.string().optional(), machine: z.string().optional(),
+  }),
+  items: z.array(journalItem),
 });
 type JournalItem = z.infer<typeof journalItem>;
 type DirtyJournalItem = Extract<JournalItem, { kind: "remove-dirty" }>;
@@ -1071,8 +1075,7 @@ export async function cleanConfirmed(
           ...(item.kind !== "drop" && { common_dir, gitDir: gitDirByRunId.get(item.run_id), branch, marker }),
           ...(item.kind === "remove-dirty" && paths(item)) };
       });
-      const owner = { pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null };
-      await fsyncPublish(join(journal, "journal.json"), JSON.stringify({ owner, items: entries }));
+      await fsyncPublish(join(journal, "journal.json"), JSON.stringify({ owner: selfOwner(), items: entries }));
       await hooks?.afterJournal?.(dirty[0].run_id);
     }
 
