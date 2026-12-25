@@ -371,9 +371,19 @@ data changes format. An owner can get the old Claude behaviour without a revert 
 
 ## Deviations
 
-None yet.
+- Step 1: `gitEnv()` drops `PATH` when no absolute entry is left, where `notify.ts` keeps an empty one. With `PATH=""` the lookup runs
+  `./git` from the current folder (measured); with no `PATH` it uses the system's default folders.
+- Step 1: `test/runs.test.ts` ("the run's git diff commands disable hooks and fsmonitor") pinned the exact options of `GIT_SAFE`; its
+  pattern now requires `safe.bareRepository=explicit` too. `test/codex.test.ts` gained a test for the changed git check in `codex.ts`.
 
 ## Evidence
+
+- 1 red: `node --test --test-name-pattern "shaped like|looked up through" test/policy.test.ts` (old src) → 2 fail ("the committed filter ran",
+  "a git from "./node_modules/.bin" ran"); `node --test --test-name-pattern "relative PATH" test/codex.test.ts` (old src) → 1 fail. The
+  bare-clone test in `test/worktrees.test.ts` guards against a regression: it passes on the old src, and fails when `OWN_GIT_DIR` is
+  taken out of any one of its ten calls.
+- 1: `node --test` per file: policy 24 pass, worktrees 108, diff 10, project 8, worktree-patches 13, codex 114 (1 skipped), runs 321, cli 67,
+  cleanup 13, package 8, denials 5; no failures. `npm run lint` and both `npx tsc --noEmit` clean.
 
 ## Review triage
 

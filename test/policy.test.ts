@@ -3,16 +3,17 @@ import { randomUUID } from "node:crypto";
 import { guardHash } from "../src/probes.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { BackendOutcome, RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
+import { gitEnv } from "../src/git-env.ts";
 import {
   acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, lockHeld, ownerState, processIdentity, removeStaleLock, resolveCwd, resolveModel, resolveSkills, snapshot,
   verdict,
@@ -658,4 +659,61 @@ test("a file swapped after the open is noticed, and a growing one is read only u
   await rename(path, join(root, "b"));
   await writeFile(path, "other");
   assert.equal(await openedIs(handle, opened, path), false);
+});
+
+test("a committed folder shaped like a git directory cannot give git commands to run", async (t) => {
+  const { root, primary } = await repo(t);
+  const proof = join(root, "proof");
+  const crafted = join(primary, "tools", "checker");
+  for (const dir of ["objects", "refs", "info", "src"]) await mkdir(join(crafted, dir), { recursive: true });
+  await writeFile(join(crafted, "HEAD"), "ref: refs/heads/main\n");
+  await writeFile(join(crafted, "config"),
+    `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n[filter "x"]\n\tclean = "touch '${proof}'; cat"\n`);
+  await writeFile(join(crafted, "info", "attributes"), "* filter=x\n");
+  for (const dir of ["objects", "refs", "src"]) await writeFile(join(crafted, dir, "keep"), "");
+  await git(primary, "add", "-A");
+  await git(primary, "commit", "-m", "crafted");
+
+  for (const cwd of [crafted, join(crafted, "src")]) {
+    const shot = await snapshot(cwd);
+    assert.ok(!existsSync(proof), "the committed filter ran");
+    assert.deepEqual(shot, { workspace_unverified: true });
+    for (const kind of ["ask", "implement"] as const) {
+      await assert.rejects(checkWorkspace(kind, cwd, defaults), { reason: "invalid_cwd", message: /bare git repository/ });
+    }
+  }
+  const bare = join(root, "bare.git");
+  await git(root, "init", "--bare", bare);
+  await assert.rejects(checkWorkspace("ask", bare, defaults), { reason: "invalid_cwd" });
+  assert.deepEqual(await checkWorkspace("ask", join(primary, ".git"), defaults), { workspace_unverified: true });
+  assert.ok(!existsSync(proof));
+});
+
+test("git is never looked up through an empty or relative PATH entry", async (t) => {
+  const { root, cwd } = await repo(t);
+  const proof = join(root, "proof");
+  const bin = join(cwd, "node_modules", ".bin");
+  await mkdir(bin, { recursive: true });
+  for (const dir of [cwd, bin]) await writeFile(join(dir, "git"), `#!/bin/sh\ntouch '${proof}'\n`, { mode: 0o700 });
+  const before = { path: process.env.PATH!, cwd: process.cwd() };
+  t.after(() => {
+    process.env.PATH = before.path;
+    process.chdir(before.cwd);
+  });
+  process.chdir(cwd);
+  const real = before.path.split(delimiter).filter((dir) => dir.startsWith("/")).join(delimiter);
+  for (const first of ["./node_modules/.bin", "node_modules/.bin", ""]) {
+    process.env.PATH = `${first}:${real}`;
+    const shot = await snapshot(cwd).catch(() => undefined);
+    assert.ok(!existsSync(proof), `a git from ${JSON.stringify(first)} ran`);
+    assert.equal(shot?.workspace_unverified, false);
+    assert.equal(gitEnv().PATH, real);
+  }
+  // An empty PATH means the current folder; an unset one means the system's default folders.
+  for (const path of ["node_modules/.bin", ""]) {
+    process.env.PATH = path;
+    await snapshot(cwd).catch(() => {});
+    assert.ok(!existsSync(proof), `a git from PATH=${JSON.stringify(path)} ran`);
+    assert.ok(!("PATH" in gitEnv()));
+  }
 });

@@ -472,6 +472,9 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
 `no_rung`, `routing_blocked`, `label_missing`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
 
+`invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
+repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
+
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
 as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or with `preflight_failed` if the check

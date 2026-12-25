@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
-import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
+import { childEnv, git, stripSecrets, toolAllowed } from "../policy.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
 import { toolName } from "../states.ts";
@@ -910,8 +910,7 @@ async function startExec(
 ): Promise<RunHandle> {
   const native = spec.kind === "review" && !spec.output_schema;
   const launchOptions = { cwd: spec.cwd, env: spec.env };
-  const inGit = await exec("git", ["rev-parse", "--is-inside-work-tree"], launchOptions)
-    .then(({ stdout }) => stdout.trim() === "true", () => false);
+  const inGit = await git(spec.cwd, ["rev-parse", "--is-inside-work-tree"]).then((out) => out === "true", () => false);
   const last = join(spec.runDir, "last.md");
   const schema = join(spec.runDir, "schema.json");
   if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });

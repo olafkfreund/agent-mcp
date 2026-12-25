@@ -1677,3 +1677,54 @@ test("#182 a state directory resolving inside another tree of the batch keeps di
   assert.ok(!items.some((item) => item.kind === "remove-dirty"));
   assert.deepEqual(await readdir(other.path), [".git", ".gitignore", "tracked.txt"].sort());
 });
+
+test("a worktree made from a linked worktree of a bare clone is cleaned, restored and recovered", { skip: !linux }, async (t) => {
+  const context = await cleaning(t);
+  const { root, stateDir, config, commit } = context;
+  const bare = join(root, "bare.git");
+  const source = join(root, "linked");
+  await git(root, "clone", "--bare", context.source, bare);
+  await git(bare, "worktree", "add", source, "main");
+  const create = (base = "HEAD", runId = "bare0000-1") =>
+    createWorktree({ source, runId, kind: "implement", base, config, stateDir });
+
+  const merged = await create("HEAD", "merged00-1");
+  await commit(merged.path);
+  await git(source, "merge", "--no-ff", "-m", "merge", merged.branch);
+  const gone = await create("HEAD", "gone0000-1");
+  await rm(gone.path, { recursive: true });
+  await git(bare, "worktree", "prune");
+  const clean = await cleanWorktrees({ stateDir, config });
+  const cleaned = await cleanConfirmed({ stateDir, config, token: clean.items });
+  assert.deepEqual(cleaned.removed, [{ path: merged.path, branchKept: false }]);
+  assert.deepEqual(cleaned.dropped, [gone.path]);
+  assert.deepEqual(cleaned.failures, []);
+
+  // Two trees with work: one is saved and removed, the other changes late and moves back.
+  const late = await create("HEAD", "dirty-01");
+  const dirty = await create("HEAD", "dirty-02");
+  for (const { path } of [late, dirty]) await writeFile(join(path, "work"), "saved in patch");
+  const args = { stateDir, config, now: Date.now() + 30 * DAY };
+  const { items } = await cleanWorktrees({ ...args, includeDirty: true });
+  const result = await cleanConfirmed({ ...args, token: items, hooks: { afterMove: async (id) => {
+    if (id !== "dirty-02") return;
+    const parent = dirname(late.path);
+    const name = (await readdir(parent)).find((entry) => entry.startsWith(".agent-mcp-removing-dirty-01-"))!;
+    await writeFile(join(parent, name, "work"), "late edit");
+  } } });
+  assert.equal(result.refused, undefined);
+  assert.deepEqual(result.removed.map(({ path, branchKept }) => [path, branchKept]), [[dirty.path, false]]);
+  assert.deepEqual(result.failures.map(({ path }) => path), [late.path]);
+  assert.equal(await readFile(join(late.path, "work"), "utf8"), "late edit");
+
+  // Interrupted cleanups: an unchanged tree is removed, an edited one moves back.
+  for (const [sequence, edited] of [[1, false], [2, true]] as const) {
+    const { path, to, args: recovery, move, mark } = await recoveryFixture(t, { ...context, source, create }, sequence);
+    await move();
+    await mark();
+    if (edited) await writeFile(join(to, "work"), "late edit");
+    const preview = await cleanWorktrees(recovery);
+    assert.deepEqual((await cleanConfirmed({ ...recovery, token: preview.items })).failures, []);
+    assert.deepEqual([existsSync(to), existsSync(path)], [false, edited]);
+  }
+});

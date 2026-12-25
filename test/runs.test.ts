@@ -3473,7 +3473,7 @@ test("the run's git diff commands disable hooks and fsmonitor (#59)", { skip: !l
   const started = await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 3 }, deadline());
   assert.equal(started.state, "succeeded", JSON.stringify(started));
   const lines = (await readFile(log, "utf8")).split("\n");
-  const safe = /^-C \S+ -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false diff /;
+  const safe = /^-C \S+ -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c safe\.bareRepository=explicit diff /;
   for (const command of ["diff --name-status", "diff --no-ext-diff --no-textconv"]) {
     const found = lines.filter((line) => line.includes(command));
     assert.equal(found.length, 1, command);

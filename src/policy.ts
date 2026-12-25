@@ -356,8 +356,14 @@ export async function resolveReadDirs(dirs: string[], cwd: string, config: Confi
 
 const exec = promisify(execFile);
 
-/** Hooks and fsmonitor off for every git command: a repository can point core.hooksPath at committed files (#34). */
-export const GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+/**
+ * Hooks and fsmonitor off for every git command: a repository can point core.hooksPath at committed files (#34).
+ * No bare repository found by looking: a committed folder with HEAD, objects and refs would give git its config.
+ */
+export const GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"];
+
+/** First in the arguments of a call that runs in a git directory agent-mcp recorded, which may be a bare repository. */
+export const OWN_GIT_DIR = ["-c", "safe.bareRepository=all"];
 
 /** For a dry run (#65): a partial clone must not fetch a missing object, which writes a pack. Older git ignores it. */
 export const OFFLINE = { GIT_NO_LAZY_FETCH: "1" } as const;
@@ -375,12 +381,13 @@ export async function git(cwd: string, args: string[], index?: string, extra?: R
   return stdout.replace(/\n$/, "");
 }
 
-async function insideWorktree(cwd: string): Promise<boolean> {
+async function insideWorktree(cwd: string): Promise<boolean | "bare"> {
   try {
     return (await git(cwd, ["rev-parse", "--is-inside-work-tree"])) === "true";
   } catch (error) {
     const { code, stderr } = error as { code?: number; stderr?: string };
     if (code === 128 && stderr?.startsWith("fatal: not a git repository ")) return false;
+    if (code === 128 && stderr?.startsWith("fatal: cannot use bare repository ")) return "bare";
     throw error;
   }
 }
@@ -413,6 +420,7 @@ export async function checkWorkspace(
   if (!(await stat(cwd)).isDirectory()) throw new PolicyError("invalid_cwd", "cwd must be a directory");
   await access(cwd, constants.R_OK | constants.X_OK);
   const inGit = await insideWorktree(cwd);
+  if (inGit === "bare") throw new PolicyError("invalid_cwd", "cwd is inside a bare git repository, or a folder shaped like one");
   if (kind !== "implement") {
     return inGit ? { workspace_unverified: false } : { workspace_unverified: true };
   }
@@ -473,7 +481,7 @@ export async function acquireLock(
 
 /** `exclude`: paths agent-mcp copied or linked into a created worktree, never part of the run's tree (#34). */
 export async function snapshot(cwd: string, exclude: string[] = []): Promise<Snapshot> {
-  if (!(await insideWorktree(cwd))) return { workspace_unverified: true };
+  if ((await insideWorktree(cwd)) !== true) return { workspace_unverified: true };
 
   const [branch, head, realIndex, empty] = await Promise.all([
     git(cwd, ["branch", "--show-current"]),

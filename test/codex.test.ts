@@ -787,6 +787,14 @@ test("Codex exec supports a plain-directory ask, resume, and native review", { t
   }
 });
 
+test("Codex exec never asks a git from a relative PATH entry about the checkout", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t, [], { mode: "exec", execEvents });
+  await writeFile(join(fake.cwd, "git"), "#!/bin/sh\ntouch git-ran\n", { mode: 0o700 });
+  const handle = await fake.start({ env: { ...fake.spec.env, PATH: `.:${process.env.PATH}` } });
+  assert.equal((await handle.done).status, "succeeded");
+  assert.ok(!fake.exists("git-ran"));
+});
+
 test("A Codex exec review with a schema runs as a plain exec turn", { timeout: 20_000 }, async (t) => {
   const fake = await harness(t, [], { mode: "exec", execEvents: [
     { type: "item.completed", item: { type: "agent_message", text: '{"answer":"ok"}' } },

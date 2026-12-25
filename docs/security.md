@@ -48,6 +48,12 @@ owner-only directory. Treat each answer as advice that needs verification.
 - `cwd` must be absolute and exist. It is resolved through symlinks first, then
   refused if it lies under a `protected_paths` entry. A protected path that
   can't be resolved blocks every run.
+- A `cwd` inside a bare git repository is refused with `invalid_cwd`, for every
+  kind. A repository can commit a folder shaped like one (`HEAD`, `objects`,
+  `refs` and a `config`), and git run there would take its configuration, with
+  commands to run, from that folder. A linked worktree of a bare repository
+  works as any other. Git older than 2.38 does not know the setting this uses
+  (`safe.bareRepository=explicit`), and the check does nothing there.
 - `implement` needs a linked git worktree, on a branch (not detached) that is
   not protected, with an empty index. A lock file in the worktree allows one
   `implement` run at a time.
@@ -149,7 +155,10 @@ owner-only directory. Treat each answer as advice that needs verification.
 - Every git command agent-mcp runs (creation, snapshots, rollback, clean)
   has `core.hooksPath=/dev/null` and `core.fsmonitor=false`, so committed
   hooks (such as husky's) never run, and drops `GIT_*` and API keys from its
-  environment. Your own git config (global and the checkout's `.git/config`)
+  environment. It also has `safe.bareRepository=explicit` (see section 1),
+  except where it runs in the git directory a worktree's record names. `git`
+  itself is looked up only in the absolute entries of `PATH`, so a `git` in
+  the checkout never runs. Your own git config (global and the checkout's `.git/config`)
   is trusted, as for any `implement` run: filters and other drivers it
   configures still run.
 - `worktrees.copy` and `worktrees.symlink` come only from your config. A
