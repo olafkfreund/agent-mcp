@@ -225,7 +225,8 @@
         "type": "string",
         "enum": [
           "event",
-          "terminal"
+          "terminal",
+          "any"
         ]
       }
     },

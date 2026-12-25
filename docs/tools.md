@@ -335,8 +335,8 @@ contract, because Codex's native review takes no output schema (#59).
 ### run_status
 
 Input: `run_id`, `after_event?` (cursor), `wait_s?` (0 to 50, default 20),
-`until?` (`event`, the default, or `terminal`). A waiting call may see a state
-change up to 250 ms after it happens.
+`until?` (`event`, the default, `terminal` or `any`). A waiting call may see a
+state change up to 250 ms after it happens.
 
 Output: `run_id`, `state`, `reason?`, `after_event` (pass it back),
 `events` (time and type, from at most 100 log lines per call; tool events add a
@@ -348,6 +348,13 @@ chained review, once it exists), `service_tier?` (the requested Codex tier),
 With `until: "terminal"` and no `after_event`, `events` is empty and
 `after_event` is the number of lines in the log. Pass `after_event: 0` to read
 from the start.
+
+`until: "any"` waits as `terminal` does, and also answers when another run
+finishes or its notice is already waiting: `finished` names that run
+([Finished runs in replies](#finished-runs-in-replies)) and the rest describes
+the run you asked for, which may still be running. It covers runs of this
+server only. Of two such waits at once, one may answer without `finished`,
+because the other took the notice.
 
 - `waiting_on` (#66), on a `queued` run only, names the limit it waits on,
   the first that applies in this order: `global` (the server is at

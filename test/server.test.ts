@@ -1530,6 +1530,50 @@ test("a cancelled call keeps its finish notices, and a cancelled run_start keeps
   await announcedOnce(second.run_id);
 });
 
+test("until any answers when another run of this server finishes", { timeout: 30_000 }, async (t) => {
+  const { call, request, read } = await setup(t, {
+    fakes: [fake("claude", { args: ["--sleep", "60000"] }), fake("codex", { startDelayMs: 700 })],
+  });
+  const slow = (await call("run_start", request("claude"))).run_id as string;
+  const startFast = async () => (await call("run_start", request("codex"))).run_id as string;
+  const waitAny = async (run_id: string, wait_s: number) => {
+    const from = performance.now();
+    const status = await call("run_status", { run_id, wait_s, until: "any" });
+    return { status, ms: performance.now() - from, ids: (status.finished ?? []).map((run: Output) => run.run_id) as string[] };
+  };
+  const quiet = async () => {
+    const { status, ms, ids } = await waitAny(slow, 1);
+    assert.deepEqual([status.state, ids], ["running", []]);
+    assert.ok(ms >= 900, `waited only ${ms} ms`);
+  };
+
+  const fast = await startFast();
+  const woken = await waitAny(slow, 4);
+  assert.deepEqual([woken.status.state, woken.status.events, woken.ids], ["running", [], [fast]]);
+  assert.ok(woken.ms < 3_500, `answered after ${woken.ms} ms`);
+  await quiet();
+
+  // A notice queued before the call. Resource reads take no notices.
+  const early = await startFast();
+  while ((await read(`agent-mcp://runs/${early}`)).state !== "succeeded") await sleep(25);
+  await sleep(200);
+  const queued = await waitAny(slow, 4);
+  assert.deepEqual([queued.status.state, queued.ids], ["running", [early]]);
+  assert.ok(queued.ms < 1_500, `answered after ${queued.ms} ms`);
+
+  // Two waits at once: both wake, one carries the notice.
+  const shared = await startFast();
+  const both = await Promise.all([waitAny(slow, 4), waitAny(slow, 4)]);
+  assert.deepEqual(both.flatMap(({ ids }) => ids), [shared]);
+  for (const { ms } of both) assert.ok(ms < 3_500, `answered after ${ms} ms`);
+
+  // The run's own end is its result, not a notice, and wakes no later wait.
+  const own = await waitAny(await startFast(), 4);
+  assert.deepEqual([own.status.state, own.ids], ["succeeded", []]);
+  assert.ok(own.status.result);
+  await quiet();
+});
+
 test("on_finish runs once for a run the server ends on exit, and its deadline outlives the server (#40)", { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
   const box = await mkdtemp(join(tmpdir(), "agent-mcp-finish-"));
   t.after(() => rm(box, { recursive: true, force: true }));

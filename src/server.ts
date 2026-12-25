@@ -346,9 +346,10 @@ type Context = {
   waitingOn: () => { calls: number; held: number; runs: number; preparing: number };
   /**
    * Runs finished since the last final reply, oldest first; taking them empties the queue. `reported` marks a run
-   * a reply already showed as final, so a notice that arrives after it is not shown again (#40).
+   * a reply already showed as final, so a notice that arrives after it is not shown again (#40). `next` resolves
+   * when the next notice is queued.
    */
-  notices: { take(): Fields[]; reported(run_id: string): void };
+  notices: { take(): Fields[]; reported(run_id: string): void; waiting(): boolean; next(): Promise<undefined> };
   /** Counts a tool call from entry until a final reply; `key` parks an input-required reply until released (#28). */
   calls: { enter(id: unknown): void; leave(id: unknown, key?: unknown): void; release(key: unknown): void };
 };
@@ -651,16 +652,22 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
 
   /** The run_result wire shape, shared by run_result and a terminal run_status. */
   tool("run_status",
-    "Poll a run. Waits up to wait_s for new events or a state change; until \"terminal\" waits for the end and a finished run carries its result.",
+    "Poll a run. Waits up to wait_s for new events or a state change; until \"terminal\" waits for the end, \"any\" also for another run's end; a finished run carries its result.",
     z.object({
       run_id: runId, after_event: z.int().nonnegative().optional(), wait_s: waitSeconds.default(20),
-      until: z.enum(["event", "terminal"]).optional(),
+      until: z.enum(["event", "terminal", "any"]).optional(),
     }),
     async ({ run_id, after_event, wait_s, until }, at, ctx) => {
       const run = await manager.get(run_id, { deadlineAt: at });
       if (!run) return unknown(run_id);
       watch(ctx, run_id);
-      const status = await manager.status(run_id, { after_event, wait_s, until, deadlineAt: at })
+      const any = until === "any";
+      const read = (seconds: number) =>
+        manager.status(run_id, { after_event, wait_s: seconds, until: any ? "terminal" : until, deadlineAt: at });
+      // A notice only ends the wait; the reply takes it into `finished`. The poll that lost the race runs on to its
+      // own end, which is harmless: it only reads.
+      const polled = read(any && notices.waiting() ? 0 : wait_s);
+      const status = (any ? await Promise.race([polled, notices.next()]) ?? await read(0) : await polled)
         ?? { run_id, state: run.state, reason: "deadline_exceeded" };
       if ((UNFINISHED as readonly string[]).includes(status.state)) return status;
       const result = await manager.result(run_id, { deadlineAt: at });
@@ -965,8 +972,13 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const queued: Fields[] = [];
   // Runs a reply already showed as final, until their own notice arrives (milliseconds later) or 10 minutes pass.
   const shown = new Map<string, number>();
+  let wake: (value: undefined) => void;
+  const arrival = () => new Promise<undefined>((resolve) => { wake = resolve; });
+  let next = arrival();
   const notices: Context["notices"] = {
     take: () => queued.splice(0),
+    waiting: () => queued.length > 0,
+    next: () => next,
     reported: (run_id) => {
       const now = Date.now();
       for (const [id, at] of shown) if (now - at > 600_000) shown.delete(id);
@@ -979,6 +991,8 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       if (shown.delete(fields.run_id)) return;
       queued.push(fields);
       if (queued.length > 20) queued.shift();
+      wake(undefined);
+      next = arrival();
     },
   });
   let snapshot: ConfigSnapshot = { config, adapters };

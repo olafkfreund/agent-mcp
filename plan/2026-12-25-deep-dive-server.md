@@ -331,6 +331,11 @@ Revert the merge. Records written meanwhile carry a top-level `diff_size`, which
   70 pass, 0 fail; lint and both tsc runs clean. The four new tests failed first: events without a cursor, five unmerged
   entries, no `progress` under a 2 s deadline, and `result` in a running batch. One earlier full run had one failure in "a
   full queue returns promptly" (a `start()` with a 180 ms deadline, under load); it passed alone and in the last run.
+- 8: `node --test test/server.test.ts` 90 pass, 0 fail; `node --test test/package.test.ts test/cli.test.ts test/doctor.test.ts`
+  78 pass, 0 fail; lint and both tsc runs clean. The new test also passed three times alone. In the input schema fixture only
+  the `until` enum changed.
+- 8 red: `node --test --test-name-pattern="until any answers" test/server.test.ts` before the change: refused with `until: Invalid
+  option: expected one of "event"|"terminal"`; with only the enum added, `answered after 4015 ms`, the whole `wait_s: 4`.
 
 ## Review triage
 
