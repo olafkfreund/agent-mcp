@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Client, isInputRequiredResult, type ElicitResult } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { configSchema } from "../src/config.ts";
+import { prepareConfigApply, previewConfig, writeConfigPreview } from "../src/configure.ts";
 import { doctor } from "../src/doctor.ts";
 import { processIdentity } from "../src/policy.ts";
 import { fallbackText, outputSchemas } from "../src/server.ts";
@@ -32,7 +33,8 @@ async function setup(
     env = {} as Record<string, string>, mode = "legacy" as "legacy" | "auto", backendExtra = {} as Record<string, Output>,
     shutdownMs = undefined as number | undefined, serve = {} as Output,
     elicit = undefined as ((message: string) => ElicitResult | Promise<ElicitResult>) | undefined,
-    advertiseForm = Boolean(elicit), clientName = "test" } = {},
+    advertiseForm = Boolean(elicit), /** The declared capability; `{}` means form support too. */ elicitation = { form: {} } as Output,
+    clientName = "test" } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agent-mcp-server-"));
   const cwd = join(root, "workspace");
@@ -62,7 +64,7 @@ async function setup(
   let stderr = "";
   transport.stderr!.on("data", (chunk) => { stderr += chunk; });
   const client = new Client({ name: clientName, version: "0" }, {
-    versionNegotiation: { mode }, capabilities: advertiseForm ? { elicitation: { form: {} } } : undefined,
+    versionNegotiation: { mode }, capabilities: advertiseForm ? { elicitation } : undefined,
   });
   const forms: string[] = [];
   if (elicit) client.setRequestHandler("elicitation/create", ({ params }) => {
@@ -174,6 +176,36 @@ test("run_start reloads policy and agents_list reports invalid config until reco
   assert.equal(valid.server.config_error, undefined);
   assert.deepEqual(valid.backends.map((b: Output) => b.id), ["claude"]);
   assert.equal((await call("run_start", request("claude", { wait_s: 3 }))).state, "succeeded");
+});
+
+test("a config read that failed once is tried again on the next run", { timeout: 15_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-fault-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [fault, flag] = [join(root, "fault.mjs"), join(root, "flag")];
+  await writeFile(fault, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const read = fs.readFileSync;
+    fs.readFileSync = (path, ...rest) => {
+      if (String(path).endsWith("/agent-mcp/config.json") && fs.existsSync(${JSON.stringify(flag)})) {
+        fs.rmSync(${JSON.stringify(flag)});
+        throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+      }
+      return read(path, ...rest);
+    };
+    syncBuiltinESMExports();
+  `);
+  // The long check interval keeps agents_list from reloading, so only run_start does.
+  const { call, request, configPath } = await setup(t, {
+    env: { NODE_OPTIONS: `--import=${fault}` }, serve: { configTtlMs: 60_000 },
+  });
+  await writeFile(configPath, JSON.stringify({ backends: { claude: { enabled: false } } }));
+  await writeFile(flag, "");
+  assert.equal((await call("run_start", request("claude", { wait_s: 4 }))).state, "succeeded", "the old policy stays in force");
+  assert.ok(!existsSync(flag), "the fault was injected");
+  assert.equal((await call("agents_list")).server.config_error, "invalid_config");
+  assert.equal((await call("run_start", request(), undefined, true)).reason, "backend_unavailable");
+  assert.equal((await call("agents_list")).server.config_error, undefined);
 });
 
 test("a stricter config with the same time and size applies to the very next run", async (t) => {
@@ -383,7 +415,84 @@ for (const mode of ["legacy", "auto"] as const) {
     });
     assert.equal(await readFile(server.configPath, "utf8"), changed);
   });
+
+  test(`a bare elicitation capability gets the forms with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+    let answer: ElicitResult = { action: "decline" };
+    const server = await setup(t, { mode, elicitation: {}, elicit: () => answer, config: { policy: { max_depth: 2 } } });
+    const { preview_id, loosening } = await server.call("config_preview", { patch: '{"policy":{"max_depth":1}}' });
+    assert.deepEqual(loosening, []);
+    const original = await readFile(server.configPath, "utf8");
+    assert.equal((await server.call("config_apply", { preview_id })).reason, "owner_action");
+    assert.equal(server.forms.length, 1, "a safe change is confirmed too");
+    assert.equal(await readFile(server.configPath, "utf8"), original);
+    answer = { action: "accept", content: { confirm: true } };
+    assert.ok((await server.call("config_apply", { preview_id })).backup);
+    assert.equal(server.forms.length, 2);
+  });
+
+  test(`guided setup names a broken base instead of asking with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+    const broken = '{"policy":{"max_depth":"two"}}';
+    const server = await setup(t, { mode, elicit: async () => {
+      await writeFile(server.configPath, broken);
+      return { action: "accept", content: { max_depth: 1 } };
+    } });
+    const refused = { reason: "invalid_config", target: server.configPath };
+    assert.deepEqual(await server.call("config_preview"), refused, "broken while the form was open");
+    assert.equal(server.forms.length, 1);
+    assert.deepEqual(await server.call("config_preview"), refused);
+    assert.equal(server.forms.length, 1, "no question about a base that cannot be used");
+  });
 }
+
+test("configuration apply names a file broken after the preview", { timeout: 10_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-overlay-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const overlay = join(root, "overlay.json");
+  await writeFile(overlay, "{}");
+  const server = await setup(t, { env: { AGENT_MCP_CONFIG: overlay }, config: { policy: { max_depth: 2 } } });
+  const { preview_id } = await server.call("config_preview", { patch: '{"policy":{"max_depth":1}}' });
+  const original = await readFile(server.configPath, "utf8");
+  await writeFile(server.configPath, original.slice(0, -1));
+  assert.deepEqual(await server.call("config_apply", { preview_id }), { reason: "invalid_config" });
+  await writeFile(server.configPath, original);
+  await writeFile(overlay, "{SENTINEL");
+  assert.deepEqual(await server.call("config_apply", { preview_id }), { reason: "invalid_config" });
+  assert.equal(await readFile(server.configPath, "utf8"), original);
+  assert.ok(!server.seen.join().includes("SENTINEL"));
+  // The hash is compared before the overlay is read, so a different valid base is still the first answer.
+  await writeFile(server.configPath, '{"policy":{"max_depth":3}}');
+  assert.deepEqual(await server.call("config_apply", { preview_id }), { reason: "target_changed" });
+});
+
+test("a file broken between the confirmation and the write counts as changed", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-write-"));
+  const overlay = join(root, "overlay.json");
+  const target = join(root, "agent-mcp", "config.json");
+  const env = { HOME: root, XDG_CONFIG_HOME: root, XDG_STATE_HOME: join(root, "state"), AGENT_MCP_CONFIG: overlay, AGENT_MCP_DEPTH: "0" };
+  const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
+  t.after(async () => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  Object.assign(process.env, env);
+  await mkdir(dirname(target));
+  const base = '{"policy":{"max_depth":2}}';
+  await writeFile(target, base);
+  await writeFile(overlay, "{}");
+  const { preview_id } = await previewConfig({ policy: { max_depth: 1 } });
+  const prepared = await prepareConfigApply(preview_id!);
+  assert.ok(!("reason" in prepared));
+  for (const path of [target, overlay]) {
+    const good = await readFile(path, "utf8");
+    await writeFile(path, "{");
+    assert.deepEqual(await writeConfigPreview(prepared), { reason: "target_changed" });
+    await writeFile(path, good);
+  }
+  assert.equal(await readFile(target, "utf8"), base);
+});
 
 test("legacy elicitation failures return the owner's command", { timeout: 10_000 }, async (t) => {
   const server = await setup(t, { advertiseForm: true });

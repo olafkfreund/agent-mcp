@@ -274,6 +274,15 @@ function configChange(base: ReturnType<typeof loadRawBase>, patch: unknown, over
   };
 }
 
+/** The parsed base config, or undefined when the file is unreadable or invalid. */
+export function baseConfig(): Config | undefined {
+  try {
+    return configSchema.safeParse(loadRawBase().raw).data;
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+  }
+}
+
 export async function previewConfig(patch: unknown) {
   const target = join(configDir(), "config.json");
   let file = target;
@@ -333,9 +342,15 @@ export async function prepareConfigApply(id: string) {
   const preview = await loadPreview(id);
   if (!preview) return { reason: "preview_expired" } as const;
   const target = join(configDir(), "config.json");
-  const base = loadRawBase();
-  if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" } as const;
-  const overlay = readOverlay();
+  let base, overlay;
+  try {
+    base = loadRawBase();
+    if (sha256(base.bytes) !== preview.sha256_of_base_bytes) return { reason: "target_changed" } as const;
+    overlay = readOverlay();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return { reason: "invalid_config" } as const; // The reason only: the parser's message can quote the file.
+  }
   const change = configChange(base, preview.patch, overlay, target);
   if (!change) return { reason: "invalid_patch" } as const;
   const managed = { reason: "managed", config: settingsJson(redact(change.raw)) } as const;
@@ -362,9 +377,13 @@ export async function writeConfigPreview(
   if (cancelled()) return;
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   if (cancelled()) return;
-  if (!isDeepStrictEqual(readOverlay(), overlay) || sha256(loadRawBase().bytes) !== preview.sha256_of_base_bytes) {
-    return { reason: "target_changed" };
+  let unchanged = false;
+  try {
+    unchanged = isDeepStrictEqual(readOverlay(), overlay) && sha256(loadRawBase().bytes) === preview.sha256_of_base_bytes;
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
   }
+  if (!unchanged) return { reason: "target_changed" };
   const backup = await apply({
     path: target, before: base.bytes.toString("utf8"), after: change.text, snippet: "",
   }, destination, new Date());

@@ -441,8 +441,10 @@ or receive `questions` to ask in chat.
 A successful preview returns `preview_id`, `target`, `managed`, the
 redacted effective `config`, a redacted base `diff`, the `loosening` list
 and `next`. `overlay_overrides` lists any paths where the overlay overrides
-the merged base. An invalid patch returns `invalid_patch`. An unanswered,
-declined or cancelled settings form may return `declined`.
+the merged base. An invalid patch returns `invalid_patch`. An unreadable or
+invalid config file returns `invalid_config` with the file as `target`,
+before any settings form is shown. An unanswered, declined or cancelled
+settings form may return `declined`.
 
 ### config_apply
 
@@ -455,7 +457,8 @@ with the terminal `command` for the owner to run.
 Success returns `backup` if an existing file was replaced. `managed`
 returns redacted base settings as JSON text in `config`. `delegated`
 refuses a child run, `preview_expired` means the preview is missing or older
-than one hour, `target_changed` requires a fresh preview, and
+than one hour, `target_changed` requires a fresh preview,
+`invalid_config` means the base or overlay file cannot be read or parsed, and
 `invalid_patch` means the resulting configuration failed validation.
 See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 

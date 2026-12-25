@@ -309,6 +309,13 @@ None yet.
   the backend's process is gone, the record is `cancelled` and stderr has no unhandled stream error.
 - 2 red: `node --test --test-name-pattern="while stdin stays open" test/server.test.ts` before the change: 2 fail, both
   `'still running' !== 0` 8 s after `write EPIPE` and after `ReadBuffer exceeded maximum size of 10485760 bytes`.
+- 3: `node --test test/server.test.ts` 82 pass, 0 fail; `node --test test/configure.test.ts` 20 pass, 0 fail; lint and both tsc
+  runs clean. Bare `elicitation: {}` gets the form on both protocols, a failed load is retried on the next forced check, and a
+  broken base or overlay answers `invalid_config` without quoting the file.
+- 3 red: `node --test --test-name-pattern="bare elicitation|guided setup names|broken after the preview|between the
+  confirmation|failed once" test/server.test.ts` before the change: 6 fail, 1 pass (the bare capability on the legacy protocol
+  already worked). On the modern protocol the safe patch was applied without a form (`undefined !== 'owner_action'`); broken files
+  gave `internal_error`, or an uncaught `ConfigError` at the write; the second `run_start` still ran on the old policy.
 
 ## Review triage
 

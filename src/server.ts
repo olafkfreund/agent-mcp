@@ -13,8 +13,8 @@ import { agyAdapter } from "./backends/agy.ts";
 import { claudeAdapter } from "./backends/claude.ts";
 import { codexAdapter } from "./backends/codex.ts";
 import type { Adapter } from "./backends/types.ts";
-import { configDir, configFiles, configSchema, loadConfig, loadRawBase, stateDir, type Config } from "./config.ts";
-import { isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
+import { configDir, configFiles, loadConfig, stateDir, type Config } from "./config.ts";
+import { baseConfig, isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
 import { PolicyError } from "./policy.ts";
 import { ACP_PROBE_KEY, gateState, guardFor, probeFor, readProbes, type BackendProbe, type Probes } from "./probes.ts";
 import type { Fields } from "./notify.ts";
@@ -415,7 +415,9 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
   });
   const supportsForm = (ctx: ServerContext) => {
     const envelope = ctx.mcpReq.envelope as { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined;
-    return (envelope?.[CLIENT_CAPABILITIES_META_KEY] ?? server.server.getClientCapabilities())?.elicitation?.form;
+    const elicitation = (envelope?.[CLIENT_CAPABILITIES_META_KEY] ?? server.server.getClientCapabilities())?.elicitation;
+    // A bare `elicitation: {}` means form support.
+    return Boolean(elicitation && (elicitation.form || !elicitation.url));
   };
   let configWrite = Promise.resolve();
 
@@ -684,16 +686,19 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
         }
       } else if (!supportsForm(ctx)) {
         return { target, questions: configQuestions, next: "Ask these questions in chat, then preview a JSON merge patch." };
-      } else if (!ctx.mcpReq.inputResponses && !ctx.mcpReq.droppedInputResponseKeys?.length) {
-        return inputRequired({ inputRequests: { settings: inputRequired.elicit({
-          message: "Choose agent-mcp settings. Leave fields blank to keep the current settings. "
-            + "Set worker permissions or sandbox only for a worker with that backend configured.",
-          requestedSchema: configForm,
-        }) } });
       } else {
+        const base = baseConfig();
+        if (!base) return { reason: "invalid_config", target };
+        if (!ctx.mcpReq.inputResponses && !ctx.mcpReq.droppedInputResponseKeys?.length) {
+          return inputRequired({ inputRequests: { settings: inputRequired.elicit({
+            message: "Choose agent-mcp settings. Leave fields blank to keep the current settings. "
+              + "Set worker permissions or sandbox only for a worker with that backend configured.",
+            requestedSchema: configForm,
+          }) } });
+        }
         const answers = acceptedContent(ctx.mcpReq.inputResponses, "settings", configForm);
         if (!answers) return { reason: "declined" };
-        value = formPatch(answers, configSchema.parse(loadRawBase().raw));
+        value = formPatch(answers, base);
       }
       return previewConfig(value);
     },
@@ -964,6 +969,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
         const config = loadConfig();
         replacement = { config, adapters: options.adapters ?? backendAdapters(config) };
       } catch {
+        identities = []; // The cause can lie outside the file (EMFILE), so the next check loads again.
         if (!snapshot.error) log("invalid_config");
         snapshot = { ...snapshot, error: "invalid_config" };
         return;
