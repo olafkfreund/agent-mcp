@@ -59,6 +59,10 @@ adapter accepts a steer only after the echo of the run's first prompt, and keeps
 stdin open after a result while a steer has no echo yet (for at most 30 s), because
 the CLI then runs that steer as its next turn. Echoes are never run events.
 
+Codex 0.178 sends no token usage for a native review: a `review` without `output_schema`, which includes every chained
+`review_by: codex` run. Such a run records no usage and lowers `observed_runs`, from one recording. A review with
+`output_schema` runs as an ordinary turn and has usage. The tokens of Codex sub-agents are not counted either.
+
 ## Wiring
 
 - Add the adapter to `backendAdapters` in `src/server.ts`.

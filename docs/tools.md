@@ -827,7 +827,8 @@ group, `runs` counts all included outcomes, `passed` counts successes and
 Under `tokens`, each of `input_tokens`, `output_tokens` and `total_tokens`
 has a `sum` and an `observed_runs` count. Each field counts finite nonnegative
 integers separately, including recorded zeroes. A field with no observations
-has a `null` sum. An empty window returns `groups: []`. A scan error or
+has a `null` sum. A native Codex review records no usage (Codex 0.178, from one recording), so it is not counted here,
+and the tokens of Codex sub-agents are not counted either. An empty window returns `groups: []`. A scan error or
 deadline exits nonzero with an error on stderr and no totals on stdout.
 
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`

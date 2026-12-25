@@ -285,6 +285,9 @@ Revert the merge. No stored format changes: older versions read the new records,
   change: `2 !== 1` app-server sessions, `manager.info is not a function`). `test/codex.test.ts` 126 pass, 1 skipped; `test/server.test.ts` 72,
   `test/claude.test.ts` 41, `test/agy.test.ts` 31, `test/agy-acp.test.ts` 149, `test/runs.test.ts` 323 pass, 0 fail. `npm run lint` and both
   type checks → exit 0.
+- 9: `grep -n 'no usage' docs/adapters.md docs/tools.md` → exit 0, one match in each file (docs/adapters.md:63, docs/tools.md:830). `npm run lint`
+  → exit 0; `npx tsc --noEmit` and `npx tsc --noEmit -p tsconfig.test.json` → exit 0. No source file changed, so no test file was run.
+- 9 red: the same grep on the old text → exit 1, no lines.
 
 ## Review triage
 
