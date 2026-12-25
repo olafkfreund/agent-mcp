@@ -9,7 +9,8 @@ import { promisify } from "node:util";
 import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
 import { herdrWarn, herdrWrap } from "../herdr.ts";
-import { childEnv, stripSecrets, toolAllowed } from "../policy.ts";
+import { childEnv, processIdentity, stripSecrets, toolAllowed } from "../policy.ts";
+import { stopGroup } from "../process-group.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
 import { EVENT_UNHANDLED, UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type QuotaWindow, type RunHandle, type RunSpec } from "./types.ts";
 import { toolName } from "../states.ts";
@@ -314,6 +315,9 @@ function parseStructured(text: string, schema: RunSpec["output_schema"], sink: E
 
 /** How long after a backend exits its output may stay open before launch stops reading it (#63). */
 const CLOSE_GRACE_MS = 2_000;
+
+/** Between SIGTERM and SIGKILL for what an inspection's app-server left in its process group. */
+const INSPECT_KILL_MS = 500;
 
 /** The longest output line kept in memory; a backend that never ends its line would otherwise exhaust it. */
 const MAX_LINE_CHARS = 64 * 1024 * 1024;
@@ -1106,7 +1110,10 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
   ) {
     const rpc = await connect(path, args, { env, cwd }, () => {}, () => {});
     const timeout = new AbortController();
+    let startTime: string | undefined;
     try {
+      // No await since connect(): until Node collects the child, its process id cannot belong to another process.
+      startTime = rpc.pid ? processIdentity(rpc.pid)?.start_time : undefined;
       return await Promise.race([
         rpc.initialize().then(() => read(rpc)),
         sleep(timeoutMs, undefined, { signal: timeout.signal, ref: false }).then(() => {
@@ -1117,6 +1124,7 @@ export function codexAdapter(config: Config, options: { approvalTimeoutMs?: numb
       timeout.abort();
       rpc.shutdown();
       await rpc.closed;
+      await stopGroup(rpc.pid, startTime, INSPECT_KILL_MS).catch(() => false);
     }
   }
 

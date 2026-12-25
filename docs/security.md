@@ -585,6 +585,9 @@ only.
   verified, the run records a `cleanup_unverified` event and the verdict is
   unchanged. Only the run's process group is stopped: a child that starts
   a new session (`setsid`, a double fork into another group) escapes it.
+  The same cleanup, also best effort, follows each short-lived Codex
+  app-server that serves a probe, a model listing, a quota read or tool
+  discovery; it records no event.
 - A leftover that keeps the backend's output open no longer holds the run:
   2 s after the backend exits, agent-mcp stops reading its output, records
   a `warning` event with the fixed text `output_held_open`, and the cleanup

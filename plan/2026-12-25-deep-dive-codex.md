@@ -254,7 +254,8 @@ Revert the merge. No stored format changes: older versions read the new records,
 
 ## Deviations
 
-None yet.
+- Step 2: the start time is read as the first statement inside the `try`, not directly after `await connect()`. It is the same turn, with no
+  `await` between; a read of `/proc` that throws now still shuts the app-server down instead of leaving it running.
 
 ## Evidence
 
@@ -264,6 +265,9 @@ None yet.
 - 1 red: the same check on the old code → 0 pass, 3 fail: (a) uncaught `Error: SENTINEL deferred`, the run ended only by the test's 5 s
   SIGKILL; (b) `seen: ['ok', '123456789', 'later', '1234567', 'last'], tooLong: 0`, expected `seen: ['ok'], tooLong: 1`; (c) `'still open'`
   after 20 s, expected `signal: 'SIGTERM'`.
+- 2: `node --test --test-name-pattern='deep dive inspection' test/codex.test.ts` → 1 pass, 0 fail. `node --test test/codex.test.ts` → 118
+  tests, 117 pass, 0 fail, 1 skipped. `npm run lint` and both type checks → exit 0.
+- 2 red: the same check on the old code → 0 pass, 1 fail: `the grandchild outlived the inspection`, `true !== false`.
 
 ## Review triage
 

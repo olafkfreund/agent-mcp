@@ -10,6 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { codexAdapter, codexTestedVersion, launch, readLines } from "../src/backends/codex.ts";
 import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from "../src/backends/types.ts";
 import { configSchema } from "../src/config.ts";
+import { processIdentity } from "../src/policy.ts";
 import { fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 
 type Message = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message: string } };
@@ -911,6 +912,24 @@ test("Codex probe initializes and describe reads the model catalog without start
     default: "medium",
   });
   assert.deepEqual((await fake.messages()).map(({ method }) => method), ["initialize", "initialized", "initialize", "initialized", "model/list"]);
+});
+
+test("deep dive inspection: a process the app-server left in its group is stopped",
+  { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-mcp-codex-"));
+  const pidFile = join(dir, "grandchild");
+  const alive = (pid: number) => !["Z", undefined].includes(processIdentity(pid)?.state);
+  t.after(async () => {
+    const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+    if (alive(pid)) process.kill(pid, "SIGKILL");
+    await rm(dir, { force: true, recursive: true });
+  });
+  // The sleep gives the grandchild time to write its pid. It ignores SIGTERM, so only the group's SIGKILL ends it.
+  const fake = await harness(t, recorded.slice(0, threadStart), { fakeFlags: ["--grandchild", pidFile, "--sleep", "1000"] });
+  assert.ok((await fake.adapter.describe()).models.includes("gpt-6-luna"));
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(pid > 1);
+  assert.equal(alive(pid), false, "the grandchild outlived the inspection");
 });
 
 test("Codex quota reads ordinary windows in the probe and launch contexts without exposing account data", async (t) => {
