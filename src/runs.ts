@@ -412,6 +412,8 @@ export class RunManager {
   private imageRoom = 0;
   /** prepare() calls in progress, including a chained review's (#28). */
   private preparing = 0;
+  /** Tasks (by root) with an automatic retry in admission; one server only, two on one state directory do not see each other. */
+  private readonly retrying = new Set<string>();
   private readonly stateDir: string;
   private readonly quotas = new WeakMap<Adapter, Map<string, { until: number; value: Promise<QuotaWindow[] | undefined> }>>();
   private readonly versions = new WeakMap<Adapter, { key?: string; until: number; value: Promise<string | undefined> }>();
@@ -691,6 +693,7 @@ export class RunManager {
     let gate: Refusal["gate"];
     let floor: RouteLabels["floor"];
     let routed: { root?: string; rung?: string; picked?: string; reasons?: string[] } = {};
+    let claimed: string | undefined;
     let reason: string;
     let release: Run["release"];
     let made: Created | undefined;
@@ -839,6 +842,12 @@ export class RunManager {
         floor = floorOf(routing, { role, kind, tier: request.tier, domain: labels?.domain });
         routed.root = await this.rootOf(request.escalated_from, run_id, labels !== undefined);
         if (auto) {
+          // Claimed before the attempts are read and until this retry is on record: a second one would read the same chain.
+          if (request.escalated_from !== undefined && !dry) {
+            if (this.retrying.has(routed.root)) throw new PolicyError("retry_in_progress", "another retry of this task is being admitted");
+            claimed = routed.root;
+            this.retrying.add(claimed);
+          }
           const target = backend as RoutingBackend;
           const allowed = config.roles[role]?.allowed_models;
           const now = this.now();
@@ -977,6 +986,7 @@ export class RunManager {
       reason = error.reason;
       floor = error.detail?.floor;
     } finally {
+      if (claimed) this.retrying.delete(claimed);
       this.imageRoom -= imageRoom;
       if (!accepted) {
         if (marked) await clearActive(this.stateDir, run_id).catch(() => {});

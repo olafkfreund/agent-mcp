@@ -470,7 +470,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
-`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
 
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
@@ -582,7 +582,9 @@ a dry run lists them in `reasons`; when only those are left, the refusal is `no_
 `label_missing`. A retry is refused with `routing_history_unreadable` while an unreadable run record without a label may
 be one of its attempts. A refused run is no attempt:
 a retry with a `route` that names one in `escalated_from` is refused with `escalated_from_refused`, so name the
-attempt itself; `runs next` on one is `run_refused`. A run without a `route` is in no task and keeps the plain
+attempt itself; `runs next` on one is `run_refused`. One automatic retry of a task is admitted at a time: a second
+one meanwhile is refused at once with `retry_in_progress`, so wait for the first and label it. This holds within one
+server only; two servers on one state directory can still both start a retry. A run without a `route` is in no task and keeps the plain
 link. Without a routing block
 the pick is `routing_unconfigured`.
 

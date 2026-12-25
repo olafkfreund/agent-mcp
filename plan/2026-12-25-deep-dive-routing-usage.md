@@ -292,6 +292,8 @@ stay valid.
 - 4: `--test-name-pattern "routing:" test/runs.test.ts` → 10 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 389 pass, 0 fail; `npm run lint` and both `tsc` clean
 - 5 red: `node --test --test-name-pattern "routing: a refused run is no attempt" test/runs.test.ts` before the change → 0 pass, 1 fail (`label_missing` where `escalated_from_refused` was expected)
 - 5: `--test-name-pattern "routing:" test/runs.test.ts` → 11 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 390 pass, 0 fail; `npm run lint` and both `tsc` clean
+- 6 red: `node --test --test-name-pattern "routing: one automatic|routing: a retry refused after" test/runs.test.ts` before the change → 1 pass, 1 fail (`undefined` where `retry_in_progress` was expected: the second retry was admitted); the second test guards the release of the claim, so it passes before too
+- 6: `--test-name-pattern "routing:" test/runs.test.ts` → 13 pass, 0 fail; `test/runs.test.ts test/cli.test.ts` → 392 pass, 0 fail; `npm run lint` and both `tsc` clean
 
 ## Review triage
 

@@ -5007,6 +5007,47 @@ test("routing: retries follow the chain by root, rise to a raised floor and stop
   assert.equal((await dryStart(manager, { ...request, route: "ask", escalated_from: "gone-c" })).reason, "routing_blocked");
 });
 
+test("routing: one automatic retry of a task is admitted at a time", async (t) => {
+  const { manager, adapters, request, stateDir, starts } = await routed(t);
+  const adapter = adapters.get("agy")!;
+  const reading = deferred<void>();
+  const quota = deferred<[]>();
+  let checked = 0;
+  adapters.set("agy", {
+    ...adapter,
+    capabilities: (spec) => { checked++; return adapter.capabilities(spec); },
+    quota: () => { reading.resolve(); return quota.promise; },
+  });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await remember(stateDir, "gone-a", { outcome: "brief-fail" });
+  await remember(stateDir, "gone-b", { outcome: "brief-fail" });
+  const retry = { ...request, route: "ask", escalated_from: "gone-a" };
+  const first = manager.start(retry, deadline(20_000));
+  await reading.promise;
+  // The quota read is still held, so this answer did not wait for the first retry.
+  assert.equal(wire(await manager.start(retry, deadline(20_000))).reason, "retry_in_progress");
+  assert.equal(wire(await manager.start(retry, deadline(20_000))).reason, "retry_in_progress", "a refused retry frees no claim");
+  // Both wait on the same cached quota read, past the routing step.
+  const dry = dryStart(manager, retry, deadline(20_000));
+  const other = manager.start({ ...retry, escalated_from: "gone-b" }, deadline(20_000));
+  await until(() => checked, (count) => count === 3);
+  quota.resolve([]);
+  await statusIs(manager, idOf(await first), "succeeded");
+  assert.equal((await dry).admitted, true);
+  await statusIs(manager, idOf(await other), "succeeded");
+  assert.equal(wire(await manager.start(retry, deadline())).reason, "label_missing");
+  assert.equal(starts(), 2);
+});
+
+test("routing: a retry refused after its claim leaves the task free for the next one", async (t) => {
+  const { manager, adapters, request, stateDir } = await routed(t);
+  adapters.set("agy", { ...adapters.get("agy")!, quota: async () => [{ name: "weekly", used_percent: 100 }] });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await remember(stateDir, "gone-a", { outcome: "brief-fail" });
+  const retry = { ...request, route: "ask", escalated_from: "gone-a" };
+  for (let i = 0; i < 2; i++) assert.equal(wire(await manager.start(retry, deadline())).reason, "quota_exhausted");
+});
+
 test("routing: batch members, routed or tier-only, meet the floor", async (t) => {
   const { manager, request } = await routed(t, { floors: { tiers: { heavy: "r3" }, domains: { data: "r3" } } });
   const base = { kind: "ask", prompt: "p", cwd: request.cwd, backends: ["agy", "codex"], wait_s: 0 };
