@@ -209,8 +209,10 @@ type Run = {
   release?: () => Promise<void>;
   handle?: RunHandle;
   stop?: Stopped;
-  /** Resolves to whether the group stop was confirmed (always false unless the handle has afterStop, #159). */
+  /** Resolves to whether the group stop was confirmed (always false unless the handle has afterStop, #159). Never rejects. */
   stopping?: Promise<boolean>;
+  /** The group stop failed: the run still ends and frees its worktree, with a cleanup_unverified event. */
+  stopFailed?: boolean;
   stopStarted: Promise<void>;
   resolveStopStarted: () => void;
   finishing?: boolean;
@@ -982,7 +984,7 @@ export class RunManager {
         if (marked) await clearActive(this.stateDir, run_id).catch(() => {});
         // Remove a created worktree while its lock is still held, so no run can start in it meanwhile.
         await made?.rollback();
-        await release?.();
+        await release?.().catch((error) => debugLog(this.stateDir, "lock_release", error, run_id, request.prompt));
         if (created) await rm(runDir, { recursive: true, force: true });
       }
     }
@@ -1299,7 +1301,16 @@ export class RunManager {
             outcome = { ...outcome, status: "failed", error: stopError };
             break;
           }
-        } else if (stopped) await this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
+        } else if (stopped) {
+          try {
+            await this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs);
+          } catch (error) {
+            this.logStop(run, error);
+            unconfirmed();
+            outcome = { ...outcome, status: "failed", error: "cleanup_failed" };
+            break;
+          }
+        }
         // A stop requested during this cleanup keeps the handle, so the final check still runs (#159 review).
         if (run.stop || run.reviewStop) break;
         run.handle = undefined;
@@ -1333,6 +1344,9 @@ export class RunManager {
           outcome = { ...outcome, ...(!run.stop && { status: "failed" as const }), error: stopError };
           if (run.settled) run.outcome = outcome;
         }
+      } else if (run.stop) {
+        await run.stopping;
+        if (run.stopFailed) unconfirmed();
       }
       if (outcome.final_text && !((run.stop ?? outcome.status) === "failed" && outcome.failure)) {
         const { kinds } = maskSecrets(outcome.final_text);
@@ -1373,10 +1387,24 @@ export class RunManager {
     const graceful = Promise.resolve().then(() => handle.cancel()).catch(() => {});
     const stop = this.within(graceful, this.now() + this.killAfterMs, () => undefined)
       .then(() => this.stopGroup(run.meta.pgid, run.meta.pgid_start_time, this.killAfterMs, handle.afterStop !== undefined));
-    // An agy run is still checked after a failed stop (#159); other backends keep today's rejection.
-    run.stopping = handle.afterStop ? stop.catch(() => false) : stop;
-    void run.stopping.catch(() => {});
+    // A failed stop is not tried again, and the run still ends (#159).
+    run.stopping = stop.catch((error) => {
+      run.stopFailed = true;
+      this.logStop(run, error);
+      return false;
+    });
     run.resolveStopStarted();
+  }
+
+  /** Chained into the run's writes, so a slow log does not hold up the stop. */
+  private logStop(run: Run, error: unknown): void {
+    run.writes = run.writes.finally(() => debugLog(this.stateDir, "group_stop", error, run.meta.run_id, run.originalPrompt));
+    void run.writes.catch(() => {});
+  }
+
+  /** A lock that cannot be released never changes the run's verdict. */
+  private async releaseLock(run: Run): Promise<void> {
+    await run.release?.().catch((error) => debugLog(this.stateDir, "lock_release", error, run.meta.run_id, run.originalPrompt));
   }
 
   private async finish(run: Run, outcome: BackendOutcome): Promise<void> {
@@ -1418,7 +1446,7 @@ export class RunManager {
     const review_by = run.meta.request.review_by;
     const chained = review_by !== undefined && decision.status === "succeeded" && has_diff;
     // A chained review keeps the lock, so no other implement changes the tree it reads.
-    if (!chained) await run.release?.();
+    if (!chained) await this.releaseLock(run);
     const meta: Meta = {
       ...run.meta,
       state: chained ? "reviewing" : decision.status, reason: decision.reason, verdict: decision,
@@ -1529,7 +1557,7 @@ export class RunManager {
       await this.saveReviewed(run);
       run.persisted = true;
     } finally {
-      await run.release?.().catch(() => {});
+      await this.releaseLock(run);
       await this.dispose(run);
     }
   }
@@ -1578,7 +1606,7 @@ export class RunManager {
         try {
           if (run.handle) this.stopHandle(run);
           await run.stopping;
-          await run.release?.();
+          await this.releaseLock(run);
         } finally {
           run.releaseText?.();
           // The handle may have emitted while it stopped: its events land before the terminal meta (#60 review).
@@ -1802,7 +1830,8 @@ export class RunManager {
       run.releaseText?.();
       run.finishing = true;
       if (!this.decisionOf(run)) run.stop ??= "cancelled";
-      await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0);
+      // The exited() check below decides about the lock.
+      await stopGroup(run.meta.pgid, run.meta.pgid_start_time, 0).catch((error) => this.logStop(run, error));
       // The adapter's own cleanup may not get to run, and reaping skips finished runs.
       await rm(join(run.spec.runDir, "mcp.json"), { force: true }).catch(() => {});
     }
@@ -1847,7 +1876,7 @@ export class RunManager {
         }),
       };
     }
-    await run.release?.();
+    await this.releaseLock(run);
     Object.assign(run.meta, changes, { finished_at: this.now() });
     run.writes = run.writes.catch(() => {});
     if (answer) void this.writeAnswer(run, "shutdown", answer);

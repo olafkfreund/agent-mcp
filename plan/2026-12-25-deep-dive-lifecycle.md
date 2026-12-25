@@ -395,9 +395,18 @@ hand: a config that sets `max_queued_runs` or `queue_timeout_s` is refused by 0.
 
 ## Deviations
 
-None yet.
+- Step 1: `followReview()` (`:1532`) uses the same helper as the four named releases, so its failed release is logged too instead
+  of dropped. The rejected stops at `:1302` and in `abandon()` are logged as `group_stop` as well.
+- Step 1: the timeout test uses `timeout_s: 3`, not 1: on a loaded machine the checks before the launch can take a second.
+- Step 1: after a rejected stop before a retry, the final cleanup stop still follows when a process group was recorded, as
+  before (the comment in the `:1533` test allows it). `cleanup_failed` is the result's `error`; the verdict's reason is
+  `backend_failed`, as for every other `cleanup_failed`.
+- Step 1: one test more than named: "a run whose group stop fails while the server stops is still recorded" (`abandon()`).
 
 ## Evidence
+
+- 1 red: `node --test --test-name-pattern="group stop fails|lock release|held text" test/runs.test.ts`, old `src/runs.ts` → 9 failed: runs stay `cancelling` or never end, `cleanup_unverified` missing, `injected lock failure` and `EISDIR` thrown
+- 1: `node --test test/runs.test.ts` → 328 pass, 0 fail; `node --test --test-name-pattern="#159" test/agy-acp.test.ts` → 15 pass, 0 fail; `server`, `follow` and `notify` test files → 72, 14 and 5 pass, 0 fail; lint and both `tsc --noEmit` clean
 
 ## Review triage
 

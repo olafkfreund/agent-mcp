@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, fork, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -3837,6 +3837,9 @@ type Wire = Record<string, unknown>;
 const metaOf = async (stateDir: string, id: string) =>
   JSON.parse(await readFile(join(stateDir, "runs", id, "meta.json"), "utf8")) as Wire;
 
+const loggedEvents = async (stateDir: string, id: string) =>
+  (await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).trimEnd().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Wire);
+
 /** A first run holding its slot and a second one queued behind it under `policy`. */
 async function queuedBehind(t: TestContext, policy: object, inProject = false) {
   const adapter = fakeAdapter({ args: ["--sleep", "60000"] });
@@ -5357,12 +5360,95 @@ for (const broken of ["stop", "lock release"] as const) {
       const internals = manager as unknown as Internals;
       const run = internals.active.get(id)!;
       run.release = async () => { throw new Error("injected lock failure"); };
-      await assert.rejects(internals.dispose(run), /injected lock failure/);
+      await internals.dispose(run);
+      assert.deepEqual((await debugEntries(stateDir, "lock_release")).map((entry) => entry.error), ["Error: injected lock failure"]);
     }
-    const log = await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8").catch(() => "");
-    assert.equal(log, '{"t":1,"type":"message_delta","text":"last words"}\n');
+    const log = (await loggedEvents(stateDir, id)).map(({ type, text }) => [type, text]);
+    assert.deepEqual(log, [["message_delta", "last words"], ...(broken === "stop" ? [["error", "cleanup_unverified"]] : [])]);
   });
 }
+
+for (const end of ["cancelled", "timed_out", "retried"] as const) {
+  test(`a run whose group stop fails still ends (${end})`, { skip: !linux }, async (t) => {
+    const { adapter, attempts } = heldAdapter();
+    const { root, cwd, manager, adapters, stateDir, request } = await setup(t, adapter, {
+      stopGroup: async () => { throw new Error("stop failed"); },
+    });
+    manager.useConfig({ ...config, policy: { ...config.policy, transient_errors: ["busy"] } }, adapters);
+    const implement: RunRequest = { ...request, kind: "implement", cwd: await linkedWorktree(root, cwd) };
+    const id = idOf(await manager.start({ ...implement, ...(end === "timed_out" && { timeout_s: 3 }) }, deadline()));
+    await until(() => attempts.length, (count) => count === 1);
+    if (end === "cancelled") assert.equal((await manager.cancel(id, deadline()))?.state, end);
+    if (end === "retried") attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+    const state = end === "retried" ? "failed" : end;
+    await statusIs(manager, id, state);
+    assert.equal((await metaOf(stateDir, id)).state, state);
+    const result = await manager.result(id, deadline());
+    assert.deepEqual([result?.verdict?.status, result?.error], [state, end === "retried" ? "cleanup_failed" : undefined]);
+    assert.equal((await loggedEvents(stateDir, id)).filter(({ text }) => text === "cleanup_unverified").length, 1);
+    assert.deepEqual((await debugEntries(stateDir)).map((entry) => [entry.site, entry.run_id, entry.error]),
+      [["group_stop", id, "Error: stop failed"]]);
+    assert.equal(attempts.length, 1, "no second launch");
+    // The worktree is free again.
+    idOf(await manager.start(implement, deadline()));
+    await until(() => attempts.length, (count) => count === 2);
+  });
+}
+
+for (const end of ["finished", "refused", "shutdown"] as const) {
+  test(`a failed lock release keeps the verdict (${end})`, { skip: !linux }, async (t) => {
+    const { adapter, attempts } = heldAdapter();
+    const stopped = deferred<boolean>();
+    const { root, cwd, manager, stateDir, request } = await setup(t, adapter, {
+      ...(end === "shutdown" && { stopGroup: () => stopped.promise }),
+    });
+    const linked = await linkedWorktree(root, cwd);
+    const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
+    // A folder cannot be unlinked.
+    const spoil = () => { rmSync(lock); mkdirSync(lock); };
+    const implement: RunRequest = { ...request, kind: "implement", cwd: linked };
+    if (end === "refused") {
+      const { capabilities } = adapter;
+      adapter.capabilities = (spec) => {
+        if (!existsSync(lock)) return capabilities(spec);
+        spoil();
+        throw new Error("admission failed");
+      };
+      assert.deepEqual(await manager.start(implement, deadline()), { state: "failed", reason: "preflight_failed" });
+    } else {
+      const id = idOf(await manager.start(implement, deadline()));
+      await until(() => attempts.length, (count) => count === 1);
+      spoil();
+      await writeFile(join(linked, "own.txt"), "own\n");
+      if (end === "finished") attempts[0]!.end(SUCCESS);
+      else await manager.shutdown(deadline(50));
+      const state = end === "finished" ? "succeeded" : "cancelled";
+      await statusIs(manager, id, state);
+      assert.deepEqual([(await metaOf(stateDir, id)).state, (await manager.result(id, deadline()))?.verdict?.status], [state, state]);
+    }
+    assert.equal((await debugEntries(stateDir, "lock_release")).length, 1);
+    stopped.resolve(false);
+  });
+}
+
+test("a run whose group stop fails while the server stops is still recorded", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  await once(child, "spawn");
+  const start = adapter.start;
+  adapter.start = async (spec, sink) => ({ ...await start(spec, sink), pid: child.pid });
+  const stopped = deferred<boolean>();
+  const { manager, stateDir, request } = await setup(t, adapter, { stopGroup: () => stopped.promise });
+  const id = idOf(await manager.start(request, deadline()));
+  await until(async () => (await metaOf(stateDir, id)).pgid, Boolean);
+  assert.equal(attempts.length, 1);
+  const kill = t.mock.method(process, "kill", () => { throw Object.assign(new Error("not permitted"), { code: "EPERM" }); });
+  t.after(() => { kill.mock.restore(); child.kill("SIGKILL"); });
+  await manager.shutdown(deadline(50));
+  assert.ok(kill.mock.callCount() > 0);
+  assert.equal((await metaOf(stateDir, id)).state, "cancelled");
+  stopped.resolve(false);
+});
 
 test("Claude's text blocks are whole, so blocks of side-by-side subagents are masked apart", async (t) => {
   const github = "gh" + "p_" + "a".repeat(36);

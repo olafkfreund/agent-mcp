@@ -414,6 +414,9 @@ answers `run_finished`.
 A cancel that arrives after the backend has ended on its own, while the run
 is still cleaning up, answers the current `state` with
 `reason: "run_finished"` and the run keeps its outcome (#63).
+A run ends even when its processes could not be stopped. Its event log then
+says `cleanup_unverified`: a process may still be alive, and the worktree is
+free for the next run again.
 
 ### runs_list
 
