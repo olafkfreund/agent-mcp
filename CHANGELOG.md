@@ -7,8 +7,8 @@
 Fixes from a review of 0.3.0 by Codex.
 
 - Security: a `Basic` or `Bearer` credential after several spaces is now masked in logs.
-- Security: a relative `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is resolved against the server's folder, so a checkout can no
-  longer supply that folder.
+- Security: a relative `CLAUDE_CONFIG_DIR` is resolved against the server's folder, so a checkout can no longer supply
+  that folder.
 - Security: an agy `implement` run in plan mode no longer makes images, which were copied into the worktree.
 - `agent-mcp run` refuses an empty `--cwd`, `--read-dir` or `--image`. An empty shell variable there named the current
   folder.

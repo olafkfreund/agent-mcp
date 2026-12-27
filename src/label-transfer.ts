@@ -42,40 +42,46 @@ function rebuild(raw: string, routing: Routing, now: number): RouteLine | undefi
   return framed(rebuilt).length < MAX_RECORD ? rebuilt : undefined;
 }
 
-/** The input's lines. One too long for a record is cut there and handed out at once, still too long for rebuild(). */
-async function* linesOf(input: AsyncIterable<string> | Iterable<string>): AsyncGenerator<string> {
+/** The input's lines; undefined, as soon as that is known, for one too long to be a record. */
+async function* linesOf(input: AsyncIterable<string> | Iterable<string>): AsyncGenerator<string | undefined> {
   let line = "";
-  let cut = false; // The rest of a line that was handed out.
+  let dropped = false;
   for await (const chunk of input) {
     for (const [i, part] of chunk.split("\n").entries()) {
       if (i) {
-        if (!cut) yield line;
+        if (!dropped) yield line;
         line = "";
-        cut = false;
+        dropped = false;
       }
-      if (cut) continue;
-      line += part.slice(0, MAX_RECORD - line.length);
-      if (line.length < MAX_RECORD) continue;
-      yield line;
-      cut = true;
+      if (dropped) continue;
+      if (line.length + part.length < MAX_RECORD) {
+        line += part;
+        continue;
+      }
+      yield undefined;
+      dropped = true;
     }
   }
-  if (!cut) yield line;
+  if (!dropped) yield line;
 }
 
 /** Appends the labels of an export that are newer than the local ones. A refusal writes nothing. */
 export async function importLabels(stateDir: string, routing: Routing, input: AsyncIterable<string> | Iterable<string>, now: number) {
-  const lines = linesOf(input);
-  const header = parsed((await lines.next()).value ?? "");
-  if (header?.agent_mcp_labels !== 1) throw new PolicyError("not_a_label_export", "the input has no label export header");
-  if (header.ladder !== ladderHash(routing)) throw new PolicyError("ladder_mismatch", "the labels are for another ladder");
-  // shortcut: a `runs label` that lands between this read and an append can lose to an older imported line, lock the log if that ever matters
-  const newest = new Map((await readAll(stateDir)).map((line) => [line.run_id, Date.parse(line.date)]));
   const counts = { imported: 0, skipped: 0, invalid: 0 };
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  for await (const raw of lines) {
-    if (!raw.trim()) continue;
-    const line = rebuild(raw, routing, now);
+  let newest: Map<string, number> | undefined;
+  // The header is read in the loop too: leaving a loop is what closes the input.
+  for await (const raw of linesOf(input)) {
+    if (!newest) {
+      const header = parsed(raw ?? "");
+      if (header?.agent_mcp_labels !== 1) throw new PolicyError("not_a_label_export", "the input has no label export header");
+      if (header.ladder !== ladderHash(routing)) throw new PolicyError("ladder_mismatch", "the labels are for another ladder");
+      // shortcut: a `runs label` that lands between this read and an append can lose to an older imported line, lock the log if that ever matters
+      newest = new Map((await readAll(stateDir)).map((line) => [line.run_id, Date.parse(line.date)]));
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
+      continue;
+    }
+    if (raw?.trim() === "") continue;
+    const line = raw === undefined ? undefined : rebuild(raw, routing, now);
     if (!line) {
       counts.invalid++;
       continue;

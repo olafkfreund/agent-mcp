@@ -975,6 +975,23 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
 
 export { backendAdapters };
 
+/** Who waits for the next finished run. A wait that ends for another reason is cancelled, or it would stay until then. */
+export function finishWaiters() {
+  const waiting = new Set<(value: undefined) => void>();
+  return {
+    size: () => waiting.size,
+    next() {
+      let wake: (value: undefined) => void;
+      const arrived = new Promise<undefined>((resolve) => { waiting.add(wake = resolve); });
+      return { arrived, cancel: () => { waiting.delete(wake); } };
+    },
+    wake() {
+      for (const wake of waiting) wake(undefined);
+      waiting.clear();
+    },
+  };
+}
+
 export async function serve(options: ServeOptions = {}): Promise<void> {
   // A reader that went away (EPIPE) loses the log lines, never the server: an unhandled stream error would end the
   // process mid-call (#63).
@@ -997,15 +1014,11 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const queued: Fields[] = [];
   // Runs a reply already showed as final, until their own notice arrives (milliseconds later) or 10 minutes pass.
   const shown = new Map<string, number>();
-  const waiters = new Set<(value: undefined) => void>();
+  const waiters = finishWaiters();
   const notices: Context["notices"] = {
     take: () => queued.splice(0),
     waiting: () => queued.length > 0,
-    next: () => {
-      let wake: (value: undefined) => void;
-      const arrived = new Promise<undefined>((resolve) => { waiters.add(wake = resolve); });
-      return { arrived, cancel: () => { waiters.delete(wake); } };
-    },
+    next: () => waiters.next(),
     reported: (run_id) => {
       const now = Date.now();
       for (const [id, at] of shown) if (now - at > 600_000) shown.delete(id);
@@ -1019,8 +1032,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       if (shown.delete(fields.run_id)) return;
       queued.push(fields);
       if (queued.length > 20) queued.shift();
-      for (const wake of waiters) wake(undefined);
-      waiters.clear();
+      waiters.wake();
     },
   });
   let snapshot: ConfigSnapshot = { config, adapters };

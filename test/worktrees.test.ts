@@ -2385,6 +2385,24 @@ test("a confirm killed after it removed the placed links puts them back on recov
   assert.deepEqual(await records(), ["linked00-1.json"]);
 });
 
+test("recovery puts no link through a folder that was replaced, and keeps the claim", { skip: !linux, timeout: 120_000 }, async (t) => {
+  const { root, path, args, links, targets, records } = await linkedTree(t);
+  await killConfirm({ ...args, token: (await cleanWorktrees(args)).items }, "afterUnlink");
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await rename(join(path, "web"), join(root, "web-aside"));
+  await symlink(outside, join(path, "web"));
+
+  const result = await cleanConfirmed({ ...args, token: (await cleanWorktrees(args)).items });
+  assert.match(result.failures[0]!.reason, /web\/linked is gone or was replaced/);
+  assert.deepEqual([await readdir(outside), (await records()).map((name) => name.startsWith(".pruning-linked00-1-"))], [[], [true]]);
+
+  await rm(join(path, "web"));
+  await rename(join(root, "web-aside"), join(path, "web"));
+  assert.deepEqual((await cleanConfirmed({ ...args, token: (await cleanWorktrees(args)).items })).failures, []);
+  assert.deepEqual([await links(), await records()], [targets, ["linked00-1.json"]]);
+});
+
 test("a clean worktree that holds the state directory is kept although its patch folder is a link to elsewhere", { skip: !linux }, async (t) => {
   const { source, root, stateDir, config, create } = await cleaning(t);
   await writeFile(join(source, ".gitignore"), "store/\n");

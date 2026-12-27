@@ -72,16 +72,40 @@ Revert the merge commit.
 ## Deviations
 
 - `server.json` and `plugins/claude/.claude-plugin/plugin.json` carry the version too; `files:` does not name them.
-- D2 and D14 have no test of their own: a process id that changes hands cannot be forced, and the poll's waiters are not
-  visible from outside. Both were checked by reading, and the existing tests of the two paths pass.
-- `doctor` still leaves a relative `CODEX_HOME` unchecked, since the server may run in another folder. It now looks at the
-  variable as set (D7).
+- D2 has no test of its own: a process id that changes hands cannot be forced. It was checked by reading. A tagged process
+  that ends during the scan makes the scan inconclusive too; the next reconcile repeats it.
+- D5: the list of links is its own file in the journal folder, written right before the first link goes, not a field of the
+  journal. So it names exactly what was removed. Recovery puts no link through a folder that was replaced.
+- D7 covers `CLAUDE_CONFIG_DIR` only, also from `coder_markers`, and keeps `..` as written. A relative `CODEX_HOME` stays
+  relative to the run's folder, as documented: that login is the one agent-mcp protects.
 - Three existing tests count how often recovery reads a record; they expect one read more (D1).
 
 ## Evidence
 
-None yet.
+The new tests were run against the old code first; each failed there.
+
+- 1 red: `node --test --test-name-pattern='earlier boot|became final after' test/runs.test.ts` → 2 failed
+- 1: `node --test test/orphans.test.ts test/usage.test.ts` and the recovery tests of `test/runs.test.ts` → 0 failed
+- 2 red: `node --test --test-name-pattern='puts them back|patch folder is a link' test/worktrees.test.ts` → 2 failed
+- 2: the same, `test/worktree-patches.test.ts` and the recovery tests → 0 failed
+- 3 red: the changed tests in `policy`, `secrets`, `agy-acp` and `cli` → 1 failed in each
+- 3: the same four files → 0 failed
+- 4 red: `node --test test/label-transfer.test.ts test/routing.test.ts` → 3 failed
+- 4: the same and `test/server.test.ts` → 0 failed
+- 5: lint, both type checks and every test file → 1,528 passed, 0 failed, 1 skipped. Temporary files were in memory: on
+  the busy disk (about 230 ms per forced write) two queue tests fail on 0.3.0 and on this branch alike.
+- 5: `nix build` of the package, before the review fixes → exit 0
 
 ## Review triage
 
-None yet.
+- codex-diff r1: 10 findings
+- codex-diff r1 F1 [blocker] the protected Codex login differs from the one used => fixed (D7 leaves `CODEX_HOME` alone)
+- codex-diff r1 F2 [blocker] a config folder from `coder_markers` stays relative => fixed (set after the markers)
+- codex-diff r1 F3 [blocker] `..` after a link is collapsed => fixed (no `resolve()`)
+- codex-diff r1 F4 [blocker] a tagged process that ends during the scan is dropped => fixed (the scan is repeated)
+- codex-diff r1 F5 [blocker] a link can be put back outside the worktree => fixed (the folder is checked, with a test)
+- codex-diff r1 F6 [blocker] the journal's links are not those removed => fixed (written right before the removal)
+- codex-diff r1 F7 an oversized import line is read as its start => fixed (reported as oversized, with a test)
+- codex-diff r1 F8 a refused import leaves its input open => fixed (with a test)
+- codex-diff r1 F9 no evidence, and no check of the poll's waiters => fixed (this section, and a test)
+- codex-diff r1 F10 `files:` misses two manifests => rejected: recorded as a deviation; the plan is approved

@@ -550,14 +550,18 @@ export function childEnv(
   const env: RunSpec["env"] = {};
   for (const [name, value] of Object.entries(processEnv)) {
     if (value !== undefined && (baseEnv.test(name) || extra.includes(name) || configDirEnv[backend] === name)) {
-      // A relative one is this process's: the child starts in the checkout, whose own folder must not pass for the user's.
-      env[name] = value && configDirEnv[backend] === name ? resolve(value) : value;
+      env[name] = value;
     }
   }
   const overlay = processEnv.AGENT_MCP_CONFIG;
   // The rule of configFiles() in config.ts, which this module cannot import: a child starts in another folder.
   if (overlay) env.AGENT_MCP_CONFIG = resolve(overlay.replace(/^~(?=\/|$)/, () => processEnv.HOME || homedir()));
   if (kind === "implement") Object.assign(env, config.policy.coder_markers[backend]);
+  // A relative one is this process's: Claude starts in the checkout, whose own folder must not pass for the user's.
+  // Not resolve(): ".." after a link would name another folder. CODEX_HOME stays relative to the run, where
+  // withCodexLogins() protects its login.
+  const claudeDir = backend === "claude" ? env.CLAUDE_CONFIG_DIR : undefined;
+  if (claudeDir && !isAbsolute(claudeDir)) env.CLAUDE_CONFIG_DIR = `${process.cwd()}/${claudeDir}`;
   env.AGENT_MCP_DEPTH = String(depth + 1);
   return stripSecrets(env);
 }

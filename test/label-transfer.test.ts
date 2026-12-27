@@ -159,18 +159,29 @@ test("label transfer: an oversized line is counted and the rest is imported, how
   // Fits as a line, but not with the two line breaks the log adds.
   const edge = JSON.stringify(line("long", { model: "m".repeat(MAX_RECORD - 1 - record.length) }));
   assert.equal(edge.length, MAX_RECORD - 1);
-  const text = [head, edge, "x".repeat(3 * MAX_RECORD), JSON.stringify(line("after"))].join("\n");
+  const text = [head, edge, "x".repeat(3 * MAX_RECORD), `${" ".repeat(MAX_RECORD)}x`, JSON.stringify(line("after"))].join("\n");
   const chunks = function* (size: number) { for (let i = 0; i < text.length; i += size) yield text.slice(i, i + size); };
   for (const size of [1, 1000, text.length]) {
     const dir = state(t);
-    assert.deepEqual(await importLabels(dir, routing, chunks(size), now), { imported: 1, skipped: 0, invalid: 2 }, String(size));
+    assert.deepEqual(await importLabels(dir, routing, chunks(size), now), { imported: 1, skipped: 0, invalid: 3 }, String(size));
     assert.deepEqual((await readAll(dir)).map(({ run_id }) => run_id), ["after"]);
   }
 });
 
 test("label transfer: an endless line is refused or dropped without being kept", async (t) => {
   let sent = 0;
-  const endless = async function* (first: string) { yield first; while (sent < 1000) { sent++; yield "x".repeat(65_536); } };
+  let closed = 0;
+  const endless = async function* (first: string) {
+    try {
+      yield first;
+      while (sent < 1000) { sent++; yield "x".repeat(65_536); }
+    } finally {
+      closed++;
+    }
+  };
   await assert.rejects(importLabels(state(t), routing, endless(""), now), refused("not_a_label_export"));
+  // A real header, padded past the limit, is no header.
+  await assert.rejects(importLabels(state(t), routing, endless((await header(t)).padEnd(MAX_RECORD)), now), refused("not_a_label_export"));
   assert.ok(sent < 5, `${sent} chunks read`);
+  assert.equal(closed, 2, "a refusal closes the input");
 });

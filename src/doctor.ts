@@ -341,8 +341,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
       const found = await adapter.version().catch(() => undefined);
       if (found && versionShape.test(found)) {
         // A relative CODEX_HOME names a different login from the model probe's cwd, so it is not checked (#150).
-        // As set, not as childEnv() resolves it: the server may have been started in another folder.
-        codexLogin = env.CODEX_HOME && !isAbsolute(env.CODEX_HOME)
+        codexLogin = childVars.CODEX_HOME && !isAbsolute(childVars.CODEX_HOME)
           ? ["warn", "login not checked: CODEX_HOME is relative"]
           : await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars);
         unforced = codexLogin[0] !== "ok";

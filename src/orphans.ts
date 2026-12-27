@@ -23,8 +23,8 @@ function taggedSessions(runId: string): Map<number, string> {
     // Otherwise nothing is stopped now, and the next reconcile scans again.
     const after = processIdentity(pid);
     if (after?.start_time !== identity.start_time || after?.session !== identity.session) {
-      if (after) throw new Error("a process changed during the scan");
-      continue;
+      // Gone as well: it may have left a helper that this scan started too early to list.
+      throw new Error("a tagged process changed during the scan");
     }
     sessions.set(identity.session, leader);
   }
