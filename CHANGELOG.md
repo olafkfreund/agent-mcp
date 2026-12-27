@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-27
+
 - **After updating:** Claude runs no longer load the checkout's own settings: its hooks, `env`, permission rules,
   plugins, `.mcp.json` servers, agents, skills, commands and `CLAUDE.local.md`. The checkout's `CLAUDE.md` with its
   imports, `.claude/rules/`, your user settings and managed settings still load. `CLAUDE.md` files above the checkout do
