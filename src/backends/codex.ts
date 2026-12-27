@@ -1032,10 +1032,13 @@ export function codexAdapter(config: Config, options: {
       timeout.abort();
       rpc.shutdown();
       await rpc.closed;
-      // stopGroup() waits on unref'd timers: without a ref'd handle `agent-mcp doctor` exits mid-await (#7).
-      const keepAlive = setInterval(() => {}, 60_000);
-      await stopGroup(rpc.pid, startTime, INSPECT_KILL_MS).catch(() => false);
-      clearInterval(keepAlive);
+      // The leader is reaped by now. Only on Linux can stopGroup() still tell its group from a stranger's with the same id.
+      if (process.platform === "linux") {
+        // It waits on unref'd timers: without a ref'd handle `agent-mcp doctor` exits mid-await (#7).
+        const keepAlive = setInterval(() => {}, 60_000);
+        await stopGroup(rpc.pid, startTime, INSPECT_KILL_MS).catch(() => false);
+        clearInterval(keepAlive);
+      }
     }
   }
 

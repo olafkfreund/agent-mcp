@@ -2892,6 +2892,33 @@ test("a record without owner.boot is recovered as before although a process with
   assert.deepEqual([live(shell), live(job)], [true, true]);
 });
 
+test("recovery leaves a group recorded in an earlier boot alone and still ends the run", { skip: !linux }, async (t) => {
+  const { runs, plant, manage } = await pruneStore(t);
+  const { shell } = await taggedSession(t, "rebooted");
+  const owner = { ...selfOwner(), pid: 2 ** 22 - 3, start_time: "1", boot: randomUUID() };
+  await plant("rebooted", {
+    state: "running", owner, created_at: 1, started_at: 1, pgid: shell, pgid_start_time: processIdentity(shell)!.start_time,
+    request: { backend: "agy", kind: "ask", cwd: "/x" },
+  });
+  await manage().reconcile(deadline(8000));
+  const meta = JSON.parse(await readFile(join(runs, "rebooted", "meta.json"), "utf8"));
+  assert.deepEqual([meta.state, meta.reason, live(shell)], ["failed", "server_exited", true]);
+});
+
+test("recovery signals nothing for a run whose record became final after it was listed", { skip: !linux }, async (t) => {
+  const { runs, plant, manage } = await pruneStore(t);
+  // Its on_finish command carries the run id too.
+  const { shell, job } = await taggedSession(t, "finished");
+  const listed = {
+    run_id: "finished", state: "running", owner: { ...selfOwner(), pid: 2 ** 22 - 3, start_time: "1" }, created_at: 1, started_at: 1,
+    request: { backend: "agy", kind: "ask", cwd: "/x" },
+  };
+  await plant("finished", { ...listed, state: "succeeded", finished_at: 2 });
+  await (manage() as unknown as { reapOne(meta: object, scope: string): Promise<void> }).reapOne(listed, "full");
+  assert.deepEqual([live(shell), live(job)], [true, true]);
+  assert.equal(JSON.parse(await readFile(join(runs, "finished", "meta.json"), "utf8")).state, "succeeded");
+});
+
 for (const reviewing of [false, true]) {
   test(`a dead server's ${reviewing ? "review" : "run"} whose process cannot be stopped keeps its record and the worktree`, { skip: !linux }, async (t) => {
     const { root, stateDir, cwd, manager, request } = await setup(t, fakeAdapter({ args: ["--replay", replay] }));
@@ -4998,7 +5025,7 @@ test("a failed review rescan leaves the reviewing parent's lock in place", { ski
   const manager = new RunManager({
     config, adapters: new Map(), stateDir, reconcileOnStart: false,
     async readMeta(id) {
-      if (id === "parent" && ++parentReads === 2) throw new Error("EIO: review rescan failed");
+      if (id === "parent" && ++parentReads === 3) throw new Error("EIO: review rescan failed");
       return readJson<Meta>(join(runs, id, "meta.json"));
     },
   });
@@ -5055,9 +5082,9 @@ for (const [first, second] of [["index", "full"], ["full", "index"]] as const) {
     const unindexedMeta = await readJson<Meta>(join(runs, "unindexed", "meta.json"));
     assert.equal(indexedMeta?.state, "failed");
     assert.equal(unindexedMeta?.state, "failed");
-    // Each orphan is read non-terminal twice: once by the scan and once by reapOne's re-read.
-    assert.equal(liveReads.get("indexed"), 2);
-    assert.equal(liveReads.get("unindexed"), 2);
+    // Each orphan is read non-terminal three times: by the scan, and by reapOne before and after it stops the processes.
+    assert.equal(liveReads.get("indexed"), 3);
+    assert.equal(liveReads.get("unindexed"), 3);
     if (first === "index") assert.ok((indexedMeta?.finished_at ?? 0) < (unindexedMeta?.finished_at ?? 0));
   });
 }
@@ -5109,7 +5136,7 @@ test("reconcile coalesces compatible queued passes and keeps tracking after a ca
   assert.equal((await readJson<Meta>(join(runs, "indexed", "meta.json")))?.state, "failed");
   assert.equal((await readJson<Meta>(join(runs, "unindexed", "meta.json")))?.state, "failed");
   // Exactly one full pass ran: one listing read + one reapOne read.
-  assert.equal(unindexedReads, 2);
+  assert.equal(unindexedReads, 3);
   // One index pass and one full pass, each a listing read and a sweep read: a third pass would add two.
   assert.equal(sentinelReads, 4);
 });

@@ -353,7 +353,7 @@ type Context = {
    * a reply already showed as final, so a notice that arrives after it is not shown again (#40). `next` resolves
    * when the next notice is queued.
    */
-  notices: { take(): Fields[]; reported(run_id: string): void; waiting(): boolean; next(): Promise<undefined> };
+  notices: { take(): Fields[]; reported(run_id: string): void; waiting(): boolean; next(): { arrived: Promise<undefined>; cancel(): void } };
   /** Counts a tool call from entry until a final reply; `key` parks an input-required reply until released (#28). */
   calls: { enter(id: unknown): void; leave(id: unknown, key?: unknown): void; release(key: unknown): void };
 };
@@ -675,8 +675,9 @@ function createServer({ source, manager, version, deadlineMs, progressMs, stale,
       // A notice only ends the wait; the reply takes it into `finished`. The poll that lost the race runs on to its
       // own end, which is harmless: it only reads.
       const polled = read(any && notices.waiting() ? 0 : wait_s);
-      const status = (any ? await Promise.race([polled, notices.next()]) ?? await read(0) : await polled)
-        ?? { run_id, state: run.state, reason: "deadline_exceeded" };
+      const notice = any ? notices.next() : undefined;
+      const first = await (notice ? Promise.race([polled, notice.arrived]) : polled).finally(() => notice?.cancel());
+      const status = first ?? (any ? await read(0) : undefined) ?? { run_id, state: run.state, reason: "deadline_exceeded" };
       if ((UNFINISHED as readonly string[]).includes(status.state)) return status;
       const result = await manager.result(run_id, { deadlineAt: at });
       if (!result) return status;
@@ -974,6 +975,23 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
 
 export { backendAdapters };
 
+/** Who waits for the next finished run. A wait that ends for another reason is cancelled, or it would stay until then. */
+export function finishWaiters() {
+  const waiting = new Set<(value: undefined) => void>();
+  return {
+    size: () => waiting.size,
+    next() {
+      let wake: (value: undefined) => void;
+      const arrived = new Promise<undefined>((resolve) => { waiting.add(wake = resolve); });
+      return { arrived, cancel: () => { waiting.delete(wake); } };
+    },
+    wake() {
+      for (const wake of waiting) wake(undefined);
+      waiting.clear();
+    },
+  };
+}
+
 export async function serve(options: ServeOptions = {}): Promise<void> {
   // A reader that went away (EPIPE) loses the log lines, never the server: an unhandled stream error would end the
   // process mid-call (#63).
@@ -996,13 +1014,11 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const queued: Fields[] = [];
   // Runs a reply already showed as final, until their own notice arrives (milliseconds later) or 10 minutes pass.
   const shown = new Map<string, number>();
-  let wake: (value: undefined) => void;
-  const arrival = () => new Promise<undefined>((resolve) => { wake = resolve; });
-  let next = arrival();
+  const waiters = finishWaiters();
   const notices: Context["notices"] = {
     take: () => queued.splice(0),
     waiting: () => queued.length > 0,
-    next: () => next,
+    next: () => waiters.next(),
     reported: (run_id) => {
       const now = Date.now();
       for (const [id, at] of shown) if (now - at > 600_000) shown.delete(id);
@@ -1016,8 +1032,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
       if (shown.delete(fields.run_id)) return;
       queued.push(fields);
       if (queued.length > 20) queued.shift();
-      wake(undefined);
-      next = arrival();
+      waiters.wake();
     },
   });
   let snapshot: ConfigSnapshot = { config, adapters };

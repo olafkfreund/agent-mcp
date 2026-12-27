@@ -2369,3 +2369,56 @@ test("a worktree made from a linked worktree of a bare clone is cleaned, restore
     assert.deepEqual([existsSync(to), existsSync(path)], [false, edited]);
   }
 });
+
+test("a confirm killed after it removed the placed links puts them back on recovery, and replaces nothing", { skip: !linux, timeout: 120_000 }, async (t) => {
+  const { path, args, links, targets, records } = await linkedTree(t);
+  const { items: token } = await cleanWorktrees(args);
+  await killConfirm({ ...args, token }, "afterUnlink");
+  await assert.rejects(links(), { code: "ENOENT" });
+  await symlink("mine", join(path, "linked"));
+
+  const { items } = await cleanWorktrees(args);
+  assert.deepEqual(items.map((item) => item.kind), ["recover"]);
+  const result = await cleanConfirmed({ ...args, token: items });
+  assert.deepEqual([result.refused, result.failures], [undefined, []]);
+  assert.deepEqual(await links(), ["mine", targets[1]]);
+  assert.deepEqual(await records(), ["linked00-1.json"]);
+});
+
+test("recovery puts no link through a folder that was replaced, and keeps the claim", { skip: !linux, timeout: 120_000 }, async (t) => {
+  const { root, path, args, links, targets, records } = await linkedTree(t);
+  await killConfirm({ ...args, token: (await cleanWorktrees(args)).items }, "afterUnlink");
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await rename(join(path, "web"), join(root, "web-aside"));
+  await symlink(outside, join(path, "web"));
+
+  const result = await cleanConfirmed({ ...args, token: (await cleanWorktrees(args)).items });
+  assert.match(result.failures[0]!.reason, /web\/linked is gone or was replaced/);
+  assert.deepEqual([await readdir(outside), (await records()).map((name) => name.startsWith(".pruning-linked00-1-"))], [[], [true]]);
+
+  await rm(join(path, "web"));
+  await rename(join(root, "web-aside"), join(path, "web"));
+  assert.deepEqual((await cleanConfirmed({ ...args, token: (await cleanWorktrees(args)).items })).failures, []);
+  assert.deepEqual([await links(), await records()], [targets, ["linked00-1.json"]]);
+});
+
+test("a clean worktree that holds the state directory is kept although its patch folder is a link to elsewhere", { skip: !linux }, async (t) => {
+  const { source, root, stateDir, config, create } = await cleaning(t);
+  await writeFile(join(source, ".gitignore"), "store/\n");
+  await git(source, "commit", "-qam", "ignore the store");
+  const { path } = await create("HEAD", "holds000-1");
+  const now = Date.now() + 30 * DAY;
+  const { items: token } = await cleanWorktrees({ stateDir, config, now });
+  assert.equal(token.length, 1);
+  const store = join(path, "store");
+  await rename(stateDir, store);
+  await rm(join(store, "worktree-patches"), { recursive: true, force: true });
+  await mkdir(join(root, "elsewhere"));
+  await symlink(join(root, "elsewhere"), join(store, "worktree-patches"));
+  const { entries, items } = await cleanWorktrees({ stateDir: store, config, now });
+  assert.deepEqual([items, entries.map(({ why }) => why)], [[], ["state directory inside a worktree"]]);
+  const result = await cleanConfirmed({ stateDir: store, config, now, token });
+  assert.equal(result.refused, "state directory inside a worktree");
+  assert.ok(existsSync(path));
+});

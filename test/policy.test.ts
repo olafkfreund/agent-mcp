@@ -456,6 +456,14 @@ test("a backend's relocated config directory reaches only that backend", () => {
   const parent = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/c", CODEX_HOME: "/x" };
   assert.equal(childEnv(parent, "claude", defaults, 0).CLAUDE_CONFIG_DIR, "/c");
   assert.equal(childEnv(parent, "claude", defaults, 0).CODEX_HOME, undefined);
+  // Relative to this process, as the adapter reads it: the child starts in the checkout. ".." is kept: it may follow a link.
+  assert.equal(childEnv({ CLAUDE_CONFIG_DIR: "a/../conf" }, "claude", defaults, 0).CLAUDE_CONFIG_DIR, `${process.cwd()}/a/../conf`);
+  assert.equal(childEnv({ CLAUDE_CONFIG_DIR: "/link/../c" }, "claude", defaults, 0).CLAUDE_CONFIG_DIR, "/link/../c");
+  const marked = configSchema.parse({ policy: { coder_markers: { claude: { CLAUDE_CONFIG_DIR: "marked" } } } });
+  assert.equal(childEnv(parent, "claude", marked, 0, "implement").CLAUDE_CONFIG_DIR, `${process.cwd()}/marked`);
+  // Codex reads its own relative to the run's folder, and that login is the one protected there.
+  assert.equal(childEnv({ CODEX_HOME: "conf" }, "codex", defaults, 0).CODEX_HOME, "conf");
+  assert.equal(childEnv({ CLAUDE_CONFIG_DIR: "" }, "claude", defaults, 0).CLAUDE_CONFIG_DIR, "");
   assert.equal(childEnv(parent, "codex", defaults, 0).CODEX_HOME, "/x");
   assert.equal(childEnv(parent, "agy", defaults, 0).CLAUDE_CONFIG_DIR, undefined);
 });

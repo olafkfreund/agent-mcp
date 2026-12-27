@@ -16,7 +16,7 @@ import { prepareConfigApply, previewConfig, writeConfigPreview } from "../src/co
 import { doctor } from "../src/doctor.ts";
 import { processIdentity } from "../src/owner.ts";
 import { runRequestSchema } from "../src/run-schemas.ts";
-import { fallbackText, outputSchemas } from "../src/server.ts";
+import { fallbackText, finishWaiters, outputSchemas } from "../src/server.ts";
 import type { FakeOptions } from "./fake-adapter.ts";
 import { fakeAdapter, fakeBackend } from "./fake-adapter.ts";
 
@@ -2218,4 +2218,14 @@ test("run_start and run_batch say when the config does not load", { timeout: 20_
   await check("invalid_config");
   await writeFile(server.configPath, original);
   await check(undefined);
+});
+
+test("a cancelled wait for a finished run is forgotten, the others are woken once", async () => {
+  const waiters = finishWaiters();
+  const kept = [waiters.next(), waiters.next()];
+  for (let i = 0; i < 100; i++) waiters.next().cancel();
+  assert.equal(waiters.size(), 2);
+  waiters.wake();
+  assert.deepEqual(await Promise.all(kept.map(({ arrived }) => arrived)), [undefined, undefined]);
+  assert.equal(waiters.size(), 0);
 });

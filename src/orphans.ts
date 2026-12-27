@@ -18,7 +18,15 @@ function taggedSessions(runId: string): Map<number, string> {
       if (["ENOENT", "ESRCH", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
       throw error;
     }
-    sessions.set(identity.session, processIdentity(identity.session)?.start_time ?? "0");
+    const leader = processIdentity(identity.session)?.start_time ?? "0";
+    // Only one and the same process before and after proves that this environment, session and leader belong together.
+    // Otherwise nothing is stopped now, and the next reconcile scans again.
+    const after = processIdentity(pid);
+    if (after?.start_time !== identity.start_time || after?.session !== identity.session) {
+      // Gone as well: it may have left a helper that this scan started too early to list.
+      throw new Error("a tagged process changed during the scan");
+    }
+    sessions.set(identity.session, leader);
   }
   return sessions;
 }

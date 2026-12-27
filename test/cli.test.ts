@@ -2708,6 +2708,11 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   const read = await run("--kind", "ask", "--dry-run", "--read-dir", "extra", "--read-dir", "missing");
   assert.equal(read.line.reason, "invalid_request", read.stdout);
   assert.equal((await run("--kind", "ask", "--dry-run", "--read-dir", "extra")).line.admitted, true);
+  // An empty shell variable must not name the current directory.
+  for (const flag of ["--read-dir", "--image", "--cwd"]) {
+    const empty = await exec([cli, "run", "--backend", "agy", "--cwd", repo, "--kind", "ask", "--dry-run", "--prompt", "hi", flag, ""], env, root);
+    assert.equal(empty.code, 2, flag + empty.stdout + empty.stderr);
+  }
   const plain = await run("--kind", "ask", "--prompt", "hi");
   assert.deepEqual(Object.keys(plain.line).filter((key) => key === "worktree" || key === "review"), [], plain.stdout);
   const made = await run("--kind", "implement", "--prompt", "hi", "--worktree", "HEAD", "--review-by", "codex");

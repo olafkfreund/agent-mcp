@@ -177,6 +177,8 @@ async function checkout(cwd: string): Promise<{ real: string; top: string; main:
       if (error.killed) throw new Error("git did not answer in time; Claude's local MCP scope is unknown");
       return [];
     });
+  // Three paths, one a line: more lines mean a line break in a path, and a guess could load a user-scope server here too.
+  if (lines.length > 3) throw new Error("the checkout's path holds a line break; Claude's local MCP scope is unknown");
   const [top, gitDir, common] = lines;
   if (lines.length !== 3 || !top || !gitDir || !common) return { real, top: real, main: real };
   // A submodule or a separate git directory is its own checkout; a linked worktree of a bare repository is keyed by that repository.

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.3.1 — 2026-12-27
+
+Fixes from a review of 0.3.0 by Codex.
+
+- Security: a `Basic` or `Bearer` credential after several spaces is now masked in logs.
+- Security: a relative `CLAUDE_CONFIG_DIR` is resolved against the server's folder, so a checkout can no longer supply
+  that folder.
+- Security: an agy `implement` run in plan mode no longer makes images, which were copied into the worktree.
+- `agent-mcp run` refuses an empty `--cwd`, `--read-dir` or `--image`. An empty shell variable there named the current
+  folder.
+- Fixed: recovery after a crash no longer signals processes for a run of an earlier boot, or for one that finished while
+  recovery was looking. A damaged event log can no longer hold recovery up.
+- Fixed: `worktree clean` keeps a worktree that holds agent-mcp's state directory also when its patch folder is a link
+  to elsewhere, puts placed links back after an interrupted clean, and notices every change to a placed link.
+- Fixed: `runs labels import` counts imported labels by their date when it picks a model, reads its input piece by
+  piece, and counts a label that is too long as `invalid` instead of stopping.
+- Fixed: repeated `run_status` polls with `until: "any"` no longer hold memory until the next run ends.
+- Claude runs refuse a checkout whose path contains a line break.
+- On macOS, `doctor` and the model list no longer signal the process group of a Codex helper that has ended.
+
 ## 0.3.0 — 2026-12-27
 
 - **After updating:** Claude runs no longer load the checkout's own settings: its hooks, `env`, permission rules,

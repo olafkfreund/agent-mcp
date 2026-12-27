@@ -84,8 +84,10 @@ const RECENT_LABELS = 10;
 
 function historyChoice(ladder: Ladder, backend: RoutingBackend, entries: readonly RouteEntry[], cold: number) {
   const counts = ladder.map(() => ({ passes: 0, failures: 0 }));
-  // File order is label order, so newest first is the reverse.
-  for (const { rung, outcome, model, effort } of entries.toReversed()) {
+  // Newest first by date: an import appends older labels after newer ones. The sort is stable, so of two with one date
+  // the later in the file is the newer.
+  const newest = entries.toReversed().sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+  for (const { rung, outcome, model, effort } of newest) {
     const i = ladder.findIndex(({ id }) => id === rung);
     const pair = ladder[i]?.[backend];
     if (!pair || (model !== undefined && (model !== pair.model || effort !== pair.effort))) continue;

@@ -46,13 +46,16 @@ export async function digest(path: string | Buffer) {
 /** An entry agent-mcp put into a worktree: a link with its target, or a copy with its hash, never both. */
 export type Placed = { path: string; link?: string; sha256?: string };
 
+/** Whether the folder of `path` is the tree's own. A parent swapped for a link would lead outside the worktree. */
+export const parentInTree = async (tree: string, path: string) =>
+  await realpath(dirname(join(tree, path))) === join(await realpath(tree), dirname(path));
+
 /** The paths of the entries that are still as agent-mcp placed them. Any error means an entry is not. */
 export async function untouched(tree: string, placed: Placed[]): Promise<string[]> {
   const same = async ({ path, link, sha256 }: Placed) => {
     const at = join(tree, path);
-    // A parent swapped for a link would show a file outside the worktree.
-    if (await realpath(dirname(at)) !== join(await realpath(tree), dirname(path))) return false;
-    if (link !== undefined) return await readlink(at) === link;
+    if (!await parentInTree(tree, path)) return false;
+    if (link !== undefined) return (await readlink(at, "buffer")).equals(Buffer.from(link));
     return (await lstat(at)).isFile() && await digest(at) === sha256;
   };
   const paths: string[] = [];

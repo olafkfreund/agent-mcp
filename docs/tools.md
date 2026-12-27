@@ -739,8 +739,8 @@ model. Any other ladder is refused with `ladder_mismatch`, input without the exp
 `not_a_label_export`, and a host without a routing block with `routing_unconfigured`: exit 1, and nothing is
 written. `import` also takes a file. It prints `{"imported":N,"skipped":N,"invalid":N}`. A label is `skipped` when
 this host already has one for that run with the same or a later date, so importing twice is harmless. A line is
-`invalid` when a field is not what `runs label` writes, or it is dated more than a day ahead; such lines are
-only counted. `runs report --by route` counts imported attempts, but `runs next` and `runs show` do not know the
+`invalid` when a field is not what `runs label` writes, it is dated more than a day ahead, or it is
+4 KiB or longer; such lines are only counted. `runs report --by route` counts imported attempts, but `runs next` and `runs show` do not know the
 imported run ids: those runs are on the other host. Keep a copy of `route-memory.ndjson` before a first import
 if you may want to undo it.
 

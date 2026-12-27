@@ -6,6 +6,33 @@ import type { BatchRecord, Meta } from "./run-schemas.ts";
 /** How many run records one pass reads at once. */
 export const READ_CONCURRENCY = 16;
 
+/** Waits for every task to settle, then rethrows the first failure: no reap or read is left running behind an error. */
+export async function settleAll(tasks: Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(tasks);
+  const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
+export async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R | undefined>): Promise<R[]> {
+  const results = Array.from<R | undefined>({ length: items.length });
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed) {
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = await fn(items[index]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await settleAll(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results.filter((item): item is R => item !== undefined);
+}
+
 /** No file at that path: nothing there, or a file where one of its folders should be. */
 export function isMissing(error: unknown): boolean {
   const { code } = error as NodeJS.ErrnoException;
