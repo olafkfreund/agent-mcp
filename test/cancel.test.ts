@@ -59,6 +59,12 @@ async function store(t: TestContext) {
 /** This process is alive and has no manager for the planted run: an older server, or one that hangs. */
 const foreign = (): ProcessOwner => ({ pid: process.pid, start_time: processIdentity(process.pid)?.start_time ?? null });
 
+/** The ids of the finish notices. A notice follows the final record, which is all the command waits for. */
+async function noticed(finished: Fields[]) {
+  for (const stop = Date.now() + 10_000; !finished.length && Date.now() < stop;) await sleep(10);
+  return finished.map(({ run_id }) => run_id);
+}
+
 /** A server with an agy that never ends on its own, in a linked worktree with a lock. */
 async function server(t: TestContext, made: Awaited<ReturnType<typeof store>>, { agy = ["--sleep", "60000"], cap = 4 } = {}) {
   const finished: Fields[] = [];
@@ -120,7 +126,7 @@ test("a request in the store stops another server's running run once", { skip: !
   assert.equal((await manager.get(id))?.verdict?.reason, "cancelled");
   assert.equal(existsSync(lock), false);
   assert.equal(existsSync(made.request(id)), false);
-  assert.deepEqual(finished.map(({ run_id }) => run_id), [id]);
+  assert.deepEqual(await noticed(finished), [id]);
 });
 
 test("a queued run and a run under review are stopped the same way", { skip: !linux, timeout: 60_000 }, async (t) => {
@@ -130,7 +136,7 @@ test("a queued run and a run under review are stopped the same way", { skip: !li
   const queued = await busy.run({}, "queued");
   assert.deepEqual(JSON.parse((await first.cancel(queued)).stdout), { run_id: queued, state: "cancelled" });
   assert.equal((await busy.manager.get(running))?.state, "running");
-  assert.deepEqual(busy.finished.map(({ run_id }) => run_id), [queued]);
+  assert.deepEqual(await noticed(busy.finished), [queued]);
 
   const second = await store(t);
   const reviewed = await server(t, second, { agy: ["--replay", replay] });
@@ -139,7 +145,7 @@ test("a queued run and a run under review are stopped the same way", { skip: !li
   assert.deepEqual(await second.cancel(id), { code: 0, stdout: `${JSON.stringify({ run_id: id, state: "succeeded" })}\n`, stderr: "" });
   assert.equal((await reviewed.manager.result(id, deadline()))?.review?.state, "cancelled");
   assert.equal(existsSync(reviewed.lock), false);
-  assert.equal(reviewed.finished.filter(({ run_id }) => run_id === id).length, 1);
+  assert.deepEqual(await noticed(reviewed.finished), [id]);
 });
 
 test("an owner that never looks: the request is taken back", { skip: !linux, timeout: 30_000 }, async (t) => {
