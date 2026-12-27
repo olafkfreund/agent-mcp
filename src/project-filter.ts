@@ -1,6 +1,6 @@
 import { readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { readJson } from "./run-store.ts";
+import { mapPool, READ_CONCURRENCY, readJson } from "./run-store.ts";
 import { inside } from "./worktrees.ts";
 
 type Tree = { path?: unknown; common_dir?: unknown };
@@ -18,8 +18,8 @@ export async function inProject(stateDir: string, dir: string) {
     return [] as string[];
   })).filter((name) => name.endsWith(".json"));
   // By run id: null for a record that cannot be read, undefined for one that went away since the listing.
-  const trees = new Map(await Promise.all(names.map(async (name) =>
-    [name.slice(0, -".json".length), await readJson<Tree | null>(join(records, name)).catch(() => null)] as const)));
+  const trees = new Map(await mapPool(names, READ_CONCURRENCY, async (name) =>
+    [name.slice(0, -".json".length), await readJson<Tree | null>(join(records, name)).catch(() => null)] as const));
   const made = (tree: Tree | null | undefined) => tree?.common_dir === join(root, ".git");
   // By path too: a chained review and a resumed run work in a worktree another run created.
   const roots = [root, ...[...trees.values()].flatMap((tree) => made(tree) && typeof tree?.path === "string" ? [tree.path] : [])];

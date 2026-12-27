@@ -255,3 +255,9 @@ test("20,000 streamed lines that begin a key are masked in under 4000 ms", () =>
   assert.ok(held <= 32 * 1024, `${held} characters`);
   assert.ok(elapsed < 4000, `${elapsed} ms`);
 });
+
+test("a Basic or Bearer credential after several spaces is masked", () => {
+  for (const [before, kind] of [["Authorization: Basic   ", "basic"], ["Authorization: Bearer  ", "bearer"]] as const) {
+    assert.deepEqual(maskSecrets(before + body), { text: `${before}[redacted:${kind}]`, kinds: [kind] });
+  }
+});

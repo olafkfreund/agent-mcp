@@ -1,3 +1,4 @@
+import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import type { Usage } from "./backends/types.ts";
 import { parsed } from "./report.ts";
@@ -20,9 +21,12 @@ const TAIL = 256 * 1024;
 /** The newest usage an events log reported, for a run no outcome arrived for. Never fails. */
 export async function loggedUsage(path: string): Promise<Usage | undefined> {
   try {
-    const file = await open(path);
+    // Not blocking, as a pipe would, and not through a link.
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
-      const { size } = await file.stat();
+      const info = await file.stat();
+      if (!info.isFile()) return;
+      const { size } = info;
       const start = Math.max(0, size - TAIL);
       const { buffer, bytesRead } = await file.read(Buffer.alloc(size - start), 0, size - start, start);
       const lines = buffer.toString("utf8", 0, bytesRead).split("\n");

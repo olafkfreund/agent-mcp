@@ -52,7 +52,7 @@ export async function untouched(tree: string, placed: Placed[]): Promise<string[
     const at = join(tree, path);
     // A parent swapped for a link would show a file outside the worktree.
     if (await realpath(dirname(at)) !== join(await realpath(tree), dirname(path))) return false;
-    if (link !== undefined) return await readlink(at) === link;
+    if (link !== undefined) return (await readlink(at, "buffer")).equals(Buffer.from(link));
     return (await lstat(at)).isFile() && await digest(at) === sha256;
   };
   const paths: string[] = [];

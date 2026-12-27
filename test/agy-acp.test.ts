@@ -459,6 +459,12 @@ test("agy acp implement in plan mode is read-only: no shell and no delegation, M
   assert.deepEqual(stopped.denied_actions, ["invoke_subagent"]);
   assert.deepEqual(unasked.events.filter(e => e.type === "permission_denied").map(e => e.reason), ["read_only"]);
   assert.equal((await unasked.transcript()).filter(line => line.method === "session/cancel").length, 1);
+
+  // Nor for an image, which would be copied into the worktree.
+  const drawing = await harness(t, { uuidSession: true, turns: [{ frames: [{ typeName: "image-generator" }], files: [{ name: "a.jpg" }] }] });
+  const drawn = await (await drawing.start({ kind: "implement", mode: "plan", allow_delegate: true })).done;
+  assert.deepEqual(drawn.denied_actions, ["invoke_subagent"]);
+  assert.equal(existsSync(join(drawing.cwd, "agy-images")), false);
 });
 
 for (const [kind, sessionModes, resume_session] of [

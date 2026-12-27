@@ -2,7 +2,7 @@ import type { Ajv2020 } from "ajv/dist/2020.js";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { createRequire } from "node:module";
-import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
+import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -301,8 +301,10 @@ export async function checkWorkspace(
   // The lock goes away with a created worktree that was rolled back first.
   const releaseLock = () => release ??= (async () => {
     // Removed by hand and taken again, the lock belongs to another run. No blocking on a pipe in its place.
-    const found = await readFile(lock, { flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK });
-    if (found.equals(Buffer.from(JSON.stringify(holder)))) await unlink(lock);
+    const found = readLockOwner(lock);
+    // lstat() throws ENOENT for one that is gone; a folder, a link or a large file in its place is reported.
+    if (!found && await lstat(lock)) throw new Error("another file is in the lock's place");
+    if (found?.data.equals(Buffer.from(JSON.stringify(holder)))) await unlink(lock);
   })().catch((error) => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   });
@@ -548,7 +550,8 @@ export function childEnv(
   const env: RunSpec["env"] = {};
   for (const [name, value] of Object.entries(processEnv)) {
     if (value !== undefined && (baseEnv.test(name) || extra.includes(name) || configDirEnv[backend] === name)) {
-      env[name] = value;
+      // A relative one is this process's: the child starts in the checkout, whose own folder must not pass for the user's.
+      env[name] = value && configDirEnv[backend] === name ? resolve(value) : value;
     }
   }
   const overlay = processEnv.AGENT_MCP_CONFIG;

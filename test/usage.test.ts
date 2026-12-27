@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -30,4 +31,18 @@ test("loggedUsage takes the newest usage event in the log's tail and never fails
   assert.deepEqual(await read(`${used(1)}${used(2)}${message}{"type":"usage","usage":{"total_tok`), { total_tokens: 2 });
   assert.equal(await read(used(1) + message.repeat(8000)), undefined);
   assert.deepEqual(await read(used(1) + message.repeat(8000) + used(3)), { total_tokens: 3 });
+});
+
+test("loggedUsage does not wait for a pipe or follow a link", { skip: process.platform === "win32", timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "usage-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const [real, link, pipe] = ["real", "link", "pipe"].map((name) => join(dir, name)) as [string, string, string];
+  await writeFile(real, `${JSON.stringify({ type: "usage", usage: { total_tokens: 1 } })}\n`);
+  await symlink(real, link);
+  execFileSync("mkfifo", [pipe]);
+  // In a child: an open that waits for a writer would also keep this process from exiting.
+  const script = `import { loggedUsage } from "./src/usage.ts";
+    console.log(JSON.stringify(await Promise.all(process.argv.slice(1).map(async (path) => await loggedUsage(path) ?? null))));`;
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", script, real, link, pipe], { timeout: 10_000, killSignal: "SIGKILL" });
+  assert.deepEqual(JSON.parse(String(out)), [{ total_tokens: 1 }, null, null]);
 });

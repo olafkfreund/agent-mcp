@@ -659,7 +659,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
         if ((name === "list_resources" || name === "read_resource") && !serverAllowed(call.rawInput?.ServerName, spec.child_mcp)) {
           reason = "server_not_allowed";
         } else if ((spec.allow_delegate !== true || (implement && mode === "plan")) && DELEGATION.includes(name)
-          && !isImageCall(spec.kind, call)) {
+          && !isImageCall(answerKind, call)) {
           reason = spec.allow_delegate === true ? "read_only" : "delegation";
         }
         if (reason) {
@@ -677,7 +677,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
       if (implement && live && typeof call.toolCallId === "string") {
         if (update.sessionUpdate === "tool_call") {
           imageStarts.delete(call.toolCallId);
-          if (isImageCall(spec.kind, call)) imageStarts.add(call.toolCallId);
+          if (isImageCall(answerKind, call)) imageStarts.add(call.toolCallId);
         }
         if (call.status === "completed" && imageStarts.has(call.toolCallId)) imageCompleted = true;
         if (call.status === "failed" || call.status === "completed") imageStarts.delete(call.toolCallId);

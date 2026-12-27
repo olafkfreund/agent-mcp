@@ -71,7 +71,12 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- `server.json` and `plugins/claude/.claude-plugin/plugin.json` carry the version too; `files:` does not name them.
+- D2 and D14 have no test of their own: a process id that changes hands cannot be forced, and the poll's waiters are not
+  visible from outside. Both were checked by reading, and the existing tests of the two paths pass.
+- `doctor` still leaves a relative `CODEX_HOME` unchecked, since the server may run in another folder. It now looks at the
+  variable as set (D7).
+- Three existing tests count how often recovery reads a record; they expect one read more (D1).
 
 ## Evidence
 

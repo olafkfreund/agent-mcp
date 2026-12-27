@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises";
 import type { Routing } from "./config.ts";
 import { PolicyError } from "./policy.ts";
 import { parsed } from "./report.ts";
-import { appendLabel, MAX_RECORD, readAll, valid, type RouteLine } from "./route-memory.ts";
+import { appendLabel, framed, MAX_RECORD, readAll, valid, type RouteLine } from "./route-memory.ts";
 import { validTier } from "./run-schemas.ts";
 import { BACKENDS, validId } from "./states.ts";
 
@@ -34,24 +34,46 @@ function rebuild(raw: string, routing: Routing, now: number): RouteLine | undefi
     || !validId.test(run_id) || !validId.test(root)
     || (tokens !== undefined && !(Number.isFinite(tokens) && tokens >= 0))
     || Math.max(date, attempt) > now + DAY_MS) return;
-  return {
+  const rebuilt: RouteLine = {
     date: new Date(date).toISOString(), run_id, root, attempt_at: new Date(attempt).toISOString(), backend, rung, work_class,
     ...(domain !== undefined && { domain }), ...(model !== undefined && { model }),
     ...(effort !== undefined && { effort }), outcome, ...(tokens !== undefined && { tokens }),
   };
+  return framed(rebuilt).length < MAX_RECORD ? rebuilt : undefined;
+}
+
+/** The input's lines. One too long for a record is cut there and handed out at once, still too long for rebuild(). */
+async function* linesOf(input: AsyncIterable<string> | Iterable<string>): AsyncGenerator<string> {
+  let line = "";
+  let cut = false; // The rest of a line that was handed out.
+  for await (const chunk of input) {
+    for (const [i, part] of chunk.split("\n").entries()) {
+      if (i) {
+        if (!cut) yield line;
+        line = "";
+        cut = false;
+      }
+      if (cut) continue;
+      line += part.slice(0, MAX_RECORD - line.length);
+      if (line.length < MAX_RECORD) continue;
+      yield line;
+      cut = true;
+    }
+  }
+  if (!cut) yield line;
 }
 
 /** Appends the labels of an export that are newer than the local ones. A refusal writes nothing. */
-export async function importLabels(stateDir: string, routing: Routing, text: string, now: number) {
-  const [first = "", ...lines] = text.split("\n");
-  const header = parsed(first);
+export async function importLabels(stateDir: string, routing: Routing, input: AsyncIterable<string> | Iterable<string>, now: number) {
+  const lines = linesOf(input);
+  const header = parsed((await lines.next()).value ?? "");
   if (header?.agent_mcp_labels !== 1) throw new PolicyError("not_a_label_export", "the input has no label export header");
   if (header.ladder !== ladderHash(routing)) throw new PolicyError("ladder_mismatch", "the labels are for another ladder");
   // shortcut: a `runs label` that lands between this read and an append can lose to an older imported line, lock the log if that ever matters
   const newest = new Map((await readAll(stateDir)).map((line) => [line.run_id, Date.parse(line.date)]));
   const counts = { imported: 0, skipped: 0, invalid: 0 };
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  for (const raw of lines) {
+  for await (const raw of lines) {
     if (!raw.trim()) continue;
     const line = rebuild(raw, routing, now);
     if (!line) {

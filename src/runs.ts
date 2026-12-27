@@ -41,7 +41,7 @@ import {
   type BatchMember, type BatchRecord, type DryReply, type Meta, type Refusal, type ResultFields, type Review,
   type RouteLabels, type RunResult, type RunState, type Status, type Verdict, type WaitingOn,
 } from "./run-schemas.ts";
-import { atomicMeta, clearActive, isMissing, markActive, missingFile, READ_CONCURRENCY, readJson, readNewLines } from "./run-store.ts";
+import { atomicMeta, clearActive, isMissing, mapPool, markActive, missingFile, READ_CONCURRENCY, readJson, readNewLines, settleAll } from "./run-store.ts";
 import {
   ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
 } from "./states.ts";
@@ -136,38 +136,12 @@ type Stopped = "cancelled" | "timed_out";
 type Deadline = { deadlineAt: number };
 type ReconcileScope = "full" | "index";
 
-/** Waits for every task to settle, then rethrows the first failure: no reap or read is left running behind an error. */
-async function settleAll(tasks: Promise<unknown>[]): Promise<void> {
-  const results = await Promise.allSettled(tasks);
-  const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-  if (failed) throw failed.reason;
-}
-
 /** Image file bytes all unfinished runs may hold together (#207). */
 const IMAGES_HELD = 40 * 1024 * 1024;
 const imageBytes = (spec: RunSpec) => (spec.images ?? []).reduce((sum, image) => sum + Buffer.byteLength(image.data, "base64"), 0);
 const IMAGE_ECHO = "backend message withheld: it repeats image data";
 const echoesImage = (spec: RunSpec, text: string) => spec.images?.some((image) => text.includes(image.data.slice(0, 40))) ?? false;
 
-async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R | undefined>): Promise<R[]> {
-  const results = Array.from<R | undefined>({ length: items.length });
-  let next = 0;
-  let failed = false;
-  const worker = async () => {
-    while (!failed) {
-      const index = next++;
-      if (index >= items.length) return;
-      try {
-        results[index] = await fn(items[index]!);
-      } catch (error) {
-        failed = true;
-        throw error;
-      }
-    }
-  };
-  await settleAll(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results.filter((item): item is R => item !== undefined);
-}
 type Run = {
   meta: Meta;
   /** A lost event line was logged once already (#67). */
@@ -2494,12 +2468,19 @@ export class RunManager {
     }));
   }
 
-  private async reapOne(meta: Meta, scope: ReconcileScope): Promise<void> {
+  private async reapOne(listed: Meta, scope: ReconcileScope): Promise<void> {
+    // The owner is gone, so its last word is on disk by now. It may have finished the run after the listing read it, and
+    // an on_finish command that carries the run id may still be at work.
+    const latest = await this.readMeta(listed.run_id);
+    const meta = latest ?? listed;
     const { pgid, pgid_start_time, run_id, worktree_lock } = meta;
+    const rebooted = meta.owner.boot !== undefined && meta.owner.boot !== this.owner.boot;
     let stopped = true;
+    // Of a run that ended or of an earlier boot nothing is left to stop, and its group number may be a stranger's by now.
+    const over = !latest || terminal(meta.state) || rebooted;
     // stopGroup checks a live leader's start time and finds survivors when the leader is gone. When it throws, only this
     // run waits for the next pass: the others, and the admission behind this pass, go on.
-    if (pgid && pgid_start_time) {
+    if (!over && pgid && pgid_start_time) {
       stopped = await stopGroup(pgid, pgid_start_time, this.killAfterMs).then(() => true, async (error) => {
         await debugLog(this.stateDir, "group_stop", error, run_id);
         return false;
@@ -2507,8 +2488,7 @@ export class RunManager {
     }
     // Started, but its group was never recorded. Only a child of this boot, started by a version that records the boot,
     // carries the run id and can still be alive.
-    else if (meta.state !== "reviewing" && meta.started_at !== undefined
-      && meta.owner.boot !== undefined && meta.owner.boot === this.owner.boot) {
+    else if (!over && meta.state !== "reviewing" && meta.started_at !== undefined && meta.owner.boot !== undefined) {
       stopped = await stopTagged(run_id, this.killAfterMs);
     }
     if (!stopped) {

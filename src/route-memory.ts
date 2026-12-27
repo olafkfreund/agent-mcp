@@ -10,12 +10,15 @@ export const MAX_RECORD = 4096;
 
 export const routeLog = (stateDir: string) => join(stateDir, "route-memory.ndjson");
 
+/** The bytes appendLabel() writes for a line. */
+export const framed = (line: RouteLine) => Buffer.from(`\n${JSON.stringify(line)}\n`);
+
 /**
  * Appends one record without a lock: a single write under 4 KiB to an O_APPEND descriptor lands whole across
  * processes on a local filesystem. The leading newline isolates a torn earlier record, so it never swallows this one.
  */
 export async function appendLabel(stateDir: string, line: RouteLine): Promise<void> {
-  const record = Buffer.from(`\n${JSON.stringify(line)}\n`);
+  const record = framed(line);
   if (record.length >= MAX_RECORD) throw new Error("route memory record too long");
   // "a" is write-only, create, append; a numeric O_APPEND|O_CREAT alone would open read-only.
   const handle = await open(routeLog(stateDir), "a", 0o600);

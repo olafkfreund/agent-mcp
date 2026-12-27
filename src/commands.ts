@@ -1,9 +1,9 @@
 // The argument handling of `doctor`, `install`, `config`, `run`, `runs` and `worktree`.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { text as readText } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { requestCancel, takeCancel } from "./cancel.ts";
@@ -167,6 +167,10 @@ async function runOnce(args: string[]): Promise<number> {
     : await input("prompt-file", values["prompt-file"], (content) => content);
   const schema = values["output-schema"] === undefined ? undefined
     : await input("output-schema", values["output-schema"], (content): unknown => JSON.parse(content));
+  // An empty path would name the current directory, which nobody asked for.
+  for (const flag of ["cwd", "read-dir", "image"] as const) {
+    if ([values[flag] ?? []].flat().includes("")) throw new UsageError(`--${flag} needs a path`);
+  }
   const absolute = (path: string) => isAbsolute(path) ? path : `${process.cwd()}/${path}`;
   const request = {
     backend: values.backend, kind: values.kind, prompt, cwd: resolve(values.cwd ?? process.cwd()),
@@ -614,7 +618,7 @@ async function runsCommand(args: string[]): Promise<number> {
       const { routing } = loadConfig();
       if (!routing) throw new PolicyError("routing_unconfigured", "the config has no routing block");
       if (!file) process.stdout.write(await exportLabels(stateDir(), routing));
-      else print(await importLabels(stateDir(), routing, file === "-" ? await readText(process.stdin) : await readFile(file, "utf8"), Date.now()));
+      else print(await importLabels(stateDir(), routing, (file === "-" ? process.stdin : createReadStream(file)).setEncoding("utf8"), Date.now()));
       return 0;
     } catch (error) {
       if (!(error instanceof PolicyError)) throw error;

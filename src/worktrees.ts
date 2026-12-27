@@ -326,6 +326,7 @@ export type CleanConfirmHooks = {
   duringMoveBack?: ConfirmHook;
   afterRemoving?: ConfirmHook;
   afterRemove?: ConfirmHook;
+  afterUnlink?: ConfirmHook;
   afterRecoveryLease?: ConfirmHook;
 
   afterCheck?: () => Promise<void> | void;
@@ -614,10 +615,10 @@ export async function cleanWorktrees(
   // The patch and scratch folders must resolve outside every tree in the batch, not only the one captured (#182).
   // The journal needs the same of a clean tree, which is kept only when it holds the folder itself.
   const holdsState = new Set<string>();
-  const target = await resolvedParent(patchesDir(stateDir));
+  const targets = [await resolvedParent(stateDir), await resolvedParent(patchesDir(stateDir))];
   for (const { record } of loaded) {
     const real = await realpath(record.path).catch(() => undefined);
-    if (real !== undefined && (target === real || target.startsWith(real + sep))) holdsState.add(record.run_id);
+    if (real !== undefined && targets.some((at) => at === real || at.startsWith(real + sep))) holdsState.add(record.run_id);
   }
   // One walk of /proc answers for every tree; the confirm scans again before each removal.
   let scanned: ReturnType<typeof scanTrees> | undefined;
@@ -804,7 +805,8 @@ const journalRemoval = journalBase.extend({
 });
 const journalItem = z.discriminatedUnion("kind", [
   journalBase.extend({ kind: z.literal("drop") }),
-  journalRemoval.extend({ kind: z.literal("remove") }),
+  // `links`: the placed links this confirm removes first; absent in a journal of 0.3.0 or older.
+  journalRemoval.extend({ kind: z.literal("remove"), links: z.custom<Placed[]>(validPlaced).optional() }),
   journalRemoval.extend({ kind: z.literal("remove-dirty"), to: z.string() }),
 ]);
 const journalSchema = z.object({
@@ -980,7 +982,15 @@ async function recoverItem(folder: string, item: JournalItem, result: CleanConfi
   };
   if (item.kind === "drop") return restore();
   if (lockedDir !== item.gitDir) throw new Error("worktree registration not locked; inspect it manually");
-  if (action === "restore") return restore();
+  if (action === "restore") {
+    // A confirm that died between removing the links and the worktree. What stands in a link's place stays.
+    for (const { path: name, link } of item.kind === "remove" ? item.links ?? [] : []) {
+      await symlink(link!, join(path, name)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+    }
+    return restore();
+  }
   if (item.kind !== "remove-dirty") throw new Error("invalid recovery action");
   if (action === "remove" || action === "unregister") {
     const confirmed = action === "remove" ? token.deleteRunIds : token.unregisterRunIds;
@@ -1081,6 +1091,7 @@ export async function cleanConfirmed(
   const heldLocks = new Map<string, string>();
   const gitDirByRunId = new Map<string, string>();
   const recordsByRunId = new Map<string, WorktreeRecord>();
+  const linksByRunId = new Map<string, Placed[]>();
   const claims: {
     recordPath: string;
     claimPath: string;
@@ -1150,11 +1161,12 @@ export async function cleanConfirmed(
     if (dirty.some(item => markers.has(item.run_id))) return await refuse("patch folder conflicts with journal marker");
     if (removals.length) {
       const base = patchesDir(stateDir);
-      const dest = await exists(base) ? await realpath(base) : join(await realpath(stateDir), basename(base));
+      const store = await realpath(stateDir);
+      const dest = await exists(base) ? await realpath(base) : join(store, basename(base));
       for (const item of removals) {
         if (!(await exists(item.path))) return await refuse(`${item.path}: worktree is gone`);
         const tree = await realpath(item.path);
-        if (tree === dest || inside(tree, dest)) return await refuse("state directory inside a worktree");
+        if ([store, dest].some((at) => tree === at || inside(tree, at))) return await refuse("state directory inside a worktree");
       }
     }
     // Phase 1: acquire locks in path order.
@@ -1185,7 +1197,11 @@ export async function cleanConfirmed(
       const idCheck = await checkWorktreeIdentity(loaded.record, { gitDir: gitDirByRunId.get(item.run_id), head: item.head });
       if (!idCheck.ok) return await refuse(`${item.path}: ${idCheck.reason}`);
       try {
-        if (item.kind === "remove" && !await placedLinks(item.path, loaded.record.placed)) return await refuse(`${item.path}: uncommitted changes`);
+        if (item.kind === "remove") {
+          const links = await placedLinks(item.path, loaded.record.placed);
+          if (!links) return await refuse(`${item.path}: uncommitted changes`);
+          linksByRunId.set(item.run_id, links);
+        }
         const reason = await removalReason(loaded.record, config, now);
         if ("kept" in reason || reason.reason !== item.reason) return await refuse(`${item.path}: reason no longer holds`);
       } catch {
@@ -1230,6 +1246,7 @@ export async function cleanConfirmed(
         const { common_dir, branch, marker, placed } = recordsByRunId.get(item.run_id)!;
         return { kind: item.kind, run_id: item.run_id, path: item.path, ...claimPaths(item.run_id),
           ...(item.kind !== "drop" && { common_dir, gitDir: gitDirByRunId.get(item.run_id), branch, marker, placed }),
+          ...(item.kind === "remove" && { links: linksByRunId.get(item.run_id) }),
           ...(item.kind === "remove-dirty" && paths(item)) };
       });
       await fsyncPublish(join(journal, "journal.json"), JSON.stringify({ owner: selfOwner(), items: entries }));
@@ -1361,6 +1378,7 @@ export async function cleanConfirmed(
           await unlink(join(record.path, entry.path));
           unlinked.push(entry);
         }
+        await hooks?.afterUnlink?.(claim.item.run_id);
         // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
         await git(record.common_dir, [...OWN_GIT_DIR, ...showUntracked, "worktree", "remove", "--", claim.item.path]);
       } catch (error) {

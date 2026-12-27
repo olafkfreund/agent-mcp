@@ -265,3 +265,12 @@ test("capture stops a patch at the cap, and git never writes one to a file", asy
   await assert.rejects(capture(...dirs, out, size - 1), { message: "too large to save" });
   assert.equal(log(), "");
 });
+
+test("a placed link is compared by its target's bytes", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "placed-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  symlinkSync("a\ufffd", join(dir, "same"));
+  symlinkSync(Buffer.from([0x61, 0xff]), join(dir, "changed"));
+  const placed = ["same", "changed"].map((path) => ({ path, link: "a\ufffd" }));
+  assert.deepEqual(await untouched(dir, placed), ["same"]);
+});

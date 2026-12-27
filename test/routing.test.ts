@@ -258,3 +258,14 @@ test("expired model failures drop out of picks and still block retries", () => {
   assert.deepEqual(choice.reasons, ["cold start at standard"]);
   assert.deepEqual(next(routing, expired, "codex", undefined, now), { reason: "routing_blocked", floor: undefined });
 });
+
+test("the ten newest labels count by date, whatever order an import appended them in", () => {
+  const label = (days: number, outcome: RouteOutcome): RouteEntry => ({
+    date: new Date(now - days * 3_600_000).toISOString(), run_id: "r", root: "r", attempt_at: new Date(now).toISOString(),
+    backend: "codex", rung: "standard", work_class: "x", outcome,
+  });
+  const local = Array.from({ length: 10 }, () => label(1, "pass"));
+  const imported = Array.from({ length: 10 }, () => label(48, "model-fail"));
+  const pickOf = (entries: RouteEntry[]) => pick(routing, entries, { backend: "codex", work_class: "x" }, now);
+  assert.deepEqual(pickOf([...local, ...imported]), pickOf([...imported, ...local]));
+});

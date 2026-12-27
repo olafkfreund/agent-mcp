@@ -7,7 +7,7 @@ import fs, { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readli
 import { syncBuiltinESMExports } from "node:module";
 import { appendFile, chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join, relative } from "node:path";
+import { delimiter, join, relative, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -456,6 +456,9 @@ test("a backend's relocated config directory reaches only that backend", () => {
   const parent = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/c", CODEX_HOME: "/x" };
   assert.equal(childEnv(parent, "claude", defaults, 0).CLAUDE_CONFIG_DIR, "/c");
   assert.equal(childEnv(parent, "claude", defaults, 0).CODEX_HOME, undefined);
+  // Relative to this process, as the adapters read it: the child starts in the checkout.
+  assert.equal(childEnv({ CLAUDE_CONFIG_DIR: "conf" }, "claude", defaults, 0).CLAUDE_CONFIG_DIR, resolve("conf"));
+  assert.equal(childEnv({ CLAUDE_CONFIG_DIR: "" }, "claude", defaults, 0).CLAUDE_CONFIG_DIR, "");
   assert.equal(childEnv(parent, "codex", defaults, 0).CODEX_HOME, "/x");
   assert.equal(childEnv(parent, "agy", defaults, 0).CLAUDE_CONFIG_DIR, undefined);
 });
