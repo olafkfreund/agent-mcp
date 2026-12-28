@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 243
 spec: spec/2026-12-28-243-agy-workspace-commands.md
 # coders: none. Step 2 needs step 1, and the manager has the code at hand.
