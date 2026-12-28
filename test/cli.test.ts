@@ -2739,3 +2739,15 @@ test("install links Codex skills into the folder Codex reads for a CODEX_HOME wi
   assert.equal(await readlink(join(root, "real", "skills", "agent-mcp-delegate")), join(skills, "agent-mcp-delegate"));
   assert.deepEqual(await readdir(join(root, "text", "skills")), []);
 });
+
+test("install edits the config.toml Codex reads for a CODEX_HOME with link/.. (#251)", async (t) => {
+  const { root, env, run } = await installing(t);
+  await mkdir(join(root, "real", "sub"), { recursive: true });
+  await mkdir(join(root, "text"));
+  await symlink(join(root, "real", "sub"), join(root, "text", "link"));
+  for (const name of ["real", "text"]) await writeFile(join(root, name, "config.toml"), `model = "${name}"\n`);
+  await run("codex", { yes: true, env: { ...env, CODEX_HOME: `${root}/text/link/..` } });
+  const real = await readFile(join(root, "real", "config.toml"), "utf8");
+  assert.ok(real.startsWith('model = "real"\n') && real.includes("agent_mcp"), real);
+  assert.equal(await readFile(join(root, "text", "config.toml"), "utf8"), 'model = "text"\n');
+});

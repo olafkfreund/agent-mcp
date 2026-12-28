@@ -15,7 +15,7 @@ const commandRule = "must be a command name or an absolute path";
  * An absolute path with the part up to its last `..` resolved as the system does it: join() drops `link/..` before the
  * link is followed. A part that does not exist stays as written (#246).
  */
-const followed = (path: string): string => {
+export const followed = (path: string): string => {
   const parts = path.split("/");
   const end = parts.lastIndexOf("..") + 1;
   if (!end || !isAbsolute(path)) return path;
