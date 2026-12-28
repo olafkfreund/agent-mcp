@@ -3,7 +3,7 @@ import { open, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { absolutePath, credentialPath, type Config } from "./config.ts";
-import { git, PolicyError } from "./policy.ts";
+import { git, noWorktree, PolicyError } from "./policy.ts";
 import { terminalSafe } from "./terminal.ts";
 
 const name = z.string().min(1);
@@ -89,8 +89,10 @@ export async function inspectProject(cwd: string, config: Config) {
   let top: string;
   try {
     top = await git(cwd, ["rev-parse", "--show-toplevel"]);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (noWorktree(error)) return undefined;
+    // A repository git could not read may have a policy: only git's own "no" drops it (#245).
+    return { top: cwd, key: cwd, state: "invalid" as const, problems: ["/: git could not tell whether this is a repository"] };
   }
   // Every linked worktree of one repository shares its common git directory: the key of the project cap (#59).
   let key: string | undefined;

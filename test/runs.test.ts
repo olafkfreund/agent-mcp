@@ -29,6 +29,9 @@ import { launch } from "../src/backends/transport.ts";
 import { claudeDenial } from "../src/backends/claude.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
+import { FINAL_STATES } from "../src/states.ts";
+import { PolicyError } from "../src/policy.ts";
+import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
@@ -7871,4 +7874,63 @@ test("runs_list filters by directory, backend, kind and active before the limit"
   assert.deepEqual(await ids({ state: "active" }), ["tree", "top"]);
   assert.deepEqual(await ids({ cwd: repo, limit: 4 }), all.slice(0, 4));
   assert.deepEqual(await ids({ cwd: join(repo, "sub"), limit: 1 }), ["sub"]);
+});
+
+test("a git that hangs in admission, before a launch or after a run ends it with a reason (#245)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const { cwd, manager, request } = await setup(t, adapter);
+  await git(cwd, "init", "-b", "main");
+  await git(cwd, "commit", "--allow-empty", "-m", "initial");
+  lowLimits(t, { read: 2_000, slow: 2_000 });
+
+  let restore = fakeGit(t, "--is-inside-work-tree", HANG);
+  const refused = await manager.start(request, deadline());
+  assert.equal("reason" in refused && refused.reason, "git_timeout", JSON.stringify(refused));
+  restore();
+
+  restore = fakeGit(t, "add -A", HANG);
+  const first = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
+  assert.equal(first?.reason, "git_timeout");
+  restore();
+
+  const start = adapter.start.bind(adapter);
+  t.mock.method(adapter, "start", (...args: Parameters<typeof start>) => {
+    fakeGit(t, "add -A", LATE);
+    return start(...args);
+  });
+  const last = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
+  assert.equal(last?.reason, "modified_workspace");
+});
+
+test("a repository note with a late status is left out (#245)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = t.mock.method(adapter, "start");
+  const { cwd, manager, request } = await setup(t, adapter);
+  await git(cwd, "init", "-b", "main");
+  await git(cwd, "commit", "--allow-empty", "-m", "initial");
+  fakeGit(t, "--porcelain=v1", LATE);
+  const id = idOf(await manager.start({ ...request, resume_session: "session-1" }, deadline(8_000)));
+  await statusIs(manager, id, "succeeded");
+  assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
+});
+
+test("a change list and a diff that time out are unavailable, not empty (#245)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  lowLimits(t, { read: 2_000 });
+  for (const [words, warning] of [["--name-status", "changed_files_unavailable"], ["--no-textconv", "diff_unavailable"]] as const) {
+    const { manager, input, stateDir } = await chained(t);
+    const restore = fakeGit(t, words, LATE);
+    const id = idOf(await manager.start({ ...input, review_by: undefined }, deadline()));
+    await until(async () => (await manager.get(id))!.state, (state) => FINAL_STATES.has(state));
+    restore();
+    assert.ok((await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).includes(`"text":"${warning}"`), warning);
+    assert.equal(existsSync(join(stateDir, "runs", id, "diff.patch")), warning !== "diff_unavailable");
+  }
+});
+
+test("a refusal that an adapter finds at its launch is the run's reason (#245)", async (t) => {
+  const adapter = fakeAdapter();
+  const { manager, request } = await setup(t, adapter);
+  t.mock.method(adapter, "start", async () => { throw new PolicyError("git_timeout", "git did not answer in time"); });
+  const status = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
+  assert.equal(status?.reason, "git_timeout");
 });

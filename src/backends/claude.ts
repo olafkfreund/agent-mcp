@@ -8,7 +8,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { pinnedBinary } from "../binary.ts";
 import type { ClaudeLean, Config } from "../config.ts";
 import { commandWhere, programOf, whereOf, workspacePath, type Denial, type DenialCtx } from "../denials.ts";
-import { childEnv, git, toolAllowed } from "../policy.ts";
+import { childEnv, git, noWorktree, toolAllowed } from "../policy.ts";
 import { toolName } from "../states.ts";
 import { launch, outcomeOf, stderrTail } from "./transport.ts";
 import { UnsupportedError, type Adapter, type BackendOutcome, type EventSink, type Failure, type RunKind, type RunSpec, type Usage, type QuotaWindow } from "./types.ts";
@@ -174,7 +174,9 @@ async function checkout(cwd: string): Promise<{ real: string; top: string; main:
   const lines = await git(real, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], undefined, undefined, 5_000)
     .then((out) => out.split("\n"), (error: { killed?: boolean }) => {
       // Guessing the cwd here could load a user-scope server in place of a local one.
-      if (error.killed) throw new Error("git did not answer in time; Claude's local MCP scope is unknown");
+      if (!noWorktree(error)) {
+        throw new Error(`git ${error.killed ? "did not answer in time" : "could not name the checkout"}; Claude's local MCP scope is unknown`);
+      }
       return [];
     });
   // Three paths, one a line: more lines mean a line break in a path, and a guess could load a user-scope server here too.

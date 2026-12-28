@@ -10,6 +10,7 @@ import { UnsupportedError, type RunEvent, type RunHandle, type RunSpec } from ".
 import { configSchema } from "../src/config.ts";
 import { capFor, git } from "../src/policy.ts";
 import { fakeBackend } from "./fake-adapter.ts";
+import { fakeGit } from "./fake-git.ts";
 
 const ndjson = <T>(text: string): T[] => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const recorded = ndjson<any>(readFileSync(new URL("fixtures/claude/strict-mcp-interrupt.ndjson", import.meta.url), "utf8"));
@@ -1201,4 +1202,13 @@ test("Claude does not start on a guessed checkout when git does not answer", { t
   const took = Date.now() - began;
   assert.ok(took < 15_000, `${took} ms`);
   assert.equal(fake.exists("argv.ndjson"), false);
+});
+
+test("Claude does not start on a guessed checkout when git fails, but does outside a repository (#245)", { timeout: 40_000 }, async (t) => {
+  const fake = await harness(t);
+  const restore = fakeGit(t, "--show-toplevel", "exit 1");
+  await assert.rejects(fake.start(), { message: "git could not name the checkout; Claude's local MCP scope is unknown" });
+  assert.equal(fake.exists("argv.ndjson"), false);
+  restore();
+  await fake.start();
 });
