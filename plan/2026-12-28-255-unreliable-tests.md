@@ -109,11 +109,29 @@ Revert the merge. Nothing outside `test/` changes.
 
 ## Deviations
 
-None yet.
+- Step 1: the prune timer test also keeps the server's config check cached for 60 s, and its wait for `config reloaded` ends after
+  10 s with a failed check. Without the first, a timer that no longer reads the disk could pass; found by the diff review.
 
 ## Evidence
 
-None yet.
+- 1 red: `node --test --test-name-pattern='steer on agy|prune timer reloads' test/server.test.ts` on the old tests with the forced delays → 2 fail, with the errors of #255
+- 1: 567daf9
+- 1: 32173e4
+- 1: `node --test --test-name-pattern='steer on agy|prune timer reloads' test/server.test.ts` with the forced delays → 2 pass, 0 fail
+- 1: `node --test --test-name-pattern='prune timer reloads' test/server.test.ts` with a cached `source.refresh()` in the timer → 1 fail, as it should
+- 2 red: `node --test` on the notify, runs and server tests of step 2, old, with a PID file filled 200 ms late → 4 fail; the old `process-group` check passes on an empty file
+- 2: 567daf9
+- 2: 32173e4
+- 2: `node --test` on the same tests, new, with the same delay → 5 pass, 0 fail
+- 2: `setsid -w node --test --test-name-pattern='stopGroup without confirm' test/process-group.test.ts` with a file that stays empty → exit 1, the test's own group is not killed
+- 3 red: `node --test --test-name-pattern='into a closed pipe' test/cli.test.ts`, old, 1 ms timer, 10 times → 2 fail
+- 3: 567daf9
+- 3: `node --test --test-name-pattern='into a closed pipe' test/cli.test.ts` with a 1 ms timer, 30 times → 30 pass, 0 fail
+- O1: `node --test` on each of the four tests 40 times, 16 at once → 160 pass, 0 fail
+- O1: `node --test --test-name-pattern='prune timer reloads' test/server.test.ts` 20 times after 32173e4 → 20 pass, 0 fail
+- O2: `grep -nE 'existsSync' test/*.test.ts` → no wait on a file's existence followed by a read of a PID
+- O3: `node --test` over every test file, in five parallel parts, `server.test.ts` again at 32173e4 → 1580 pass, 0 fail, 1 skipped
+- O3: `oxlint --type-aware --deny-warnings src test scripts` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 
@@ -122,3 +140,7 @@ None yet.
 - codex-plan r1 F2 [blocker] a 400 ms pause leaves the prune race open => fixed (plan/2026-12-28-255-unreliable-tests.md)
 - codex-plan r1 F3 [blocker] waiting for the last append does not cover earlier ones => fixed (plan/2026-12-28-255-unreliable-tests.md)
 - codex-plan r1 F4 `server.test.ts:1660` has the same PID file race => fixed (plan/2026-12-28-255-unreliable-tests.md)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 [blocker] the wait for the config reload has no limit of its own => fixed (32173e4)
+- codex-diff r1 F2 the prune test no longer proves that the timer bypasses the config cache => fixed (32173e4)
+- codex-diff r1 F3 an empty PID file at the end of the wait reads as PID 0 in `server.test.ts` => fixed (32173e4)
