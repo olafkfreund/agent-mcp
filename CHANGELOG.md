@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-28
+
+agy is now refused in a checkout that would run its own commands. **Before you update:** if you use agy in checkouts with their own agy MCP
+servers, hooks or plugins, list those folders in `backends.agy.trusted_folders`.
 
 - **An agy run is refused when the checkout would run its own commands.** agy starts the MCP servers, hooks and plugins that
   a checkout names in `.agents`, `.agent`, `_agents` or `_agent`, on read-only runs too. Such a run now ends with
