@@ -1,5 +1,5 @@
 import type { Ajv2020 } from "ajv/dist/2020.js";
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
 import { createRequire } from "node:module";
 import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
@@ -230,30 +230,40 @@ export const OFFLINE = { GIT_NO_LAZY_FETCH: "1" } as const;
 export const gitLimits = { read: 60_000, slow: 600_000 };
 
 /**
- * git's stdout, or `git_timeout` after `limit` ms (0: no limit). Node's own timeout reports success when git has exited
- * but a program it started still holds the output, and an answer can be handled before a late timer runs: hence the
- * flag, the closed pipes and the clock (#245).
+ * `done`, or undefined after `limit` ms (0: no limit). Node's own timeout reports success when git has exited but a
+ * program it started still holds the output, and it waits for a git that SIGKILL cannot end yet, say one blocked on a
+ * dead network drive. An answer can also be handled before a late timer runs, hence the clock (#245).
  */
-export async function execGit(args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; maxBuffer?: number }, limit = gitLimits.read) {
+export async function inTime<T>(child: ChildProcess, done: Promise<T>, limit: number): Promise<{ value: T } | undefined> {
+  if (limit <= 0) return { value: await done };
   const began = performance.now();
-  const running = exec("git", args, options);
-  let fired = false;
-  const timer = limit > 0 ? setTimeout(() => {
-    fired = true;
-    running.child.kill("SIGKILL");
-    running.child.stdout?.destroy();
-    running.child.stderr?.destroy();
-  }, limit) : undefined;
-  const late = () => fired || (limit > 0 && performance.now() - began >= limit);
+  const late = () => performance.now() - began >= limit;
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      resolve(undefined);
+    }, limit);
+  });
   try {
-    const { stdout } = await running;
-    if (!late()) return stdout;
+    const answer = await Promise.race([done.then((value) => ({ value })), expired]);
+    return late() ? undefined : answer;
   } catch (error) {
     if (!late()) throw error;
   } finally {
     clearTimeout(timer);
   }
-  throw Object.assign(new PolicyError("git_timeout", "git did not answer in time"), { killed: true });
+}
+
+/** git's stdout, or a `git_timeout` error after `limit` ms (0: no limit). */
+export async function execGit(args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; maxBuffer?: number }, limit = gitLimits.read) {
+  const running = exec("git", args, options);
+  const answer = await inTime(running.child, running, limit);
+  if (!answer) throw Object.assign(new PolicyError("git_timeout", "git did not answer in time"), { killed: true });
+  return answer.value.stdout;
 }
 
 /** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */

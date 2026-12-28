@@ -1368,7 +1368,8 @@ export class RunManager {
           const logged = echoesImage(run.spec, String(error)) ? new Error(IMAGE_ECHO) : error;
           run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", logged, run.meta.run_id, run.originalPrompt));
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
-            ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
+            ? `unsupported: ${error.message}` : error instanceof PolicyError && LAUNCH_REFUSALS.includes(error.reason)
+            ? error.reason : error instanceof Error ? error.message : undefined);
           outcome.usage = run.lastUsage;
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
         }

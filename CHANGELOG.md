@@ -5,8 +5,9 @@
 - A routed run that ended in the queue no longer counts as an attempt and needs no label. `runs label` and `runs next` on
   it answer `run_not_started`, and a routed retry naming it is refused with `escalated_from_not_started` (#244).
 - `doctor` no longer waits for a login check that ignores SIGTERM (#244).
-- A git command that hangs no longer holds a run, an admission check or `worktree clean`: reads and diffs end after 60
-  seconds, snapshots and `git worktree add` after 10 minutes, with the reason `git_timeout`. Commands that remove or move
+- A git command that hangs no longer holds a run, an admission check or `worktree clean`. The limit is per
+  command, with the reason `git_timeout`: 60 seconds for reads and diffs, 10 minutes for `git worktree add` and for the
+  `git add` and `git write-tree` of a snapshot. Commands that remove or move
   a worktree have no limit (#245).
 - A git command that failed or was stopped is no longer read as an answer. `worktree clean` and the undo of a failed
   creation keep the worktree, a creation is refused when git cannot name its base, and a stopped diff is not stored (#245).

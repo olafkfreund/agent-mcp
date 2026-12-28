@@ -174,6 +174,10 @@ Revert the merge commit. No stored format changes.
 - Step 1: the `repoNote()` test passes on the old code as well, because the caller's own 2-second limit usually wins there.
   It guards the behaviour; the shared helper's own tests show the difference.
 - Step 4: the timeout message of Claude's lookup is unchanged. Another failure says "could not name the checkout".
+- Steps 1 and 2, after the diff review: the timer answers the caller itself instead of waiting for git to end, because a git
+  blocked in the kernel outlives SIGKILL. `execGit()` and `captureDiff()` share this in `inTime()`. The patch code cannot do
+  so: `spawnSync` waits for the process, so `worktree clean` can still wait for such a git, and deletes nothing meanwhile.
+- Step 4, after the diff review: `src/runs.ts` also keeps the reason of a refusal that an adapter finds at its launch.
 
 ## Evidence
 
@@ -193,7 +197,7 @@ The old code is the approval commit with the new tests and only the names they i
 - O3: the '#245' tests of steps 1, 3 and 4 → pass
 - O4: `test/diff.test.ts` "a diff stopped by the time limit is never stored" → pass
 - O5: "has time for a slow add" and "a slow worktree add gets its time" → pass
-- All: full suite in two parts → 1542 pass, 0 fail, 1 skipped; lint and both type checks → clean
+- All: full suite in three parts, after the review fixes → 1545 pass, 0 fail, 1 skipped; lint and both type checks → clean
 
 ## Review triage
 
@@ -207,3 +211,14 @@ Model not reported. The outcomes name the plan section that changed; the commit 
 - codex-plan r1 F5 the "no repository" phrase also matches a broken git link => fixed (step 1 predicate)
 - codex-plan r1 F6 tests that cannot fail on old code, and missing negative tests => fixed (steps 2 and 3, Tests)
 - codex-plan r1 F7 `repoNote()` reads a partial status as zero => fixed (P8, step 1)
+
+The diff review's fixes are in the commit that adds these lines. Its remark that the test results are unverified: its folder
+had no installed packages; the results above are from the manager's runs.
+
+- codex-diff r1: 6 findings
+- codex-diff r1 F1 [blocker] a git that SIGKILL cannot end yet still holds the caller => fixed (`inTime()`, test seen failing first), except for `spawnSync` in the patch code
+- codex-diff r1 F2 the run's reason is lost when the Codex adapter times out => fixed (test seen failing first)
+- codex-diff r1 F3 the restore timeout is not tested through a confirmed cleanup => fixed (new test; the code was right, so it passes before too)
+- codex-diff r1 F4 a limit of 0 discards every diff => fixed (test seen failing first)
+- codex-diff r1 F5 nested lowered limits leak into later tests => fixed (`test/fake-git.ts`)
+- codex-diff r1 F6 the docs give one limit for a whole snapshot => fixed (docs and changelog)

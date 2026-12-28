@@ -545,8 +545,8 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
 repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
 
-`git_timeout` means that a git command did not answer in time: 60 seconds for a read or a diff, 10 minutes for a
-snapshot or `git worktree add`. The limits are fixed. A diff that takes longer is not stored, and `worktree clean`
+`git_timeout` means that one git command did not answer in time. The limit is 60 seconds for a read or a diff, and 10
+minutes for `git worktree add` and for each of the snapshot's `git add` and `git write-tree`. The limits are fixed. A diff that takes longer is not stored, and `worktree clean`
 keeps a worktree it could not check in time.
 
 `session_busy` covers queued runs too, but only runs of the same server: a run of another server on the same session is

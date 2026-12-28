@@ -24,9 +24,10 @@ export function fakeGit(t: TestContext, words: string, action: string): () => vo
   return restore;
 }
 
-/** Lowers the limits for one test. `read` stays far above a healthy git on a busy machine. */
+const defaults = { ...gitLimits };
+
+/** Lowers the limits for one test, also in several calls. `read` stays far above a healthy git on a busy machine. */
 export function lowLimits(t: TestContext, limits: Partial<typeof gitLimits>): void {
-  const before = { ...gitLimits };
-  t.after(() => { Object.assign(gitLimits, before); });
+  t.after(() => { Object.assign(gitLimits, defaults); });
   Object.assign(gitLimits, limits);
 }

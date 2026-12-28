@@ -30,6 +30,7 @@ import { claudeDenial } from "../src/backends/claude.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
 import { FINAL_STATES } from "../src/states.ts";
+import { PolicyError } from "../src/policy.ts";
 import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
@@ -7924,4 +7925,12 @@ test("a change list and a diff that time out are unavailable, not empty (#245)",
     assert.ok((await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).includes(`"text":"${warning}"`), warning);
     assert.equal(existsSync(join(stateDir, "runs", id, "diff.patch")), warning !== "diff_unavailable");
   }
+});
+
+test("a refusal that an adapter finds at its launch is the run's reason (#245)", async (t) => {
+  const adapter = fakeAdapter();
+  const { manager, request } = await setup(t, adapter);
+  t.mock.method(adapter, "start", async () => { throw new PolicyError("git_timeout", "git did not answer in time"); });
+  const status = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
+  assert.equal(status?.reason, "git_timeout");
 });

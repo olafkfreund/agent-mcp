@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { rename, rm, stat, writeFile } from "node:fs/promises";
 import type { ReviewTarget } from "./backends/types.ts";
 import { gitEnv } from "./git-env.ts";
-import { execGit, GIT_SAFE, gitLimits, type Snapshot } from "./policy.ts";
+import { execGit, GIT_SAFE, gitLimits, inTime, type Snapshot } from "./policy.ts";
 import type { DiffSize, ResultFields } from "./run-schemas.ts";
 
 const DIFF_CAP = 1_048_576;
@@ -88,16 +88,8 @@ export async function captureDiff(argv: string[], file: string, env: NodeJS.Proc
     const chunks: Buffer[] = [];
     let size = 0;
     let cut = false;
-    const limit = gitLimits.read;
-    const began = performance.now();
-    let late = false;
     const child = spawn(argv[0]!, argv.slice(1), { env, stdio: ["ignore", "pipe", "ignore"] });
-    const timer = setTimeout(() => {
-      late = true;
-      child.kill("SIGKILL");
-      child.stdout.destroy();
-    }, limit);
-    const closed = (once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>).finally(() => clearTimeout(timer));
+    const closed = inTime(child, once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>, gitLimits.read);
     child.stdout.on("data", (chunk: Buffer) => {
       if (cut) return;
       // Overflow shows on the first extra byte, so exactly DIFF_CAP bytes is kept whole.
@@ -110,8 +102,9 @@ export async function captureDiff(argv: string[], file: string, env: NodeJS.Proc
       chunks.push(chunk);
       size += chunk.length;
     });
-    const [code, signal] = await closed;
-    if (late || performance.now() - began >= limit) return false;
+    const ended = await closed;
+    if (!ended) return false;
+    const [code, signal] = ended.value;
     // Publish only a clean exit, or the kill this function sent after cutting the output.
     const clean = code === 0 && signal === null;
     if (!clean && !(cut && signal === "SIGKILL")) return false;

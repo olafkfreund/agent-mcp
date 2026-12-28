@@ -2536,3 +2536,19 @@ test("a slow worktree add gets its time, and a removal is never cut short (#245)
   restore();
   assert.ok(!existsSync(made.path));
 });
+
+test("a restore check that hangs during a confirmed cleanup puts the worktree back (#245)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { stateDir, config, create } = await cleaning(t);
+  const made = await create();
+  await writeFile(join(made.path, "work.txt"), "work");
+  const now = Date.now() + 30 * DAY;
+  const { items } = await cleanWorktrees({ stateDir, config, now, includeDirty: true });
+  assert.equal(items.length, 1);
+  lowLimits(t, { slow: 1_500 });
+  const result = await cleanConfirmed({ token: items, stateDir, config, now, hooks: {
+    afterMove: () => { fakeGit(t, "read-tree", LATE); },
+  } });
+  assert.match(result.refused ?? "", /work can't be saved exactly/);
+  assert.deepEqual(result.removed, []);
+  assert.equal(await readFile(join(made.path, "work.txt"), "utf8"), "work");
+});

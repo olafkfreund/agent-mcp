@@ -173,6 +173,9 @@ test("a diff stopped by the time limit is never stored, whatever its exit code (
   assert.equal(await captureDiff(["sh", "-c", flood], file), true);
   assert.match(readFileSync(file, "utf8"), /diff truncated at 1 MiB\n$/);
   await rm(file);
+  lowLimits(t, { read: 0 });
+  assert.equal(await captureDiff(["sh", "-c", "echo part"], file), true, "0 is no limit");
+  await rm(file);
   lowLimits(t, { read: 500 });
   for (const script of ["exec sleep 5", "echo part; sleep 5 & exit 0", `sleep 5 & exec ${flood}`]) {
     const began = Date.now();

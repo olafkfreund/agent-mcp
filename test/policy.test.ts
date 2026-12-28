@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { guardHash } from "../src/probes.ts";
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs, { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -21,6 +21,7 @@ import {
   openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
 import { lockHeld, ownerState, processIdentity, removeStaleLock, selfOwner, withReapLock } from "../src/owner.ts";
+import { captureDiff } from "../src/diff.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
 import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 
@@ -1008,4 +1009,16 @@ test("insideWorktree takes only git's own word for no repository (#245)", { time
   await assert.rejects(insideWorktree(dir), { code: 128 });
   fakeGit(t, "--is-inside-work-tree", HANG);
   await assert.rejects(insideWorktree(dir, 300), timedOut);
+});
+
+test("a git that SIGKILL does not end yet still does not hold the caller (#245)", { timeout: 30_000 }, async (t) => {
+  const { cwd } = await repo(t);
+  // Stands for a git blocked in the kernel: the signal is sent, but the process stays.
+  t.mock.method(ChildProcess.prototype, "kill", () => true);
+  fakeGit(t, "status", HANG);
+  const began = Date.now();
+  await assert.rejects(policyGit(cwd, ["status"], undefined, undefined, 300), timedOut);
+  lowLimits(t, { read: 300 });
+  assert.equal(await captureDiff(["sh", "-c", HANG], join(cwd, "diff.patch")), false);
+  assert.ok(Date.now() - began < 3_000);
 });
