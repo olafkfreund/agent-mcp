@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 258
 tiers:         # every implementation step
   1: "standard — a new guide that agents act on, tried in an empty home folder"
