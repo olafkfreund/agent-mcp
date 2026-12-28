@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 245
 spec: spec/2026-12-28-245-git-time-limits.md
 # coders: none. The steps build on each other and the manager has the code at hand.
