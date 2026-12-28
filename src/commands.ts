@@ -146,6 +146,11 @@ async function input<T>(option: string, path: string, read: (text: string) => T)
   }
 }
 
+/** For a run's own refusal and for that of its chained review. */
+function workspaceHint(...reasons: unknown[]): void {
+  if (reasons.includes("workspace_commands")) process.stderr.write(`hint: ${WORKSPACE_COMMANDS_HINT}\n`);
+}
+
 async function runOnce(args: string[]): Promise<number> {
   const text = { type: "string" } as const;
   const { values } = parse(args, {
@@ -188,7 +193,7 @@ async function runOnce(args: string[]): Promise<number> {
     const { manager } = manage({ reconcileOnStart: false, createStore: false });
     const answer = await manager.start(request, deadline());
     print(answer);
-    if (answer.reason === "workspace_commands") process.stderr.write(`hint: ${WORKSPACE_COMMANDS_HINT}\n`);
+    workspaceHint(answer.reason);
     if (answer.reason === "backend_unverified" || answer.reason === "acp_probe_failed") {
       // Backend names in a hint, not run ids.
       const id = request.backend && /^[A-Za-z0-9_-]{1,64}$/.test(request.backend) ? ` --backend ${request.backend}` : "";
@@ -209,7 +214,7 @@ async function runOnce(args: string[]): Promise<number> {
     // A refusal is final: print it with its gate detail instead of waiting on it.
     if (!("run_id" in started) || ("refused" in started && started.refused)) {
       print(started);
-      if (started.reason === "workspace_commands") process.stderr.write(`hint: ${WORKSPACE_COMMANDS_HINT}\n`);
+      workspaceHint(started.reason);
       if (started.reason === "backend_unverified" || started.reason === "acp_probe_failed") {
         // The backend may come from config.defaults (#38): the refusal record names the one used.
         const used = request.backend ?? ("run_id" in started ? (await manager.get(started.run_id))?.request.backend : undefined);
@@ -251,6 +256,7 @@ async function runOnce(args: string[]): Promise<number> {
         reason: result.review.reason, error: result.review.error,
       },
     });
+    workspaceHint(run.reason, result?.review?.reason);
     return run.state === "succeeded" ? 0 : 1;
   } finally {
     clearInterval(keepAlive);

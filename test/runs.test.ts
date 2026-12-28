@@ -8032,10 +8032,11 @@ test("a created worktree that would run commands under agy is refused and remove
 test("a chained agy review of a checkout with its own commands is refused; the implement run keeps its verdict (#243)", { skip: !linux }, async (t) => {
   const { adapter, attempts } = heldAdapter();
   const { root, stateDir, cwd, manager, adapters, request } = await setup(t, adapter);
-  const linked = await linkedWorktree(root, cwd);
-  const file = await agyHooks(linked);
-  await git(linked, "add", ".");
-  await git(linked, "commit", "-m", "hooks");
+  await linkedWorktree(root, cwd);
+  const token = `ghp_${"a1B2".repeat(9)}`;
+  await agyHooks(join(root, token));
+  const linked = join(root, token, "linked");
+  await git(cwd, "worktree", "add", "-b", "reviewed", linked);
   adapters.set("codex", answering(fakeAdapter({ args: ["--replay", replay] }), "DONE",
     (spec) => writeFile(join(spec.cwd, "changed.txt"), "change\n")));
   manager.useConfig(configSchema.parse({ ...config, roles: {
@@ -8044,6 +8045,8 @@ test("a chained agy review of a checkout with its own commands is refused; the i
   await statusIs(manager, id, "succeeded");
   const { review } = (await manager.result(id, deadline()))!;
   assert.deepEqual([review?.state, review?.reason, attempts.length], ["failed", "workspace_commands", 0]);
-  assert.ok((await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).includes(file));
+  const events = await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8");
+  assert.match(events, /review workspace_commands: .*hooks\.json/);
+  assert.ok(!events.includes(token), "a token in the path is masked");
   assert.ok(!JSON.stringify(await manager.list(deadline())).includes("hooks.json"));
 });

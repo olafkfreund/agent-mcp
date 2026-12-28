@@ -2093,3 +2093,18 @@ test("eager MCP permission counts servers of all four folders and of read_dirs (
     assert.equal(reply?.result?.outcome?.optionId, "deny", folder);
   }
 });
+
+test("a trusted checkout's mcp_config.json that is a FIFO or too large fails discovery, and the run still ends (#243)", { skip: !procFd, timeout: 20_000 }, async (t) => {
+  for (const kind of ["fifo", "large"]) {
+    const name = "mcp_foo_get_info";
+    const fake = await harness(t, { mcpList: ["foo"],
+      turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+    const file = join(fake.cwd, ".agent", "mcp_config.json");
+    await mkdir(join(file, ".."));
+    if (kind === "fifo") await promisify(execFile)("mkfifo", [file]);
+    else await writeFile(file, " ".repeat(1024 * 1024 + 1));
+    await (await fake.start({ child_mcp: ["foo"] })).done;
+    const reply = (await fake.transcript()).find((line) => line.permission === name)?.reply;
+    assert.equal(reply?.result?.outcome?.optionId, "deny", kind);
+  }
+});

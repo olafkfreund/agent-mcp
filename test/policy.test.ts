@@ -1105,6 +1105,17 @@ test("agy workspace commands: a trusted folder and the account's home are left o
   for (const other of [sub, `${top}-2`, top.slice(0, -1), join(root, "missing")]) assert.equal(await found(sub, [other]), file, other);
   await mkdir(`${top}-2`);
   assert.equal(await found(sub, [`${top}-2`]), file, "a sibling with the same prefix");
+  // A link out of a trusted folder: what it leads to must be trusted as well, and the other way round.
+  const outside = await put("outside", "hooks.json");
+  for (const [link, target] of [[join(sub, ".agents"), join(root, "outside")], [join(sub, ".agent", "hooks.json"), outside]] as const) {
+    await mkdir(join(link, ".."), { recursive: true });
+    await symlink(target, link);
+    const named = target === outside ? link : join(link, "hooks.json");
+    assert.equal(await found(sub, [top]), named);
+    assert.equal(await found(sub, [join(root, "outside")]), named);
+    assert.equal(await found(sub, [top, join(root, "outside")]), undefined);
+    await rm(link);
+  }
 
   await put(".agents", "hooks.json");
   assert.equal(await found(sub, [], top), undefined, "the home and what is above it");

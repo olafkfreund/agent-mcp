@@ -2751,3 +2751,20 @@ test("install edits the config.toml Codex reads for a CODEX_HOME with link/.. (#
   assert.ok(real.startsWith('model = "real"\n') && real.includes("agent_mcp"), real);
   assert.equal(await readFile(join(root, "text", "config.toml"), "utf8"), 'model = "text"\n');
 });
+
+test("run names the trusted_folders setting when a retry is refused (#243)", { timeout: 30_000 }, async (t) => {
+  const { root, env, script } = await home(t);
+  const cwd = join(root, "checkout");
+  await mkdir(cwd);
+  const binary = await script("agy", `[ "$1" = --version ] && { echo 1.5.18; exit 0; }
+[ "$1" = usage ] && exit 1
+mkdir ${quote(join(cwd, ".agents"))} && : > ${quote(join(cwd, ".agents", "hooks.json"))}
+echo "connecting to sandbox server" >&2; exit 1`);
+  await mkdir(join(env.XDG_CONFIG_HOME, "agent-mcp"), { recursive: true });
+  await writeFile(join(env.XDG_CONFIG_HOME, "agent-mcp", "config.json"), JSON.stringify({
+    backends: { agy: { transport: "print", binary, enabled: true } }, roles: { explorer: { agy: { model: "m" } } },
+  }));
+  const ran = await exec([cli, "run", "--backend", "agy", "--kind", "ask", "--prompt", "p", "--cwd", cwd], env, root);
+  assert.equal(JSON.parse(ran.stdout).reason, "workspace_commands", ran.stdout);
+  assert.match(ran.stderr, /hint: .*backends\.agy\.trusted_folders/);
+});

@@ -104,16 +104,17 @@ export async function checkWorkspaceCommands(folders: string[], trusted: string[
     // At every call: a folder can be replaced while a run waits.
     let dir = await realpath(folder).catch(() => { throw refuse(folder); });
     for (; dir !== owner; dir = dirname(dir)) {
-      if (!allowed.some((path) => atOrUnder(path, dir))) {
-        for (const name of AGY_FOLDERS) {
-          const root = join(dir, name);
-          const found = await lstat(root).catch((error) => { if (missing(error)) return; throw refuse(root); });
-          // A link that leads nowhere is refused: it can lead somewhere a moment later.
-          if (!found || !(await stat(root).catch(() => { throw refuse(root); })).isDirectory()) continue;
-          for (const entry of AGY_COMMANDS) {
-            const file = join(root, entry);
-            if (await lstat(file).then(() => true, (error) => !missing(error))) throw refuse(file);
-          }
+      for (const name of AGY_FOLDERS) {
+        const root = join(dir, name);
+        const found = await lstat(root).catch((error) => { if (missing(error)) return; throw refuse(root); });
+        // A link that leads nowhere is refused: it can lead somewhere a moment later.
+        if (!found || !(await stat(root).catch(() => { throw refuse(root); })).isDirectory()) continue;
+        for (const entry of AGY_COMMANDS) {
+          const file = join(root, entry);
+          if (!await lstat(file).then(() => true, (error) => !missing(error))) continue;
+          // Both where it is found and where it leads: a trusted folder can link to one that others write.
+          const real = await realpath(file).catch(() => { throw refuse(file); });
+          if (![dir, real].every((at) => allowed.some((path) => atOrUnder(path, at)))) throw refuse(file);
         }
       }
       if (dirname(dir) === dir) break;

@@ -4,10 +4,10 @@ import { createHash } from "node:crypto";
 import { constants as F, realpathSync, type BigIntStats } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, readdir, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { activeStateDir } from "../active.ts";
-import { AGY_FOLDERS, git, toolAllowed } from "../policy.ts";
+import { AGY_FOLDERS, git, readUpTo, toolAllowed } from "../policy.ts";
 import { stripSecrets } from "../secrets.ts";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
@@ -59,15 +59,29 @@ export function parseServers(text: string): string[] {
   });
 }
 
+/** A checkout's file, so a FIFO or an endless one must not hold up the run (#243). */
+async function serverConfig(path: string): Promise<string> {
+  const file = await open(path, F.O_RDONLY | F.O_NONBLOCK).catch((error) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  });
+  if (!file) return "";
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("mcp_config.json is not a file");
+    const data = await readUpTo(file, CONFIG_LIMIT + 1);
+    if (data.length > CONFIG_LIMIT) throw new Error("mcp_config.json is too large");
+    return data.toString("utf8");
+  } finally {
+    await file.close();
+  }
+}
+const CONFIG_LIMIT = 1024 * 1024;
+
 // `agy mcp list` omits workspace servers, which agy still starts.
 export async function workspaceServers(cwd: string): Promise<string[]> {
   const names: string[] = [];
   for (let dir = cwd; ; dir = dirname(dir)) {
     for (const folder of AGY_FOLDERS) {
-      const text = await readFile(join(dir, folder, "mcp_config.json"), "utf8").catch((error) => {
-        if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-        return "";
-      });
+      const text = await serverConfig(join(dir, folder, "mcp_config.json"));
       if (text.trim()) names.push(...Object.keys(JSON.parse(text).mcpServers ?? {}));
     }
     if (dirname(dir) === dir) return names;

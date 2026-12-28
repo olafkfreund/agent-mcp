@@ -365,8 +365,9 @@ folder, or in a folder below it, are not refused:
 - A worktree that agent-mcp creates is judged by its own path. To use agy with
   `worktree` on a trusted repository, also list the folder of the worktrees
   ([`worktrees.root`](#worktrees)).
-- Paths are compared after links are resolved. An entry that does not exist
-  trusts nothing.
+- Paths are compared after links are resolved. If the folder's `.agents`, or a
+  file in it, links to another folder, list that one as well. An entry that does
+  not exist trusts nothing.
 
 Adding a folder is **loosening**; removing one is **safe**. A repository's
 `.agent-mcp.json` cannot set it.

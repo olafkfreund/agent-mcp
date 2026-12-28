@@ -1655,7 +1655,7 @@ export class RunManager {
           review = { ...(run_id && { run_id }), backend, state: "failed", reason: prepared?.reason ?? "deadline_exceeded" };
           // In the events, not in the review: runs_list shows that one.
           if (prepared && "workspace_file" in prepared && prepared.workspace_file) {
-            const line = JSON.stringify({ t: this.now(), type: "warning", text: `review ${prepared.reason}: ${prepared.workspace_file}` });
+            const line = JSON.stringify(maskEvent({ t: this.now(), type: "warning", text: `review ${prepared.reason}: ${prepared.workspace_file}` }));
             run.writes = run.writes.then(() => this.appendEvents(join(run.spec.runDir, "events.ndjson"), `${line}\n`))
               .catch((error: unknown) => debugLog(this.stateDir, "event_append", error, run.meta.run_id, run.originalPrompt));
           }
