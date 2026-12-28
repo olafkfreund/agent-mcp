@@ -477,6 +477,9 @@ async function placedLinks(path: string, placed: Placed[] = []): Promise<Placed[
 const cannotTake = (links: Placed[]) => links.length > 0 && process.platform !== "linux"
   ? "links git shows as untracked; ignore them or remove them by hand" : undefined;
 
+/** The path with the folders above it resolved. Identity check and link changes both use it, so they mean the same folder. */
+const settled = async (path: string) => join(await realpath(dirname(path)), basename(path));
+
 /** Where a confirm puts the links it takes out of a worktree, on the same file system. */
 const heldDir = (path: string, run_id: string, uuid: string) => join(dirname(path), `.agent-mcp-links-${run_id}-${uuid}`);
 
@@ -909,6 +912,7 @@ async function previewRecoveries(stateDir: string, journals: Awaited<ReturnType<
   const items: WorktreeCleanItem[] = [];
   const journalRuns = new Set<string>();
   for (const { journal, path: folder, bytes } of journals) {
+    const before = entries.length;
     try {
       if (!bytes) throw new Error("unreadable journal");
       const parsed = journalSchema.parse(JSON.parse(bytes.toString("utf8")));
@@ -935,6 +939,7 @@ async function previewRecoveries(stateDir: string, journals: Awaited<ReturnType<
       if (!parsed.items.length) entries.push({ path: folder, outcome: "would recover", why: "finish journal" });
       items.push({ kind: "recover", journal, sha256: (await recoveryState(folder, bytes, parsed.items)).sha256, deleteRunIds, unregisterRunIds });
     } catch {
+      entries.length = before; // No token, so nothing it listed can be confirmed.
       entries.push({ path: folder, outcome: "kept", why: "invalid journal; inspect journal.json manually" });
     }
   }
@@ -1035,15 +1040,14 @@ async function putLinksBack(folder: string, item: JournalItem, root: string | un
   try { links = JSON.parse(list.toString("utf8")); } catch { /* reported below */ }
   if (!validPlaced(links) || !root) throw new Error(`invalid list of links; inspect ${saved}`);
   const left = await returnLinks(root, links as Placed[], held);
-  if (left.length) throw new Error(`links not put back: ${left.join(", ")}; repair their folders and run \`worktree clean\` again`);
+  if (left.length) throw new Error(`links not put back: ${left.join(", ")}; put them back or repair their folders, then run \`worktree clean\` again`);
   await rm(saved, { force: true });
 }
 
 async function recoverItem(folder: string, item: JournalItem, lists: Map<string, Buffer>, result: CleanConfirmResult, token: z.infer<typeof recoverItemSchema>, hooks?: CleanConfirmHooks, lockedDir?: string) {
   const { path, recordPath, claimPath } = item;
-  // Before the identity check in recoveryAction(): a later look could follow a swapped folder.
-  const root = await realpath(path).catch(() => undefined);
-  const action = await recoveryAction(folder, item);
+  const root = await settled(path).catch(() => undefined);
+  const action = await recoveryAction(folder, item.kind === "remove" && root ? { ...item, path: root } : item);
   if (action === "done") return;
   if (action === "discard") {
     const held = heldOf(folder, item);
@@ -1441,11 +1445,10 @@ export async function cleanConfirmed(
     for (const claim of claims) {
       if (claim.item.kind !== "remove") continue;
       const record = claim.record!;
-      // Before the identity check in recheck(): a later look could follow a swapped folder.
-      const root = await realpath(record.path).catch(() => undefined);
-      const reason = await recheck(record, { gitDir: claim.gitDir!, head: claim.item.head });
-      const links = reason ? undefined : await placedLinks(record.path, record.placed).catch(() => undefined);
-      if (!links || !root) {
+      const root = await settled(record.path).catch(() => record.path);
+      const reason = await recheck({ ...record, path: root }, { gitDir: claim.gitDir!, head: claim.item.head });
+      const links = reason ? undefined : await placedLinks(root, record.placed).catch(() => undefined);
+      if (!links) {
         await restoreClaim(claim);
         failures.push({ path: claim.item.path, reason: reason ?? "could not recheck worktree" });
         continue;
@@ -1478,7 +1481,7 @@ export async function cleanConfirmed(
         const [line = ""] = ((error as { stderr?: string }).stderr ?? "").split("\n");
         const why = terminalSafe(line).slice(0, 200);
         const what = taken ? "git worktree remove failed" : "could not remove a placed link";
-        const missing = lost.length ? `; links not put back: ${lost.map(terminalSafe).join(", ")}; repair their folders and run \`worktree clean\` again` : "";
+        const missing = lost.length ? `; links not put back: ${lost.map(terminalSafe).join(", ")}; put them back or repair their folders, then run \`worktree clean\` again` : "";
         failures.push({ path: claim.item.path, reason: `${what}${why && `: ${why}`}${missing}` });
         continue;
       }

@@ -69,6 +69,12 @@ async function inFolderOf(root: string, path: string, act: (dir: string) => Prom
   } finally { await handle.close(); }
 }
 
+/** Runs `act` with a path to the private folder `held` that stays on that folder, and refuses a link in its place. */
+async function inHeld<T>(held: string, act: (dir: string) => Promise<T>): Promise<T> {
+  const handle = await open(held, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { return await act(`/proc/self/fd/${handle.fd}`); } finally { await handle.close(); }
+}
+
 export type TakeHooks = { beforeTake?: () => unknown; afterTake?: () => unknown; afterVerify?: () => unknown };
 
 /**
@@ -77,15 +83,17 @@ export type TakeHooks = { beforeTake?: () => unknown; afterTake?: () => unknown;
  */
 export async function takeLinks(root: string, links: Placed[], held: string, hooks: TakeHooks = {}): Promise<void> {
   await mkdir(held, { mode: 0o700 });
-  for (const [i, { path, link }] of links.entries()) {
-    const taken = join(held, String(i));
-    await hooks.beforeTake?.();
-    await inFolderOf(root, path, (dir) => rename(join(dir, basename(path)), taken));
-    await hooks.afterTake?.();
-    if (!(await readlink(taken, "buffer")).equals(Buffer.from(link!))) throw new Error("not the placed link");
-    await hooks.afterVerify?.();
-    await unlink(taken);
-  }
+  await inHeld(held, async (inside) => {
+    for (const [i, { path, link }] of links.entries()) {
+      const taken = join(inside, String(i));
+      await hooks.beforeTake?.();
+      await inFolderOf(root, path, (dir) => rename(join(dir, basename(path)), taken));
+      await hooks.afterTake?.();
+      if (!(await readlink(taken, "buffer")).equals(Buffer.from(link!))) throw new Error("not the placed link");
+      await hooks.afterVerify?.();
+      await unlink(taken);
+    }
+  });
 }
 
 /**
@@ -94,24 +102,32 @@ export async function takeLinks(root: string, links: Placed[], held: string, hoo
  */
 export async function returnLinks(root: string, links: Placed[], held: string): Promise<string[]> {
   const present = (path: string) => lstat(path).then(() => true, () => false);
-  const left: string[] = [];
-  for (const [i, { path, link }] of links.entries()) {
-    const taken = join(held, String(i));
-    try {
-      await inFolderOf(root, path, async (dir) => {
-        const at = join(dir, basename(path));
-        if (await present(taken)) {
-          if ("left" in await putBackFile(taken, at)) throw new Error("its place is taken, or it is a folder");
-        } else if (link !== undefined) {
-          await symlink(link, at).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
-        }
-      });
-    } catch {
-      left.push(await present(taken) ? `${path} (what stood there is now ${taken})` : path);
+  if (!await present(held)) return await putBack(undefined);
+  try {
+    const left = await inHeld(held, putBack);
+    if (left.length) return left;
+  } catch { return [held]; } // Not our folder, so nothing in it is touched.
+  return await rmdir(held).then(() => [], (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? [] : [held]);
+
+  async function putBack(inside: string | undefined): Promise<string[]> {
+    const left: string[] = [];
+    for (const [i, { path, link }] of links.entries()) {
+      const taken = inside && join(inside, String(i));
+      try {
+        await inFolderOf(root, path, async (dir) => {
+          const at = join(dir, basename(path));
+          if (taken && await present(taken)) {
+            if ("left" in await putBackFile(taken, at)) throw new Error("its place is taken, or it is a folder");
+          } else if (link !== undefined) {
+            await symlink(link, at).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+          }
+        });
+      } catch {
+        left.push(taken && await present(taken) ? `${path} (what stood there is now ${join(held, String(i))})` : path);
+      }
     }
+    return left;
   }
-  if (!left.length) await rmdir(held).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") left.push(held); });
-  return left;
 }
 
 /** The paths of the entries that are still as agent-mcp placed them. Any error means an entry is not. */

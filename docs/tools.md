@@ -1041,8 +1041,8 @@ agent-mcp worktree clean --confirm <token>
   record of each worktree that is still there, and of each record that was to be
   dropped, which the next preview offers again. Before that it puts back the placed links the cleanup took out. It replaces
   nothing, and a link's folder that was moved or replaced is not followed: the line then says `links not put back`, with
-  the path of any file that was set aside in a `.agent-mcp-links-…` folder beside the worktree. Repair the folder and
-  run `worktree clean` again; the journal stays until every link is back. If anything it would put back changes after
+  the path of any file that was set aside in a `.agent-mcp-links-…` folder beside the worktree. Put the link back by
+  hand or repair the folder, then run `worktree clean` again; the journal stays until every link is back. If anything it would put back changes after
   the preview, the confirm answers `journal changed`. It removes a moved folder only when its
   `HEAD` is the saved one and every file still in it matches the saved patches,
   or is an unchanged copy or link that agent-mcp placed.

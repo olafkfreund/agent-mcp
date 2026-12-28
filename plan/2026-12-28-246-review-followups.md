@@ -167,6 +167,8 @@ does not know the private folder.
   `<dir>/link/..`, Codex follows the link, but Claude 2.1.358 drops `link/..` from the text and reads `<dir>`. For Claude
   the present `join()` was therefore already right, and the planned change would have read another folder than Claude does. Two
   tests pin both.
+- After the diff review: the private folder is opened once and used through its handle, like the links' folders, and the identity
+  check now gets the same resolved path that the links are taken from (P1 looked the path up separately).
 - `src/install.ts:220` finds Codex's `config.toml` with the same `join()`. It is not in this plan and is unchanged.
 
 ## Evidence
@@ -185,7 +187,9 @@ does not know the private folder.
 - 5 red: the wide first line is accepted on the old code; the poll test times out with the clean-up call taken out
 - 6: `node --test test/package.test.ts` → 0 fail
 - Tests that kill a confirm at each hook pass on the old code too: they guard what worked.
-- Full suite in three parts: 1562 pass, 0 fail, 1 skipped; lint and both type checks clean.
+- Fixes of the diff review: the swapped private folder and the unreadable list fail on the commit before them. The test of a swapped
+  parent folder passes there too; a swap that is undone between two look-ups has no test, since no hook reaches that moment.
+- Full suite in four parts after the review fixes: 1566 pass, 0 fail, 1 skipped (`worktrees` and `cli` ran again after the last edit); lint and both type checks clean.
 - Not tested: macOS itself (the platform value is switched in a test).
 
 ## Review triage
@@ -201,3 +205,9 @@ Model not reported. Fixed means: changed in this plan, in the commit that adds t
 - codex-plan r1 F6 the hooks do not reach every crash point => fixed (step 1, Tests)
 - codex-plan r1 F7 the poll test cannot see the real waiter => fixed (P5)
 - codex-plan r1 F8 the trap about data lines is wrong => fixed (step 5)
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] the private folder is found by name each time, so a swapped one is followed => fixed (`src/worktree-patches.ts`)
+- codex-diff r1 F2 [blocker] identity check and link changes look the worktree's path up separately => fixed (`src/worktrees.ts`)
+- codex-diff r1 F3 [blocker] a 0.3.1 journal cannot finish on macOS after a repair by hand => rejected: recovery stops earlier there, before and after this change, because the journal's owner cannot be checked (`src/owner.ts:53`)
+- codex-diff r1 F4 the preview lists actions for a journal it gives no token for => fixed (`src/worktrees.ts`)
+- codex-diff r1 F5 the install destination has no test => fixed (`test/cli.test.ts`)
