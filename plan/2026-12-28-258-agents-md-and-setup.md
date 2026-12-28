@@ -140,11 +140,31 @@ Revert the merge. No code outside `test/` changes.
 
 ## Deviations
 
-None yet.
+- Step 3 also adds a table of every command and option to `docs/tools.md`. Without it, "an option counts only in the text about
+  its own command" (D6) could not be checked.
+- The trial and the new test found more gaps than the plan names: skills are skipped on a new machine, the herdr variables, the
+  stripped variables by name, and the reasons `invalid_input`, `binary_changed`, `review_failed` and `not_denied`. All are fixed here.
 
 ## Evidence
 
-None yet.
+- 1: 0256554
+- 1: b422062
+- 1: 64008ad
+- 2: 0256554
+- 2: 64008ad
+- 3: 0256554
+- 3: 64008ad
+- 4: `node --test test/package.test.ts` → 11 pass, 0 fail
+- 4: `the new test on copies with one tool, command, subcommand, option, variable or reason removed` → fails each time and names it
+- O1: `trial: a fresh agent with only AGENTS.md, empty home, release v0.4.0` → set up; first ask succeeded with tool_calls 1
+- O2: `the order in the trial's record` → stopped for the config, the probe, the registration and the ask; each ran after its yes
+- O3: `the commands of steps 1 to 3 of docs/onboarding.md in an empty home` → all work; no fail line; Claude Code connects
+- O4: `the new test on the old docs` → fails with a list of undocumented options
+- O5: `Codex diff review` → confirmed or corrected; see the triage
+- 4: `full suite in five parallel parts, on 0256554` → 1581 pass, 0 fail, 1 skipped
+
+The trial ran on the first version of `AGENTS.md`. It reported 20 or so problems in the text; the fixed text was not tried again by a
+fresh agent, but its new commands were run one by one. `agents_list` in a client was not part of the trial: no client was signed in.
 
 ## Review triage
 
@@ -155,3 +175,15 @@ None yet.
 - codex-plan r1 F4 [blocker] the version rule in README does not hold for agy => fixed (plan/2026-12-28-258-agents-md-and-setup.md)
 - codex-plan r1 F5 the test leaves out commands and environment variables => fixed (plan/2026-12-28-258-agents-md-and-setup.md)
 - codex-plan r1 F6 a relative link to `AGENTS.md` breaks in the package => fixed (plan/2026-12-28-258-agents-md-and-setup.md)
+- codex-diff r1: 11 findings
+- codex-diff r1 F1 [blocker] one yes covered both Claude Code registration commands => fixed (64008ad)
+- codex-diff r1 F2 the upgrade changed the install before the changelog was read => fixed (64008ad)
+- codex-diff r1 F3 the version probe needs an explorer model on each backend => fixed (64008ad)
+- codex-diff r1 F4 the guide gave agy users the Codex command => fixed (64008ad)
+- codex-diff r1 F5 the test missed whole commands and second words => fixed (64008ad)
+- codex-diff r1 F6 the test missed reasons without a PolicyError => fixed (64008ad)
+- codex-diff r1 F7 the test missed variables outside six prefixes => fixed (64008ad)
+- codex-diff r1 F8 README left out agy's handshake mismatch => fixed (64008ad)
+- codex-diff r1 F9 the project policy was sent through the user config => fixed (64008ad)
+- codex-diff r1 F10 three run options differ from their tool field => fixed (64008ad)
+- codex-diff r1 F11 exit 1 for Codex has more than one cause => fixed (64008ad)
