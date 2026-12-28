@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, constants, existsSync, openSync } from "node:fs";
+import { closeSync, constants, existsSync, openSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { ACP_PROBE_KEY, guardHash, recordProbe } from "../src/probes.ts";
@@ -146,7 +146,8 @@ test("one recovery pass at start", { timeout: 20_000 }, async (t) => {
 });
 
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
-  const server = await setup(t, { serve: { pruneIntervalMs: 100 } });
+  const server = await setup(t, { config: { policy: { retain_days: 365 } }, serve: { pruneIntervalMs: 100 } });
+  // Under the starting policy the old run below is too young, so a prune begun before the change cannot remove it (#255).
   const runs = join(server.root, "state", "agent-mcp", "runs");
   const writePolicy = async (retain_days: number) => {
     const current = JSON.parse(await readFile(server.configPath, "utf8"));
@@ -154,6 +155,7 @@ test("the prune timer reloads retain_days from disk first, without a tool call",
   };
   await server.call("agents_list"); // caches the config check for the default 2 s
   await writePolicy(0);
+  while (!server.stderr().includes("config reloaded")) await sleep(25);
   const old = Date.now() - 60 * 86_400_000;
   await mkdir(join(runs, "old-run"), { recursive: true });
   await writeFile(join(runs, "old-run", "meta.json"),
@@ -763,6 +765,9 @@ for (const [label, withProgress] of [["with", true], ["without", false]] as cons
     });
 }
 
+/** A file can exist before its content is written; an empty PID file would read as PID 0. */
+const written = (path: string) => existsSync(path) && readFileSync(path, "utf8").trim() !== "";
+
 async function recording(t: TestContext, name: string, records: object[]): Promise<string> {
   const trace = join(tmpdir(), `agent-mcp-${name}-${process.pid}.ndjson`);
   await writeFile(trace, records.map((line) => JSON.stringify(line)).join("\n"));
@@ -781,7 +786,8 @@ test("steer on agy is unsupported, and run_result carries the adapter's error", 
     fakes: [fake("claude", { args: ["--replay", failing] })], real: ["agy"], shims: { agy: ["--agy", hanging] }, deadlineMs: 25_000,
   });
   const { run_id } = await server.call("run_start", server.request("agy"));
-  assert.ok((await server.call("run_status", { run_id, wait_s: 20 })).after_event);
+  // A status call also returns when a queued run starts, before its first event (#255).
+  while (!(await server.call("run_status", { run_id, wait_s: 20 })).after_event) await sleep(25);
   assert.equal((await server.call("run_send", { run_id, message: "m", how: "steer" })).error, "unsupported");
   assert.equal((await server.call("run_send", { run_id, message: "m", how: "follow_up" })).error, undefined);
   assert.equal((await server.call("run_cancel", { run_id })).state, "cancelled");
@@ -1366,6 +1372,7 @@ test("a run that ignores the stop is killed and recorded before the server exits
   const stubborn = await server.call("run_start", server.request("claude", { wait_s: 1 }));
   const unspawned = await server.call("run_start", server.request("codex", { wait_s: 0.2 }));
   const pid = Number(await readFile(join(capture, "spawns"), "utf8"));
+  assert.ok(pid > 0);
   t.after(() => { try { process.kill(-pid, "SIGKILL"); } catch {} });
   await server.client.close();
   for (const { run_id } of [stubborn, unspawned]) {
@@ -1657,7 +1664,7 @@ test("on_finish runs once for a run the server ends on exit, and its deadline ou
   assert.ok(started.run_id);
   await server.client.close();
   await server.exit;
-  for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(25);
+  for (let i = 0; i < 200 && !written(pidFile); i++) await sleep(25);
   const pid = Number(await readFile(pidFile, "utf8"));
   assert.deepEqual((await readFile(calls, "utf8")).trim().split("\n"), ["cancelled"], "once, for the cancelled run");
   const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };

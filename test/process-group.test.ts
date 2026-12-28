@@ -10,6 +10,8 @@ import { processIdentity } from "../src/owner.ts";
 import { processTable, stopGroup } from "../src/process-group.ts";
 
 const linux = process.platform === "linux";
+/** A file can exist before its content is written; an empty PID file would read as PID 0. */
+const written = (path: string) => existsSync(path) && readFileSync(path, "utf8").trim() !== "";
 const gone = (pid: number) => {
   const identity = processIdentity(pid);
   return !identity || identity.state === "Z";
@@ -33,7 +35,8 @@ async function forkOnTerm(t: TestContext) {
   const pid = child.pid!;
   t.after(async () => {
     try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
-    if (existsSync(late)) try { process.kill(Number(readFileSync(late, "utf8")), "SIGKILL"); } catch { /* gone */ }
+    // An empty file reads as PID 0, and a signal to that one reaches the test's own group.
+    if (written(late)) try { process.kill(Number(readFileSync(late, "utf8")), "SIGKILL"); } catch { /* gone */ }
     await rm(dir, { recursive: true, force: true });
   });
   await until(() => existsSync(ready));
@@ -45,6 +48,7 @@ test("#159 stopGroup with confirm stops a member forked during the stop and conf
     const group = await forkOnTerm(t);
     assert.equal(await stopGroup(group.pid, group.start, 500, true), true);
     const late = Number(readFileSync(group.late, "utf8"));
+    assert.ok(late > 0);
     assert.ok(gone(late), "the member forked on TERM is stopped");
   });
 
@@ -52,7 +56,7 @@ test("#159 stopGroup without confirm keeps today's single round and reports noth
   { skip: !linux, timeout: 20_000 }, async (t) => {
     const group = await forkOnTerm(t);
     assert.equal(await stopGroup(group.pid, group.start, 500), false);
-    await until(() => existsSync(group.late));
+    await until(() => written(group.late));
     const late = Number(readFileSync(group.late, "utf8"));
     assert.ok(!gone(late), "today's stop does not see the late member");
   });
@@ -74,7 +78,7 @@ test("#159 stopGroup with confirm never signals a group whose leader did not mat
       try { process.kill(-leader.pid!, "SIGKILL"); } catch { /* gone */ }
       await rm(dir, { recursive: true, force: true });
     });
-    await until(() => existsSync(childFile) && readFileSync(childFile, "utf8").trim() !== "");
+    await until(() => written(childFile));
     assert.equal(await stopGroup(leader.pid, "0", 1_000, true), false);
     await sleep(500);
     assert.ok(!gone(Number(readFileSync(childFile, "utf8"))), "a member of a group that is not ours is left alone");
@@ -112,7 +116,9 @@ test("the second scan of a confirmed stop does not use the shared table", { skip
   let calls = 0;
   assert.equal(await stopGroup(group.pid, group.start, 500, true, () => { calls++; return processTable(); }), true);
   assert.equal(calls, 1);
-  assert.ok(gone(Number(readFileSync(group.late, "utf8"))), "the member forked on TERM is stopped");
+  const late = Number(readFileSync(group.late, "utf8"));
+  assert.ok(late > 0);
+  assert.ok(gone(late), "the member forked on TERM is stopped");
 });
 
 test("an empty group is not looked up in /proc", { skip: !linux, timeout: 20_000 }, async () => {

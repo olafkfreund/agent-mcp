@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,9 @@ async function until(check: () => boolean | Promise<boolean>, ms = 6000) {
   }
   assert.fail("condition did not arrive");
 }
+
+/** A file can exist before its content is written; an empty PID file would read as PID 0. */
+const written = (path: string) => existsSync(path) && readFileSync(path, "utf8").trim() !== "";
 
 const alive = (pid: number) => {
   try {
@@ -63,7 +66,7 @@ test("the command gets the substituted argv and exactly the allowed environment"
   process.env.ANTHROPIC_API_KEY_TEST_SENTINEL = "SECRET";
   t.after(() => { delete process.env.ANTHROPIC_API_KEY_TEST_SENTINEL; });
   runOnFinish([recorder, "{state}", "{run_id}"], { run_id: id, backend: "codex", kind: "ask", state: "succeeded" }, 5, () => {});
-  await until(() => existsSync(out));
+  await until(() => written(out));
   await sleep(50);
   const seen = JSON.parse(await readFile(out, "utf8"));
   assert.deepEqual(seen.argv, ["succeeded", id]);
@@ -83,7 +86,7 @@ test("the deadline kills the whole group, even a TERM-ignoring grandchild whose 
   await writeFile(leader, `#!/bin/sh\n${process.execPath} -e 'process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)' &\nexit 0\n`, { mode: 0o700 });
   const lines: string[] = [];
   runOnFinish([leader], { run_id: id, backend: "codex", kind: "ask", state: "succeeded" }, 1, (line) => lines.push(line));
-  await until(() => existsSync(pidFile));
+  await until(() => written(pidFile));
   const pid = Number(await readFile(pidFile, "utf8"));
   assert.ok(alive(pid), "still running after its leader exited");
   await until(() => !alive(pid), 6000);
