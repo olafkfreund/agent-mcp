@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 246
 spec: spec/2026-12-28-246-review-followups.md
 # coders: none. Steps 1 to 3 build on each other, and the manager has the code at hand.
