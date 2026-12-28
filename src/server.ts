@@ -332,6 +332,8 @@ export interface ServeOptions {
   configTtlMs?: number;
   /** How often a running server prunes old runs (#33); a nested server never does. */
   pruneIntervalMs?: number;
+  /** The polls that wait for a finished run; a test watches them. */
+  waiters?: ReturnType<typeof finishWaiters>;
 }
 
 type ConfigSnapshot = { config: Config; adapters: ReadonlyMap<string, Adapter>; error?: "invalid_config" };
@@ -1014,7 +1016,7 @@ export async function serve(options: ServeOptions = {}): Promise<void> {
   const queued: Fields[] = [];
   // Runs a reply already showed as final, until their own notice arrives (milliseconds later) or 10 minutes pass.
   const shown = new Map<string, number>();
-  const waiters = finishWaiters();
+  const waiters = options.waiters ?? finishWaiters();
   const notices: Context["notices"] = {
     take: () => queued.splice(0),
     waiting: () => queued.length > 0,

@@ -201,6 +201,7 @@ async function mcpServers(spec: RunSpec, main: string): Promise<Record<string, o
   try {
     const directory = spec.env.CLAUDE_CONFIG_DIR || spec.env.HOME;
     if (!directory) throw new Error("no config directory");
+    // join() drops `link/..` in the path, and so does Claude (checked on 2.1.358, #246).
     const text = await readFile(join(directory, ".claude.json"), "utf8").catch((error: NodeJS.ErrnoException) => {
       if (allowed === "inherit" && error.code === "ENOENT") return "{}";
       throw error;

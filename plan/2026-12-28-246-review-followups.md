@@ -163,11 +163,30 @@ does not know the private folder.
 
 ## Deviations
 
-None yet.
+- Step 4, P4 and D9: only `CODEX_HOME` goes through the helper. A check with the real programs showed that they differ. For
+  `<dir>/link/..`, Codex follows the link, but Claude 2.1.358 drops `link/..` from the text and reads `<dir>`. For Claude
+  the present `join()` was therefore already right, and the planned change would have read another folder than Claude does. Two
+  tests pin both.
+- `src/install.ts:220` finds Codex's `config.toml` with the same `join()`. It is not in this plan and is unchanged.
 
 ## Evidence
 
-None yet.
+"Old code" is the approval commit with the new tests, and the new hooks at the same moments.
+
+- 1: `node --test --test-name-pattern='#246' test/worktrees.test.ts` → no failures
+- 1 red: the same on the old code → the replaced file and the outside link are deleted, and macOS gets a removal offered
+- 2: `node --test test/worktrees.test.ts test/cli.test.ts` → 257 pass, 0 fail
+- 2 red: the same new tests on the old code → a link is written into the swapped folder, and recovery stops at the first problem
+- 3: `node --test --test-name-pattern='a recovery is refused' test/worktrees.test.ts` → pass
+- 3 red: the same on the old code → no `journal changed` after the list was removed
+- 4: `node --test test/config.test.ts test/claude.test.ts` → 0 fail
+- 4 red: the Codex case on the old code → it reads the skill of the wrong folder
+- 5: `node --test test/label-transfer.test.ts test/server.test.ts` → 0 fail
+- 5 red: the wide first line is accepted on the old code; the poll test times out with the clean-up call taken out
+- 6: `node --test test/package.test.ts` → 0 fail
+- Tests that kill a confirm at each hook pass on the old code too: they guard what worked.
+- Full suite in three parts: 1562 pass, 0 fail, 1 skipped; lint and both type checks clean.
+- Not tested: macOS itself (the platform value is switched in a test).
 
 ## Review triage
 

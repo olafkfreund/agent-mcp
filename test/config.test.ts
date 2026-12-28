@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { ConfigError, configFiles, configSchema, loadConfig, renderSchema, skillFolders, stateDir, worktreeRoot } from "../src/config.ts";
-import { resolveReadDirs } from "../src/policy.ts";
+import { ConfigError, configFiles, configSchema, loadConfig, renderSchema, skillDirectory, skillFolders, stateDir, worktreeRoot } from "../src/config.ts";
+import { resolveReadDirs, resolveSkills } from "../src/policy.ts";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const example = JSON.parse(read("examples/config.example.json"));
@@ -442,4 +442,25 @@ test("project_settings is a boolean of a Claude binding only", () => {
   assert.deepEqual([true, false, "yes"].map((value) => parse("claude", value)), [true, true, false]);
   assert.equal(parse("codex", true), false);
   assert.equal(parse("agy", true), false);
+});
+
+test("skills are read where Codex and Claude themselves look for a path with link/.. (#246)", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-mcp-dots-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "real", "sub"), { recursive: true });
+  mkdirSync(join(root, "text"));
+  symlinkSync(join(root, "real", "sub"), join(root, "text", "link"));
+  for (const name of ["real", "text"]) {
+    mkdirSync(join(root, name, "skills", "one"), { recursive: true });
+    writeFileSync(join(root, name, "skills", "one", "SKILL.md"), `the ${name} one`);
+  }
+  const dots = `${root}/text/link/..`;
+  const read = async (backend: string, env: NodeJS.ProcessEnv) => {
+    const config = configSchema.parse({ roles: { worker: { skills: ["one"] } } });
+    return (await resolveSkills(config, "worker", ["one"], [skillDirectory(backend, env)])).text;
+  };
+  // Codex lets the system follow the link; Claude drops `link/..` from the text first.
+  assert.match(await read("codex", { CODEX_HOME: dots }), /the real one/);
+  assert.match(await read("claude", { CLAUDE_CONFIG_DIR: dots }), /the text one/);
+  assert.equal(skillDirectory("codex", { CODEX_HOME: "/none/../x" }), "/x/skills");
 });

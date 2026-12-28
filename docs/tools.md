@@ -975,7 +975,8 @@ agent-mcp worktree clean --confirm <token>
   ignored `.claude/worktrees/`, is kept too (`nested repository`). A link that
   agent-mcp placed there (`worktrees.symlink`) is not untracked work, even when git
   does not ignore it, as long as it still has its target and the worktree's record
-  lists it. It also lists a worktree at `<root>/<repo>/agent/<name>` that no
+  lists it. Taking such a link out safely needs Linux: on macOS the worktree is kept (`links git shows as untracked`), so
+  ignore the links in git, or remove them by hand and run `worktree clean` again. It also lists a worktree at `<root>/<repo>/agent/<name>` that no
   record names, as `kept (no record; check it and remove it by hand)`; a run that
   is being created right now can show up this way, so check first. Where a
   stopped cleanup left the record set aside with no journal, the line names that
@@ -987,7 +988,8 @@ agent-mcp worktree clean --confirm <token>
   - right before each removal, checks its identity, `HEAD` and clean state once
     more, that it holds no other worktree, and that no other process is using it,
     such as a shell or an editor;
-  - deletes the placed links git does not ignore, never what they point to;
+  - deletes the placed links git does not ignore, never what they point to. Each is first moved to a private folder beside
+    the worktree and checked there; if it is something else, it goes back and the worktree stays;
   - runs `git worktree remove` and `git branch -d`, never with force. If git
     refuses to remove the worktree, it puts those links back; the failure names
     any it cannot.
@@ -1037,7 +1039,11 @@ agent-mcp worktree clean --confirm <token>
   also the folder it was moved to and its original path; other worktrees are
   offered as usual, and one `--confirm` does both. Recovery puts back the
   record of each worktree that is still there, and of each record that was to be
-  dropped, which the next preview offers again. It removes a moved folder only when its
+  dropped, which the next preview offers again. Before that it puts back the placed links the cleanup took out. It replaces
+  nothing, and a link's folder that was moved or replaced is not followed: the line then says `links not put back`, with
+  the path of any file that was set aside in a `.agent-mcp-links-…` folder beside the worktree. Repair the folder and
+  run `worktree clean` again; the journal stays until every link is back. If anything it would put back changes after
+  the preview, the confirm answers `journal changed`. It removes a moved folder only when its
   `HEAD` is the saved one and every file still in it matches the saved patches,
   or is an unchanged copy or link that agent-mcp placed.
   A changed one, or one where such a copy or link has a folder of its own, goes
