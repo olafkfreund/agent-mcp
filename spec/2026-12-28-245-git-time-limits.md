@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 245
 intent: intent/2026-12-28-245-git-time-limits.md
 ---
