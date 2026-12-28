@@ -40,7 +40,9 @@ starts. Line numbers are at 212ecd4.
 
 - **D1.** For the run's folder and each `read_dirs` entry, look in that folder and every folder above it, up to the root of the
   disk, for `mcp_config.json`, `hooks.json`, `plugins`, `plugins.json`, `sidecars` and `sidecars.json` in the four customization
-  folders. Do not look for the repository root: a planted `.git` would hide files.
+  folders. Do not look for the repository root: a planted `.git` would hide files. The search stops at the owner's home folder,
+  without looking in it. That is the account's home from the system (`os.userInfo().homedir`), not `HOME`, which can point into
+  a checkout. Without such an entry there is no exception.
 - **D2.** Being there is enough. Nothing is parsed, so an empty file is refused too.
 - **D3.** Fail closed: any lookup error except "does not exist" refuses. Links are followed; a broken link refuses.
 - **D4.** Check at admission, dry runs included, and again right before each launch, a retry too, for both transports. With `worktree`,
@@ -51,11 +53,8 @@ starts. Line numbers are at 212ecd4.
   refused. Both sides are compared by real path. Adding is loosening, removing is safe. `.agent-mcp.json` cannot set it.
 - **D7.** A created worktree is judged by its own path. A link back to the main checkout is no proof.
 - **D8.** The same for every role, also with `child_mcp: "inherit"`.
-- **D9.** `workspaceServers()` learns the other three folder names.
+- **D9.** `workspaceServers()` learns the other three folder names, and the ACP lookup covers `read_dirs` too.
 - **D10.** Docs name hooks, plugins, the setting and the gaps.
-
-**One refinement, stricter than the spec:** the spec leaves out the home folder and the folders above it. This plan leaves out only
-the home folder itself. If `HOME` points into a checkout, leaving out what is above it would skip the checkout.
 
 ## Done when
 
@@ -70,14 +69,16 @@ the home folder itself. If `HOME` points into a checkout, leaving out what is ab
 ## Steps
 
 1. The check and its setting.
-   - `src/policy.ts`, beside `checkProtected` (`:62`): `checkWorkspaceCommands(folders, trusted, home)`. It throws
+   - `src/policy.ts`, beside `checkProtected` (`:62`): `checkWorkspaceCommands(folders, trusted, home)`. It resolves
+     each folder to its real path at every call, since a folder can be replaced while a run waits. It throws
      `PolicyError("workspace_commands", …, { file })`. Add `file` to `PolicyError.detail` (`:39`). A trusted entry that does not
      exist trusts nothing. Export the four folder names.
    - `src/config.ts:125`: `trusted_folders: z.array(absolutePath).default([])` for agy, with `~/` expanded where the other paths
      are (`:411`). `src/configure.ts:71`: removing entries is safe, anything else is loosening. Regenerate the schema.
    → verify by `node --test test/policy.test.ts test/config.test.ts test/configure.test.ts test/project.test.ts`
    Tests: each folder name and each file; a parent folder; a planted `.git`; a linked customization folder; a broken link; an
-   unreadable folder; `HOME` inside the checkout; a trusted folder, one below it, a sibling with the same prefix, a link into it.
+   unreadable folder; the account's home and a folder below it; `HOME` set to a folder in the checkout, whose files still refuse;
+   a trusted folder, one below it, a sibling with the same prefix, a link into it.
    Deps: none
    Traps: the unreadable case needs a non-root user; compare folders with `atOrUnder`, never by prefix
    Skills: none
@@ -87,23 +88,29 @@ the home folder itself. If `HOME` points into a checkout, leaving out what is ab
    - `src/runs.ts:1304`, in the loop before each launch: after the version and branch checks and directly before `adapter.start`,
      with the newest config. Record the file as an event. Add the reason to `LAUNCH_REFUSALS` (`src/policy.ts:809`).
    - `src/run-schemas.ts:155`: `workspace_file` on a refusal. Return it from the refusal and the dry run (`src/runs.ts:1043`,
-     `:1066`), and list it in the reply schemas (`src/server.ts:120`, `:126`). Add the hint there (`:944`, `:966`) and in the CLI
-     (`src/commands.ts:194`, `:216`).
+     `:1066`), and declare it in the strict reply schema (`src/server.ts:161`) and its key lists (`:120`, `:126`). Add the hint
+     there (`:944`, `:966`) and in the CLI (`src/commands.ts:194`, `:216`).
+   - A batch member copies the file as it does `project_policy` (`src/runs.ts:560`), and the batch text gets the hint (`src/server.ts:906`,
+     `:916`). A refused chained review (`src/runs.ts:1635`) keeps the reason and gets the hint; its file goes into the events of
+     the implement run, because the review is part of a record that `runs_list` shows.
    → verify by `node --test` on `test/runs.test.ts`, `test/server.test.ts`, `test/cli.test.ts`, and the marker checkouts with the
      real agy, run with this branch's CLI
    Tests: admission, a dry run, `read_dirs`, a created worktree and its rollback, a chained agy review; a queued run and a retry whose
-   file appears, or whose trust is removed, meanwhile; no launch in any of them; another backend is not affected.
+   file appears, whose trust is removed, or whose folder becomes a link to another checkout meanwhile; the text and structured
+   replies of a run, a batch and a chained review. `adapter.start` is called in none of the refusals; another backend is not affected.
    Deps: 1
    Traps: `runs_list` is shared between callers, so keep the file out of it; a refusal reply without the new field must not change
    Skills: none
-3. `src/backends/agy-acp.ts:63`: look in all four folders → verify by `node --test test/agy-acp.test.ts test/agy.test.ts`
+3. `src/backends/agy-acp.ts:63`: look in all four folders. `:79`, `:797`: also look from each `read_dirs` entry, which agy gets
+   at `:826`. A tool name that fits two servers stays denied → verify by `node --test test/agy-acp.test.ts test/agy.test.ts`
    Deps: 1
    Traps: the adapter tests start agy in checkouts with these files; the check stays in `src/runs.ts`, so they keep working
    Skills: none
 4. `docs/security.md:358`, `:369`, `:726`, `docs/config.md:343`, `docs/tools.md:528`, `:560`, `CHANGELOG.md` → verify by the diff
    review. The changelog says that such checkouts stop working with agy by default and names the setting.
    Deps: 2, 3
-   Traps: say plainly what is still not covered, from the spec's risks
+   Traps: say plainly what is still not covered, from the spec's risks. Add that agy's own helper commands (version, handshake,
+   lists, usage) run before or beside the check; on 1.6.4 they start nothing from a checkout.
    Skills: none
 
 ## Post-merge
@@ -129,4 +136,9 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex-plan r1: 5 findings
+- codex-plan r1 F1 [blocker] the version and handshake commands start agy before the admission check => rejected: on agy 1.6.4 `--version`, `agents`, `models`, `mcp list`, `usage --json` and the ACP handshake started no server or hook in a checkout with both; the gap is documented in step 4
+- codex-plan r1 F2 [blocker] the check before launch must resolve the folders again => fixed (plan/2026-12-28-243-agy-workspace-commands.md)
+- codex-plan r1 F3 [blocker] the ACP server lookup leaves out `read_dirs` => fixed (plan/2026-12-28-243-agy-workspace-commands.md)
+- codex-plan r1 F4 [blocker] the home exception fails when `HOME` is inside the checkout => fixed (plan/2026-12-28-243-agy-workspace-commands.md)
+- codex-plan r1 F5 the reply schema, batches and chained reviews are missing from step 2 => fixed (plan/2026-12-28-243-agy-workspace-commands.md)
