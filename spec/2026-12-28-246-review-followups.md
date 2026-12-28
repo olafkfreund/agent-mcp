@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 246
 intent: intent/2026-12-28-246-review-followups.md
 ---
