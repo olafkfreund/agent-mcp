@@ -22,6 +22,8 @@ files:
   - src/worktree-patches.ts
   - src/project.ts
   - src/backends/codex.ts
+  - src/backends/claude.ts
+  - src/runs.ts
   - test/**
   - docs/**
   - CHANGELOG.md
@@ -38,14 +40,22 @@ remove`, `worktree move` and `branch -d`/`-D` have no limit: a half-removed work
 
 **Refinements of the spec, approved with this plan:**
 
-- **P1 (D6).** The spec compares the time taken with the limit. The plan uses our own timer and flag for the asynchronous
-  calls, as D7 already does for `captureDiff()`. Node may count a timer from a clock reading a little older than ours, so
-  a comparison could just miss a real timeout. A flag cannot. The result for the user is the same.
+- **P1 (D6).** The asynchronous calls get our own timer as well as the comparison with the limit; either one makes a timeout.
+  The timer kills git and closes its output. The comparison catches an answer that is handled after the limit but before a
+  late timer runs (reproduced: a 50 ms timer had not fired at 108 ms). A comparison alone would depend on Node's timer.
 - **P2 (D6).** `run()` in the patch code needs no comparison: `spawnSync` reports `ETIMEDOUT` also when git itself exited
   with 0 (tested on Node 24), and `run()` already throws on any `error`.
 - **P3 (D5).** `git_timeout` joins `LAUNCH_REFUSALS`. Without it, a timeout in the check right before a launch would end the
   run as `exit_nonzero` or `backend_failed`.
-- **P4 (D5).** A `worktree add` that times out is refused with `git_timeout`, not `worktree_create_failed`.
+- **P4 (D5).** A `worktree add` that times out is refused with `git_timeout`, not `worktree_create_failed`. The same goes for the
+  check that a copied file is ignored.
+- **P5 (D8).** For `show-ref`, only exit code 1 means "no such branch". Any other failure refuses the creation.
+- **P6 (new).** `clean` offers no removal when the listing of ignored files timed out. Another failure of that listing keeps
+  the tree removable with a warning, as decided in #190 (O3).
+- **P7 (new).** `merge-base` answers "not merged" only with exit code 1. Today every failure reads as "unmerged commits".
+- **P8 (new).** Claude's checkout lookup falls back to the `cwd` only for git's own "no repository" messages, the same ones as
+  in D10. The note about the repository for a resumed run (`repoNote`) uses the helper with its present 2 seconds, so a
+  partial answer is left out instead of read as zero changes.
 
 ## Done when
 
@@ -62,16 +72,23 @@ remove`, `worktree move` and `branch -d`/`-D` have no limit: a half-removed work
 1. `src/policy.ts`: the limits, `git()` and the snapshot → verify by new tests in `test/policy.test.ts` and `test/runs.test.ts`
    - Add `gitLimits` and one exported helper that runs `execFile("git", …)` with our own timer. When the timer fires it sets
      a flag, kills the child with SIGKILL and destroys its stdout and stderr, so a descendant that holds them cannot keep
-     the call open. With the flag set, success and failure alike become `PolicyError("git_timeout")` with `killed: true`.
-     Clear the timer in every case.
+     the call open. With the flag set, or with the limit passed on a monotonic clock, success and failure
+     alike become `PolicyError("git_timeout")` with `killed: true`.
+     Clear the timer in every case. The limit `0` skips both.
    - `git()` (:230) uses the helper; its last parameter defaults to `gitLimits.read`, read at call time.
    - `snapshot()` (:362): `slow` for `add -A` and both `write-tree`. `check-ignore` (:391): exit codes 1 and 128 mean "not
-     ignored", anything else throws.
-   - Export `insideWorktree()` (:242) with an optional limit.
+     ignored", anything else throws. 128 is safe: the path is then left out by name, which is right for an unignored path,
+     and `add -A` refuses it for an ignored one.
+   - Export `insideWorktree()` (:242) with an optional limit, and one predicate for git's "no repository" answers, used by
+     step 4 as well: exit code 128 and a message that starts with `fatal: not a git repository ` (with the space: a colon
+     there means a broken link to a git directory), `fatal: cannot use bare repository ` or `fatal: this operation must be
+     run in a work tree`.
+   - `repoNote()` (`src/runs.ts:311`): its three reads use the helper.
    - Add `git_timeout` to `LAUNCH_REFUSALS` (:755).
    - Tests: a hang and a late answer with exit code 0 in `git()`; a hang in admission (`git_timeout`), in the first
      snapshot (run `failed`, `git_timeout`), in `check-ignore`, and in the last snapshot (`modified_workspace`); a slow
-     `add -A` that succeeds.
+     `add -A` that succeeds; an answer handled late because the event loop was busy; a late `status` in `repoNote()` leaves the
+     note out.
    Deps: none
    Traps: `src/backends/claude.ts:177` reads `killed`; its test must stay green. Callers that test `code === 1` must not match a
    timeout, so the error has no numeric `code`. `src/backends/agy-acp.ts:505` only warns and needs no change. Tests lower
@@ -79,11 +96,12 @@ remove`, `worktree move` and `branch -d`/`-D` have no limit: a half-removed work
    copies of `runs.test.ts` at once.
    Skills: none
 2. `src/diff.ts`: `changedFiles()` (:122) and `diffSize()` (:141) use the helper with `read`; `captureDiff()` (:87) gets its own
-   timer and its own flag, apart from `cut` → verify by new tests in `test/diff.test.ts`
+   timer, flag and clock check as in step 1, apart from `cut` → verify by new tests in `test/diff.test.ts`
    - When the timer fires: kill the child, destroy its stdout, store nothing, whatever the exit code and also when the
      output was already cut.
-   - Tests: a hang; a late answer with exit code 0; a diff over 1 MiB is still stored and marked as cut; a list that times
-     out gives the warning `changed_files_unavailable`, not "no changes".
+   - Tests: a hang; a late answer with exit code 0; a diff over 1 MiB is still stored and marked as cut; a timeout after the
+     output was cut stores nothing; a hang in `--shortstat` gives no `diff_size`; a list that times out gives the warning
+     `changed_files_unavailable` in a real run, not "no changes".
    Deps: 1
    Traps: keep `maxBuffer` 64 MiB in `changedFiles()`. `close` waits for the pipe, so destroy the stream or the promise hangs.
    Skills: none
@@ -93,28 +111,36 @@ remove`, `worktree move` and `branch -d`/`-D` have no limit: a half-removed work
      error" and keeps the worktree.
    - Base name (:203): call `git()` directly. For `HEAD`, exit code 1 means detached. Any other failure of either lookup
      refuses the creation; a `PolicyError` keeps its reason, anything else is `worktree_create_failed`.
-   - `worktree add` (:222): `slow`; let a `PolicyError` through.
+   - `show-ref` (:220): exit code 1 means free; success or any other failure refuses.
+   - `worktree add` (:222): `slow`; let a `PolicyError` through. The same for `check-ignore` in `copyInto()` (:144).
+   - `ignoredWhy()` (:708): rethrow `git_timeout`; `previewOne()` then answers "kept" and issues no item.
+   - `merge-base` (:520): exit code 1 is "not merged", any other failure throws, and the tree is kept as not checked.
+     `probeSucceeds()` goes away if nothing else uses it.
    - No limit for `worktree remove`/`move` and `branch -d`/`-D` (:238, :239, :1009, :1017, :1300, :1309, :1355, :1358, :1387,
      :1403). `succeeds()` (:391) is only used for `branch -d`, so it gets no limit itself.
    - `run()` (`src/worktree-patches.ts:13`): `timeout: gitLimits.slow`, `killSignal: "SIGKILL"`. It stays synchronous.
    - Tests: a hang in each base-name lookup and in `show-ref`; the rollback with a hang keeps the worktree; the case of
      `test/worktrees.test.ts:404` with a failing name lookup creates nothing; `clean` with a hang in `status`, in
      `merge-base`, in `ls-files` and in the restore check keeps the worktree; a late empty `status` is not a clean
-     worktree; a slow `worktree add` succeeds; a `worktree remove` slower than both limits still finishes.
+     worktree; a hang in the listing of ignored files gives "kept", no item and the
+     file still there, while exit code 1 keeps today's warning; a hang in `merge-base` is not reported as "unmerged commits";
+     an expired `worktree add` gives `git_timeout`; a slow one succeeds; a `worktree remove` slower than both limits still
+     finishes.
    Deps: 1
    Traps: a plain commit as base exits 0 with no name and must still work. `rev-parse` prints `--end-of-options` as its own
    line. The clean tests must call `cleanWorktrees()` and `cleanConfirmed()` in the test's process, or the lowered limit is
    not seen. Check that kept worktrees still hold their files, not only the reported outcome.
    Skills: none
-4. `src/project.ts:88` and `src/backends/codex.ts:812` → verify by new tests in `test/project.test.ts`, `test/cli.test.ts` and
-   `test/codex.test.ts`
-   - `inspectProject()`: "no repository" only for exit code 128 with git's own message: `not a git repository`, `cannot use
-     bare repository` or `this operation must be run in a work tree`. Any other failure returns `invalid` with `cwd` as `top`
-     and `key`, and the problem "/: git could not tell whether this is a repository".
+4. `src/project.ts:88`, `src/backends/codex.ts:812` and `src/backends/claude.ts:174` → verify by new tests in `test/project.test.ts`, `test/cli.test.ts`,
+   `test/codex.test.ts` and `test/claude.test.ts`
+   - `inspectProject()`: "no repository" only when step 1's predicate says so. Any other failure returns `invalid` with `cwd`
+     as `top` and `key`, and the problem "/: git could not tell whether this is a repository".
+   - Claude's `checkout()`: the fallback only with the same predicate; any other failure refuses, as a timeout does today.
    - The Codex adapter asks `insideWorktree(cwd, 5_000)`. `true` means inside; `false` and `"bare"` add
      `--skip-git-repo-check` as today; an error ends the launch.
    - Tests: a hang, a git that exits 1 and an "unsafe repository" message give an invalid policy, and `project check` exits
-     non-zero; a plain folder, a bare repository and a `.git` folder still have no policy. The present test "Codex exec starts
+     non-zero; a plain folder, a bare repository and a `.git` folder still have no policy; a `.git` file
+     that names a missing git directory gives an invalid policy; a git that cannot start refuses Claude's lookup. The present test "Codex exec starts
      although git does not answer" (`test/codex.test.ts:2412`) is turned round: the launch fails within 15 seconds.
    Deps: 1
    Traps: `git()` sets `LC_ALL=C`, so the messages are English. `GIT_*` from the caller is dropped, so a fake git must
@@ -133,7 +159,8 @@ None. It ships with the next release.
 
 ## Tests
 
-Each new test fails on the old code first. `npm run lint`, both type checks and the full suite, in two parallel parts with
+Each test of a changed behaviour fails on the old code first. Three only guard what works today, so they pass on both: a
+slow `worktree add`, a slow `add -A`, a slow `worktree remove`. They are shown to fail with the wrong limit instead. `npm run lint`, both type checks and the full suite, in two parallel parts with
 TMPDIR in `/dev/shm`: no failures.
 
 ## Rollback
@@ -150,4 +177,13 @@ None yet.
 
 ## Review triage
 
-None yet.
+Model not reported. The outcomes name the plan section that changed; the commit is the one that adds these lines.
+
+- codex-plan r1: 7 findings
+- codex-plan r1 F1 [blocker] a timeout in the listing of ignored files still issues a removal => fixed (P6, step 3), for timeouts only: other failures follow #190
+- codex-plan r1 F2 [blocker] a flag alone can accept an answer after the limit => fixed (P1); reproduced
+- codex-plan r1 F3 [blocker] `check-ignore` 128 and any `show-ref` failure are read as answers => fixed (P5) for `show-ref`; rejected for `check-ignore`: the path is left out by name either way
+- codex-plan r1 F4 copy, `merge-base` and Claude's lookup still turn errors into answers => fixed (P4, P7, P8)
+- codex-plan r1 F5 the "no repository" phrase also matches a broken git link => fixed (step 1 predicate)
+- codex-plan r1 F6 tests that cannot fail on old code, and missing negative tests => fixed (steps 2 and 3, Tests)
+- codex-plan r1 F7 `repoNote()` reads a partial status as zero => fixed (P8, step 1)
