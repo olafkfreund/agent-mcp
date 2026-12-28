@@ -72,7 +72,7 @@ its entry under [Vendor terms](../README.md#vendor-terms).
 
 **Write a config.** There are no default models, so name one for each role you
 use: `explorer` answers questions, `reviewer` reviews and `worker` edits code.
-`codex debug models` and `agy models` list the names; for Claude Code use
+See the names with `/model` in Codex and with `agy models`; for Claude Code use
 `haiku`, `sonnet` or `opus`. Save this as `patch.json`, with your own choices.
 It uses Codex and turns off the other two:
 
@@ -182,7 +182,9 @@ agent-mcp install claude --yes
 claude mcp add --scope user agent-mcp -- agent-mcp serve
 ```
 
-Start the client once before this, so that its settings folder exists.
+Start the client once before this, so that its settings folder exists. When
+the output says `skills skipped`, make the folder it names with `mkdir -p` and
+run the command again.
 [Register with a client](install.md#register-with-a-client) has the details.
 Then **reconnect** the client (in Claude Code: `/mcp` →
 agent-mcp → Reconnect) so it starts the server.

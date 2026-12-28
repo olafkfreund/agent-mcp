@@ -8,6 +8,9 @@ Antigravity CLI) start and review runs on each other.
 - **You are changing this repository's code or docs:** stop here and read
   [CONTRIBUTING.md](CONTRIBUTING.md). Do not start a setup.
 
+Keep following the copy you were given: the release you install can hold an
+older one, or none.
+
 "The owner" is the person you are talking to.
 
 ## Rules
@@ -42,7 +45,8 @@ ls -l ~/.config/agent-mcp/config.json
 
 **Check:** Linux (other systems are untested), Node 22 or newer, git, and at
 least one of `codex`, `claude` and `agy`. If a CLI the owner wants is missing,
-ask them to install it.
+ask them to install it with its vendor's instructions. On a new machine
+`agent-mcp` prints nothing and `config.json` does not exist: that is normal.
 
 - `agent-mcp` is already there: go to [Upgrade or repair](#upgrade-or-repair).
 - `config.json` is a link into `/nix/store`: the config is managed. In step 5
@@ -56,8 +60,12 @@ Ask these together, before you change anything:
    enough.
 2. **Clients:** in which of the three should agent-mcp's tools appear?
 3. **Vendor terms:** ask them to read the entry of each chosen backend under
-   [Vendor terms](README.md#vendor-terms). Go on only when they say they have.
-4. **Models:** which model for each role? Every run uses a role:
+   Vendor terms, <https://github.com/olafkfreund/agent-mcp#vendor-terms>. Go on
+   only when they say they have.
+4. **Source:** where may the source live? `~/src/agent-mcp` is the example
+   below. Not needed with Nix.
+5. **Models:** which model, and which effort (such as `low` or `medium`), for
+   each role? Every run uses a role:
 
    | Role | Used for |
    | --- | --- |
@@ -65,14 +73,21 @@ Ask these together, before you change anything:
    | `reviewer` | `review`: reviews, read-only |
    | `worker` | `implement`: changes in a separate git worktree |
 
-   There are no default models. To offer choices, list the names:
-   `codex debug models` (the `slug` of each model), `agy models`, or for
-   Claude Code the aliases `haiku`, `sonnet` and `opus`. A cheap model is
-   enough for `explorer`.
+   Only `explorer` is needed now. Without a model, `review` or `implement` is
+   refused until the owner adds one.
+
+   There are no default models. For Claude Code, offer the aliases `haiku`,
+   `sonnet` and `opus`. For the other two, list the names:
+
+   ```sh
+   codex debug models | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{for(const m of JSON.parse(s).models)if(m.visibility==="list")console.log(m.slug)})'
+   agy models
+   ```
+
+   A cheap model with effort `low` is enough for `explorer`. For agy, the
+   effort is part of the model name.
 
 ### 3. Install
-
-Ask where the source may live; `~/src/agent-mcp` is only an example.
 
 ```sh
 git clone https://github.com/olafkfreund/agent-mcp.git ~/src/agent-mcp
@@ -99,12 +114,17 @@ Ask the owner to do this in their own terminal, for each chosen backend:
 | agy | `agy`, then follow its sign-in |
 
 It must be the subscription login, not an API key. Also ask them to start each
-chosen **client** once, because step 7 needs the folder it creates.
+chosen **client** once and sign in there too: step 7 needs the folder it
+creates, and step 8 a working session.
+
+**Check:** `codex login status` says `Logged in using ChatGPT`;
+`claude auth status` says `"loggedIn": true`. agy has no such command: take the
+owner's word for it.
 
 ### 5. Write the config
 
-Put the owner's choices in a patch file, for example `/tmp/agent-mcp-patch.json`.
-This one uses Codex for questions and reviews and turns off the other two:
+Put the owner's choices in a patch file in a folder of your own, not under a
+fixed name in `/tmp`; it is `patch.json` below. This one uses Codex for questions and reviews and turns off the other two:
 
 ```json
 {
@@ -126,11 +146,14 @@ This one uses Codex for questions and reviews and turns off the other two:
   what the owner chose.
 
 ```sh
-agent-mcp config preview /tmp/agent-mcp-patch.json
+agent-mcp config preview patch.json > preview.json
+node -e 'const p=JSON.parse(require("fs").readFileSync("preview.json","utf8"));console.log(p.diff);console.log({preview_id:p.preview_id,managed:p.managed,loosening:p.loosening})'
 ```
 
-It writes no settings. It prints JSON with `preview_id`, `diff`, `loosening`
-and `managed`.
+It writes no settings. The second command prints the long JSON line in a
+readable way. Turning a backend off is listed under `loosening` too: every
+change that is not known to be safe is. The `next` text in the JSON is for
+connected clients; here the owner does the next step.
 
 **Owner:** show them the diff and the whole `loosening` list, then ask them to
 run this in their own terminal, with the real id:
@@ -160,11 +183,14 @@ the owner the settings to put in their own configuration, for example under
 agent-mcp doctor
 ```
 
-It must end with no `fail` line. A `warn` for `api-key`, `terms`, `guards`,
-`skills` or agy's `login` is normal.
+There must be no `fail` line. A `warn` for `api-key`, `terms`, `guards`,
+`skills`, `interrupt`, agy's `login`, or `disabled in config` for a backend you
+turned off is normal.
 
-A CLI version that agent-mcp was not tested with has to be probed once. **Ask
-first: this can spend a model turn for each backend.**
+A `warn` for `version-gate`, `guard-probe` or agy's `acp-probe` means that the
+installed CLI version has to be probed once. Use the command below, also where
+the line itself names `--probe`. **Ask first: this can spend a model turn for
+each backend.**
 
 ```sh
 agent-mcp doctor --probe-if-changed --backend <backend>
@@ -175,40 +201,64 @@ to repeat a probe that failed; it always spends a turn.
 
 ### 7. Register the clients
 
-For each chosen client, show the owner what would change:
+agent-mcp comes with skills that teach a client when to delegate and how to
+review. They are linked only into a skills folder that exists; on a new machine
+it often does not. For each chosen client, look at what would change:
 
 ```sh
 agent-mcp install <claude|codex|agy> --print
 ```
 
-After their yes:
+When it says `skills skipped`, ask the owner whether they want the skills. If
+so, make the folder it names with `mkdir -p` and print again.
+
+Then show the owner everything you are about to run for that client, and ask
+for one yes for it:
 
 ```sh
 agent-mcp install <claude|codex|agy> --yes
 ```
 
-This links the skills. For Codex and agy it also registers the server, after a
-backup of the file it changes. For Claude Code, register the server with a
-second command, which needs a yes too:
+- **Codex and agy:** this registers the server, after a backup of the file it
+  changes, and links the skills. `install agy --allow-tools` also lets agy
+  start runs without asking. Offer it, but do not choose it for the owner.
+- **Claude Code:** this only links the skills. This second command registers the
+  server for every project, in Claude Code's own user settings:
 
-```sh
-claude mcp add --scope user agent-mcp -- agent-mcp serve
-```
+  ```sh
+  claude mcp add --scope user agent-mcp -- agent-mcp serve
+  ```
 
-`install agy --allow-tools` lets agy start runs without asking. Offer it, but
-do not choose it for the owner.
+  The plugin that `--print` also names replaces both commands. Do not use it
+  together with them.
 
-**Check:** the install command exits 0. An exit of 1 for Codex means that its
-config already has another `agent_mcp` table; show the owner the printed one.
+**Check:**
+
+- `claude mcp get agent-mcp` says `Connected`; `codex mcp list` shows
+  `agent_mcp`; for agy, `~/.gemini/config/mcp_config.json` has an `agent-mcp`
+  entry.
+- If the owner wanted the skills, the client's skills folder has
+  `agent-mcp-delegate`, `agent-mcp-review` and `agent-mcp-configure`.
+
+An exit of 1 for Codex means that its config already has another `agent_mcp`
+table; show the owner the printed one.
 
 ### 8. Try it
 
 **Owner:** ask them to restart the client, or in Claude Code to use `/mcp` →
-agent-mcp → Reconnect. In that session, `agents_list` must show the chosen
-backend with `"available": true`.
+agent-mcp → Reconnect. Then they ask that session to call `agents_list`: it
+must show the chosen backend with `"available": true`. If you are that session,
+call it yourself after the reconnect.
 
-Then ask one real question. **Ask first: this spends a model turn.** In any git
-repository with a file to ask about:
+From a shell, this asks whether a run would start. It spends nothing and must
+say `"admitted":true`:
+
+```sh
+agent-mcp run --dry-run --backend <backend> --kind ask
+```
+
+Then ask one real question. **Ask first: this spends a model turn.** Run it
+inside a git repository that has a `README.md`; the clone of step 3 will do:
 
 ```sh
 agent-mcp run --backend <backend> --kind ask --prompt "What does README.md say? Answer in one sentence."
@@ -221,8 +271,8 @@ stronger model for `explorer`.
 
 ### 9. Tell the owner
 
-Say what is installed and where, which backends and clients work, what you
-skipped, and every `warn` line that is left. Delete the patch file. Then point
+Say what is installed and where, which backends and clients work, which
+roles have no model and so what cannot run yet, what you skipped, and every `warn` line that is left. Delete `patch.json` and `preview.json`. Then point
 them to [everyday use](docs/onboarding.md#4-your-first-ask).
 
 ## Optional settings

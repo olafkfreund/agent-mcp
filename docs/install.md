@@ -376,7 +376,7 @@ claude --plugin-dir plugins/claude
 ```
 
 `install claude --yes` only links the skills. Don't combine it with the
-plugin, or both skills appear twice.
+plugin, or each skill appears twice.
 
 The plugin also brings:
 
