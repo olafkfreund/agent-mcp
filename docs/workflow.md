@@ -189,14 +189,19 @@ totals; older records do not.
 
 ## Onboarding a teammate
 
-Start with [getting started](onboarding.md). The
+Start with [getting started](onboarding.md), or let an agent do the setup with
+[AGENTS.md](../AGENTS.md). The
 [feature tour](showcase.md) shows each feature.
 
 - [ ] Install the CLIs and use their subscription logins: `codex login`,
       `claude` and agy's sign-in.
-- [ ] Run `agent-mcp doctor`.
 - [ ] Share a config with `roles`, `routing.ladder`, `routing.start` and
       `routing.floors.domains`.
+- [ ] Run `agent-mcp doctor`.
+- [ ] If agy works in checkouts with their own agy MCP servers, hooks or
+      plugins: decide which to trust, and list them in
+      [`trusted_folders`](config.md#trusted_folders). Each teammate decides for
+      their own machine.
 - [ ] Register the server: `agent-mcp install <client> --print`, then
       `agent-mcp install <client> --yes`. For Claude Code, `install claude`
       only links the skills; register the server with

@@ -1,13 +1,23 @@
 # Installing agent-mcp
 
+An agent can do all of this with you: point it at [AGENTS.md](../AGENTS.md).
+
 ## From source
 
+You need Node 22 or newer and git.
+
 ```sh
+git clone https://github.com/olafkfreund/agent-mcp.git ~/src/agent-mcp
+cd ~/src/agent-mcp
+git checkout "$(git tag --sort=-v:refname | head -n 1)"   # the latest release
 npm install && npm run build
 npm link
-agent-mcp --help
-agent-mcp doctor
+agent-mcp --version
 ```
+
+Next, [write a config](onboarding.md#1-install), then
+[check the backends](#check-the-backends). Before there is a config, `doctor`
+fails with `no role is configured`.
 
 `npm link` puts `agent-mcp` on your `PATH`. The registrations below start the
 server as `agent-mcp serve`.
@@ -21,16 +31,14 @@ registrations still expect `agent-mcp` on the `PATH`.
 
 ## With Nix
 
-From the repository:
+To put it on your `PATH`:
 
 ```sh
-nix build
-./result/bin/agent-mcp --help
-nix run . -- doctor
+nix profile add github:olafkfreund/agent-mcp
 ```
 
-To put it on your `PATH`, use `nix profile add .` or add the flake to your
-Home Manager or NixOS configuration.
+Or add the flake to your Home Manager or NixOS configuration, as below. From a
+clone, `nix build` puts it in `./result/bin/agent-mcp`.
 
 ## Home Manager
 
@@ -64,6 +72,23 @@ refuses them. The message does not name the setting.
 - Home Manager will not replace a `config.json` or a skill link that already
   exists, such as one made by `agent-mcp install --yes`. Remove it first.
 - `config apply` cannot change the managed file. Change `settings` instead.
+
+## Upgrade
+
+Read the [changelog](../CHANGELOG.md) first: it names what to do before an
+update.
+
+From source, in the clone:
+
+```sh
+git fetch --tags
+git checkout "$(git tag --sort=-v:refname | head -n 1)"
+npm install && npm run build
+```
+
+With Nix, run `nix profile upgrade agent-mcp`, or update the flake input. Then
+run `agent-mcp doctor` and reconnect each client: a running server stays on the
+old version until then.
 
 ## Check the backends
 

@@ -4,8 +4,10 @@ One MCP server that lets Claude Code, Codex and agy (the Antigravity CLI)
 start, steer, resume, cancel and review runs on each other, with the model
 picked per role.
 
-**Status:** phase 1. Not published to npm or the MCP registry; install it
-from source.
+**Status:** in daily use, before 1.0: a minor version can change behaviour, and
+the [changelog](https://github.com/olafkfreund/agent-mcp/blob/main/CHANGELOG.md)
+says what to do. Not published to npm or the MCP registry; install it from
+source or with Nix.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
@@ -22,7 +24,7 @@ flowchart LR
 
 ## What you get
 
-- Eleven MCP tools for runs and configuration ([reference](docs/tools.md)).
+- Twelve MCP tools for runs and configuration ([reference](docs/tools.md)).
 - Three kinds of run: `ask` and `review` are read-only, `implement` edits a
   linked git worktree that agent-mcp can create for you (`worktree: "HEAD"`).
   Every run that starts ends with a verdict based on the exit status and on
@@ -46,14 +48,28 @@ flowchart LR
   desktop notifications.
 - `agent-mcp runs --follow`, a status-line command and a Claude Code plugin
   with `/agent-mcp:` commands and a session-start notice of finished runs.
-- A stale server after an upgrade says so, and under Claude Code exits once
-  idle so the client starts the new build ([#63](https://github.com/olafkfreund/agent-mcp/issues/63) tracks
-  sessions that stay stale).
+- A server that is still the old version after an upgrade says so, and keeps
+  working until you reconnect the client.
+- agy is refused in a checkout that would make it run the checkout's own MCP
+  servers, hooks or plugins, unless you trust that folder
+  ([`trusted_folders`](docs/config.md#trusted_folders)).
 - Agent Skills for [delegation](skills/agent-mcp-delegate/SKILL.md) and
   [review](skills/agent-mcp-review/SKILL.md), and guided configuration
   changes ([guided setup](docs/guided-setup.md)).
 
 ## Start here
+
+**Let an agent set it up.** Give this to Claude Code, Codex or agy:
+
+```text
+Read https://github.com/olafkfreund/agent-mcp/blob/main/AGENTS.md
+and follow it to set up agent-mcp for me.
+```
+
+The agent asks you before it spends a model turn or changes a client. Signing
+in and confirming the config stay with you.
+
+**Or do it yourself:**
 
 1. [Getting started](docs/onboarding.md): from install to everyday use in
    eleven steps.
@@ -75,17 +91,23 @@ flowchart LR
 ## Install from source
 
 ```sh
+git clone https://github.com/olafkfreund/agent-mcp.git ~/src/agent-mcp
+cd ~/src/agent-mcp
+git checkout "$(git tag --sort=-v:refname | head -n 1)"   # the latest release
 npm install && npm run build
 npm link
-agent-mcp doctor
 ```
 
 `npm link` puts `agent-mcp` on your `PATH`, which the client registrations
 below rely on. With Nix, see [docs/install.md](docs/install.md).
 
-Then write a config file with at least one role, because there are no default
-models: start from `examples/config.example.json`, replace the placeholder
-model names, and see [docs/config.md](docs/config.md).
+Then write a config with at least one role, because there are no default
+models. [Getting started](docs/onboarding.md#1-install) has a small one to
+copy; [docs/config.md](docs/config.md) has every setting. Check the result:
+
+```sh
+agent-mcp doctor
+```
 
 ## Quick start per client
 
@@ -124,6 +146,8 @@ agent-mcp install agy --yes
   says.
 - `implement` needs a linked git worktree on an unprotected branch with an
   empty index.
+- agy does not start in a checkout that names commands of its own, unless the
+  folder is in `trusted_folders`.
 - Each role lists the MCP servers its child may use. If a backend can't
   enforce the list, the run is refused.
 - Delegation depth is limited (default 2).
@@ -142,9 +166,13 @@ The verdict detects problems after the fact; it is not a sandbox. Read
 | agy | 1.5.18 |
 | Claude Code | 2.1.357 |
 
-On any other version `run_start` answers `backend_unverified` until
-`agent-mcp doctor --probe` has passed for that exact version. The probe
-spends one model turn. A running server picks up a newly probed version
+Codex and Claude Code: on any other version `run_start` answers
+`backend_unverified` until a probe has passed for that exact version. agy: by
+default its protocol handshake admits other versions too; only a failed
+permission probe blocks it (`acp_probe_failed`).
+
+`agent-mcp doctor --probe-if-changed` runs just the probes that are missing and
+can spend a model turn for each backend. A running server picks up the result
 without a reconnect.
 
 ## Vendor terms

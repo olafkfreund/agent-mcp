@@ -456,6 +456,10 @@ full list is in [security.md](security.md). The main points:
 - **The version gate.** A run is refused on a CLI version that has not been
   tested or probed, unless the owner set `allow_unverified`. `doctor --probe`
   tests one.
+- **A checkout's own commands.** agy would start the MCP servers, hooks and
+  plugins a checkout names. Such a run is refused with `workspace_commands`
+  until you list the folder in
+  [`trusted_folders`](config.md#trusted_folders).
 - **No echo of input.** Refusals and errors carry fixed codes. They never
   repeat your input, environment values, config or stderr.
 

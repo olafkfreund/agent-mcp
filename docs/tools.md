@@ -135,7 +135,7 @@ Listing entries that aren't plain names are dropped.
 | `agent` | no | a named agent of the backend |
 | `output_schema` | no | JSON Schema for `structured_output`; Claude takes at most 128 KiB of it as JSON and refuses a larger one before the run starts |
 | `resume_session` | no | the `session_id` of an earlier run; it must match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; any other value fails input validation of the tool call (`agent-mcp run` and other direct callers get `invalid_request`) (#140). When available, a repository note with the current branch, short HEAD, and changed-file counts starts the resumed prompt, except for Codex reviews with `review_target` (#176). One run at a time: while an unfinished run of the same backend uses the session, another gets `session_busy`; use `run_send` for that run, or `fork` |
-| `fork` | no | with `resume_session`: work in a copy of that session. The source stays as it was, and the result has a new `session_id`. Works from another worktree. An agy CLI that cannot fork fails the run before any prompt; a dry run cannot see that. Start reviewers fresh instead, so they do not share the implementer's view (#202) |
+| `fork` | no | with `resume_session` (`--fork` with `--resume-session` on the command line): work in a copy of that session. The source stays as it was, and the result has a new `session_id`. Works from another worktree. An agy CLI that cannot fork fails the run before any prompt; a dry run cannot see that. Start reviewers fresh instead, so they do not share the implementer's view (#202) |
 | `compact` | no | with `resume_session`: compact the session before the prompt runs, so this and later follow-ups send less history. Worth it on a long session with much tool output (measured: about half the tokens on Codex and agy); a short one, or one that is mostly your own text, hardly shrinks, and the next turn loses most of its prompt cache. It drops detail for good; with `fork`, only in the copy. If compaction fails, the run fails before the prompt, and such a run is never retried. An agent that cannot gives `compact_unsupported` (Claude, Codex `exec`, agy `print`) (#209) |
 | `images` | no | 1–8 absolute paths of PNG, JPEG, GIF or WebP files to show with the prompt (CLI `--image`, repeatable), at most 5 MB each and 10 MB together. They go to the provider, so a file at a protected path or credential location, or with a second hard link, is refused. An agent that cannot take them gives `images_unsupported`: Claude (it can open image files itself), Codex `exec`, a Codex review without `output_schema`, and agy `print`. Follow-ups and a chained review do not get them. `images_busy`: unfinished runs hold 40 MB of images; try again when one ends (#207) |
 | `read_dirs` | no | 1–8 absolute folders an agy ACP `ask` or `review` may also read (#152); see [Reading other repositories](#reading-other-repositories). `implement` refuses it; Codex, Claude and agy print accept and ignore it |
@@ -735,7 +735,8 @@ server only; two servers on one state directory can still both start a retry. A 
 link. Without a routing block
 the pick is `routing_unconfigured`.
 
-Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail`.
+Route memory holds only the manager's labels: `agent-mcp runs label <id> --outcome pass|model-fail|brief-fail|env-fail [--cause <text>]`.
+`--cause` keeps a short reason with the label. Only a finished run (`run_not_finished`) that was routed (`not_routed`) can be labelled.
 `model-fail` is refused with
 `label_conflicts_with_failure` on a run that ended with `quota_exhausted` or `auth_required`;
 label such a run `env-fail`. A run that merely succeeded teaches nothing. Picked runs record `work_class`, `domain`, `root`, `rung` and
@@ -825,6 +826,40 @@ The configuration tools include the diff, loosening list, questions or
 follow-up command when applicable.
 
 ## Command line
+
+Every command and option. `agent-mcp --help` prints the same list, and
+`agent-mcp --version` the version. The notes below and
+[install](install.md#check-the-backends) say how they behave.
+
+| Command | Options | Does |
+| --- | --- | --- |
+| `agent-mcp serve` | none | runs the MCP server on stdio; the default without a command |
+| `agent-mcp doctor` | `--backend`, `--json`, `--probe`, `--probe-if-changed` | checks CLIs, logins, guards and versions |
+| `agent-mcp install <claude\|codex\|agy>` | `--print`, `--yes`, `--allow-tools` (agy) | registers a client |
+| `agent-mcp config show` | none | prints the effective config, redacted |
+| `agent-mcp config preview <patch.json>` | none | shows what a patch would change |
+| `agent-mcp config apply <preview_id>` | `--yes` (safe changes only) | writes a previewed change |
+| `agent-mcp run` | `--kind`, `--prompt`, `--prompt-file`, `--backend`, `--cwd`, `--role`, `--model`, `--effort`, `--mode`, `--agent`, `--service-tier`, `--tier`, `--route`, `--escalated-from`, `--skill`, `--review-target`, `--resume-session`, `--fork`, `--output-schema`, `--timeout-s`, `--wait-s`, `--worktree`, `--review-by`, `--read-dir`, `--image`, `--compact`, `--dry-run` | starts one run; each option is the [`run_start`](#run_start) field of the same name |
+| `agent-mcp runs list` | `--state`, `--limit`, `--backend`, `--kind`, `--project`, `--since`, `--unlabelled` | lists runs |
+| `agent-mcp runs show <id>` | none | prints one run's record |
+| `agent-mcp runs result <id>` | `--full` | prints the answer and verdict |
+| `agent-mcp runs diff <id>` | none | prints the stored diff |
+| `agent-mcp runs why <id>` | `--last [n]` instead of an ID | explains how a run ended |
+| `agent-mcp runs --active` | `--short` | lists active runs, for a status line |
+| `agent-mcp runs --follow [<id>]` | `--replay` | shows runs live |
+| `agent-mcp runs wait <id>...` | `--any` | waits for runs to end |
+| `agent-mcp runs cancel <id>` | none | stops a run |
+| `agent-mcp runs news` | `--project` | names runs that finished since the last call |
+| `agent-mcp runs observe [<id>]` | `--limit`, `--after-event` | prints run metadata for a viewer |
+| `agent-mcp runs report` | `--since`, `--until`, `--by route` | sums usage |
+| `agent-mcp runs prune` | `--dry-run`, `--confirm` | removes old records |
+| `agent-mcp runs label <id>` | `--outcome`, `--cause` | records how a routed run went |
+| `agent-mcp runs labels export`, `agent-mcp runs labels import <file>` | none | moves labels between hosts |
+| `agent-mcp runs pick` | `--backend`, `--work-class`, `--domain`, `--tier`, `--role`, `--kind` | shows which rung routing would pick |
+| `agent-mcp runs next <id>` | none | shows the rung for a retry |
+| `agent-mcp worktree clean` | `--dry-run`, `--include-dirty`, `--json`, `--confirm` | removes worktrees agent-mcp made |
+| `agent-mcp project check [dir]` | none | checks a `.agent-mcp.json` |
+
 
 ```sh
 agent-mcp runs
