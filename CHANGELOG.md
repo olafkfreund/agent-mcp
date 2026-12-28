@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A routed run that ended in the queue no longer counts as an attempt and needs no label. `runs label` and `runs next` on
+  it answer `run_not_started`, and a routed retry naming it is refused with `escalated_from_not_started` (#244).
+- `doctor` no longer waits for a login check that ignores SIGTERM (#244).
+
 ## 0.3.1 — 2026-12-27
 
 Fixes from a review of 0.3.0 by Codex.

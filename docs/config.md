@@ -433,7 +433,7 @@ by their own number. Defaults to `100`. Changes are **loosening**.
 
 Longest time in seconds a run may wait in the queue, set when it is admitted
 and at most `2147483`. A run that waits longer ends `timed_out` without a
-`started_at`. Unset by default: a run waits as long as it takes. Changes are
+`started_at`, and needs no label. Unset by default: a run waits as long as it takes. Changes are
 **loosening**.
 
 A chained review (`review_by`) is exempt from `max_queued_runs` and

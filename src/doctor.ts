@@ -61,11 +61,11 @@ const leanKind: Record<(typeof leanRoles)[number], RunKind> = {
 
 
 /** The CLI's own status command; only the login method is taken from its output. */
-async function login(binary: () => string, backend: string, env: Record<string, string>): Promise<[Check["status"], string]> {
+async function login(binary: () => string, backend: string, env: Record<string, string>, timeout = 30_000): Promise<[Check["status"], string]> {
   const args = backend === "codex" ? ["login", "status"] : backend === "claude" ? ["auth", "status", "--json"] : undefined;
   if (!args) return ["warn", "login method cannot be checked: the CLI has no status command"];
   // A logged-out CLI exits nonzero but still says so.
-  const output = await Promise.resolve().then(() => exec(binary(), args, { env, timeout: 30_000 })).then(
+  const output = await Promise.resolve().then(() => exec(binary(), args, { env, timeout, killSignal: "SIGKILL" })).then(
     ({ stdout, stderr }) => ({ stdout, stderr, failed: false }),
     (error: { stdout?: string; stderr?: string }) => ({ stdout: error.stdout ?? "", stderr: error.stderr ?? "", failed: true }),
   );
@@ -254,6 +254,7 @@ export interface DoctorOptions {
   probed?: Probed[];
   env?: NodeJS.ProcessEnv;
   herdrTimeoutMs?: number;
+  loginTimeoutMs?: number;
   /** Add a project-policy check for the git work tree holding this directory (#38). */
   cwd?: string;
 }
@@ -343,7 +344,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
         // A relative CODEX_HOME names a different login from the model probe's cwd, so it is not checked (#150).
         codexLogin = childVars.CODEX_HOME && !isAbsolute(childVars.CODEX_HOME)
           ? ["warn", "login not checked: CODEX_HOME is relative"]
-          : await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars);
+          : await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars, options.loginTimeoutMs);
         unforced = codexLogin[0] !== "ok";
         if (unforced) {
           version = found;
@@ -383,7 +384,7 @@ export async function doctor(options: DoctorOptions): Promise<Check[]> {
     if (set.length) add("api-key", "warn", `${set.sort().join(", ")} set in the server environment; stripped from every child`);
     else add("api-key", "ok", "no API-key variable is set");
     if (version) {
-      add("login", ...(codexLogin ?? await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars)));
+      add("login", ...(codexLogin ?? await login(pinnedBinary(config.backends[backend]?.binary ?? backend), backend, childVars, options.loginTimeoutMs)));
     }
     // Not without a ChatGPT login: only the login status may be asked then (#150).
     if (backend === "codex" && version && !unforced) {

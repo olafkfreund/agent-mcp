@@ -43,7 +43,7 @@ import {
 } from "./run-schemas.ts";
 import { atomicMeta, clearActive, isMissing, mapPool, markActive, missingFile, READ_CONCURRENCY, readJson, readNewLines, settleAll } from "./run-store.ts";
 import {
-  ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
+  ACTIVE, eventType, FINAL_STATES, neverStarted, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
 } from "./states.ts";
 import type { CleanupToken } from "./cleanup.ts";
 import { prune, pruneConfirmed, previewPrune, type PruneHooks, type PruneItem, type PruneResult, type PruneStore } from "./prune.ts";
@@ -1844,6 +1844,9 @@ export class RunManager {
     const parent = await this.readRecord(escalated_from, unreadable);
     // A refused run never started, so it is no attempt; a run without a route is in no task and keeps its plain link.
     if (routed && parent?.refused) throw new PolicyError("escalated_from_refused", "escalated_from names a refused run; name the attempt itself");
+    if (routed && parent && neverStarted(parent)) {
+      throw new PolicyError("escalated_from_not_started", "escalated_from names a run that never started; name the attempt before it, or leave it out");
+    }
     if (parent) return parent.root ?? parent.run_id;
     const line = (await readAll(this.stateDir)).find(({ run_id: id }) => id === escalated_from);
     if (!line && unreadable.length) throw historyUnreadable();
@@ -1869,7 +1872,7 @@ export class RunManager {
     // A dry run never creates the store, so it may not exist yet.
     const { records, unreadable } = await this.records().catch(noStore);
     for (const meta of records) {
-      if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id)) continue;
+      if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id) || neverStarted(meta)) continue;
       lines.push({
         run_id: meta.run_id, root: meta.root ?? meta.run_id, attempt_at: new Date(meta.created_at).toISOString(),
         backend: meta.request.backend as RoutingBackend, rung: meta.rung, work_class: meta.work_class,
@@ -1904,6 +1907,7 @@ export class RunManager {
     const meta = await this.meta(id);
     if (!meta) throw new PolicyError("run_not_found", "unknown run id");
     if (meta.refused) throw new PolicyError("run_refused", "a refused run is no attempt");
+    if (neverStarted(meta)) throw new PolicyError("run_not_started", "a run that never started is no attempt");
     const { kind } = meta.request;
     const role = (meta.request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer")) as Role;
     const floor = floorOf(routing, { role, kind, tier: meta.tier, domain: meta.domain });
@@ -1925,6 +1929,7 @@ export class RunManager {
     if (!meta) throw new PolicyError("run_not_found", "unknown run id");
     if (!terminal(meta.state)) throw new PolicyError("run_not_finished", "only a finished run can be labelled");
     if (meta.refused) throw new PolicyError("run_refused", "a refused run cannot be labelled");
+    if (neverStarted(meta)) throw new PolicyError("run_not_started", "a run that never started needs no label");
     if (!meta.rung || !meta.work_class) throw new PolicyError("not_routed", "the run has no rung or work class");
     // meta.reason is backend_failed on such a run; the classified code is on the result.
     if (outcome === "model-fail" && (meta.result?.error === "quota_exhausted" || meta.result?.error === "auth_required")) {
