@@ -255,7 +255,7 @@ error:
   effort?, service_tier?, timeout_s, caps, would_queue, project_policy?, worktree?: "new",
   review_by?}`, the settings the run would get;
 - refused: `{dry_run: true, admitted: false, reason, gate?,
-  project_policy?}`, with the reason a real run would be refused with.
+  project_policy?, workspace_file?}`, with the reason a real run would be refused with.
 
 `deadline_exceeded`, `server_exiting`, `invalid_request` (with `field`) and
 `preflight_failed` stay `{state: "failed", reason}`: the check didn't finish.
@@ -538,9 +538,15 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
 [`quota_check`](config.md#quota_check)), `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
-`guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`, `git_timeout`,
+`guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`, `git_timeout`, `workspace_commands`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
 `no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `escalated_from_not_started`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+
+`workspace_commands` means that agy would run commands that the checkout names (MCP servers, hooks or plugins).
+`workspace_file` in the reply is the first such file. Remove it, or list the folder in
+[`trusted_folders`](config.md#trusted_folders) if you trust it. A dry run with `worktree` looks at the folder the worktree
+would be made from, so the real run can answer differently. See
+[security](security.md#agy-and-a-checkouts-own-commands).
 
 `invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
 repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
@@ -561,7 +567,8 @@ as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or wit
 Every run, a chained review too, is checked again at the same moment for a disabled backend and a protected folder, by
 the newest config the server has loaded. It then ends as `failed` with `backend_unavailable`, `protected_path` or
 `protected_path_unresolved`. For a run in a worktree that agent-mcp created for it, the folder the worktree was made
-from is checked as well. A backend that already runs is not stopped.
+from is checked as well. A backend that already runs is not stopped. An agy run whose checkout has got commands of its own
+by then ends with `workspace_commands`, and its events name the file.
 
 `worktree_locked` is also the answer when agent-mcp cannot tell that the old holder is gone: `/proc` hides other
 processes (`hidepid`), the processes of a dead server's run cannot be stopped, or the record of the run that held the
@@ -661,7 +668,7 @@ A refused `run_start` has `refused: true`, a `reason` and a `run_id`. For
 - `state`: `unverified` (not tested, not probed) or `failed` (the probe failed).
 
 The hint names `agent-mcp doctor --probe --backend <id>`. For
-`project_policy_invalid` it names `agent-mcp project check`.
+`project_policy_invalid` it names `agent-mcp project check`, and for `workspace_commands` the `trusted_folders` setting.
 
 `acp_probe_failed` means agy's ACP permission probe failed for the installed
 agy version: every agy run on the ACP transport is refused, and

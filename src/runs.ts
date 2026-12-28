@@ -10,7 +10,7 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, execGit, GIT_SAFE, LAUNCH_REFUSALS, PolicyError, versionAtLeast,
+  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, checkWorkspaceCommands, childEnv, childMcp, effectiveRules, execGit, GIT_SAFE, LAUNCH_REFUSALS, PolicyError, versionAtLeast,
   IMAGES_LIMIT, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, scratchObjects, snapshot, verdict,
   type SchemaMatch, type Snapshot,
 } from "./policy.ts";
@@ -559,6 +559,7 @@ export class RunManager {
         if ("reason" in prepared) {
           Object.assign(member, batchFailure(prepared.reason));
           if ("project_policy" in prepared && prepared.project_policy) member.project_policy = prepared.project_policy;
+          if ("workspace_file" in prepared && prepared.workspace_file) member.workspace_file = prepared.workspace_file;
           if ("run_id" in prepared) {
             member.run_id = prepared.run_id;
             refusals.set(prepared.run_id, this.toResult(prepared, ""));
@@ -712,6 +713,7 @@ export class RunManager {
     let gate: Refusal["gate"];
     let floor: RouteLabels["floor"];
     let field: string | undefined;
+    let workspace_file: string | undefined;
     let routed: { root?: string; rung?: string; picked?: string; reasons?: string[] } = {};
     let claimed: string | undefined;
     let reason: string;
@@ -850,6 +852,8 @@ export class RunManager {
           config = await withCodexLogins(unresolved, cwd);
         }
       }
+      // Before anything of agy runs in these folders (#243). A dry run makes no worktree, so it judges the source folder.
+      if (backend === "agy") await checkWorkspaceCommands([cwd, ...readDirs ?? []], config.backends.agy.trusted_folders);
       // A new worktree is on a fresh branch with an empty index, so a dry run has nothing more to check there.
       const workspace = dry && request.worktree !== undefined ? { workspace_unverified: false as const, lock: undefined, release: undefined }
         : await checkWorkspace(kind, cwd, config, { ...this.owner, run_id }, { probe: dry, kept: new Set([...this.keptParents, ...this.unreadableRuns]) });
@@ -1024,6 +1028,7 @@ export class RunManager {
       reason = error.reason;
       floor = error.detail?.floor;
       field = error.detail?.field;
+      workspace_file = error.detail?.file;
     } finally {
       if (claimed) this.retrying.delete(claimed);
       this.imageRoom -= imageRoom;
@@ -1039,7 +1044,7 @@ export class RunManager {
     if (this.closed) return { reason: "server_exiting" };
     if (["deadline_exceeded", "server_exiting", "invalid_request"].includes(reason)) return { reason, ...(field && { field }) };
     if (dry) {
-      return { dry_run: true, admitted: false, reason, ...(routed.reasons && { reasons: routed.reasons }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) } satisfies DryReply as DryReply;
+      return { dry_run: true, admitted: false, reason, ...(routed.reasons && { reasons: routed.reasons }), ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }), ...(workspace_file && { workspace_file }) } satisfies DryReply as DryReply;
     }
     const now = this.now();
     try {
@@ -1057,7 +1062,8 @@ export class RunManager {
       await rm(runDir, { recursive: true, force: true });
       return expired() ? undefined : { reason: "server_exiting" };
     }
-    return { run_id, reason, refused: true as const, ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }) };
+    return { run_id, reason, refused: true as const, ...(gate && { gate }), ...(project_policy && { project_policy }), ...(floor && { floor }),
+      ...(workspace_file && { workspace_file }) };
   }
 
   private async refuse(runDir: string, meta: Meta): Promise<void> {
@@ -1329,6 +1335,18 @@ export class RunManager {
           }
           if (run.spec.kind === "implement" && !run.stop) {
             const refusal = await checkBranchAndIndex(run.spec.cwd, current()).then(() => undefined, refused);
+            if (refusal && !run.stop) {
+              outcome = refusal;
+              break;
+            }
+          }
+          if (run.meta.request.backend === "agy" && !run.stop) {
+            // Last, and by the newest list: a checkout can change while the run waits or before a retry (#243).
+            const refusal = await checkWorkspaceCommands([run.spec.cwd, ...run.spec.read_dirs ?? []], current().backends.agy.trusted_folders)
+              .then(() => undefined, (error: unknown) => {
+                if (error instanceof PolicyError) record({ t: this.now(), type: "error", text: `${error.reason}: ${error.detail?.file}` });
+                return refused(error);
+              });
             if (refusal && !run.stop) {
               outcome = refusal;
               break;
@@ -1635,6 +1653,12 @@ export class RunManager {
         else if (!prepared || "reason" in prepared) {
           const run_id = prepared && "run_id" in prepared ? prepared.run_id : undefined;
           review = { ...(run_id && { run_id }), backend, state: "failed", reason: prepared?.reason ?? "deadline_exceeded" };
+          // In the events, not in the review: runs_list shows that one.
+          if (prepared && "workspace_file" in prepared && prepared.workspace_file) {
+            const line = JSON.stringify({ t: this.now(), type: "warning", text: `review ${prepared.reason}: ${prepared.workspace_file}` });
+            run.writes = run.writes.then(() => this.appendEvents(join(run.spec.runDir, "events.ndjson"), `${line}\n`))
+              .catch((error: unknown) => debugLog(this.stateDir, "event_append", error, run.meta.run_id, run.originalPrompt));
+          }
         } else {
           child = prepared;
           run.review = child;

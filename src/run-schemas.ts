@@ -97,7 +97,7 @@ export const batchRequestSchema = runRequestSchema.pick({
 });
 export type BatchMember = {
   backend: string; run_id?: string; state: RunState | "pending"; reason?: string; result?: ReturnType<typeof resultWire>;
-  project_policy?: "applied" | "invalid";
+  project_policy?: "applied" | "invalid"; workspace_file?: string;
 };
 export type BatchRecord = {
   batch_id: string; created_at: number; admission_deadline: number; kind: "review" | "ask"; members: BatchMember[];
@@ -157,6 +157,8 @@ export type Refusal = {
   /** A repository's .agent-mcp.json was found: "applied" when valid, "invalid" when it refused the run (#38). */
   project_policy?: "applied" | "invalid";
   gate?: { installed_version?: string; tested_version?: string; state: "unverified" | "failed" };
+  /** With `workspace_commands`: the first file of the checkout that agy would run commands from (#243). Only in replies. */
+  workspace_file?: string;
 };
 type CreatedWorktree = { path: string; branch: string };
 /**
@@ -169,7 +171,7 @@ export type DryReply = { dry_run: true; state?: undefined; project_policy?: Refu
   timeout_s: number; caps: Record<string, unknown>; would_queue: boolean; worktree?: "new"; review_by?: string;
   child_mcp: RunSpec["child_mcp"]; child_mcp_tools?: RunSpec["child_mcp_tools"];
   rung?: string; floor?: RouteLabels["floor"]; reasons?: string[];
-} | { admitted: false; reason: string; reasons?: string[]; gate?: Refusal["gate"]; floor?: RouteLabels["floor"] });
+} | { admitted: false; reason: string; reasons?: string[]; gate?: Refusal["gate"]; floor?: RouteLabels["floor"]; workspace_file?: string });
 /** Lines added and deleted by the whole change; bytes of the stored diff, `cut` when it was truncated. */
 export type DiffSize = { added: number; deleted: number; bytes: number; cut?: true };
 /** The review chained to an implement run (#35). */

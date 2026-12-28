@@ -2239,3 +2239,22 @@ test("a poll that ends without a finished run leaves no waiter behind (#246)", {
   while (waiting().length < 2) await sleep(25);
   assert.deepEqual(waiting(), ["waiting polls: 1", "waiting polls: 0"]);
 });
+
+test("a workspace_commands refusal names the file and the setting in every reply (#243)", () => {
+  const hint = /hint: agy would run commands from this checkout\..*backends\.agy\.trusted_folders/;
+  const file = "/co/.agents\n/hooks.json";
+  const named = /file: "\/co\/\.agents\\n\/hooks\.json"/;
+  const refusal = { reason: "workspace_commands", workspace_file: file };
+  const run = { run_id: "r1", refused: true, ...refusal };
+  const dry = { dry_run: true, admitted: false, ...refusal };
+  const batch = { batch_id: "b", state: "done", members: [{ backend: "agy", state: "failed", ...refusal }] };
+  for (const [name, output] of [["run_start", run], ["run_start", dry], ["run_batch", batch]] as const) {
+    outputSchemas[name].parse(output);
+    const text = fallbackText(name, output);
+    assert.match(text, hint);
+    assert.match(text, named);
+  }
+  assert.match(fallbackText("run_status", { run_id: "r1", state: "failed", reason: "workspace_commands" }), hint);
+  assert.match(fallbackText("run_result", { run_id: "i1", state: "succeeded", review: { state: "failed", reason: "workspace_commands" } }), hint);
+  assert.ok(!("workspace_file" in outputSchemas.runs_list.shape.runs.element.shape));
+});

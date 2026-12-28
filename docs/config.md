@@ -349,6 +349,28 @@ permission settings do not apply to it. `"print"` runs the older
 `agy --print` path, which enforces the policy with `--settings` deny rules.
 Changes are **loosening**.
 
+### `trusted_folders`
+
+agy only. Absolute or `~/` paths, `[]` by default. agy runs the MCP servers,
+hooks and plugins that a checkout names, so agent-mcp refuses an agy run where
+it finds such files (`workspace_commands`; see
+[security](security.md#agy-and-a-checkouts-own-commands)). Files in a listed
+folder, or in a folder below it, are not refused:
+
+```json
+"backends": { "agy": { "trusted_folders": ["~/code/my-project"] } }
+```
+
+- The folder stays trusted when somebody else's branch is checked out in it.
+- A worktree that agent-mcp creates is judged by its own path. To use agy with
+  `worktree` on a trusted repository, also list the folder of the worktrees
+  ([`worktrees.root`](#worktrees)).
+- Paths are compared after links are resolved. An entry that does not exist
+  trusts nothing.
+
+Adding a folder is **loosening**; removing one is **safe**. A repository's
+`.agent-mcp.json` cannot set it.
+
 ## `policy`
 
 ### `protected_paths`

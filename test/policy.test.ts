@@ -18,7 +18,7 @@ import {
   acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, resolveCwd, resolveModel, resolveSkills, scratchObjects, snapshot,
   verdict,
   execGit, git as policyGit, insideWorktree, PolicyError,
-  openedIs, readUpTo, resolveReadDirs,
+  openedIs, readUpTo, resolveReadDirs, AGY_FOLDERS, checkWorkspaceCommands,
 } from "../src/policy.ts";
 import { lockHeld, ownerState, processIdentity, removeStaleLock, selfOwner, withReapLock } from "../src/owner.ts";
 import { captureDiff } from "../src/diff.ts";
@@ -1021,4 +1021,97 @@ test("a git that SIGKILL does not end yet still does not hold the caller (#245)"
   lowLimits(t, { read: 300 });
   assert.equal(await captureDiff(["sh", "-c", HANG], join(cwd, "diff.patch")), false);
   assert.ok(Date.now() - began < 3_000);
+});
+
+/** A checkout with a subfolder, and what the check says about a run in it: the file it names, or undefined. */
+async function agyCheckout(t: TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-mcp-agy-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const top = join(root, "checkout");
+  const sub = join(top, "a", "b");
+  await mkdir(sub, { recursive: true });
+  const put = async (...path: string[]) => {
+    const file = join(root, ...path);
+    await mkdir(join(file, ".."), { recursive: true });
+    await writeFile(file, "");
+    return file;
+  };
+  const found = (folder = sub, trusted: string[] = [], home?: string) => checkWorkspaceCommands([folder], trusted, Promise.resolve(home))
+    .then(() => undefined, (error: unknown) => {
+      assert.ok(error instanceof PolicyError);
+      assert.equal(error.reason, "workspace_commands");
+      return error.detail?.file;
+    });
+  return { root, top, sub, put, found };
+}
+
+test("agy workspace commands: every folder name and file refuses, from the run's folder and above (#243)", async (t) => {
+  const { root, top, sub, put, found } = await agyCheckout(t);
+  assert.equal(await found(), undefined);
+  for (const at of [["checkout", "a", "b"], ["checkout"], []]) {
+    for (const folder of AGY_FOLDERS) {
+      for (const name of ["mcp_config.json", "hooks.json", "plugins.json", "sidecars.json", "plugins/p/plugin.json", "sidecars/s/sidecar.json"]) {
+        const file = await put(...at, folder, name);
+        assert.equal(await found(), join(root, ...at, folder, name.split("/")[0]!), file);
+        await rm(join(root, ...at, folder), { recursive: true });
+      }
+    }
+  }
+  // Text for the model only, and a file where a folder would be.
+  for (const name of ["skills/s/SKILL.md", "rules/r.md", "workflows/w.md"]) await put("checkout", ".agents", name);
+  await put("checkout", "_agent");
+  assert.equal(await found(), undefined);
+  // A planted .git does not end the search: agy walks past one it finds invalid.
+  const file = await put("checkout", ".agents", "hooks.json");
+  await mkdir(join(sub, ".git"));
+  assert.equal(await found(), file);
+  // Each folder of a run counts.
+  await assert.rejects(checkWorkspaceCommands([root, top], [], Promise.resolve(undefined)), { reason: "workspace_commands" });
+});
+
+test("agy workspace commands: links count, and what cannot be looked up refuses (#243)", async (t) => {
+  const { root, top, sub, put, found } = await agyCheckout(t);
+  const config = await put("elsewhere", "hooks.json");
+  const link = join(top, ".agents");
+  await symlink(join(config, ".."), link);
+  assert.equal(await found(), join(link, "hooks.json"));
+  await rm(link);
+  await symlink(join(root, "missing"), link);
+  assert.equal(await found(), link, "a broken folder link");
+  await rm(link);
+  await mkdir(link);
+  await symlink(join(root, "missing"), join(link, "hooks.json"));
+  assert.equal(await found(), join(link, "hooks.json"), "a broken file link");
+  await rm(link, { recursive: true });
+  // The folder's own path is resolved at each call.
+  await put("other", ".agents", "mcp_config.json");
+  await mkdir(join(root, "other", "inner"));
+  await symlink(join(root, "other", "inner"), join(root, "run"));
+  assert.equal(await found(join(root, "run")), join(root, "other", ".agents", "mcp_config.json"));
+  assert.equal(await found(join(root, "gone")), join(root, "gone"));
+  if (process.getuid?.() === 0) return;
+  await mkdir(link);
+  await chmod(link, 0);
+  assert.equal(await found(sub), join(link, "mcp_config.json"), "an unreadable folder");
+});
+
+test("agy workspace commands: a trusted folder and the account's home are left out, HOME is not (#243)", async (t) => {
+  const { root, top, sub, put, found } = await agyCheckout(t);
+  const file = await put("checkout", ".agents", "hooks.json");
+  assert.equal(await found(sub, [top]), undefined);
+  assert.equal(await found(sub, [root]), undefined, "below a trusted folder");
+  await symlink(top, join(root, "link"));
+  assert.equal(await found(sub, [join(root, "link")]), undefined, "a link to it");
+  for (const other of [sub, `${top}-2`, top.slice(0, -1), join(root, "missing")]) assert.equal(await found(sub, [other]), file, other);
+  await mkdir(`${top}-2`);
+  assert.equal(await found(sub, [`${top}-2`]), file, "a sibling with the same prefix");
+
+  await put(".agents", "hooks.json");
+  assert.equal(await found(sub, [], top), undefined, "the home and what is above it");
+  assert.equal(await found(top, [], top), undefined, "a run in the home itself");
+  assert.equal(await found(sub, [], sub), undefined);
+  const home = process.env.HOME;
+  t.after(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
+  process.env.HOME = top;
+  await assert.rejects(checkWorkspaceCommands([sub], []), { reason: "workspace_commands" });
 });

@@ -88,6 +88,7 @@ test("the loosening table covers every config schema path", () => {
   }
   add("backends.codex.profile_mode", "app-server", "exec");
   add("backends.agy.transport", "acp", "print");
+  add("backends.agy.trusted_folders", ["/a", "/b"], ["/a"], true);
   add("policy", { protected_paths: ["/safe"] }, undefined);
   add("policy.protected_paths", ["/safe"], ["/more", "/safe"], true);
   add("policy.protected_branches", ["main"], ["main", "release"], true);
@@ -228,6 +229,11 @@ test("loosening compares only the safe lists by set and refuses removals and inh
   assert.deepEqual(loosening(existing, mergePatch(existing, patch)), ["roles.worker.custom"]);
   assert.deepEqual(loosening({}, mergePatch({}, patch)), ["roles.worker"]);
   assert.deepEqual(loosening({}, { "policy.protected_paths": ["/a"] }), ["policy.protected_paths"]);
+  const trusted = (before?: string[], after?: string[]) =>
+    loosening({ backends: { agy: { trusted_folders: before } } }, { backends: { agy: { trusted_folders: after } } });
+  for (const [before, after, unsafe] of [[["/a"], ["/a", "/b"], true], [undefined, ["/a"], true], [["/a"], undefined, false], [undefined, [], false]] as const) {
+    assert.deepEqual(trusted(before && [...before], after && [...after]), unsafe ? ["backends.agy.trusted_folders"] : [], JSON.stringify([before, after]));
+  }
 });
 
 test("a role model change is safe only when the new model is in the role's resulting allowed_models", () => {

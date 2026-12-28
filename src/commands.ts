@@ -15,7 +15,7 @@ import { displayText, inspectProject } from "./project.ts";
 import { inProject } from "./project-filter.ts";
 import { clients, install, type Client } from "./install.ts";
 import { exportLabels, importLabels } from "./label-transfer.ts";
-import { PolicyError } from "./policy.ts";
+import { PolicyError, WORKSPACE_COMMANDS_HINT } from "./policy.ts";
 import { ownerGone } from "./owner.ts";
 import { RunManager, resultWire, type Meta, type RunState } from "./runs.ts";
 import type { RouteOutcome } from "./routing.ts";
@@ -188,6 +188,7 @@ async function runOnce(args: string[]): Promise<number> {
     const { manager } = manage({ reconcileOnStart: false, createStore: false });
     const answer = await manager.start(request, deadline());
     print(answer);
+    if (answer.reason === "workspace_commands") process.stderr.write(`hint: ${WORKSPACE_COMMANDS_HINT}\n`);
     if (answer.reason === "backend_unverified" || answer.reason === "acp_probe_failed") {
       // Backend names in a hint, not run ids.
       const id = request.backend && /^[A-Za-z0-9_-]{1,64}$/.test(request.backend) ? ` --backend ${request.backend}` : "";
@@ -208,6 +209,7 @@ async function runOnce(args: string[]): Promise<number> {
     // A refusal is final: print it with its gate detail instead of waiting on it.
     if (!("run_id" in started) || ("refused" in started && started.refused)) {
       print(started);
+      if (started.reason === "workspace_commands") process.stderr.write(`hint: ${WORKSPACE_COMMANDS_HINT}\n`);
       if (started.reason === "backend_unverified" || started.reason === "acp_probe_failed") {
         // The backend may come from config.defaults (#38): the refusal record names the one used.
         const used = request.backend ?? ("run_id" in started ? (await manager.get(started.run_id))?.request.backend : undefined);

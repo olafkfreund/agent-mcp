@@ -355,7 +355,7 @@ unless `allow_delegate` is set, and `"inherit"` requires it.
 | Codex (app-server) | every other configured server is disabled with a config override, as is the built-in apps server, and before the first turn the thread's whole reported inventory is checked: any other server, or an inventory that can't be read, fails the run with `mcp_inventory_unexpected` (#146) |
 | Codex (exec mode, or a profile) | the overrides only: exec has no thread, so the configured list is what is checked, not what Codex connects to |
 | agy (ACP, default) | each `call_mcp_tool` permission request is allowed only when its server is on the list (any server for `"inherit"`); every other request is denied. An eager tool (`mcp_<server>_<tool>`) is resolved against the server names `agy mcp list` reports at start and must match exactly one, then is checked the same way; otherwise it is denied (#144). agy reads MCP resources (`list_resources`, `read_resource`) without asking: a read of a server not on the list is detected, recorded as a denial and the turn is stopped, so the run fails, but the read itself is not prevented (#144) |
-| agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies workspace servers from `.agents/mcp_config.json` files. If the server list can't be read, the run is refused |
+| agy (`transport: "print"`) | deny rules in `--settings`; an empty list denies `mcp(*)`. A non-empty list also denies the servers of a trusted checkout (`mcp_config.json`). If the server list can't be read, the run is refused |
 | Claude | `--strict-mcp-config` with only the listed servers, copied from your user and local scope in `.claude.json`; local scope wins. Local scope is looked up where Claude does: under the main checkout, also from a subfolder or a linked worktree (for a worktree of a bare repository, under that repository), and outside Git under the exact folder. Project `.mcp.json` servers are not used. A missing definition refuses the run. With `"inherit"`, Claude loads your user scope itself and gets every local-scope server in the same kind of file; project `.mcp.json` servers load only with `project_settings: true`, and then start without asking. The generated file is private and removed after the run |
 
 A Claude run with a list `child_mcp` and lean connectors off warns
@@ -366,8 +366,39 @@ the role should have it, define it in your user or local scope in `.claude.json`
 and then add it to `child_mcp`: a listed name without a definition there refuses
 every run of the role.
 
+#### agy and a checkout's own commands
+
+agy loads MCP servers, hooks and plugins from the folders `.agents`, `.agent`,
+`_agents` and `_agent` of a checkout and runs their commands as you, before
+agent-mcp can deny anything and on read-only runs too. agent-mcp therefore
+refuses an agy run with `workspace_commands` when one of those folders holds
+`mcp_config.json`, `hooks.json`, `plugins`, `plugins.json`, `sidecars` or
+`sidecars.json` (#243).
+
+- It looks in the run's folder, in each `read_dirs` folder and in every folder
+  above them, up to your home folder, which is left out. It does not stop at
+  the repository, because a planted `.git` could hide files. So a file above
+  your repositories counts too, even where agy would not load it.
+- A file counts by being there. Its content is not read, so an empty file is
+  refused as well, and so is a link or folder that cannot be looked up.
+- It looks at admission and again right before every launch.
+- The rule is the same for every role and for `child_mcp: "inherit"`.
+
+To allow a checkout, list it in
+[`trusted_folders`](config.md#trusted_folders).
+
+Not covered:
+
+- a file that appears between the last look and agy's own reading, or that an
+  `implement` run writes itself while agy runs;
+- a program that a custom agent definition (`.agents/agents`) might start: not
+  tested;
+- other file names in a later agy version. The names were checked on 1.6.4;
+- agy's own helper commands (version, handshake, lists, usage), which are not
+  checked first. On 1.6.4 they start nothing from a checkout.
+
 An agy ACP run whose `child_mcp` is not empty warns `mcp_discovery_failed`
-when `agy mcp list` or a workspace `.agents/mcp_config.json` can't be read at
+when `agy mcp list` or a trusted checkout's `mcp_config.json` can't be read at
 start. The run goes on, but every eager tool (`mcp_<server>_<tool>`) is denied,
 and a denied request fails the run. Run `agy mcp list` in the run's folder to
 see the cause.
@@ -723,10 +754,10 @@ Assigned skills are instructions, not code, and only come from trusted folders (
   instructions, hooks, skills and user settings, as any session of yours would.
 - **Project text can instruct the child.** `CLAUDE.md` and any other file of
   the checkout that the child reads can hold instructions aimed at it.
-- **agy starts workspace MCP servers.** agy starts the servers named in
-  `.agents/mcp_config.json` in the checkout and in the folders above it, on
-  read-only runs too. agent-mcp only denies their tool calls. Do not point agy
-  at a checkout whose content you don't trust.
+- **agy in a trusted folder.** In a folder you list in `trusted_folders`, agy
+  runs the checkout's MCP servers, hooks and plugins as you, on read-only runs
+  too. The [check for other folders](#agy-and-a-checkouts-own-commands) has
+  gaps of its own.
 - **Reading.** Apart from [credential paths](#credential-paths), within
   each backend's gaps, a child, read-only or not, can read any file your
   user can. `protected_paths` limits where a run starts, not what it can
