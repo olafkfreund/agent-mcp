@@ -226,8 +226,38 @@ export const OWN_GIT_DIR = ["-c", "safe.bareRepository=all"];
 /** For a dry run (#65): a partial clone must not fetch a missing object, which writes a pack. Older git ignores it. */
 export const OFFLINE = { GIT_NO_LAZY_FETCH: "1" } as const;
 
+/** How long a git command may take, in ms. `slow` is for work that grows with the repository. An object, so tests can lower it. */
+export const gitLimits = { read: 60_000, slow: 600_000 };
+
+/**
+ * git's stdout, or `git_timeout` after `limit` ms (0: no limit). Node's own timeout reports success when git has exited
+ * but a program it started still holds the output, and an answer can be handled before a late timer runs: hence the
+ * flag, the closed pipes and the clock (#245).
+ */
+export async function execGit(args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; maxBuffer?: number }, limit = gitLimits.read) {
+  const began = performance.now();
+  const running = exec("git", args, options);
+  let fired = false;
+  const timer = limit > 0 ? setTimeout(() => {
+    fired = true;
+    running.child.kill("SIGKILL");
+    running.child.stdout?.destroy();
+    running.child.stderr?.destroy();
+  }, limit) : undefined;
+  const late = () => fired || (limit > 0 && performance.now() - began >= limit);
+  try {
+    const { stdout } = await running;
+    if (!late()) return stdout;
+  } catch (error) {
+    if (!late()) throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  throw Object.assign(new PolicyError("git_timeout", "git did not answer in time"), { killed: true });
+}
+
 /** Every git command agent-mcp runs: no GIT_* from the caller, no API keys, C locale. */
-export async function git(cwd: string, args: string[], index?: string, extra?: Record<string, string>, timeout?: number): Promise<string> {
+export async function git(cwd: string, args: string[], index?: string, extra?: Record<string, string>, limit?: number): Promise<string> {
   const env: NodeJS.ProcessEnv = {
     ...gitEnv(),
     LC_ALL: "C",
@@ -235,18 +265,27 @@ export async function git(cwd: string, args: string[], index?: string, extra?: R
     ...(index !== undefined && { GIT_INDEX_FILE: index }),
     ...extra,
   };
-  const { stdout } = await exec("git", ["-C", cwd, ...GIT_SAFE, ...args], { env, timeout, killSignal: "SIGKILL" });
-  return stdout.replace(/\n$/, "");
+  return (await execGit(["-C", cwd, ...GIT_SAFE, ...args], { env }, limit)).replace(/\n$/, "");
 }
 
-async function insideWorktree(cwd: string): Promise<boolean | "bare"> {
+/**
+ * Git's own word that a folder has no work tree; undefined for any other failure, which proves nothing (#245).
+ * "not a git repository:" with a colon is a broken link to a git directory.
+ */
+export function noWorktree(error: unknown): "none" | "bare" | undefined {
+  const { code, stderr } = error as { code?: unknown; stderr?: string };
+  if (code !== 128) return undefined;
+  if (stderr?.startsWith("fatal: not a git repository ")) return "none";
+  if (stderr?.startsWith("fatal: cannot use bare repository ") || stderr?.startsWith("fatal: this operation must be run in a work tree")) return "bare";
+}
+
+export async function insideWorktree(cwd: string, limit?: number): Promise<boolean | "bare"> {
   try {
-    return (await git(cwd, ["rev-parse", "--is-inside-work-tree"])) === "true";
+    return (await git(cwd, ["rev-parse", "--is-inside-work-tree"], undefined, undefined, limit)) === "true";
   } catch (error) {
-    const { code, stderr } = error as { code?: number; stderr?: string };
-    if (code === 128 && stderr?.startsWith("fatal: not a git repository ")) return false;
-    if (code === 128 && stderr?.startsWith("fatal: cannot use bare repository ")) return "bare";
-    throw error;
+    const none = noWorktree(error);
+    if (!none) throw error;
+    return none === "bare" ? "bare" : false;
   }
 }
 
@@ -384,16 +423,21 @@ export async function snapshot(cwd: string, exclude: string[] = [], objects?: Re
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     // The staged state, so a read-only run that stages files is caught even when content is unchanged.
-    const indexTree = await git(cwd, ["write-tree"], index, objects);
+    const indexTree = await git(cwd, ["write-tree"], index, objects, gitLimits.slow);
     // Only unignored entries need excluding; git add refuses (exit 1) a pathspec naming an ignored path, even an exclusion.
     const visible = [];
     for (const path of exclude) {
-      if (!(await git(cwd, ["check-ignore", "-q", "--", path]).then(() => true, () => false))) visible.push(path);
+      const ignored = await git(cwd, ["check-ignore", "-q", "--", path]).then(() => true, (error) => {
+        // 128: a path git cannot look up, say behind a link. It is left out by name below, or `add` refuses it.
+        if (![1, 128].includes((error as { code?: number }).code!)) throw error;
+        return false;
+      });
+      if (!ignored) visible.push(path);
     }
     const paths = visible.length ? ["--", ":/", ...visible.map((path) => `:(top,exclude,literal)${path}`)] : [];
     // Scratch objects are deleted soon, so compressing them is wasted time.
-    await git(cwd, [...(objects ? ["-c", "core.looseCompression=0"] : []), "add", "-A", ...paths], index, objects);
-    const tree = await git(cwd, ["write-tree"], index, objects);
+    await git(cwd, [...(objects ? ["-c", "core.looseCompression=0"] : []), "add", "-A", ...paths], index, objects, gitLimits.slow);
+    const tree = await git(cwd, ["write-tree"], index, objects, gitLimits.slow);
     return { workspace_unverified: false, branch: branch || null, head, tree, indexTree, indexEmpty: empty };
   } finally {
     await rm(temp, { recursive: true, force: true });
@@ -753,7 +797,7 @@ export function schemaMatch(schema: Record<string, unknown>, value: unknown, lim
 
 /** Errors of agent-mcp's own checks before a launch: each is also the run's reason. */
 export const LAUNCH_REFUSALS: readonly (string | undefined)[] =
-  ["backend_unavailable", "backend_unverified", "detached_head", "preflight_failed", "protected_branch", "protected_path",
+  ["backend_unavailable", "backend_unverified", "detached_head", "git_timeout", "preflight_failed", "protected_branch", "protected_path",
     "protected_path_unresolved", "staged_changes"];
 
 export function verdict(

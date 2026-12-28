@@ -4,7 +4,7 @@ import { createReadStream, lstatSync } from "node:fs";
 import { copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { gitEnv } from "./git-env.ts";
-import { GIT_SAFE, OFFLINE } from "./policy.ts";
+import { GIT_SAFE, gitLimits, OFFLINE } from "./policy.ts";
 
 const inexact = "work can't be saved exactly";
 const diff = ["--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
@@ -16,6 +16,8 @@ function run(cwd: string, env: NodeJS.ProcessEnv, args: string[], input?: Buffer
     env: { ...gitEnv(), LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", ...OFFLINE, ...env },
     // Node counts stderr towards maxBuffer too, and nothing reads it.
     stdio: ["pipe", "pipe", "ignore"], input, maxBuffer: limit ?? 64 * 1024 ** 2,
+    // Past it `error` is set, even when git itself exited with 0 (#245). Blocking is fine: only the CLI's clean runs this.
+    timeout: gitLimits.slow, killSignal: "SIGKILL",
   });
   if (limit !== undefined && (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") throw new Error("too large to save");
   if (result.status !== 0 || result.error) throw new Error(inexact);

@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { RunKind } from "./backends/types.ts";
 import { putBackFile } from "./cleanup.ts";
 import { safeRelative, worktreeRoot, type Config } from "./config.ts";
-import { acquireLock, checkProtected, git, OFFLINE, OWN_GIT_DIR, PolicyError } from "./policy.ts";
+import { acquireLock, checkProtected, git, gitLimits, OFFLINE, OWN_GIT_DIR, PolicyError } from "./policy.ts";
 import { lockHeld, ownerState, selfOwner } from "./owner.ts";
 import { scanTree, scanTrees, type ScanTreeResult } from "./process-scan.ts";
 import { capture, compare, digest, fsyncDir, fsyncPublish, hiddenIndexEdits, populatedSubmodules, parentInTree, readRestoreHead, refusals, resolvedParent, savedIndexMatches, untouched, writeRestoreMd, type Placed } from "./worktree-patches.ts";
@@ -84,9 +84,25 @@ async function place(path: string, config: Config): Promise<{ base: string; miss
   return { base, missing };
 }
 
+/** Undefined only when git exited with a code: a git that was stopped, or never started, said nothing (#245). */
 async function rev(cwd: string, args: string[], extra?: Record<string, string>): Promise<string | undefined> {
-  return git(cwd, args, undefined, extra).catch(() => undefined);
+  return git(cwd, args, undefined, extra).catch((error) => {
+    if (typeof (error as { code?: unknown }).code !== "number") throw error;
+    return undefined;
+  });
 }
+
+/** Whether git's answer is yes. Exit code 1 is no; any other failure throws. */
+const says = (cwd: string, args: string[], extra?: Record<string, string>) => git(cwd, args, undefined, extra).then(() => true, (error) => {
+  if ((error as { code?: unknown }).code !== 1) throw error;
+  return false;
+});
+
+/** A command that changes a worktree or branch has no time limit: stopped halfway is worse than a wait (#245). */
+const change = (cwd: string, args: string[]) => git(cwd, args, undefined, undefined, 0);
+
+/** An error as the refusal of a creation: its own reason if it has one. */
+const refusal = (error: unknown) => error instanceof PolicyError ? error : failed();
 
 async function writeRecord(stateDir: string, record: WorktreeRecord): Promise<string> {
   const dir = recordsDir(stateDir);
@@ -141,7 +157,7 @@ async function copyInto(
     await input.close();
   }
   // An unignored copy would be staged by the run's snapshot, so the secret would still reach the run's diff.
-  if ((await git(worktree, ["check-ignore", "-q", "--", entry]).then(() => true, () => false)) !== true) throw failed();
+  await git(worktree, ["check-ignore", "-q", "--", entry]).catch((error) => { throw refusal(error); });
 }
 
 /** The lock's owner run, "" when there is no lock, undefined when it can't be read. */
@@ -199,10 +215,15 @@ export async function createWorktree(
   { source: string; runId: string; kind: RunKind; base: string; config: Config; stateDir: string },
 ): Promise<Created> {
   const { top, common, base_commit, repo } = await checkWorktreeBase({ source, base, config });
-  const named = base === "HEAD"
-    ? await rev(source, ["symbolic-ref", "--quiet", "HEAD"])
+  // Not guessed: without its base, work that is only in another branch would count as merged (#245).
+  const named = await (base === "HEAD"
+    ? git(source, ["symbolic-ref", "--quiet", "HEAD"]).catch((error) => {
+      if ((error as { code?: unknown }).code !== 1) throw error; // 1: detached
+      return undefined;
+    })
     // Without --verify, rev-parse echoes --end-of-options as its own line: the ref is the last one.
-    : (await rev(source, ["rev-parse", "--symbolic-full-name", "--end-of-options", base]))?.split("\n").at(-1);
+    : git(source, ["rev-parse", "--symbolic-full-name", "--end-of-options", base]).then((out) => out.split("\n").at(-1))
+  ).catch((error) => { throw refusal(error); });
   const base_ref = named && /^refs\/(heads|remotes)\//.test(named) ? named : undefined;
 
   const leaf = `${kind}-${runId.slice(0, 8)}`;
@@ -217,9 +238,10 @@ export async function createWorktree(
   const target = join(rootReal, repo, "agent", leaf);
   await checkProtected(target, config);
   if (await exists(target)) throw failed();
-  if (await rev(source, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]) !== undefined) throw failed();
+  if (await says(source, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).catch((error) => { throw refusal(error); })) throw failed();
   // A failed add made nothing this attempt can prove is its own: leave whatever is there.
-  await git(top, ["worktree", "add", "-b", branch, "--", target, base_commit]).catch(() => { throw failed(); });
+  await git(top, ["worktree", "add", "-b", branch, "--", target, base_commit], undefined, undefined, gitLimits.slow)
+    .catch((error) => { throw refusal(error); });
 
   let record: string | undefined;
   let path = target;
@@ -235,8 +257,8 @@ export async function createWorktree(
       if (!gitDir || (owner !== "" && owner !== runId)) return keep("in use");
       const status = (await git(path, ["status", "--porcelain", "-z", "--untracked-files=all"])).split("\0").filter(Boolean);
       if (!status.every((line) => placed.some((entry) => line === `?? ${entry}`))) return keep("changed");
-      await git(top, ["worktree", "remove", "--force", "--", path]);
-      await git(top, ["branch", "-D", "--", branch]);
+      await change(top, ["worktree", "remove", "--force", "--", path]);
+      await change(top, ["branch", "-D", "--", branch]);
       if (record) await rm(record, { force: true });
     } catch {
       keep("git error");
@@ -263,7 +285,7 @@ export async function createWorktree(
     }
   } catch (error) {
     await rollback();
-    throw error instanceof PolicyError ? error : failed();
+    throw refusal(error);
   }
   return { path, branch, placed, rollback };
 }
@@ -388,10 +410,9 @@ async function readRecord(dir: string, name: string): Promise<{ record: Worktree
   return readRecordFile(join(dir, name), id);
 }
 
-const succeeds = (cwd: string, args: string[]) => git(cwd, args).then(() => true, () => false);
+const succeeds = (cwd: string, args: string[]) => change(cwd, args).then(() => true, () => false);
 // Cleanup probes never fetch missing objects from a promisor remote: a preview must not change the repository.
 const probe = (cwd: string, args: string[]) => git(cwd, args, undefined, OFFLINE);
-const probeSucceeds = (cwd: string, args: string[]) => probe(cwd, args).then(() => true, () => false);
 
 /**
  * Verifies that `record.path` is still the exact worktree described by `record`: same git dir, common dir, branch,
@@ -517,7 +538,7 @@ async function removalReason(
       return "";
     });
   const merged = commits > 0 && (base
-    ? await probeSucceeds(record.path, ["merge-base", "--is-ancestor", head, base])
+    ? await says(record.path, ["merge-base", "--is-ancestor", head, base], OFFLINE)
     : await mergedElsewhere(record.path, head));
   const days = config.worktrees.retain_days;
   const abandoned = commits === 0 && days > 0 && now - record.created_at > days * 86_400_000;
@@ -705,7 +726,9 @@ async function ignoredWhy(path: string, placed: string[]): Promise<string | unde
   try {
     const listed = (await probe(path, ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])).split("\0").filter(Boolean);
     names = (await Promise.all(listed.map(keep))).flat();
-  } catch {
+  } catch (error) {
+    // Any other failure leaves the tree removable, with this warning (#190).
+    if (error instanceof PolicyError) throw error;
     return "ignored files not listed";
   }
   if (!names.length) return undefined;
@@ -1006,7 +1029,7 @@ async function recoverItem(folder: string, item: JournalItem, result: CleanConfi
     else {
       if (await exists(path)) throw new Error("original path taken; free it and preview again");
       if (!(await lstat(join(item.to, ".git"))).isFile()) throw new Error("missing or invalid .git; preserve the folder and preview again");
-      await git(item.common_dir, [...OWN_GIT_DIR, "worktree", "remove", "--force", "--", item.to]);
+      await change(item.common_dir, [...OWN_GIT_DIR, "worktree", "remove", "--force", "--", item.to]);
       await verifyUnregistered(item);
     }
     await rm(claimPath, { force: true });
@@ -1014,7 +1037,7 @@ async function recoverItem(folder: string, item: JournalItem, result: CleanConfi
     return;
   }
   if (await exists(recordPath)) throw new Error("record path taken; preserve the claim and resolve it manually");
-  await git(item.common_dir, [...OWN_GIT_DIR, "worktree", "move", "--", item.to, path]);
+  await change(item.common_dir, [...OWN_GIT_DIR, "worktree", "move", "--", item.to, path]);
   await hooks?.duringMoveBack?.(item.run_id);
   if (!(await checkWorktreeIdentity(item, { gitDir: item.gitDir })).ok) throw new Error(`inspect the moved-back worktree at ${path}`);
   await restore();
@@ -1297,7 +1320,7 @@ export async function cleanConfirmed(
       if (await exists(item.path)) throw new Error(`original path taken; worktree kept at ${to}`);
       const check = await checkWorktreeIdentity({ ...record, path: to }, expected);
       if (!check.ok) throw new Error(check.reason);
-      await git(record.common_dir, [...OWN_GIT_DIR, "worktree", "move", "--", to, item.path]);
+      await change(record.common_dir, [...OWN_GIT_DIR, "worktree", "move", "--", to, item.path]);
       const back = await checkWorktreeIdentity(record, expected);
       if (!back.ok) throw new Error(back.reason);
     };
@@ -1306,7 +1329,7 @@ export async function cleanConfirmed(
         const record = recordsByRunId.get(item.run_id)!;
         const { to } = paths(item);
         if (await exists(to)) throw new Error(`destination exists: ${to}`);
-        await git(record.common_dir, [...OWN_GIT_DIR, "worktree", "move", "--", item.path, to]);
+        await change(record.common_dir, [...OWN_GIT_DIR, "worktree", "move", "--", item.path, to]);
         moved.push(item);
         await hooks?.afterMove?.(item.run_id);
         const reason = await recheckMoved(item);
@@ -1352,7 +1375,7 @@ export async function cleanConfirmed(
       try {
         await fsyncPublish(join(journal, `removing-${item.run_id}`), "");
         await hooks?.afterRemoving?.(item.run_id);
-        await git(record.common_dir, [...OWN_GIT_DIR, "worktree", "remove", "--force", "--", to]);
+        await change(record.common_dir, [...OWN_GIT_DIR, "worktree", "remove", "--force", "--", to]);
         heldLocks.delete(item.run_id);
         await hooks?.afterRemove?.(item.run_id);
         const branchGone = await succeeds(record.common_dir, [...OWN_GIT_DIR, "branch", "-d", "--", record.branch]);
@@ -1384,7 +1407,7 @@ export async function cleanConfirmed(
         }
         await hooks?.afterUnlink?.(claim.item.run_id);
         // No --force and no -D: git itself still refuses a dirty tree or an unmerged branch.
-        await git(record.common_dir, [...OWN_GIT_DIR, ...showUntracked, "worktree", "remove", "--", claim.item.path]);
+        await change(record.common_dir, [...OWN_GIT_DIR, ...showUntracked, "worktree", "remove", "--", claim.item.path]);
       } catch (error) {
         const lost: string[] = [];
         for (const entry of unlinked) await symlink(entry.link!, join(record.path, entry.path)).catch(() => lost.push(entry.path));

@@ -17,10 +17,12 @@ import { gitEnv } from "../src/git-env.ts";
 import {
   acquireLock, capFor, checkDepth, checkGuards, checkWorkspace, childEnv, childMcp, resolveCwd, resolveModel, resolveSkills, scratchObjects, snapshot,
   verdict,
+  execGit, git as policyGit, insideWorktree, PolicyError,
   openedIs, readUpTo, resolveReadDirs,
 } from "../src/policy.ts";
 import { lockHeld, ownerState, processIdentity, removeStaleLock, selfOwner, withReapLock } from "../src/owner.ts";
 import { fakeAdapter } from "./fake-adapter.ts";
+import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 
 const exec = promisify(execFile);
 const defaults = configSchema.parse({});
@@ -951,4 +953,59 @@ test("git is never looked up through an empty or relative PATH entry", async (t)
     assert.ok(!existsSync(proof), `a git from PATH=${JSON.stringify(path)} ran`);
     assert.ok(!("PATH" in gitEnv()));
   }
+});
+
+const timedOut = (error: unknown) => {
+  assert.ok(error instanceof PolicyError, String(error));
+  assert.equal(error.reason, "git_timeout");
+  assert.equal((error as { killed?: boolean }).killed, true);
+  assert.equal((error as { code?: unknown }).code, undefined);
+  return true;
+};
+
+test("a git that hangs, or whose answer comes after the limit, is a git_timeout (#245)", { timeout: 30_000 }, async (t) => {
+  const { cwd } = await repo(t);
+  for (const action of [HANG, LATE]) {
+    const restore = fakeGit(t, "status", action);
+    const began = Date.now();
+    await assert.rejects(policyGit(cwd, ["status", "--porcelain"], undefined, undefined, 300), timedOut, action);
+    assert.ok(Date.now() - began < 3_000, action);
+    restore();
+  }
+});
+
+test("an answer handled after the limit is a git_timeout even if no timer ran yet (#245)", async (t) => {
+  const { cwd } = await repo(t);
+  const answer = execGit(["-C", cwd, "--version"], { env: process.env }, 200);
+  const stop = performance.now() + 400;
+  while (performance.now() < stop) { /* the event loop is busy */ }
+  await assert.rejects(answer, timedOut);
+  assert.match(await execGit(["--version"], { env: process.env }, 0), /^git version/);
+});
+
+test("a snapshot fails when git does not say whether a path is ignored, and has time for a slow add (#245)", { timeout: 60_000 }, async (t) => {
+  const { cwd } = await repo(t);
+  await writeFile(join(cwd, "placed"), "secret\n");
+  lowLimits(t, { read: 2_000, slow: 30_000 });
+  for (const [action, expected] of [[HANG, timedOut], [LATE, timedOut], ["exit 3", /Command failed/]] as const) {
+    const restore = fakeGit(t, "check-ignore", action);
+    await assert.rejects(snapshot(cwd, ["placed"]), expected, action);
+    restore();
+  }
+  // A path behind a link: check-ignore exits 128, and add refuses it too.
+  await symlink(tmpdir(), join(cwd, "link"));
+  await assert.rejects(snapshot(cwd, ["link/x"]), /git .* add -A .*beyond a symbolic link/s);
+  fakeGit(t, "add -A", "sleep 2.5");
+  assert.equal((await snapshot(cwd)).workspace_unverified, false);
+  lowLimits(t, { slow: 1_000 });
+  await assert.rejects(snapshot(cwd), timedOut);
+});
+
+test("insideWorktree takes only git's own word for no repository (#245)", { timeout: 30_000 }, async (t) => {
+  const dir = await scratch(t);
+  assert.equal(await insideWorktree(dir), false);
+  await writeFile(join(dir, ".git"), "gitdir: /nonexistent\n");
+  await assert.rejects(insideWorktree(dir), { code: 128 });
+  fakeGit(t, "--is-inside-work-tree", HANG);
+  await assert.rejects(insideWorktree(dir, 300), timedOut);
 });

@@ -8,6 +8,7 @@ import { z } from "zod";
 import { configSchema } from "../src/config.ts";
 import { checkProtected, git, PolicyError } from "../src/policy.ts";
 import { displayText, inspectProject, loadProjectPolicy, renderProjectSchema } from "../src/project.ts";
+import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 
 const owner = configSchema.parse({ policy: { protected_paths: ["/owner"], protected_branches: ["stable"] },
   backends: { codex: { extra_env: ["KEEP"] } } });
@@ -188,4 +189,23 @@ test("bounds the actual bytes read even when the file grows after stat", async (
   }, { times: 1 });
   assert.equal((await inspectProject(top, owner))?.state, "invalid");
   assert.equal((await inspectProject(top, owner))?.state, "invalid");
+});
+
+test("only git's own word for no repository drops the project policy (#245)", { timeout: 30_000 }, async (t) => {
+  const { top } = await setup(t);
+  const plain = await realpath(await mkdtemp(join(tmpdir(), "project-none-")));
+  t.after(() => rm(plain, { recursive: true, force: true }));
+  await git(plain, ["init", "-q", "--bare", "bare.git"]);
+  for (const cwd of [plain, join(plain, "bare.git"), join(top, ".git")]) assert.equal(await inspectProject(cwd, owner), undefined, cwd);
+  await writeFile(join(plain, ".git"), "gitdir: /nonexistent\n");
+  assert.equal((await inspectProject(plain, owner))?.state, "invalid");
+  lowLimits(t, { read: 500 });
+  const unsafe = "echo \"fatal: detected dubious ownership in repository at '/x'\" >&2; exit 128";
+  for (const action of [HANG, LATE, "exit 1", unsafe]) {
+    const restore = fakeGit(t, "--show-toplevel", action);
+    assert.deepEqual(await inspectProject(top, owner),
+      { top, key: top, state: "invalid", problems: ["/: git could not tell whether this is a repository"] }, action);
+    await assert.rejects(loadProjectPolicy(top, owner), { reason: "project_policy_invalid" });
+    restore();
+  }
 });

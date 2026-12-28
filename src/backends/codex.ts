@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Config } from "../config.ts";
 import { pinnedBinary } from "../binary.ts";
-import { childEnv, git, toolAllowed } from "../policy.ts";
+import { childEnv, insideWorktree, toolAllowed } from "../policy.ts";
 import { processIdentity } from "../owner.ts";
 import { stopGroup } from "../process-group.ts";
 import { parseStatusPage, type StatusParams, type StatusRow } from "./codex-mcp-status.ts";
@@ -809,7 +809,7 @@ async function startExec(
   const native = spec.kind === "review" && !spec.output_schema;
   const launchOptions = { cwd: spec.cwd, env: spec.env };
   // A stop is not raced against start(), so the check has its own limit.
-  const inGit = await git(spec.cwd, ["rev-parse", "--is-inside-work-tree"], undefined, undefined, 5_000).then((out) => out === "true", () => false);
+  const inGit = await insideWorktree(spec.cwd, 5_000) === true;
   const last = join(spec.runDir, "last.md");
   const schema = join(spec.runDir, "schema.json");
   if (spec.output_schema) await writeFile(schema, JSON.stringify(spec.output_schema), { mode: 0o600 });

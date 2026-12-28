@@ -2405,12 +2405,15 @@ async function hangingGit(t: TestContext, pattern: string) {
   process.env.PATH = `${bin}:${PATH}`;
 }
 
-test("Codex exec starts although git does not answer", { timeout: 40_000 }, async (t) => {
+test("Codex exec does not start when git does not answer, and skips the check only outside a repository (#245)", { timeout: 40_000 }, async (t) => {
+  const outside = await harness(t, [], { mode: "exec", execEvents: [] });
+  await (await outside.start({ child_mcp: [] })).done;
+  assert.ok((await outside.argv()).some((argv) => argv.includes("--skip-git-repo-check")));
   const fake = await harness(t, [], { mode: "exec", execEvents: [] });
   await hangingGit(t, "*--is-inside-work-tree*");
   const began = Date.now();
-  await (await fake.start({ child_mcp: [] })).done;
+  await assert.rejects(fake.start({ child_mcp: [] }), { reason: "git_timeout" });
   const took = Date.now() - began;
   assert.ok(took < 15_000, `${took} ms`);
-  assert.ok((await fake.argv()).some((argv) => argv.includes("--skip-git-repo-check")));
+  assert.equal((await fake.argv().catch(() => [])).some((argv) => argv.includes("exec") && !argv.includes("--version")), false);
 });

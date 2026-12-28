@@ -2092,6 +2092,11 @@ test("project check explains a broken .agent-mcp.json and prints the limits of a
   assert.deepEqual([absent.code, absent.stdout], [0, "no .agent-mcp.json: the owner's policy applies\n"]);
   assert.equal((await check(root)).code, 0, "outside git");
   assert.equal((await exec([cli, "project", "nope"], env, root)).code, 2);
+  await writeFile(join(root, ".git"), "gitdir: /nonexistent\n");
+  const unknown = await check(root);
+  assert.equal(unknown.code, 1, "a repository git cannot read (#245)");
+  assert.match(unknown.stdout, /git could not tell whether this is a repository/);
+  await rm(join(root, ".git"));
 
   await writeFile(policy, JSON.stringify({ max_depth: -1, ["bad\u0007" + "k".repeat(80)]: 1 }));
   const invalid = await check();

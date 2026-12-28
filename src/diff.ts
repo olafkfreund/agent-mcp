@@ -1,14 +1,11 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { rename, rm, stat, writeFile } from "node:fs/promises";
-import { promisify } from "node:util";
 import type { ReviewTarget } from "./backends/types.ts";
 import { gitEnv } from "./git-env.ts";
-import { GIT_SAFE, type Snapshot } from "./policy.ts";
+import { execGit, GIT_SAFE, gitLimits, type Snapshot } from "./policy.ts";
 import type { DiffSize, ResultFields } from "./run-schemas.ts";
-
-const exec = promisify(execFile);
 
 const DIFF_CAP = 1_048_576;
 
@@ -82,7 +79,8 @@ export const WHOLE_TREE = ["--no-relative", "--ignore-submodules=none"];
 
 /**
  * Runs argv and publishes at most DIFF_CAP bytes of its stdout to `file` (0600, via a temp file and rename).
- * Cutting the output kills the child and still counts as success; any other failure leaves no file (#33).
+ * Cutting the output kills the child and still counts as success; any other failure leaves no file (#33), and so does
+ * an end after the time limit, whatever the exit code (#245).
  */
 export async function captureDiff(argv: string[], file: string, env: NodeJS.ProcessEnv = gitEnv()): Promise<boolean> {
   const temp = `${file}.tmp-${randomUUID()}`;
@@ -90,8 +88,16 @@ export async function captureDiff(argv: string[], file: string, env: NodeJS.Proc
     const chunks: Buffer[] = [];
     let size = 0;
     let cut = false;
+    const limit = gitLimits.read;
+    const began = performance.now();
+    let late = false;
     const child = spawn(argv[0]!, argv.slice(1), { env, stdio: ["ignore", "pipe", "ignore"] });
-    const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
+    const timer = setTimeout(() => {
+      late = true;
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+    }, limit);
+    const closed = (once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>).finally(() => clearTimeout(timer));
     child.stdout.on("data", (chunk: Buffer) => {
       if (cut) return;
       // Overflow shows on the first extra byte, so exactly DIFF_CAP bytes is kept whole.
@@ -105,6 +111,7 @@ export async function captureDiff(argv: string[], file: string, env: NodeJS.Proc
       size += chunk.length;
     });
     const [code, signal] = await closed;
+    if (late || performance.now() - began >= limit) return false;
     // Publish only a clean exit, or the kill this function sent after cutting the output.
     const clean = code === 0 && signal === null;
     if (!clean && !(cut && signal === "SIGKILL")) return false;
@@ -124,7 +131,7 @@ export async function changedFiles(
 ): Promise<ResultFields["changed_files"]> {
   if (before.workspace_unverified || after.workspace_unverified || before.tree === after.tree) return [];
   const env = { ...gitEnv(), ...objects };
-  const { stdout } = await exec("git", [
+  const stdout = await execGit([
     "-C", cwd, ...GIT_SAFE, "diff", "--name-status", "-z", "--no-ext-diff", ...WHOLE_TREE, "-M", before.tree, after.tree, "--",
   ], { env, maxBuffer: 64 * 1024 ** 2 });
   const fields = stdout.split("\0");
@@ -143,7 +150,7 @@ export async function diffSize(
 ): Promise<DiffSize | undefined> {
   if (before.workspace_unverified || after.workspace_unverified) return;
   try {
-    const { stdout } = await exec("git", [
+    const stdout = await execGit([
       "-C", cwd, ...GIT_SAFE, "diff", "--shortstat", "--no-ext-diff", ...WHOLE_TREE, "-M", before.tree, after.tree, "--",
     ], { env: { ...gitEnv(), ...objects, LC_ALL: "C" } });
     const { size } = await stat(file);

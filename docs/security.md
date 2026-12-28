@@ -91,7 +91,9 @@ owner-only directory. Treat each answer as advice that needs verification.
   disabled.
 - A `cwd` outside a git work tree (including inside `.git`) has no project
   policy: the file is a repository's opt-in, not a sandbox. The owner's
-  `protected_paths` remain the boundary.
+  `protected_paths` remain the boundary. Only git's own answer counts as
+  "outside": if git fails or does not answer, for example in a repository
+  of another user, the run is refused with `project_policy_invalid`.
 
 ### Notifications (#40)
 

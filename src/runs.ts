@@ -1,10 +1,8 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { MAX_DENIALS, type Denial } from "./denials.ts";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { promisify } from "node:util";
 import type { z } from "zod";
 import type { Adapter, BackendInfo, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { EVENT_UNHANDLED, UnsupportedError } from "./backends/types.ts";
@@ -12,7 +10,7 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, LAUNCH_REFUSALS, PolicyError, versionAtLeast,
+  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, execGit, GIT_SAFE, LAUNCH_REFUSALS, PolicyError, versionAtLeast,
   IMAGES_LIMIT, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, scratchObjects, snapshot, verdict,
   type SchemaMatch, type Snapshot,
 } from "./policy.ts";
@@ -303,15 +301,12 @@ function redactPrompt(value: unknown, prompt: string): unknown {
   return value;
 }
 
-const exec = promisify(execFile);
 const REPO_NOTE_MS = 2_000;
 
 async function repoNote(cwd: string): Promise<string | undefined> {
   const env = { ...gitEnv(), GIT_OPTIONAL_LOCKS: "0" };
-  const git = (...args: string[]) => exec("git", [...GIT_SAFE, ...args], {
-    cwd, env, timeout: REPO_NOTE_MS, killSignal: "SIGKILL",
-  });
-  const [{ stdout: branch }, { stdout: head }, { stdout: status }] = await Promise.all([
+  const git = (...args: string[]) => execGit([...GIT_SAFE, ...args], { cwd, env }, REPO_NOTE_MS);
+  const [branch, head, status] = await Promise.all([
     git("rev-parse", "--abbrev-ref", "HEAD"),
     git("rev-parse", "--short", "HEAD"),
     git("status", "--porcelain=v1", "-z", "--untracked-files=all"),

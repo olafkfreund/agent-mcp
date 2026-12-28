@@ -169,11 +169,31 @@ Revert the merge commit. No stored format changes.
 
 ## Deviations
 
-None yet.
+- Step 1: a path behind a link makes `check-ignore` exit with 128, and `add -A` then refuses the exclusion too, also before
+  this change. The test checks that refusal.
+- Step 1: the `repoNote()` test passes on the old code as well, because the caller's own 2-second limit usually wins there.
+  It guards the behaviour; the shared helper's own tests show the difference.
+- Step 4: the timeout message of Claude's lookup is unchanged. Another failure says "could not name the checkout".
 
 ## Evidence
 
-None yet.
+The old code is the approval commit with the new tests and only the names they import.
+
+- 1: `node --test --test-name-pattern='#245' test/policy.test.ts test/runs.test.ts` → all pass
+- 1 red: `the same on the old code` → 5 of 6 fail: no `git_timeout`, `check-ignore` hangs; the repository note passes
+- 2: `node --test --test-name-pattern='#245' test/diff.test.ts` → 2 pass; `test/runs.test.ts` "time out are unavailable" → pass
+- 2 red: `the same on the old code` → 3 of 3 fail
+- 3: `node --test --test-name-pattern='#245' test/worktrees.test.ts` → 6 pass
+- 3 red: `the same on the old code` → 5 of 6 fail; the undo of a creation deleted a worktree with unsaved work. The slow add and remove pass, as planned
+- 4: `node --test --test-name-pattern='#245|project check explains|guessed checkout'` on the project, cli, codex and claude tests → all pass
+- 4 red: `the same on the old code` → 4 fail
+- 5: `node --test test/package.test.ts` → 10 pass
+- O1: `test/policy.test.ts`, `test/runs.test.ts` and `test/diff.test.ts` with '#245' → pass
+- O2: `test/worktrees.test.ts` "clean keeps a worktree when git does not answer" and "a restore check that hangs" → pass
+- O3: the '#245' tests of steps 1, 3 and 4 → pass
+- O4: `test/diff.test.ts` "a diff stopped by the time limit is never stored" → pass
+- O5: "has time for a slow add" and "a slow worktree add gets its time" → pass
+- All: full suite in two parts → 1542 pass, 0 fail, 1 skipped; lint and both type checks → clean
 
 ## Review triage
 
