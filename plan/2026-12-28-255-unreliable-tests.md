@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 255
 tiers:         # every implementation step
   1: "light — one wait and one starting policy in one test file, checked by a forced race"
