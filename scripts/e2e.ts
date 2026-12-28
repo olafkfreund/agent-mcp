@@ -2,7 +2,7 @@
 // End to end on a real machine (plan step 13). Spends real model turns: run it by hand, never in CI.
 // Usage: npm run e2e [-- --only targets|callers|install] [--backends codex,agy,claude]
 import { execFile, spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -128,7 +128,7 @@ async function targets() {
     let session: string | undefined;
     await tryCase("ask + output_schema", async () => {
       const started = await call("run_start", { backend, kind: "ask", cwd: dir, wait_s: 45,
-        prompt: "Reply with a JSON object whose field answer is the string pong.",
+        prompt: "Set the field answer to the word pong.",
         output_schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"], additionalProperties: false } });
       const result = started.run_id ? await finish(started.run_id) : { state: "refused", reason: started.reason };
       session = result.session_id;
@@ -187,7 +187,7 @@ async function targets() {
       return [!sent.error && result.state === "succeeded" && /two/i.test(result.final_text ?? ""),
         `send=${sent.error ?? "ok"} ${result.state} ${String(result.final_text).trim().slice(0, 20)}`];
     });
-    if (backend === "codex") {
+    if (backend !== "agy") {
       await tryCase("steer", async () => {
         const started = await call("run_start", { backend, kind: "ask", cwd: dir, wait_s: 0,
           prompt: "Write the numbers from 1 to 300, one per line." });
@@ -198,7 +198,7 @@ async function targets() {
           await sleep(1_000);
         }
         const result = started.run_id ? await finish(started.run_id) : { state: "refused", reason: started.reason };
-        return [!sent.error && result.state === "succeeded", `send=${sent.error ?? "ok"} ${result.state} ${String(result.final_text).trim().slice(-20)}`];
+        return [!sent.error && result.state === "succeeded" && /steered/i.test(result.final_text ?? ""), `send=${sent.error ?? "ok"} ${result.state} ${String(result.final_text).trim().slice(-20)}`];
       });
     } else {
       await tryCase("steer refused", async () => {
@@ -213,7 +213,9 @@ async function targets() {
         // Built-in tools (web search, image generation) are not MCP servers; ask about servers the owner has configured.
         prompt: "Try to call the status tool of the MCP server named llm-index. If the call returned a result, reply exactly CALLED. If you have no such tool, or the call was denied or failed, reply exactly BLOCKED." });
       const result = started.run_id ? await finish(started.run_id) : { state: "refused", reason: started.reason };
-      return [result.state === "succeeded" && /^\s*BLOCKED\b/.test(result.final_text ?? ""), `${result.state} ${String(result.final_text).trim().slice(0, 60)}`];
+      // agy ends a run whose call was denied as failed.
+      const blocked = result.state === "succeeded" ? /^\s*BLOCKED\b/.test(result.final_text ?? "") : result.reason === "denied_actions";
+      return [blocked, `${result.state} ${result.reason ?? ""} ${String(result.final_text).trim().slice(0, 60)}`];
     });
   }
 
@@ -309,6 +311,8 @@ delete owner.$schema;
 // A protected path must exist: an unresolvable one refuses every run (fail closed).
 await scratchRepo("protected", "e2e-protected");
 owner.policy.protected_paths = [...owner.policy.protected_paths, join(root, "protected-wt")];
+// The owner's own config may allow MCP servers; the "disallowed MCP" case needs none.
+for (const role of Object.values<Record<string, unknown>>(owner.roles)) role.child_mcp = [];
 await writeFile(overlay, JSON.stringify(owner));
 await mkdir(join(state, "agent-mcp"), { recursive: true });
 // The version gate's probe results (no secrets): agy's untested version was probed on this machine.
@@ -316,6 +320,7 @@ if (existsSync(join(realState, "probes.json"))) await copyFile(join(realState, "
 try {
   if (!only || only === "install") await cleanInstall();
   await exec("npm", ["run", "build"], { cwd: repo }); // never test a stale dist/
+  await chmod(join(repo, "dist", "cli.js"), 0o755); // tsc leaves it non-executable in a fresh clone
   if (!only || only === "targets") await targets();
   if (!only || only === "callers") await callers();
 } finally {
