@@ -22,6 +22,7 @@ files:
   - src/backends/claude.ts
   - src/config.ts
   - src/label-transfer.ts
+  - src/server.ts
   - test/**
   - docs/**
   - CHANGELOG.md
@@ -44,6 +45,20 @@ them out before `git worktree remove`. Ignored links and copies are not touched.
 - A recovery token covers the saved lists and the private folders as well as the journal.
 - The journal and the saved list keep their format.
 
+**Refinements of the spec, approved with this plan**
+
+- **P1 (D1).** Where the worktree really is gets looked up once, before its identity is checked, and every folder is compared with
+  that. Looking it up again later would follow a worktree folder that was itself swapped.
+- **P2 (O1).** The promise covers a folder that is swapped. A folder that someone moves out of the worktree during a put-back takes its
+  link along; the function looks again afterwards and names it as not put back.
+- **P3 (D8).** The digest also covers what each entry in the private folder is: its kind, and a link's target or a file's inode, size
+  and time. A name alone would hide a replacement.
+- **P4 (D9).** Text alone is not enough, because the code that looks up and installs skills joins the path again
+  (`src/policy.ts:550`, `src/install.ts:309`). One helper resolves the part up to the last `..` the way the system does. A path
+  without `..` stays exactly as it is, so nothing changes for other users.
+- **P5 (D11).** `serve()` gets an option for its waiter list, like the other options only code that imports it can set. Without it no
+  test can see whether the poll cleaned up.
+
 **Order on disk.** Saved list, then private folder, then one rename at a time. At the end: private folder first, then the saved
 list. So a private folder always has its list.
 
@@ -63,10 +78,10 @@ list. So a private folder always has its list.
 1. Taking links out: `src/worktree-patches.ts` (beside `parentInTree()`, :52) and `src/worktrees.ts:1392` to `:1430` → verify by new
    tests in `test/worktrees.test.ts`
    - `inFolderOf(tree, path, act)`: opens the folder with `O_DIRECTORY | O_NOFOLLOW`, compares the target of `/proc/self/fd/N` with
-     the real path of the tree plus the folder's name, and calls `act` with the `/proc` path. It always closes the handle.
+     the tree's real path from before the identity check (P1) plus the folder's name, and calls `act` with the `/proc` path. It always closes the handle.
    - Per link: rename into the private folder under its number in the list, compare its target, delete it there. Anything else,
      or any error, ends the loop and goes to the undo of step 2.
-   - New hooks for the tests: before each rename, and after each rename.
+   - New hooks for the tests: before each rename, after each rename, and after each check before its deletion.
    - Not Linux: `previewOne()` (:738) answers "kept (links git shows as untracked; ignore them or remove them by hand)" and issues no
      item, and confirm checks the same before it writes the list.
    Deps: none
@@ -78,39 +93,47 @@ list. So a private folder always has its list.
 2. Putting links back: one function for the undo (`src/worktrees.ts:1412`) and for recovery (`putLinksBack()`, :989) → verify by new
    tests in `test/worktrees.test.ts`
    - For each link in the list, through `inFolderOf()`:
-     - The private folder holds it: put it back with `putBackFile()` if the place is free. If the place is taken, delete our own
-       link, but leave a foreign entry there and name its path. A foreign folder always stays and is named.
+     - The private folder holds it: `putBackFile()`. It never replaces anything, and it finishes a put-back that a crash cut in half,
+       when both names are the same file. If it reports the entry as left (another entry has the place, or it is a folder), the
+       entry stays in the private folder, also when it is our own link, and its path is named.
      - It is in neither place: create the link. If something else stands in its place, leave that.
    - Collect the problems; do not stop at the first. No problems: remove the empty private folder, then the list, then put the
      record back. Problems: keep list, private folder and claim (`leftClaims`), and report each path once.
+     Recovery throws at the end, because only a failure keeps the journal from being marked `done`.
    - The message no longer says to delete the list. It says to repair the folder and run `worktree clean` again.
    - Recovery when the worktree is gone (`discard`, :1005): remove the private folder if empty, else keep it and name it.
    Deps: 1
-   Traps: `putBackFile()` uses `link()`, which on Linux links the symbolic link itself, not its target. Saved lists written by 0.3.0
-   and 0.3.1 have no private folder. The journal is deleted only when no claim is left (:1448). A recovery that fails must
+   Traps: `putBackFile()` uses `link()`, which on Linux links the symbolic link itself, not its target. Lists written by 0.3.1 have
+   no private folder. 0.3.0 wrote no list at all, so there recovery restores the record only, as today, and cannot name links.
+   Only a regular file counts as a list: in a 0.3.0 journal a patch folder could have that name. The journal is deleted only when no claim is left (:1448). A recovery that fails must
    not write `done`. The undo runs while the journal's owner is alive, so its recovery is only offered once that process
    has ended.
    Skills: none
 3. The recovery token: `previewRecoveries()` (:925) and `recoverJournals()` (:1061) → verify by new tests in `test/worktrees.test.ts`
-   - One digest function for both: the journal's bytes, and for each `remove` item its saved list's bytes and the names in its private
-     folder. With neither present the digest is that of the journal alone, as today.
-   - At confirm it is computed inside the recovery lock, before anything changes.
+   - One digest function for both: the journal's bytes, and for each `remove` item its saved list's bytes and the entries of its private
+     folder (P3). With neither present the digest is that of the journal alone, as today.
+   - At confirm it is computed inside the recovery lock, before anything changes, and recovery then works from the list that was
+     read for the digest, not from a second read.
    Deps: 1, 2
    Traps: frame each part with its length or run id, so two different states cannot give the same bytes. A list that cannot be
    read must make the preview say "kept", not throw for all other journals.
    Skills: none
 4. Config folders: `src/backends/claude.ts:204`, `src/config.ts:16` and `:18` → verify by new tests in `test/claude.test.ts` and
    `test/config.test.ts`
-   - Add `/.claude.json` and `/skills` as text when the folder comes from `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+   - One helper in `src/config.ts` for `CLAUDE_CONFIG_DIR` and `CODEX_HOME` (P4), used by `skillDirectory()` and the adapter. `runs.ts`,
+     `install.ts` and `doctor.ts` get the right folder through `skillDirectory()` and need no change. A part that does not exist
+     stays as written.
+   - Tests compare what is read: the server definition, the skill's text through `resolveSkills()`, and the place where `install` puts
+     its link. The folder the text alone would give holds different content.
    Deps: none
-   Traps: relative folders must still be refused for skills (`src/config.ts:25`, `test/config.test.ts:350`). Check that the code that
-   reads a skill below the folder does not collapse the path again.
+   Traps: `realpathSync()` removes `link/..` too; use `realpathSync.native()` (tested). Relative folders must still be refused for skills
+   (`src/config.ts:25`, `test/config.test.ts:350`). The environment given to Claude stays as the user wrote it.
    Skills: none
 5. `src/label-transfer.ts`: refuse a first line of `MAX_RECORD` bytes or more, where the first line is read; and a test in
-   `test/server.test.ts` for the poll at `src/server.ts:679` → verify by both tests
+   `test/server.test.ts` for the poll at `src/server.ts:679`, with the option of P5 → verify by both tests
    Deps: none
-   Traps: leave the limit in `linesOf()` (:57) alone: a data line that is long only in bytes is accepted today when it is short once
-   rebuilt. The poll test must run a real `until: "any"` poll that ends without a finish notice.
+   Traps: leave `linesOf()` (:57) alone: data lines are checked in bytes already (:27), and counting pieces would be wrong when a
+   character is split between them. The test's first line must be valid apart from its size. The poll test must run a real `until: "any"` poll that ends without a finish notice.
    Skills: none
 6. `docs/tools.md` (:966 to :980, :1032 to :1050), `docs/config.md`, `CHANGELOG.md` → verify by `node --test test/package.test.ts`
    Deps: 1, 2, 3, 4, 5
@@ -123,10 +146,13 @@ None. It ships as 0.3.2 together with #244 and #245, which is a task of its own.
 
 ## Tests
 
-- Crash points, with the present `killConfirm` helper: after the list is saved, after a rename, after the check, after the last link.
+- Crash points, with the present `killConfirm` helper: after the list is saved, after a rename, after the check, after the last
+  link. The middle of a put-back (both names on one file) is set up by hand, so `putBackFile()` needs no hook.
+- Swaps: the link's folder, a folder above it, and the worktree's own folder.
 - Each test reads the entries back: content for files, target for links.
-- Journals of 0.3.0 and 0.3.1 as fixtures.
-- Each test of a changed behaviour fails on the old code first. The poll test guards code that is right; it is shown to fail with
+- Journals of 0.3.0 (without a list, and with a patch folder of that name) and 0.3.1 as fixtures.
+- Each test of a changed behaviour fails on the old code first. Where the old code lacks a hook, the copy used for that
+  gets the hook at the same moment, so that the failure is a lost entry and not a hook that never ran. The poll test guards code that is right; it is shown to fail with
   the clean-up call taken out.
 - `npm run lint`, both type checks and the full suite in three parallel parts with TMPDIR in `/dev/shm`: no failures.
 
@@ -145,4 +171,14 @@ None yet.
 
 ## Review triage
 
-None yet.
+Model not reported. Fixed means: changed in this plan, in the commit that adds these lines.
+
+- codex-plan r1: 8 findings
+- codex-plan r1 F1 [blocker] a swapped worktree folder passes the check, and a moved folder takes its link along => fixed (P1, P2)
+- codex-plan r1 F2 [blocker] our own captured link is deleted, and a put-back cut in half is reported as a conflict for ever => fixed (step 2)
+- codex-plan r1 F3 a patch folder in a 0.3.0 journal can have the name of a list; 0.3.0 wrote no list => fixed (step 2, Tests)
+- codex-plan r1 F4 the users of the skill folder collapse the path again => fixed (P4, step 4)
+- codex-plan r1 F5 the digest misses a replaced entry with the same name => fixed (P3, step 3)
+- codex-plan r1 F6 the hooks do not reach every crash point => fixed (step 1, Tests)
+- codex-plan r1 F7 the poll test cannot see the real waiter => fixed (P5)
+- codex-plan r1 F8 the trap about data lines is wrong => fixed (step 5)
