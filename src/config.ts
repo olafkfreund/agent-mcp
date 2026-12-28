@@ -124,6 +124,8 @@ const backends = z
     // #87: "acp" runs `agy acp`, where agent-mcp answers each permission request; "print" is the earlier stream-json path.
     agy: backend.extend({
       transport: z.enum(["acp", "print"]).default("acp"),
+      // Folders whose own MCP servers, hooks and plugins agy may run (#243).
+      trusted_folders: z.array(absolutePath).default([]),
     }).prefault({}),
   })
   .catchall(backend);
@@ -426,6 +428,7 @@ export function loadConfig(env: Env = process.env): Config {
   for (const entry of Object.values(config.backends) as Config["backends"]["claude"][]) {
     if (entry.binary) entry.binary = expand(entry.binary);
   }
+  config.backends.agy.trusted_folders = config.backends.agy.trusted_folders.map(expand);
   config.herdr.wrapper = expand(config.herdr.wrapper);
   if (config.skills.folders) config.skills.folders = config.skills.folders.map(expand);
   config.worktrees.root = config.worktrees.root ? expand(config.worktrees.root) : worktreeRoot(env);

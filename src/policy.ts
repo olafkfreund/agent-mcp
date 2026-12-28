@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readlink, realpath, rm, stat, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -36,7 +36,7 @@ export type Snapshot = Unverified | {
 export class PolicyError extends Error {
   readonly reason: string;
   /** Structured context for the refusal, such as a routing floor (#118), or the input a rule refused. */
-  readonly detail?: { floor?: { rung: string; reasons: string[] }; field?: "fork" | "compact" | "images" | "read_dirs" };
+  readonly detail?: { floor?: { rung: string; reasons: string[] }; field?: "fork" | "compact" | "images" | "read_dirs"; file?: string };
 
   constructor(reason: string, message: string, detail?: PolicyError["detail"]) {
     super(message);
@@ -75,6 +75,51 @@ export async function checkProtected(cwd: string, config: Config): Promise<void>
 function atOrUnder(folder: string, path: string): boolean {
   const rest = relative(folder, path);
   return rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest);
+}
+
+/** Where agy 1.6 looks for a checkout's customizations; `agy` documents these four names (#243). */
+export const AGY_FOLDERS = [".agents", ".agent", "_agents", "_agent"];
+/** The entries in them that can start a program. Sidecars as a precaution: they start programs too, but did not in a test. */
+const AGY_COMMANDS = ["mcp_config.json", "hooks.json", "plugins", "plugins.json", "sidecars", "sidecars.json"];
+
+export const WORKSPACE_COMMANDS_HINT = "agy would run commands from this checkout. Remove the file, or, if you trust the folder, "
+  + "add it to backends.agy.trusted_folders in your own config";
+
+/** The account's home, not HOME: that one can point into a checkout. */
+async function accountHome(): Promise<string | undefined> {
+  try { return await realpath(userInfo().homedir); } catch { return undefined; }
+}
+
+/**
+ * Refuses a run whose folders would make agy run a checkout's MCP servers, hooks or plugins (#243): agy starts them before
+ * it asks for anything. Files count by being there, since agy parses them more loosely than we would, and every folder
+ * above counts up to the owner's home: a planted `.git` would hide files from a search that stops at the repository.
+ */
+export async function checkWorkspaceCommands(folders: string[], trusted: string[], home = accountHome()): Promise<void> {
+  const refuse = (file: string) => new PolicyError("workspace_commands", "agy would run commands from this checkout", { file });
+  const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+  const owner = await home;
+  const allowed = (await Promise.all(trusted.map((path) => realpath(path).catch(() => undefined)))).filter((path) => path !== undefined);
+  for (const folder of folders) {
+    // At every call: a folder can be replaced while a run waits.
+    let dir = await realpath(folder).catch(() => { throw refuse(folder); });
+    for (; dir !== owner; dir = dirname(dir)) {
+      for (const name of AGY_FOLDERS) {
+        const root = join(dir, name);
+        const found = await lstat(root).catch((error) => { if (missing(error)) return; throw refuse(root); });
+        // A link that leads nowhere is refused: it can lead somewhere a moment later.
+        if (!found || !(await stat(root).catch(() => { throw refuse(root); })).isDirectory()) continue;
+        for (const entry of AGY_COMMANDS) {
+          const file = join(root, entry);
+          if (!await lstat(file).then(() => true, (error) => !missing(error))) continue;
+          // Both where it is found and where it leads: a trusted folder can link to one that others write.
+          const real = await realpath(file).catch(() => { throw refuse(file); });
+          if (![dir, real].every((at) => allowed.some((path) => atOrUnder(path, at)))) throw refuse(file);
+        }
+      }
+      if (dirname(dir) === dir) break;
+    }
+  }
 }
 
 // Preserve the missing suffix when a credential's nearest existing parent is a symlink.
@@ -808,7 +853,7 @@ export function schemaMatch(schema: Record<string, unknown>, value: unknown, lim
 /** Errors of agent-mcp's own checks before a launch: each is also the run's reason. */
 export const LAUNCH_REFUSALS: readonly (string | undefined)[] =
   ["backend_unavailable", "backend_unverified", "detached_head", "git_timeout", "preflight_failed", "protected_branch", "protected_path",
-    "protected_path_unresolved", "staged_changes"];
+    "protected_path_unresolved", "staged_changes", "workspace_commands"];
 
 export function verdict(
   before: Snapshot, after: Snapshot, outcome: BackendOutcome, kind: RunKind, schema?: SchemaMatch,

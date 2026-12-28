@@ -7934,3 +7934,119 @@ test("a refusal that an adapter finds at its launch is the run's reason (#245)",
   const status = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
   assert.equal(status?.reason, "git_timeout");
 });
+
+/** Puts a file in `folder` that makes agy run a command, and returns its path. */
+async function agyHooks(folder: string): Promise<string> {
+  await mkdir(join(folder, ".agents"), { recursive: true });
+  const file = join(folder, ".agents", "hooks.json");
+  await writeFile(file, "{}");
+  return file;
+}
+const trusting = (...trusted_folders: string[]) => configSchema.parse({ ...config, backends: { agy: { trusted_folders } } });
+
+test("agy is refused where a checkout would run its own commands, also in a dry run and for read_dirs (#243)", async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const { root, cwd, manager, adapters, request } = await setup(t, adapter);
+  const file = await agyHooks(cwd);
+  const refused = await manager.start(request, deadline());
+  assert.ok("run_id" in refused && refused.run_id);
+  assert.deepEqual(refused, { run_id: refused.run_id, state: "failed", reason: "workspace_commands", refused: true, workspace_file: file });
+  assert.ok(!JSON.stringify(await manager.list(deadline())).includes("hooks.json"), "runs_list is shared");
+  assert.deepEqual(await manager.start({ ...request, dry_run: true }, deadline()),
+    { dry_run: true, admitted: false, reason: "workspace_commands", workspace_file: file });
+  const other = join(root, "other");
+  await mkdir(other);
+  const elsewhere = { ...request, cwd: other, read_dirs: [cwd] };
+  assert.equal((await manager.start(elsewhere, deadline()) as { workspace_file?: string }).workspace_file, file);
+  assert.equal(attempts.length, 0);
+
+  adapters.set("codex", fakeAdapter({ args: ["--replay", replay] }));
+  const roles = { ...config.roles, explorer: { agy: { model: "m" }, codex: { model: "m" } } };
+  manager.useConfig(configSchema.parse({ ...config, roles }), adapters);
+  const batch = await manager.startBatch({ kind: "ask", prompt: "batch", cwd, backends: ["agy", "codex"], wait_s: 0 }, deadline());
+  assert.ok("members" in batch);
+  assert.deepEqual(batch.members.map((member) => [member.reason, member.workspace_file]), [["workspace_commands", file], [undefined, undefined]]);
+
+  manager.useConfig(trusting(cwd), adapters);
+  for (const run of [request, elsewhere]) idOf(await manager.start(run, deadline()));
+  await until(() => attempts.length, (count) => count === 2);
+});
+
+test("a queued agy run and a retry are refused when the checkout changes meanwhile (#243)", { skip: !linux }, async (t) => {
+  const changes = {
+    "a file appears": async (cwd: string) => { await agyHooks(cwd); },
+    "the folder becomes a link to another checkout": async (cwd: string, root: string) => {
+      await agyHooks(join(root, "evil"));
+      await rename(cwd, join(root, "moved"));
+      await symlink(join(root, "evil"), cwd);
+    },
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const { root, manager, request, attempts } = await oneSlot(t);
+    const waiting = join(root, "waiting");
+    await mkdir(waiting);
+    const id = idOf(await manager.start({ ...request, cwd: waiting }, deadline()));
+    await change(waiting, root);
+    attempts[0]!.end(SUCCESS);
+    const result = await neverStarted(manager, id, attempts, 1);
+    assert.equal(result?.verdict?.reason, "workspace_commands", name);
+    assert.match(await readFile(join(root, "state", "runs", id, "events.ndjson"), "utf8"), /workspace_commands: .*hooks\.json/, name);
+  }
+
+  const { cwd, manager, adapters, request, attempts } = await oneSlot(t, { transient_errors: ["busy"] });
+  await agyHooks(cwd);
+  const first = attempts[0]!.spec.runDir.split("/").at(-1)!;
+  attempts[0]!.end({ ...SUCCESS, status: "failed", error: "busy" });
+  assert.equal((await neverStarted(manager, first, attempts, 1))?.verdict?.reason, "workspace_commands", "a retry is a launch too");
+
+  // Trust taken back while the run waits.
+  const one = (folders: string[]) => configSchema.parse({ ...trusting(...folders), policy: { ...config.policy, max_concurrent_runs: 1 } });
+  manager.useConfig(one([cwd]), adapters);
+  await manager.start(request, deadline());
+  await until(() => attempts.length, (count) => count === 2);
+  const id = idOf(await manager.start(request, deadline()));
+  manager.useConfig(one([]), adapters);
+  attempts[1]!.end(SUCCESS);
+  assert.equal((await neverStarted(manager, id, attempts, 2))?.verdict?.reason, "workspace_commands", "trust taken back");
+});
+
+test("a created worktree that would run commands under agy is refused and removed (#243)", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const { cwd, trees, manager, adapters, request, branches, records } = await mainCheckout(t, adapter);
+  await agyHooks(cwd);
+  await git(cwd, "add", ".");
+  await git(cwd, "commit", "-m", "hooks");
+  const implement = { ...request, kind: "implement", worktree: "HEAD" } as const;
+  const settings = (folders: string[]) => configSchema.parse({ ...trusting(...folders), worktrees: { root: trees } });
+  // Trust in the source does not reach the worktree: its own path counts.
+  manager.useConfig(settings([cwd]), adapters);
+  const refused = await manager.start(implement, deadline()) as { reason?: string; workspace_file?: string };
+  assert.equal(refused.reason, "workspace_commands");
+  assert.ok(refused.workspace_file?.startsWith(trees), refused.workspace_file);
+  assert.deepEqual([attempts.length, await branches(), await records()], [0, "", 0]);
+  manager.useConfig(settings([trees]), adapters);
+  idOf(await manager.start(implement, deadline()));
+  await until(() => attempts.length, (count) => count === 1);
+});
+
+test("a chained agy review of a checkout with its own commands is refused; the implement run keeps its verdict (#243)", { skip: !linux }, async (t) => {
+  const { adapter, attempts } = heldAdapter();
+  const { root, stateDir, cwd, manager, adapters, request } = await setup(t, adapter);
+  await linkedWorktree(root, cwd);
+  const token = `ghp_${"a1B2".repeat(9)}`;
+  await agyHooks(join(root, token));
+  const linked = join(root, token, "linked");
+  await git(cwd, "worktree", "add", "-b", "reviewed", linked);
+  adapters.set("codex", answering(fakeAdapter({ args: ["--replay", replay] }), "DONE",
+    (spec) => writeFile(join(spec.cwd, "changed.txt"), "change\n")));
+  manager.useConfig(configSchema.parse({ ...config, roles: {
+    worker: { codex: { model: "m" } }, reviewer: { agy: { model: "m" } } } }), adapters);
+  const id = idOf(await manager.start({ ...request, backend: "codex", kind: "implement", cwd: linked, review_by: "agy" }, deadline()));
+  await statusIs(manager, id, "succeeded");
+  const { review } = (await manager.result(id, deadline()))!;
+  assert.deepEqual([review?.state, review?.reason, attempts.length], ["failed", "workspace_commands", 0]);
+  const events = await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8");
+  assert.match(events, /review workspace_commands: .*hooks\.json/);
+  assert.ok(!events.includes(token), "a token in the path is masked");
+  assert.ok(!JSON.stringify(await manager.list(deadline())).includes("hooks.json"));
+});

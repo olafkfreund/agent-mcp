@@ -4,10 +4,10 @@ import { createHash } from "node:crypto";
 import { constants as F, realpathSync, type BigIntStats } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, readdir, readlink, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { activeStateDir } from "../active.ts";
-import { git, toolAllowed } from "../policy.ts";
+import { AGY_FOLDERS, git, readUpTo, toolAllowed } from "../policy.ts";
 import { stripSecrets } from "../secrets.ts";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "../config.ts";
@@ -59,15 +59,31 @@ export function parseServers(text: string): string[] {
   });
 }
 
+/** A checkout's file, so a FIFO or an endless one must not hold up the run (#243). */
+async function serverConfig(path: string): Promise<string> {
+  const file = await open(path, F.O_RDONLY | F.O_NONBLOCK).catch((error) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  });
+  if (!file) return "";
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("mcp_config.json is not a file");
+    const data = await readUpTo(file, CONFIG_LIMIT + 1);
+    if (data.length > CONFIG_LIMIT) throw new Error("mcp_config.json is too large");
+    return data.toString("utf8");
+  } finally {
+    await file.close();
+  }
+}
+const CONFIG_LIMIT = 1024 * 1024;
+
 // `agy mcp list` omits workspace servers, which agy still starts.
 export async function workspaceServers(cwd: string): Promise<string[]> {
   const names: string[] = [];
   for (let dir = cwd; ; dir = dirname(dir)) {
-    const text = await readFile(join(dir, ".agents", "mcp_config.json"), "utf8").catch((error) => {
-      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-      return "";
-    });
-    if (text.trim()) names.push(...Object.keys(JSON.parse(text).mcpServers ?? {}));
+    for (const folder of AGY_FOLDERS) {
+      const text = await serverConfig(join(dir, folder, "mcp_config.json"));
+      if (text.trim()) names.push(...Object.keys(JSON.parse(text).mcpServers ?? {}));
+    }
     if (dirname(dir) === dir) return names;
   }
 }
@@ -76,10 +92,10 @@ export async function workspaceServers(cwd: string): Promise<string[]> {
  * Every MCP server agy may start for this run: `agy mcp list` plus workspace servers (#144). Names are kept as
  * listed, safe or not, so a prefix shared with any of them stays ambiguous; any failure gives undefined (all eager calls denied).
  */
-async function configuredServers(binary: string, cwd: string, env: Record<string, string>): Promise<string[] | undefined> {
+async function configuredServers(binary: string, cwd: string, readDirs: string[], env: Record<string, string>): Promise<string[] | undefined> {
   try {
     const { stdout } = await promisify(execFile)(binary, ["mcp", "list"], { cwd, env: stripSecrets(env), timeout: 10_000, killSignal: "SIGKILL" });
-    return [...new Set([...parseServers(stdout), ...await workspaceServers(cwd)])];
+    return [...new Set([...parseServers(stdout), ...(await Promise.all([cwd, ...readDirs].map(workspaceServers))).flat()])];
   } catch {
     return undefined;
   }
@@ -794,7 +810,7 @@ export async function startAcp(spec: RunSpec, sink: EventSink, config: Config, b
   }
 
   // `agy mcp list` is its own process: a failed initialize must not end the run while it can still write (#159).
-  const discovery = configuredServers(binary, spec.cwd, env);
+  const discovery = configuredServers(binary, spec.cwd, spec.read_dirs ?? [], env);
   const flow = (async () => {
     const [init, names] = await Promise.all([
       request<{

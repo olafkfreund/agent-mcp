@@ -1384,6 +1384,14 @@
                 "acp",
                 "print"
               ]
+            },
+            "trusted_folders": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^(\\/|~(\\/|$))"
+              }
             }
           },
           "additionalProperties": false

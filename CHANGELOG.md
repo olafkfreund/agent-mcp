@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **An agy run is refused when the checkout would run its own commands.** agy starts the MCP servers, hooks and plugins that
+  a checkout names in `.agents`, `.agent`, `_agents` or `_agent`, on read-only runs too. Such a run now ends with
+  `workspace_commands` before agy starts, and the reply names the file. If you use these files on purpose, list the folder
+  in the new setting `backends.agy.trusted_folders` (#243).
 - `agent-mcp install codex` edits the `config.toml` that Codex reads when `CODEX_HOME` has a `..` after a link. It used
   another file before (#251).
 

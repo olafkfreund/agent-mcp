@@ -70,6 +70,9 @@ function safeChange(path: string[], before: unknown, after: unknown, resulting: 
   if (section === "backends" && path.length === 3 && (field === "enabled" || field === "allow_unverified")) {
     return before === true && after === false;
   }
+  if (section === "backends" && key === "agy" && field === "trusted_folders" && path.length === 3) {
+    return after === undefined || includesAll(before ?? [], after, isString);
+  }
   // The first folder holding a name wins, so only dropping folders from the end can never make another copy win (#110).
   if (section === "skills" && key === "folders" && path.length === 2) {
     return Array.isArray(before) && Array.isArray(after) && after.length > 0 && after.every((item, at) => item === before[at]);

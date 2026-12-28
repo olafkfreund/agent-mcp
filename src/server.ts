@@ -13,7 +13,7 @@ import { backendAdapters } from "./backends/all.ts";
 import type { Adapter } from "./backends/types.ts";
 import { configDir, configFiles, loadConfig, stateDir, type Config } from "./config.ts";
 import { baseConfig, isManaged, looseningLines, prepareConfigApply, previewConfig, printable, writeConfigPreview } from "./configure.ts";
-import { PolicyError } from "./policy.ts";
+import { PolicyError, WORKSPACE_COMMANDS_HINT } from "./policy.ts";
 import { ACP_PROBE_KEY, gateState, guardFor, probeFor, readProbes, type BackendProbe, type Probes } from "./probes.ts";
 import type { Fields } from "./notify.ts";
 import { dropUnknownKeys } from "./reply-fit.ts";
@@ -48,6 +48,9 @@ const refused = z.literal(true).optional();
 /** A repository's .agent-mcp.json was found (#38). */
 const projectPolicy = z.enum(["applied", "invalid"]).optional();
 const PROJECT_HINT = "\nhint: project policy invalid: run `agent-mcp project check` in this repository";
+/** The hints that depend on the reason alone. */
+const reasonHint = (reason: unknown): string => reason === "project_policy_invalid" ? PROJECT_HINT
+  : reason === "workspace_commands" ? `\nhint: ${WORKSPACE_COMMANDS_HINT}` : "";
 const gate = z.strictObject({ installed_version: maybe, tested_version: maybe, state: z.enum(["unverified", "failed"]) }).optional();
 /** The review chained to an implement run (#35). */
 const review = z.strictObject({
@@ -105,7 +108,7 @@ const batchOutput = z.strictObject({
   ...ignoredInput, batch_id: maybe, state: z.enum(["running", "done", "failed"]), reason: maybe, config_error: configError,
   members: z.array(z.strictObject({
     backend: text, run_id: maybe, state: z.union([state, z.literal("pending")]), reason: maybe,
-    project_policy: projectPolicy, result: z.strictObject(fullResult).optional(),
+    project_policy: projectPolicy, workspace_file: maybe, result: z.strictObject(fullResult).optional(),
   })).optional(),
 }).meta({ oneOf: [
   { properties: { state: { enum: ["running", "done"] } }, required: ["batch_id", "members"] },
@@ -118,12 +121,12 @@ const batchOutput = z.strictObject({
  */
 const SHARED_KEYS = ["stale_server", "ignored_input", "finished", "config_error"];
 const ORDINARY_KEYS = [...SHARED_KEYS, "run_id", "state", "reason", "result", "refused", "gate", "worktree", "review", "project_policy",
-  "waiting_on", "floor", "field"];
+  "waiting_on", "floor", "field", "workspace_file"];
 /** Why a queued run waits (#66). */
 const waitingOn = z.enum(["global", "backend", "role", "project"]).optional();
 const ADMITTED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "backend", "kind", "role", "model", "effort", "service_tier", "timeout_s", "caps",
   "would_queue", "project_policy", "worktree", "review_by", "child_mcp", "child_mcp_tools", "rung", "floor", "reasons"];
-const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy", "floor", "reasons"];
+const REFUSED_KEYS = [...SHARED_KEYS, "dry_run", "admitted", "reason", "gate", "project_policy", "floor", "reasons", "workspace_file"];
 
 const probeStatus = z.enum(["ok", "failed", "missing", "not_needed"]);
 const recordedStatus = (passed: boolean | undefined): "ok" | "failed" | "missing" =>
@@ -160,7 +163,7 @@ export const outputSchemas = {
   }),
   run_start: z.strictObject({ ...ignoredInput,
     run_id: maybe, state: state.optional(), reason: maybe, result: z.strictObject(runResult).optional(), stale_server: z.literal(true).optional(),
-    field: maybe, config_error: configError,
+    field: maybe, workspace_file: maybe, config_error: configError,
     refused, gate, worktree: z.union([runResult.worktree.unwrap(), z.literal("new")]).optional(), review, project_policy: projectPolicy,
     waiting_on: waitingOn,
     // A dry run (#65).
@@ -900,6 +903,9 @@ function classifiedHint(result: Record<string, any> | undefined): string | undef
     ? result.hint : undefined;
 }
 
+/** A path on one line, quoted: folder names of a checkout are not ours. */
+const fileText = (path: string) => printable(`file: ${JSON.stringify(path)}`);
+
 /** What a text-only client reads. A finished run's answer is part of it; progress and other output are not. */
 export function fallbackText(name: keyof typeof outputSchemas, output: Record<string, any>, backend?: string): string {
   const configHint = output.config_error ? "\nhint: the config file does not load; the previous policy is in force" : "";
@@ -907,13 +913,14 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     const members: Record<string, any>[] = output.members;
     // A classified failure adds its code and fixed hint (#89).
     const states = members.map(m => m.backend + " " + m.state + (m.reason ? " (" + m.reason + ")" : "")
+      + (m.workspace_file ? `, ${fileText(m.workspace_file)}` : "")
       + (classifiedHint(m.result) ? `, error: ${m.result.error}\nhint: ${m.result.hint}` : ""));
     const answers = members.flatMap(m => {
       const answer = m.result?.final_text || JSON.stringify(m.result?.structured_output);
       return answer ? ["## " + m.backend + "\n" + answer] : [];
     });
     return [output.batch_id, ...states, ...answers].join("\n")
-      + (members.some(m => m.reason === "project_policy_invalid") ? PROJECT_HINT : "") + configHint;
+      + [...new Set(members.map(m => reasonHint(m.reason)))].join("") + configHint;
   }
   if (name === "config_preview") {
     return [
@@ -940,10 +947,10 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
     // Never the model: it can be caller text (#65). backend is a configured adapter id; kind and role are enums.
     const head = output.admitted
       ? `admitted: ${output.kind} as ${output.role} on ${output.backend}, timeout ${output.timeout_s}s${output.would_queue ? ", would queue" : ""}`
-      : `refused: ${output.reason}`;
-    const hint = output.reason === "project_policy_invalid" ? PROJECT_HINT : !["backend_unverified", "acp_probe_failed"].includes(output.reason ?? "") ? ""
+      : `refused: ${output.reason}${output.workspace_file ? `, ${fileText(output.workspace_file)}` : ""}`;
+    const hint = reasonHint(output.reason) || (!["backend_unverified", "acp_probe_failed"].includes(output.reason ?? "") ? ""
       : backend && safeName.test(backend) ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
-      : "\nhint: run `agent-mcp doctor --probe` for this backend";
+      : "\nhint: run `agent-mcp doctor --probe` for this backend");
     return `${head}${hint}${configHint}${reconnect}`;
   }
   const { state, reason, run_id } = output;
@@ -958,19 +965,19 @@ export function fallbackText(name: keyof typeof outputSchemas, output: Record<st
   const doing = Number.isInteger(progress?.tool_calls) && `${progress.tool_calls} tool calls`
     + (typeof progress.last_tool === "string" && safeName.test(progress.last_tool) ? `, last ${progress.last_tool}` : "")
     + (Number.isInteger(progress.files_changed) ? `, files changed: ${progress.files_changed}` : "");
-  const head = [state, waiting, doing, reason && `reason: ${reason}`, output.field && `field: ${output.field}`, error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
+  const head = [state, waiting, doing, reason && `reason: ${reason}`, output.field && `field: ${output.field}`, output.workspace_file && fileText(output.workspace_file), error && `error: ${error}`, knownId && run_id && `run_id: ${run_id}`]
     .filter(Boolean).join(", ");
   // A classified failure's hint is fixed text from failureHint (#89).
   const fixedHint = classifiedHint(output) ?? classifiedHint(output.result);
   const failureHint = fixedHint ? `\nhint: ${fixedHint}` : "";
-  const hint = reason === "project_policy_invalid" ? PROJECT_HINT : failureHint ? failureHint
+  const hint = reasonHint(reason) || (failureHint ? failureHint
     : !["backend_unverified", "acp_probe_failed"].includes(reason ?? "") ? "" : backend && safeName.test(backend)
     ? `\nhint: run \`agent-mcp doctor --probe --backend ${backend}\``
-    : "\nhint: run `agent-mcp doctor --probe` for this backend";
+    : "\nhint: run `agent-mcp doctor --probe` for this backend");
   // A text-only client must see the chained review too, not only the implementer's answer (#35).
   const chained = name === "run_result" ? output.review : output.result?.review;
   const reviewed = chained && [`review ${chained.state}${chained.reason ? `: ${chained.reason}` : ""}`
-    + (classifiedHint(chained) ? `, error: ${chained.error}\nhint: ${classifiedHint(chained)}` : ""), chained.final_text]
+    + (classifiedHint(chained) ? `, error: ${chained.error}\nhint: ${classifiedHint(chained)}` : reasonHint(chained.reason)), chained.final_text]
     .filter(Boolean).join("\n");
   return `${[answer ? `${head}\n${answer}` : head, reviewed].filter(Boolean).join("\n")}${hint}${configHint}${reconnect}`;
 }

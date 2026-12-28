@@ -464,3 +464,10 @@ test("skills are read where Codex and Claude themselves look for a path with lin
   assert.match(await read("claude", { CLAUDE_CONFIG_DIR: dots }), /the text one/);
   assert.equal(skillDirectory("codex", { CODEX_HOME: "/none/../x" }), "/x/skills");
 });
+
+test("agy trusts no folder by default, and ~/ is expanded (#243)", (t) => {
+  assert.deepEqual(loadConfig(setup(t, {}).env).backends.agy.trusted_folders, []);
+  const { home, env } = setup(t, { backends: { agy: { trusted_folders: ["~/code", "/srv/x"] } } });
+  assert.deepEqual(loadConfig(env).backends.agy.trusted_folders, [join(home, "code"), "/srv/x"]);
+  assert.throws(() => loadConfig(setup(t, { backends: { agy: { trusted_folders: ["code"] } } }).env), /absolute path/);
+});

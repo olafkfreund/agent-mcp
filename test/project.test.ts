@@ -209,3 +209,9 @@ test("only git's own word for no repository drops the project policy (#245)", { 
     restore();
   }
 });
+
+test("a repository cannot trust itself for agy (#243)", async (t) => {
+  const { top, file } = await setup(t);
+  await writeFile(file, JSON.stringify({ backends: { agy: { trusted_folders: [top] } } }));
+  await assert.rejects(loadProjectPolicy(top, configSchema.parse({})), { reason: "project_policy_invalid" });
+});

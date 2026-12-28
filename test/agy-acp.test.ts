@@ -2079,3 +2079,32 @@ test("agy acp keeps a fixed failure and no stale answer, and records the RPC err
   assert.equal(out.diagnostic, "agy acp error code -32603 on session/prompt");
   assert.ok(!JSON.stringify([out, rpc.events]).includes("SENTINEL"));
 });
+
+test("eager MCP permission counts servers of all four folders and of read_dirs (#243)", async (t) => {
+  const name = "mcp_foo_bar_baz";
+  for (const [folder, extra] of [[".agent", false], ["_agents", false], ["_agent", false], [".agents", true]] as const) {
+    const fake = await harness(t, { mcpList: ["foo"],
+      turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+    const dir = extra ? join(fake.cwd, "extra") : fake.cwd;
+    await mkdir(join(dir, folder), { recursive: true });
+    await writeFile(join(dir, folder, "mcp_config.json"), JSON.stringify({ mcpServers: { foo_bar: {} } }));
+    await (await fake.start({ child_mcp: ["foo"], ...(extra && { read_dirs: [dir] }) })).done;
+    const reply = (await fake.transcript()).find((line) => line.permission === name)?.reply;
+    assert.equal(reply?.result?.outcome?.optionId, "deny", folder);
+  }
+});
+
+test("a trusted checkout's mcp_config.json that is a FIFO or too large fails discovery, and the run still ends (#243)", { skip: !procFd, timeout: 20_000 }, async (t) => {
+  for (const kind of ["fifo", "large"]) {
+    const name = "mcp_foo_get_info";
+    const fake = await harness(t, { mcpList: ["foo"],
+      turns: [{ permissions: [{ name, kind: "other", rawInput: { toolSummary: "summary" }, bareUpdate: true }] }] });
+    const file = join(fake.cwd, ".agent", "mcp_config.json");
+    await mkdir(join(file, ".."));
+    if (kind === "fifo") await promisify(execFile)("mkfifo", [file]);
+    else await writeFile(file, " ".repeat(1024 * 1024 + 1));
+    await (await fake.start({ child_mcp: ["foo"] })).done;
+    const reply = (await fake.transcript()).find((line) => line.permission === name)?.reply;
+    assert.equal(reply?.result?.outcome?.optionId, "deny", kind);
+  }
+});
