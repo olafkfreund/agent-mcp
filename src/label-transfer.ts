@@ -72,7 +72,7 @@ export async function importLabels(stateDir: string, routing: Routing, input: As
   // The header is read in the loop too: leaving a loop is what closes the input.
   for await (const raw of linesOf(input)) {
     if (!newest) {
-      const header = parsed(raw ?? "");
+      const header = parsed(raw === undefined || Buffer.byteLength(raw) >= MAX_RECORD ? "" : raw);
       if (header?.agent_mcp_labels !== 1) throw new PolicyError("not_a_label_export", "the input has no label export header");
       if (header.ladder !== ladderHash(routing)) throw new PolicyError("ladder_mismatch", "the labels are for another ladder");
       // shortcut: a `runs label` that lands between this read and an append can lose to an older imported line, lock the log if that ever matters

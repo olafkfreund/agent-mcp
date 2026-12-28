@@ -2229,3 +2229,13 @@ test("a cancelled wait for a finished run is forgotten, the others are woken onc
   assert.deepEqual(await Promise.all(kept.map(({ arrived }) => arrived)), [undefined, undefined]);
   assert.equal(waiters.size(), 0);
 });
+
+test("a poll that ends without a finished run leaves no waiter behind (#246)", { timeout: 20_000 }, async (t) => {
+  const server = await setup(t, { fakes: [fake("claude", { args: ["--sleep", "60000"] })], serve: { logWaiters: true } });
+  const { run_id } = await server.call("run_start", server.request("claude"));
+  const status = await server.call("run_status", { run_id, wait_s: 1, until: "any" });
+  assert.equal(status.state, "running");
+  const waiting = () => server.stderr().match(/waiting polls: \d+/g) ?? [];
+  while (waiting().length < 2) await sleep(25);
+  assert.deepEqual(waiting(), ["waiting polls: 1", "waiting polls: 0"]);
+});

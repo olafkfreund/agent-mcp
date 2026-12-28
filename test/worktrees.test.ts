@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
@@ -14,7 +14,7 @@ import { checkWorktreeBase, cleanConfirmed, cleanWorktrees, createWorktree, type
 import { acquireLock, snapshot } from "../src/policy.ts";
 import { processIdentity, selfOwner } from "../src/owner.ts";
 import { scanTrees } from "../src/process-scan.ts";
-import { capture, compare, writeRestoreMd } from "../src/worktree-patches.ts";
+import { capture, compare, returnLinks, takeLinks, writeRestoreMd } from "../src/worktree-patches.ts";
 import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 
 const exec = promisify(execFile);
@@ -2198,14 +2198,20 @@ test("cleanup confirm: placed links are put back when the worktree can't be remo
 });
 
 test("cleanup confirm: a placed link that can't be put back is named", { skip: !linux || process.getuid?.() === 0 }, async (t) => {
-  const { path, args } = await linkedTree(t);
-  // Git empties the worktree, `web/` too, then can't delete the folder itself.
+  const { path, args, links, targets } = await linkedTree(t);
   const parent = dirname(path);
-  const { items } = await cleanWorktrees(args);
-  const result = await cleanConfirmed({ ...args, token: items, hooks: { afterCheck: () => chmod(parent, 0o555) } });
-  await chmod(parent, 0o755);
-  assert.deepEqual(result.removed, []);
-  assert.match(result.failures[0].reason, /^git worktree remove failed: .*; links not put back: web\/linked$/);
+  const confirm = async (hook: "afterCheck" | "afterUnlink") => {
+    const { items } = await cleanWorktrees(args);
+    const result = await cleanConfirmed({ ...args, token: items, hooks: { [hook]: () => chmod(parent, 0o555) } });
+    await chmod(parent, 0o755);
+    assert.deepEqual(result.removed, []);
+    return result.failures[0]!.reason;
+  };
+  // Without a private folder no link is taken, so git is not even asked (#246).
+  assert.equal(await confirm("afterCheck"), "could not remove a placed link");
+  assert.deepEqual(await links(), targets);
+  // Git empties the worktree, `web/` too, then can't delete the folder itself.
+  assert.match(await confirm("afterUnlink"), /^git worktree remove failed: .*; links not put back: .*web\/linked; put them back/);
 });
 
 /** One worktree with an untouched ignored copy and link, and one untracked file. */
@@ -2395,7 +2401,7 @@ test("recovery puts no link through a folder that was replaced, and keeps the cl
   await symlink(outside, join(path, "web"));
 
   const result = await cleanConfirmed({ ...args, token: (await cleanWorktrees(args)).items });
-  assert.match(result.failures[0]!.reason, /web\/linked is gone or was replaced/);
+  assert.match(result.failures[0]!.reason, /links not put back: web\/linked; put them back/);
   assert.deepEqual([await readdir(outside), (await records()).map((name) => name.startsWith(".pruning-linked00-1-"))], [[], [true]]);
 
   await rm(join(path, "web"));
@@ -2551,4 +2557,269 @@ test("a restore check that hangs during a confirmed cleanup puts the worktree ba
   assert.match(result.refused ?? "", /work can't be saved exactly/);
   assert.deepEqual(result.removed, []);
   assert.equal(await readFile(join(made.path, "work.txt"), "utf8"), "work");
+});
+
+/** linkedTree() with the token of its one removal, a folder outside it, and what is in the folders beside the worktree. */
+async function takenTree(t: TestContext) {
+  const tree = await linkedTree(t);
+  const outside = join(tree.root, "outside");
+  await mkdir(outside);
+  const { items: token } = await cleanWorktrees(tree.args);
+  const beside = async () => (await readdir(dirname(tree.path))).filter((name) => name.startsWith(".agent-mcp-links-"));
+  const recover = async () => cleanConfirmed({ ...tree.args, token: (await cleanWorktrees(tree.args)).items });
+  /** Puts a link to `outside` where the folder `at` was. The result puts the folder back. */
+  const swap = async (at: string) => {
+    await rename(at, `${at}-aside`);
+    await symlink(outside, at);
+    return async () => { await rm(at); await rename(`${at}-aside`, at); };
+  };
+  const once = (act: () => Promise<unknown>) => { let ran = false; return async () => { if (!ran) { ran = true; await act(); } }; };
+  return { ...tree, outside, token, beside, recover, swap, once };
+}
+
+test("a file or folder that took a link's place just before the removal survives, and the worktree stays (#246)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const { path, args, targets, token, beside, records, once } = await takenTree(t);
+  const place = join(path, "linked");
+  let result = await cleanConfirmed({ ...args, token, hooks: { beforeTake: once(async () => {
+    await rm(place);
+    await writeFile(place, "my work");
+  }) } });
+  assert.deepEqual([result.removed, result.failures.length, result.leftClaims], [[], 1, []]);
+  assert.match(result.failures[0]!.reason, /could not remove a placed link/);
+  assert.equal(await readFile(place, "utf8"), "my work");
+  assert.equal(await readlink(join(path, "web", "linked")), targets[1]);
+  assert.deepEqual([await beside(), await records(), await journals(args.stateDir)], [[], ["linked00-1.json"], []]);
+
+  await rm(place);
+  await symlink(targets[0], place);
+  result = await cleanConfirmed({ ...args, token: (await cleanWorktrees(args)).items, hooks: { beforeTake: once(async () => {
+    await rm(place);
+    await mkdir(place);
+    await writeFile(join(place, "work.txt"), "my work");
+  }) } });
+  // A folder cannot be put back without the risk of replacing something, so it stays where the message says.
+  const at = /what stood there is now (\S+)\)/.exec(result.failures[0]!.reason)![1]!;
+  assert.equal(await readFile(join(at, "work.txt"), "utf8"), "my work");
+  assert.equal(await readlink(join(path, "web", "linked")), targets[1]);
+  assert.equal(result.leftClaims.length, 1);
+});
+
+test("links are neither taken from nor put into a folder that was swapped (#246)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  for (const at of ["web", "."]) {
+    const { path, args, targets, links, token, outside, records, swap, once } = await takenTree(t);
+    await mkdir(join(outside, "web"));
+    for (const name of ["linked", "web/linked"]) await writeFile(join(outside, name), "not agent-mcp's");
+    let back = async () => {};
+    const result = await cleanConfirmed({ ...args, token, hooks: {
+      afterUnlink: once(async () => { back = await swap(join(path, at)); }),
+    } });
+    assert.deepEqual(result.removed, [], at);
+    assert.match(result.failures[0]!.reason, /links not put back: .*web\/linked/, at);
+    assert.deepEqual((await readdir(outside)).sort(), ["linked", "web"], at);
+    for (const name of ["linked", "web/linked"]) assert.equal(await readFile(join(outside, name), "utf8"), "not agent-mcp's", at);
+    await back();
+    assert.equal((await records()).some((name) => name.startsWith(".pruning-")), true, at);
+    // The journal's owner is this live process, so the recovery is tried again only with another owner.
+    const [journal] = await journals(args.stateDir);
+    const file = join(args.stateDir, "worktree-patches", journal!, "journal.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify({ ...saved, owner: { ...saved.owner, pid: 2 ** 22 + 1 } }));
+    const again = await cleanConfirmed({ ...args, token: (await cleanWorktrees(args)).items });
+    assert.deepEqual([again.refused, again.failures], [undefined, []], at);
+    assert.deepEqual([await links(), await records()], [targets, ["linked00-1.json"]], at);
+  }
+});
+
+test("a swap right before a link is taken removes nothing outside (#246)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const { path, args, targets, token, outside, swap } = await takenTree(t);
+  await symlink(targets[1], join(outside, "linked"));
+  const { ino } = await lstat(join(outside, "linked"));
+  let taken = 0;
+  let back = async () => {};
+  const result = await cleanConfirmed({ ...args, token, hooks: {
+    beforeTake: async () => { if (++taken === 2) back = await swap(join(path, "web")); },
+  } });
+  assert.deepEqual(result.removed, []);
+  // By inode: an undo could have made an equal link again.
+  assert.equal((await lstat(join(outside, "linked"))).ino, ino);
+  await back();
+  assert.deepEqual([await readlink(join(path, "linked")), await readlink(join(path, "web", "linked"))], targets);
+});
+
+for (const hook of ["beforeTake", "afterTake", "afterVerify", "afterUnlink"]) {
+  test(`a confirm killed at ${hook} gets every link back (#246)`, { skip: !linux, timeout: 60_000 }, async (t) => {
+    const { args, links, targets, token, beside, recover, records } = await takenTree(t);
+    await killConfirm({ ...args, token }, hook);
+    const result = await recover();
+    assert.deepEqual([result.refused, result.failures], [undefined, []]);
+    assert.deepEqual([await links(), await records(), await beside()], [targets, ["linked00-1.json"], []]);
+  });
+}
+
+test("recovery goes on after a link it cannot put back, and finishes on the next try (#246)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const { root, path, args, links, targets, token, beside, recover, records } = await takenTree(t);
+  await killConfirm({ ...args, token }, "afterUnlink");
+  // The first link in the list is the one in web/.
+  const [journal] = await journals(args.stateDir);
+  const list = join(args.stateDir, "worktree-patches", journal!, "links-linked00-1");
+  await writeFile(list, JSON.stringify(JSON.parse(await readFile(list, "utf8")).reverse()));
+  await rename(join(path, "web"), join(root, "web-aside"));
+  const first = await recover();
+  assert.match(first.failures[0]!.reason, /links not put back: web\/linked; put them back or repair their folders, then run `worktree clean` again/);
+  assert.equal(await readlink(join(path, "linked")), targets[0]);
+  await rename(join(root, "web-aside"), join(path, "web"));
+  assert.deepEqual((await recover()).failures, []);
+  assert.deepEqual([await links(), await records(), await beside()], [targets, ["linked00-1.json"], []]);
+});
+
+test("recovery returns a foreign file a crash left aside, also one put back halfway (#246)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  for (const state of ["aside", "halfway", "taken"] as const) {
+    const { path, args, token, beside, recover } = await takenTree(t);
+    await killConfirm({ ...args, token }, "afterTake");
+    const kept = join(dirname(path), (await beside())[0]!, "0");
+    const place = join(path, "linked");
+    await rm(kept);
+    await writeFile(kept, "my work");
+    if (state === "halfway") await link(kept, place);
+    if (state === "taken") await writeFile(place, "newer work");
+    const result = await recover();
+    if (state === "taken") {
+      assert.ok(result.failures[0]!.reason.includes(`what stood there is now ${kept}`));
+      assert.deepEqual([await readFile(kept, "utf8"), await readFile(place, "utf8")], ["my work", "newer work"]);
+      await rm(kept);
+      assert.deepEqual((await recover()).failures, []);
+      assert.equal(await readFile(place, "utf8"), "newer work");
+    } else {
+      assert.deepEqual(result.failures, [], state);
+      assert.equal(await readFile(place, "utf8"), "my work", state);
+    }
+    assert.deepEqual(await beside(), [], state);
+  }
+});
+
+test("a recovery is refused when the links it would put back changed since its preview (#246)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const { path, args, token, beside, records } = await takenTree(t);
+  await killConfirm({ ...args, token }, "afterTake");
+  const [journal] = await journals(args.stateDir);
+  const list = join(args.stateDir, "worktree-patches", journal!, "links-linked00-1");
+  const bytes = await readFile(list);
+  const { items } = await cleanWorktrees(args);
+  const refused = async (what: string) => {
+    const result = await cleanConfirmed({ ...args, token: items });
+    assert.deepEqual(result.failures.map(({ reason }) => reason), ["journal changed"], what);
+    assert.equal((await records()).some((name) => name.startsWith(".pruning-")), true, what);
+  };
+  await rm(list);
+  await refused("list removed");
+  await writeFile(list, "[]");
+  await refused("list replaced");
+  await writeFile(list, bytes);
+  const kept = join(dirname(path), (await beside())[0]!, "0");
+  const target = await readlink(kept);
+  await rm(kept);
+  await refused("entry removed");
+  await writeFile(kept, "other");
+  await refused("entry replaced under its name");
+  await rm(kept);
+  await symlink(target, kept);
+  const fresh = (await cleanWorktrees(args)).items;
+  assert.deepEqual((await cleanConfirmed({ ...args, token: fresh })).failures, []);
+});
+
+test("journals of 0.3.0, without a list or with a patch folder of that name, are still recovered (#246)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  for (const folder of [false, true]) {
+    const { path, args, targets, token, recover, records } = await takenTree(t);
+    await killConfirm({ ...args, token }, "afterClaim");
+    const [journal] = await journals(args.stateDir);
+    if (folder) await mkdir(join(args.stateDir, "worktree-patches", journal!, "links-linked00-1"));
+    const result = await recover();
+    assert.deepEqual(result.failures, []);
+    assert.deepEqual(await records(), ["linked00-1.json"]);
+    assert.equal(await readlink(join(path, "linked")), targets[0]);
+  }
+});
+
+test("a journal of 0.3.1, with a list and no private folder, gets its links back (#246)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { args, links, targets, token, recover, records, path, beside } = await takenTree(t);
+  await killConfirm({ ...args, token }, "afterUnlink");
+  for (const name of await beside()) await rmdir(join(dirname(path), name));
+  assert.deepEqual((await recover()).failures, []);
+  assert.deepEqual([await links(), await records()], [targets, ["linked00-1.json"]]);
+});
+
+test("a swapped folder higher up is not followed, neither to take a link nor to return it (#246)", { skip: !linux }, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-mcp-swap-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [tree, outside, held] = [join(root, "tree"), join(root, "outside"), join(root, "held")];
+  for (const top of [join(tree, "a"), outside]) {
+    await mkdir(join(top, "b"), { recursive: true });
+    await symlink("target", join(top, "b", "linked"));
+  }
+  const placed = [{ path: "a/b/linked", link: "target" }];
+  const swap = async () => { await rename(join(tree, "a"), join(root, "aside")); await symlink(outside, join(tree, "a")); };
+  await assert.rejects(takeLinks(tree, placed, held, { beforeTake: swap }), /moved or replaced/);
+  assert.equal(await readlink(join(outside, "b", "linked")), "target");
+  await rm(join(outside, "b", "linked"));
+  assert.deepEqual(await returnLinks(tree, placed, held), ["a/b/linked"]);
+  assert.deepEqual(await readdir(join(outside, "b")), []);
+});
+
+test("off Linux a worktree whose links git shows as untracked is kept (#246)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { args, token, links, targets } = await takenTree(t);
+  const real = Object.getOwnPropertyDescriptor(process, "platform")!;
+  t.after(() => { Object.defineProperty(process, "platform", real); });
+  Object.defineProperty(process, "platform", { ...real, value: "darwin" });
+  const { entries, items } = await cleanWorktrees(args);
+  assert.deepEqual([entries[0]?.why, items], ["links git shows as untracked; ignore them or remove them by hand", []]);
+  assert.match((await cleanConfirmed({ ...args, token })).refused!, /links git shows as untracked/);
+  assert.deepEqual(await links(), targets);
+});
+
+test("a private folder that is swapped is not followed, neither to delete nor to put back (#246)", { skip: !linux }, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-mcp-held-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [tree, outside, held] = [join(root, "tree"), join(root, "outside"), join(root, "held")];
+  await mkdir(tree);
+  await mkdir(outside);
+  await symlink("target", join(tree, "linked"));
+  await symlink("target", join(outside, "0"));
+  const { ino } = await lstat(join(outside, "0"));
+  const placed = [{ path: "linked", link: "target" }];
+  await takeLinks(tree, placed, held, { afterVerify: async () => {
+    await rename(held, join(root, "aside"));
+    await symlink(outside, held);
+  } });
+  assert.equal((await lstat(join(outside, "0"))).ino, ino);
+  assert.deepEqual(await readdir(join(root, "aside")), []);
+  assert.deepEqual(await returnLinks(tree, placed, held), [held]);
+  assert.deepEqual([(await lstat(join(outside, "0"))).ino, await readdir(tree)], [ino, []]);
+});
+
+test("the worktree that is checked is the one whose links are taken, also behind a swapped parent (#246)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { root, path, args, token, links, targets } = await takenTree(t);
+  // The same path below another parent, with equal links but no worktree of ours.
+  const parent = dirname(path);
+  const other = join(root, "other");
+  await mkdir(join(other, basename(path), "web"), { recursive: true });
+  for (const [i, name] of ["linked", "web/linked"].entries()) await symlink(targets[i]!, join(other, basename(path), name));
+  const result = await cleanConfirmed({ ...args, token, hooks: { afterCheck: async () => {
+    await rename(parent, `${parent}-aside`);
+    await symlink(other, parent);
+  } } });
+  assert.deepEqual([result.removed, result.failures.length], [[], 1]);
+  assert.deepEqual((await readdir(join(other, basename(path)))).sort(), ["linked", "web"]);
+  await rm(parent);
+  await rename(`${parent}-aside`, parent);
+  assert.deepEqual(await links(), targets);
+});
+
+test("a journal whose saved list cannot be read is only listed as kept (#246)", { skip: !linux || process.getuid?.() === 0, timeout: 30_000 }, async (t) => {
+  const { args, token } = await takenTree(t);
+  await killConfirm({ ...args, token }, "afterUnlink");
+  const [journal] = await journals(args.stateDir);
+  const list = join(args.stateDir, "worktree-patches", journal!, "links-linked00-1");
+  await chmod(list, 0);
+  const { entries, items } = await cleanWorktrees(args);
+  await chmod(list, 0o600);
+  assert.deepEqual([entries.map(({ outcome }) => outcome), items], [["kept"], []]);
 });

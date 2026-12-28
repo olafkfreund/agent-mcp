@@ -2729,3 +2729,13 @@ exec ${quote(process.execPath)} ${quote(fakeBackend)} "$@"`);
   assert.ok(Object.keys(made.line.review).every((key) => ["run_id", "backend", "state", "reason", "error"].includes(key)), made.stdout);
   assert.deepEqual([made.line.review.backend, made.line.review.state], ["codex", "failed"], made.stdout);
 });
+
+test("install links Codex skills into the folder Codex reads for a CODEX_HOME with link/.. (#246)", async (t) => {
+  const { root, env, run, skills } = await installing(t);
+  await mkdir(join(root, "real", "sub"), { recursive: true });
+  for (const name of ["real", "text"]) await mkdir(join(root, name, "skills"), { recursive: true });
+  await symlink(join(root, "real", "sub"), join(root, "text", "link"));
+  await run("codex", { yes: true, env: { ...env, CODEX_HOME: `${root}/text/link/..` } });
+  assert.equal(await readlink(join(root, "real", "skills", "agent-mcp-delegate")), join(skills, "agent-mcp-delegate"));
+  assert.deepEqual(await readdir(join(root, "text", "skills")), []);
+});

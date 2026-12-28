@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -450,6 +450,19 @@ test("Claude reads CLAUDE_CONFIG_DIR instead of HOME when it is set", { timeout:
   await claudeJson(directory, fake.cwd, { mcpServers: { named: server("dir") } });
   await (await fake.start({ child_mcp: ["named"], env: { ...fake.spec.env, CLAUDE_CONFIG_DIR: directory } })).done;
   assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: { named: server("dir") } });
+});
+
+test("Claude's servers come from the folder Claude itself takes for link/.. (#246)", { timeout: 20_000 }, async (t) => {
+  const fake = await harness(t);
+  const [real, text] = [join(fake.cwd, "real"), join(fake.cwd, "text")];
+  await mkdir(join(real, "sub"), { recursive: true });
+  await mkdir(text);
+  await symlink(join(real, "sub"), join(text, "link"));
+  await claudeJson(real, fake.cwd, { mcpServers: { named: server("real") } });
+  await claudeJson(text, fake.cwd, { mcpServers: { named: server("text") } });
+  // Claude 2.1.358 lists the servers of `text` for this path: it drops `link/..` before the link is followed.
+  await (await fake.start({ child_mcp: ["named"], env: { ...fake.spec.env, CLAUDE_CONFIG_DIR: `${text}/link/..` } })).done;
+  assert.deepEqual(JSON.parse(await fake.read("mcp-seen")), { mcpServers: { named: server("text") } });
 });
 
 test("Claude refuses a server outside user and local scope, before spawning", { timeout: 20_000 }, async (t) => {

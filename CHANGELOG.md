@@ -14,6 +14,14 @@
 - Changed: a repository that git refuses to read, such as one of another user, is now refused with
   `project_policy_invalid`. Before, the run went ahead without the project's policy. A Claude run whose checkout git cannot
   name, and a Codex exec run when git does not answer, no longer start (#245).
+- `worktree clean` no longer deletes a file that took a placed link's place during the cleanup, and does not follow a folder
+  that was moved or replaced meanwhile. A link it cannot put back is named, the others are put back, and the next run
+  tries again (#246).
+- A confirmed recovery is refused when the links it would put back changed after the preview (#246).
+- Changed: on macOS `worktree clean` keeps a worktree with placed links that git does not ignore. Ignore the links, or
+  remove them by hand (#246).
+- Skills for Codex are read from the right folder when `CODEX_HOME` has a `..` after a link (#246).
+- `runs labels import` checks the size of the first line in bytes, like the other lines (#246).
 
 ## 0.3.1 — 2026-12-27
 

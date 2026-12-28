@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, lstatSync } from "node:fs";
-import { copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, utimes } from "node:fs/promises";
+import { constants, createReadStream, lstatSync } from "node:fs";
+import { copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, utimes } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { putBackFile } from "./cleanup.ts";
 import { gitEnv } from "./git-env.ts";
 import { GIT_SAFE, gitLimits, OFFLINE } from "./policy.ts";
 
@@ -49,8 +50,85 @@ export async function digest(path: string | Buffer) {
 export type Placed = { path: string; link?: string; sha256?: string };
 
 /** Whether the folder of `path` is the tree's own. A parent swapped for a link would lead outside the worktree. */
-export const parentInTree = async (tree: string, path: string) =>
+const parentInTree = async (tree: string, path: string) =>
   await realpath(dirname(join(tree, path))) === join(await realpath(tree), dirname(path));
+
+/**
+ * Runs `act` with a path to the folder of `path` that stays on that folder when its name is swapped for something else.
+ * `root` is the tree's real path from before its identity was checked. Linux only: elsewhere it always throws (#246).
+ */
+async function inFolderOf(root: string, path: string, act: (dir: string) => Promise<void>): Promise<void> {
+  const folder = join(root, dirname(path));
+  const handle = await open(folder, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const dir = `/proc/self/fd/${handle.fd}`;
+    const check = async () => { if (await readlink(dir) !== folder) throw new Error("the folder was moved or replaced"); };
+    await check();
+    await act(dir);
+    await check();
+  } finally { await handle.close(); }
+}
+
+/** Runs `act` with a path to the private folder `held` that stays on that folder, and refuses a link in its place. */
+async function inHeld<T>(held: string, act: (dir: string) => Promise<T>): Promise<T> {
+  const handle = await open(held, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { return await act(`/proc/self/fd/${handle.fd}`); } finally { await handle.close(); }
+}
+
+export type TakeHooks = { beforeTake?: () => unknown; afterTake?: () => unknown; afterVerify?: () => unknown };
+
+/**
+ * Deletes the placed `links` of a tree. Each is first renamed into the new private folder `held`, under its number, and
+ * checked there: a file put in its place a moment ago is not deleted. Throws at the first problem (#246).
+ */
+export async function takeLinks(root: string, links: Placed[], held: string, hooks: TakeHooks = {}): Promise<void> {
+  await mkdir(held, { mode: 0o700 });
+  await inHeld(held, async (inside) => {
+    for (const [i, { path, link }] of links.entries()) {
+      const taken = join(inside, String(i));
+      await hooks.beforeTake?.();
+      await inFolderOf(root, path, (dir) => rename(join(dir, basename(path)), taken));
+      await hooks.afterTake?.();
+      if (!(await readlink(taken, "buffer")).equals(Buffer.from(link!))) throw new Error("not the placed link");
+      await hooks.afterVerify?.();
+      await unlink(taken);
+    }
+  });
+}
+
+/**
+ * Undoes takeLinks(), also one that a crash cut short, and replaces nothing. Returns the links it could not put back, with
+ * the path of an entry that stays in `held`; empty when all is done, and `held` is gone then.
+ */
+export async function returnLinks(root: string, links: Placed[], held: string): Promise<string[]> {
+  const present = (path: string) => lstat(path).then(() => true, () => false);
+  if (!await present(held)) return await putBack(undefined);
+  try {
+    const left = await inHeld(held, putBack);
+    if (left.length) return left;
+  } catch { return [held]; } // Not our folder, so nothing in it is touched.
+  return await rmdir(held).then(() => [], (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? [] : [held]);
+
+  async function putBack(inside: string | undefined): Promise<string[]> {
+    const left: string[] = [];
+    for (const [i, { path, link }] of links.entries()) {
+      const taken = inside && join(inside, String(i));
+      try {
+        await inFolderOf(root, path, async (dir) => {
+          const at = join(dir, basename(path));
+          if (taken && await present(taken)) {
+            if ("left" in await putBackFile(taken, at)) throw new Error("its place is taken, or it is a folder");
+          } else if (link !== undefined) {
+            await symlink(link, at).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+          }
+        });
+      } catch {
+        left.push(taken && await present(taken) ? `${path} (what stood there is now ${join(held, String(i))})` : path);
+      }
+    }
+    return left;
+  }
+}
 
 /** The paths of the entries that are still as agent-mcp placed them. Any error means an entry is not. */
 export async function untouched(tree: string, placed: Placed[]): Promise<string[]> {

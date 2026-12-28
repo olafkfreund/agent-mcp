@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
@@ -11,10 +11,23 @@ export const absolutePath = z.string().regex(/^(\/|~(\/|$))/, "must be an absolu
 const isCommand = (path: string): boolean => !path.includes("/") || isAbsolute(path) || path.startsWith("~/");
 const commandRule = "must be a command name or an absolute path";
 
+/**
+ * An absolute path with the part up to its last `..` resolved as the system does it: join() drops `link/..` before the
+ * link is followed. A part that does not exist stays as written (#246).
+ */
+const followed = (path: string): string => {
+  const parts = path.split("/");
+  const end = parts.lastIndexOf("..") + 1;
+  if (!end || !isAbsolute(path)) return path;
+  // Not realpathSync(): without .native it drops `link/..` too.
+  try { return join(realpathSync.native(parts.slice(0, end).join("/")), ...parts.slice(end)); } catch { return path; }
+};
+
 export const skillDirectory = (backend: string, env: NodeJS.ProcessEnv): string => {
   const home = env.HOME || homedir();
-  if (backend === "codex") return join(env.CODEX_HOME || join(home, ".codex"), "skills");
+  if (backend === "codex") return join(env.CODEX_HOME ? followed(env.CODEX_HOME) : join(home, ".codex"), "skills");
   if (backend === "agy") return join(home, ".gemini", "config", "skills");
+  // Claude itself drops `link/..`, so join() finds its folder (checked on 2.1.358, #246).
   return join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills");
 };
 

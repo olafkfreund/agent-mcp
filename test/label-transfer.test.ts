@@ -182,6 +182,12 @@ test("label transfer: an endless line is refused or dropped without being kept",
   await assert.rejects(importLabels(state(t), routing, endless(""), now), refused("not_a_label_export"));
   // A real header, padded past the limit, is no header.
   await assert.rejects(importLabels(state(t), routing, endless((await header(t)).padEnd(MAX_RECORD)), now), refused("not_a_label_export"));
+  // The limit is in bytes, also for a header with few characters (#246).
+  const wide = JSON.stringify({ ...JSON.parse(await header(t)), note: "\u20ac".repeat(MAX_RECORD / 3) });
+  assert.ok(wide.length < MAX_RECORD && Buffer.byteLength(wide) > MAX_RECORD);
+  for (const input of [[`${wide}\n`], [wide.slice(0, 600), wide.slice(600), "\n"]]) {
+    await assert.rejects(importLabels(state(t), routing, input, now), refused("not_a_label_export"));
+  }
   assert.ok(sent < 5, `${sent} chunks read`);
   assert.equal(closed, 2, "a refusal closes the input");
 });
