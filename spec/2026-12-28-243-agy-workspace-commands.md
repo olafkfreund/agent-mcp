@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 243
 intent: intent/2026-12-28-243-agy-workspace-commands.md
 ---
