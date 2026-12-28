@@ -80,8 +80,15 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: `node --test --test-name-pattern='#251' test/cli.test.ts` on the old code → 1 fail, `config.toml` in the link's folder has no entry
+- 1: 53f083a
+- 1: `node --test test/cli.test.ts` → 91 pass, 0 fail
+- 2: 53f083a
+- O1: `node --test --test-name-pattern='install' test/cli.test.ts` → 13 pass, 0 fail
+- O2: `node --test` over every test file, in five parallel parts → 1567 pass, 0 fail, 1 skipped
+- O2: `oxlint --type-aware --deny-warnings src test scripts` and both `tsc --noEmit` checks → exit 0
 
 ## Review triage
 
-None yet.
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 the regression test results are not recorded in the plan => fixed (plan/2026-12-28-251-install-codex-home.md)
