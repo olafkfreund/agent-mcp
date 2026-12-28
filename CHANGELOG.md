@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 — 2026-12-28
+
+Fixes for hanging git commands and for `worktree clean`.
 
 - A routed run that ended in the queue no longer counts as an attempt and needs no label. `runs label` and `runs next` on
   it answer `run_not_started`, and a routed retry naming it is refused with `escalated_from_not_started` (#244).
