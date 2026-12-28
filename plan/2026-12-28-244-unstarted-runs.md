@@ -124,3 +124,6 @@ Round 1 reviewed the first draft, which also held the git limits.
 - codex-plan r1 F4 the diff timer can publish partial output => deferred: #245
 - codex-plan r1 F5 two callers read a killed probe as an ordinary no => deferred: #245
 - codex-plan r1 F6 the retry error depends on the record being kept => fixed (plan/2026-12-28-244-unstarted-runs.md)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 a damaged record without a known state is dropped as an attempt => fixed (src/states.ts, with a test)
+- codex-diff r1 F2 `runs label` on a never-started run without a rung says `not_routed` => fixed (src/runs.ts, with a test)

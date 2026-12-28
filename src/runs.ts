@@ -1929,8 +1929,8 @@ export class RunManager {
     if (!meta) throw new PolicyError("run_not_found", "unknown run id");
     if (!terminal(meta.state)) throw new PolicyError("run_not_finished", "only a finished run can be labelled");
     if (meta.refused) throw new PolicyError("run_refused", "a refused run cannot be labelled");
-    if (!meta.rung || !meta.work_class) throw new PolicyError("not_routed", "the run has no rung or work class");
     if (neverStarted(meta)) throw new PolicyError("run_not_started", "a run that never started needs no label");
+    if (!meta.rung || !meta.work_class) throw new PolicyError("not_routed", "the run has no rung or work class");
     // meta.reason is backend_failed on such a run; the classified code is on the result.
     if (outcome === "model-fail" && (meta.result?.error === "quota_exhausted" || meta.result?.error === "auth_required")) {
       throw new PolicyError("label_conflicts_with_failure", "the run ended for quota or sign-in, not the model; label it env-fail");

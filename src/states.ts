@@ -21,7 +21,7 @@ export const terminal = (state: RunState): state is FinalState =>
 
 /** Ended in the queue: it used no model, so it is no attempt and needs no label (#244). */
 export const neverStarted = (meta: { state: RunState; started_at?: unknown }): boolean =>
-  terminal(meta.state) && meta.started_at === undefined;
+  FINAL_STATES.has(meta.state) && meta.started_at === undefined;
 
 /** The limit a queued run waits on (#66). */
 export type WaitingOn = "global" | "backend" | "role" | "project";

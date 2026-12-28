@@ -6869,6 +6869,14 @@ for (const how of ["times out", "is cancelled"] as const) {
     const { groups } = await manager.routeReport({ since: Date.now() - 60_000, until: Date.now() + 60_000 });
     assert.deepEqual(groups.map(({ tasks, unlabelled, escalations }) => [tasks, unlabelled, escalations]), [[1, 0, 0]]);
 
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", retry, "meta.json"), "utf8")) as Meta;
+    // Off the ladder, so without a rung: the same answer.
+    await plantRecord(stateDir, "off-ladder", { ...meta, run_id: "off-ladder", root: "off-ladder", rung: undefined });
+    await assert.rejects(manager.label("off-ladder", "env-fail"), { reason: "run_not_started" });
+    // A damaged record without a known state does not show that the run ended.
+    await plantRecord(stateDir, "damaged", { ...meta, run_id: "damaged", created_at: meta.created_at + 1, state: undefined });
+    assert.equal((await manager.routeNext(first) as { reason?: string }).reason, "label_missing");
+
     // Once its record is gone nothing shows that it never started: it is an unknown id.
     await rm(join(stateDir, "runs", alone), { recursive: true });
     assert.equal((await dryStart(manager, { ...ask, escalated_from: alone })).reason, "label_missing");
