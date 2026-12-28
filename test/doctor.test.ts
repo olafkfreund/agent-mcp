@@ -226,3 +226,23 @@ esac
   const took = Date.now() - Number(await readFile(listed, "utf8"));
   assert.ok(took < 15_000, `${took} ms`);
 });
+
+test("doctor does not wait for a login check that ignores SIGTERM (#244)", { timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-mcp-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state") };
+  const binary = join(root, "codex");
+  const asked = join(root, "asked");
+  await writeFile(binary, `#!/bin/sh
+case "$*" in
+  --version) echo "codex-cli 0.178.0" ;;
+  "login status") trap '' TERM; date +%s%3N > '${asked}'; exec sleep 25 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const config = configSchema.parse({ backends: { codex: { binary } } });
+  const checks = await doctor({ config, adapters: backendAdapters(config), stateDir: join(root, "state"), backend: "codex", env, loginTimeoutMs: 1_000 });
+  const took = Date.now() - Number(await readFile(asked, "utf8"));
+  assert.ok(took < 15_000, `${took} ms`);
+  assert.equal(checks.find(({ check }) => check === "login")?.status, "warn", "no answer is not a login");
+});

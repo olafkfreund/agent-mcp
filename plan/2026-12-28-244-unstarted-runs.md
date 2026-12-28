@@ -100,11 +100,18 @@ Revert the commit. No stored format changes.
 
 ## Deviations
 
-None yet.
+- Step 1: the helper is in `src/states.ts`, not `src/runs.ts`, because `src/commands.ts` uses it too.
+- Step 2: `DoctorOptions` gained `loginTimeoutMs`, which only the test sets, like `herdrTimeoutMs`.
 
 ## Evidence
 
-None yet.
+- 1: `node --test test/runs.test.ts` → 385 pass, 0 fail
+- 1 red: `node --test --test-name-pattern='#244' test/runs.test.ts` → 2 fail, no rung for the retry (`label_missing`)
+- 2: `node --test test/doctor.test.ts` → pass, within the full run
+- 2 red: `node --test --test-name-pattern='login check that ignores' test/doctor.test.ts` → fail after 25 s without SIGKILL
+- 3: `node --test` on every other test file → 1140 pass, 0 fail, 1 skipped
+- O1: `node --test --test-name-pattern='#244' test/runs.test.ts` → pass, for a queue timeout and a cancel
+- O2: `node --test --test-name-pattern='login check that ignores' test/doctor.test.ts` → pass
 
 ## Review triage
 

@@ -540,7 +540,7 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
 `guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
-`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `escalated_from_not_started`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
 
 `invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
 repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
@@ -716,7 +716,9 @@ a dry run lists them in `reasons`; when only those are left, the refusal is `no_
 `label_missing`. A retry is refused with `routing_history_unreadable` while an unreadable run record without a label may
 be one of its attempts. A refused run is no attempt:
 a retry with a `route` that names one in `escalated_from` is refused with `escalated_from_refused`, so name the
-attempt itself; `runs next` on one is `run_refused`. One automatic retry of a task is admitted at a time: a second
+attempt itself; `runs next` on one is `run_refused`. A run that ended in the queue, without a `started_at`, is no attempt either and needs
+no label: such a retry is refused with `escalated_from_not_started` while its record is kept, and `runs next` and `runs label` on it are
+`run_not_started`. Name the attempt before it, or start without `escalated_from`. One automatic retry of a task is admitted at a time: a second
 one meanwhile is refused at once with `retry_in_progress`, so wait for the first and label it. This holds within one
 server only; two servers on one state directory can still both start a retry. A run without a `route` is in no task and keeps the plain
 link. Without a routing block
@@ -1136,7 +1138,7 @@ deadline exits nonzero with an error on stderr and no totals on stdout.
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`
 (#118). A task is one `root` and is in the window when its newest attempt is. Its start rung is the root
 attempt's own, or `unknown` once that attempt is neither retained nor labelled. Columns: `tasks`, `passes`,
-`model_failures`, `escalations`, `unlabelled` (attempts with no label) and `tokens` (`sum`, `observed_attempts`).
+`model_failures`, `escalations`, `unlabelled` (attempts with no label; a run that never started is no attempt) and `tokens` (`sum`, `observed_attempts`).
 `tokens` covers unlabelled attempts too, chained reviews included, while their run is retained.
 `runs pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K]` prints the pick with its
 floor and reasons; `runs next <id>` prints the rung a retry of that run's task would get, or why it stops.

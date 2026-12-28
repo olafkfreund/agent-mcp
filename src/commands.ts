@@ -23,7 +23,7 @@ import type { RunEvent } from "./backends/types.ts";
 import { parsed } from "./report.ts";
 import { readJson, readNewLines } from "./run-store.ts";
 import { backendAdapters } from "./backends/all.ts";
-import { BACKENDS, FINAL_STATES, KINDS, RUN_STATES, UNFINISHED, validId } from "./states.ts";
+import { BACKENDS, FINAL_STATES, KINDS, neverStarted, RUN_STATES, UNFINISHED, validId } from "./states.ts";
 import { cleanConfirmed, cleanWorktrees } from "./worktrees.ts";
 import { saveCleanupToken, useCleanupToken, type CleanupKind } from "./cleanup.ts";
 
@@ -408,7 +408,7 @@ async function listFilter(values: { backend?: string; kind?: string; since?: str
   const where = (meta: Meta): boolean => {
     if (since !== undefined && !(meta.created_at >= since)) return false;
     // What `runs label` accepts and has not had yet.
-    if (unlabelled && !(meta.rung && meta.work_class && !meta.label && !meta.refused && FINAL_STATES.has(meta.state))) return false;
+    if (unlabelled && !(meta.rung && meta.work_class && !meta.label && !meta.refused && FINAL_STATES.has(meta.state) && !neverStarted(meta))) return false;
     if (!here) return true;
     const belongs = here(meta);
     if (belongs === undefined) process.stderr.write(`agent-mcp runs list: left out ${meta.run_id}: its worktree record is unreadable\n`);
