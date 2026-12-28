@@ -538,12 +538,16 @@ See [guided setup](guided-setup.md) for confirmation and the CLI fallback.
 `role_backend_missing`, `model_not_allowed`, `quota_exhausted` (the backend reports its quota as used up, see
 [`quota_check`](config.md#quota_check)), `delegation_unenforced`,
 `mcp_allowlist_unenforced`, `invalid_permissions`, `guard_missing`,
-`guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`,
+`guard_unprobed`, `deadline_exceeded`, `server_exiting`, `preflight_failed`, `git_timeout`,
 `skill_not_allowed`, `skill_unknown`, `skill_untrusted`, `skills_too_large`, `below_floor`, `off_ladder`,
-`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
+`no_rung`, `routing_blocked`, `label_missing`, `escalated_from_refused`, `escalated_from_not_started`, `retry_in_progress`, `routing_history_unreadable`, `routing_unconfigured` (see [routing](#routing)).
 
 `invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
 repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
+
+`git_timeout` means that one git command did not answer in time. The limit is 60 seconds for a read or a diff, and 10
+minutes for `git worktree add` and for each of the snapshot's `git add` and `git write-tree`. The limits are fixed. A diff that takes longer is not stored, and `worktree clean`
+keeps a worktree it could not check in time.
 
 `session_busy` covers queued runs too, but only runs of the same server: a run of another server on the same session is
 not seen. A dry run does not check it. A run whose backend has ended no longer counts, so a follow-up can start at
@@ -551,8 +555,8 @@ once. If another run takes the session before the ended run is retried, that run
 
 An implement run's branch and index are checked again right before the backend starts, also before a retry. A run
 that waited while someone switched the worktree to a protected branch, detached its `HEAD` or staged changes ends
-as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or with `preflight_failed` if the check
-itself failed.
+as `failed` with `protected_branch`, `detached_head` or `staged_changes`, or with `git_timeout` or
+`preflight_failed` if the check itself failed.
 
 Every run, a chained review too, is checked again at the same moment for a disabled backend and a protected folder, by
 the newest config the server has loaded. It then ends as `failed` with `backend_unavailable`, `protected_path` or
@@ -614,7 +618,7 @@ so agent-mcp never removes them itself. First confirm that no agent-mcp server a
 
 **Verdict** (`reason` on a finished run): `exit_nonzero`, `backend_failed`,
 `backend_unverified`, `unsupported`, `denied_actions`, `empty_response`,
-`modified_workspace`, `branch_changed`, `head_moved`, `staged_changes`,
+`modified_workspace`, `branch_changed`, `head_moved`, `staged_changes`, `git_timeout`,
 `empty_diff`, `schema_mismatch`, `schema_timeout`, `cancelled`, `timed_out`, `server_exited`,
 `run_store_failed`, `agy_settings_changed`.
 
@@ -716,7 +720,9 @@ a dry run lists them in `reasons`; when only those are left, the refusal is `no_
 `label_missing`. A retry is refused with `routing_history_unreadable` while an unreadable run record without a label may
 be one of its attempts. A refused run is no attempt:
 a retry with a `route` that names one in `escalated_from` is refused with `escalated_from_refused`, so name the
-attempt itself; `runs next` on one is `run_refused`. One automatic retry of a task is admitted at a time: a second
+attempt itself; `runs next` on one is `run_refused`. A run that ended in the queue, without a `started_at`, is no attempt either and needs
+no label: such a retry is refused with `escalated_from_not_started` while its record is kept, and `runs next` and `runs label` on it are
+`run_not_started`. Name the attempt before it, or start without `escalated_from`. One automatic retry of a task is admitted at a time: a second
 one meanwhile is refused at once with `retry_in_progress`, so wait for the first and label it. This holds within one
 server only; two servers on one state directory can still both start a retry. A run without a `route` is in no task and keeps the plain
 link. Without a routing block
@@ -1136,7 +1142,7 @@ deadline exits nonzero with an error on stderr and no totals on stdout.
 `runs report --by route` groups routed tasks instead, by `backend`, `work_class`, `start_rung` and `pass_rung`
 (#118). A task is one `root` and is in the window when its newest attempt is. Its start rung is the root
 attempt's own, or `unknown` once that attempt is neither retained nor labelled. Columns: `tasks`, `passes`,
-`model_failures`, `escalations`, `unlabelled` (attempts with no label) and `tokens` (`sum`, `observed_attempts`).
+`model_failures`, `escalations`, `unlabelled` (attempts with no label; a run that never started is no attempt) and `tokens` (`sum`, `observed_attempts`).
 `tokens` covers unlabelled attempts too, chained reviews included, while their run is retained.
 `runs pick --backend B --work-class C [--domain D] [--tier T] [--role R] [--kind K]` prints the pick with its
 floor and reasons; `runs next <id>` prints the rung a retry of that run's task would get, or why it stops.

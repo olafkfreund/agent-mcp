@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { changedFiles, reviewDiff, REVIEW_DIFF_CAP } from "../src/diff.ts";
+import { captureDiff, changedFiles, diffSize, reviewDiff, REVIEW_DIFF_CAP } from "../src/diff.ts";
 import { git, snapshot } from "../src/policy.ts";
+import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 
 async function scratch(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "review-diff-"));
@@ -162,4 +163,43 @@ test("repository hooks and external diff scripts do not run", async (t) => {
   await writeFile(join(dir, "tracked"), "changed\n");
   assert.match(await reviewDiff(dir, "uncommitted"), /^\+changed$/m);
   assert.equal(existsSync(marker), false);
+});
+
+test("a diff stopped by the time limit is never stored, whatever its exit code (#245)", { timeout: 30_000 }, async (t) => {
+  const dir = await scratch(t);
+  const file = join(dir, "diff.patch");
+  const flood = "head -c 2000000 /dev/zero";
+  // Over 1 MiB in time: stored and marked. Also shows that the limit alone makes the difference below.
+  assert.equal(await captureDiff(["sh", "-c", flood], file), true);
+  assert.match(readFileSync(file, "utf8"), /diff truncated at 1 MiB\n$/);
+  await rm(file);
+  lowLimits(t, { read: 0 });
+  assert.equal(await captureDiff(["sh", "-c", "echo part"], file), true, "0 is no limit");
+  await rm(file);
+  lowLimits(t, { read: 500 });
+  for (const script of ["exec sleep 5", "echo part; sleep 5 & exit 0", `sleep 5 & exec ${flood}`]) {
+    const began = Date.now();
+    assert.equal(await captureDiff(["sh", "-c", script], file), false, script);
+    assert.ok(Date.now() - began < 3_000, script);
+    assert.deepEqual(readdirSync(dir), [], script);
+  }
+});
+
+test("a change list or diff size that comes after the limit is no answer (#245)", { timeout: 30_000 }, async (t) => {
+  const dir = await repo(t);
+  const before = await snapshot(dir);
+  await writeFile(join(dir, "tracked"), "changed\n");
+  const after = await snapshot(dir);
+  const file = join(await scratch(t), "diff.patch");
+  await writeFile(file, "diff");
+  assert.deepEqual(await diffSize(dir, before, after, file), { added: 1, deleted: 1, bytes: 4 });
+  lowLimits(t, { read: 500 });
+  for (const action of [HANG, LATE]) {
+    let restore = fakeGit(t, "--name-status", action);
+    await assert.rejects(changedFiles(dir, before, after), { reason: "git_timeout" });
+    restore();
+    restore = fakeGit(t, "--shortstat", action);
+    assert.equal(await diffSize(dir, before, after, file), undefined);
+    restore();
+  }
 });

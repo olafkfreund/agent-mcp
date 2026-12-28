@@ -1,10 +1,8 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { MAX_DENIALS, type Denial } from "./denials.ts";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { promisify } from "node:util";
 import type { z } from "zod";
 import type { Adapter, BackendInfo, BackendOutcome, Failure, RunEvent, RunHandle, RunSpec, Usage } from "./backends/types.ts";
 import { EVENT_UNHANDLED, UnsupportedError } from "./backends/types.ts";
@@ -12,7 +10,7 @@ import { fields as notifyFields, runOnFinish, type Fields } from "./notify.ts";
 import { reviewPrompt, roleContract } from "./roles.ts";
 import type { Config } from "./config.ts";
 import {
-  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, GIT_SAFE, LAUNCH_REFUSALS, PolicyError, versionAtLeast,
+  capFor, checkBranchAndIndex, checkDepth, checkGuards, checkProtected, checkWorkspace, childEnv, childMcp, effectiveRules, execGit, GIT_SAFE, LAUNCH_REFUSALS, PolicyError, versionAtLeast,
   IMAGES_LIMIT, resolveCwd, resolveModel, resolveImages, resolveReadDirs, resolveSkills, SCHEMA_LIMIT_MS, schemaMatch, scratchObjects, snapshot, verdict,
   type SchemaMatch, type Snapshot,
 } from "./policy.ts";
@@ -43,7 +41,7 @@ import {
 } from "./run-schemas.ts";
 import { atomicMeta, clearActive, isMissing, mapPool, markActive, missingFile, READ_CONCURRENCY, readJson, readNewLines, settleAll } from "./run-store.ts";
 import {
-  ACTIVE, eventType, FINAL_STATES, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
+  ACTIVE, eventType, FINAL_STATES, neverStarted, RUN_STATES, safeToolName, summary, terminal, toolName, UNFINISHED, validId, validWaiting,
 } from "./states.ts";
 import type { CleanupToken } from "./cleanup.ts";
 import { prune, pruneConfirmed, previewPrune, type PruneHooks, type PruneItem, type PruneResult, type PruneStore } from "./prune.ts";
@@ -303,15 +301,12 @@ function redactPrompt(value: unknown, prompt: string): unknown {
   return value;
 }
 
-const exec = promisify(execFile);
 const REPO_NOTE_MS = 2_000;
 
 async function repoNote(cwd: string): Promise<string | undefined> {
   const env = { ...gitEnv(), GIT_OPTIONAL_LOCKS: "0" };
-  const git = (...args: string[]) => exec("git", [...GIT_SAFE, ...args], {
-    cwd, env, timeout: REPO_NOTE_MS, killSignal: "SIGKILL",
-  });
-  const [{ stdout: branch }, { stdout: head }, { stdout: status }] = await Promise.all([
+  const git = (...args: string[]) => execGit([...GIT_SAFE, ...args], { cwd, env }, REPO_NOTE_MS);
+  const [branch, head, status] = await Promise.all([
     git("rev-parse", "--abbrev-ref", "HEAD"),
     git("rev-parse", "--short", "HEAD"),
     git("status", "--porcelain=v1", "-z", "--untracked-files=all"),
@@ -1373,7 +1368,8 @@ export class RunManager {
           const logged = echoesImage(run.spec, String(error)) ? new Error(IMAGE_ECHO) : error;
           run.writes = run.writes.finally(() => debugLog(this.stateDir, "adapter", logged, run.meta.run_id, run.originalPrompt));
           outcome = emptyOutcome("failed", error instanceof UnsupportedError
-            ? `unsupported: ${error.message}` : error instanceof Error ? error.message : undefined);
+            ? `unsupported: ${error.message}` : error instanceof PolicyError && LAUNCH_REFUSALS.includes(error.reason)
+            ? error.reason : error instanceof Error ? error.message : undefined);
           outcome.usage = run.lastUsage;
           if (outcome.error) record({ t: this.now(), type: "error", text: outcome.error });
         }
@@ -1844,6 +1840,9 @@ export class RunManager {
     const parent = await this.readRecord(escalated_from, unreadable);
     // A refused run never started, so it is no attempt; a run without a route is in no task and keeps its plain link.
     if (routed && parent?.refused) throw new PolicyError("escalated_from_refused", "escalated_from names a refused run; name the attempt itself");
+    if (routed && parent && neverStarted(parent)) {
+      throw new PolicyError("escalated_from_not_started", "escalated_from names a run that never started; name the attempt before it, or leave it out");
+    }
     if (parent) return parent.root ?? parent.run_id;
     const line = (await readAll(this.stateDir)).find(({ run_id: id }) => id === escalated_from);
     if (!line && unreadable.length) throw historyUnreadable();
@@ -1869,7 +1868,7 @@ export class RunManager {
     // A dry run never creates the store, so it may not exist yet.
     const { records, unreadable } = await this.records().catch(noStore);
     for (const meta of records) {
-      if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id)) continue;
+      if (!meta || meta.refused || !meta.rung || !meta.work_class || logged.has(meta.run_id) || neverStarted(meta)) continue;
       lines.push({
         run_id: meta.run_id, root: meta.root ?? meta.run_id, attempt_at: new Date(meta.created_at).toISOString(),
         backend: meta.request.backend as RoutingBackend, rung: meta.rung, work_class: meta.work_class,
@@ -1904,6 +1903,7 @@ export class RunManager {
     const meta = await this.meta(id);
     if (!meta) throw new PolicyError("run_not_found", "unknown run id");
     if (meta.refused) throw new PolicyError("run_refused", "a refused run is no attempt");
+    if (neverStarted(meta)) throw new PolicyError("run_not_started", "a run that never started is no attempt");
     const { kind } = meta.request;
     const role = (meta.request.role ?? (kind === "implement" ? "worker" : kind === "review" ? "reviewer" : "explorer")) as Role;
     const floor = floorOf(routing, { role, kind, tier: meta.tier, domain: meta.domain });
@@ -1925,6 +1925,7 @@ export class RunManager {
     if (!meta) throw new PolicyError("run_not_found", "unknown run id");
     if (!terminal(meta.state)) throw new PolicyError("run_not_finished", "only a finished run can be labelled");
     if (meta.refused) throw new PolicyError("run_refused", "a refused run cannot be labelled");
+    if (neverStarted(meta)) throw new PolicyError("run_not_started", "a run that never started needs no label");
     if (!meta.rung || !meta.work_class) throw new PolicyError("not_routed", "the run has no rung or work class");
     // meta.reason is backend_failed on such a run; the classified code is on the result.
     if (outcome === "model-fail" && (meta.result?.error === "quota_exhausted" || meta.result?.error === "auth_required")) {

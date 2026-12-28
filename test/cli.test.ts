@@ -1314,7 +1314,7 @@ test("runs list filters by backend, kind, age, project and missing label before 
   await mkdir(join(project, "sub"), { recursive: true });
   await mkdir(join(stateDir, "worktrees"), { recursive: true });
   const real = await realpath(project);
-  const routed = { rung: "r1", work_class: "bugfix", created_at: now - 3 * 3_600_000 };
+  const routed = { rung: "r1", work_class: "bugfix", created_at: now - 3 * 3_600_000, started_at: now - 3 * 3_600_000 };
   const at = (cwd: string) => ({ request: { backend: "codex", kind: "ask", cwd } });
   // Newer than every match below, and more than the largest --limit.
   await Promise.all(Array.from({ length: 201 }, (_, i) => plant(`new-${i}`, { created_at: now - i })));
@@ -1322,6 +1322,7 @@ test("runs list filters by backend, kind, age, project and missing label before 
   await plant("open", routed);
   await plant("labelled", { ...routed, label: { outcome: "pass", at: now } });
   await plant("refused", { ...routed, state: "failed", refused: true });
+  await plant("unstarted", { ...routed, state: "timed_out", started_at: undefined });
   await plant("running", { ...routed, state: "running", finished_at: undefined, owner: { pid: process.pid, ...processIdentity(process.pid) } });
   await plant("inside", { created_at: now - 5 * 86_400_000, ...at(join(real, "sub")) });
   await plant("beside", { created_at: now - 5 * 86_400_000, ...at(`${real}-other`) });
@@ -2091,6 +2092,11 @@ test("project check explains a broken .agent-mcp.json and prints the limits of a
   assert.deepEqual([absent.code, absent.stdout], [0, "no .agent-mcp.json: the owner's policy applies\n"]);
   assert.equal((await check(root)).code, 0, "outside git");
   assert.equal((await exec([cli, "project", "nope"], env, root)).code, 2);
+  await writeFile(join(root, ".git"), "gitdir: /nonexistent\n");
+  const unknown = await check(root);
+  assert.equal(unknown.code, 1, "a repository git cannot read (#245)");
+  assert.match(unknown.stdout, /git could not tell whether this is a repository/);
+  await rm(join(root, ".git"));
 
   await writeFile(policy, JSON.stringify({ max_depth: -1, ["bad\u0007" + "k".repeat(80)]: 1 }));
   const invalid = await check();
@@ -2281,7 +2287,7 @@ test("runs label appends to route memory first, refuses unfinished, refused and 
     const plant = async (id: string, meta: object) => {
       await mkdir(join(stateDir, "runs", id), { recursive: true, mode: 0o700 });
       await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
-        run_id: id, created_at: old, finished_at: old, model: "sol", request: { backend: "codex", kind: "implement", cwd: root, timeout_s: 60 },
+        run_id: id, created_at: old, started_at: old, finished_at: old, model: "sol", request: { backend: "codex", kind: "implement", cwd: root, timeout_s: 60 },
         state: "succeeded", ...meta,
       }));
     };
@@ -2357,7 +2363,7 @@ test("runs pick, runs next and runs report --by route read route memory and reta
   const plant = async (id: string, day: number, rung: string, extra: object = {}) => {
     await mkdir(join(stateDir, "runs", id), { recursive: true, mode: 0o700 });
     await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
-      run_id: id, created_at: Date.parse(at(day)), finished_at: Date.parse(at(day)), model: "luna", state: "succeeded",
+      run_id: id, created_at: Date.parse(at(day)), started_at: Date.parse(at(day)), finished_at: Date.parse(at(day)), model: "luna", state: "succeeded",
       request: { backend: "codex", kind: "implement", cwd: root, timeout_s: 60 }, work_class: "w", rung, ...extra,
     }));
   };

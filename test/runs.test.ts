@@ -29,6 +29,9 @@ import { launch } from "../src/backends/transport.ts";
 import { claudeDenial } from "../src/backends/claude.ts";
 import { readDebugLog } from "../src/debuglog.ts";
 import { fakeAdapter, fakeBackend, HELD_STDOUT } from "./fake-adapter.ts";
+import { FINAL_STATES } from "../src/states.ts";
+import { PolicyError } from "../src/policy.ts";
+import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 import { ACP_PROBE_KEY, recordProbe } from "../src/probes.ts";
 
 const replay = fileURLToPath(new URL("fixtures/agy/ask.ndjson", import.meta.url));
@@ -5657,7 +5660,7 @@ test("routing: retries follow the chain by root, rise to a raised floor and stop
     await mkdir(join(stateDir, "runs", id), { recursive: true, mode: 0o700 });
     await writeFile(join(stateDir, "runs", id, "meta.json"), JSON.stringify({
       run_id: id, request: { backend: "agy", kind: "ask", cwd: request.cwd, timeout_s: 60 }, model: "cheap", state: "succeeded",
-      created_at: 1_000, owner: { pid: 1, start_time: 1, boot_id: "b" }, server_id: "old", work_class: "ask", rung: "r0", ...meta,
+      created_at: 1_000, started_at: 1_000, owner: { pid: 1, start_time: 1, boot_id: "b" }, server_id: "old", work_class: "ask", rung: "r0", ...meta,
     }));
   };
   // Directory names sort opposite to attempt order: z-a first, then m-b, then a-c.
@@ -6829,6 +6832,60 @@ function heldAdapter() {
   return { adapter, attempts };
 }
 
+for (const how of ["times out", "is cancelled"] as const) {
+  test(`routing: a run that ${how} in the queue is no attempt and needs no label (#244)`, async (t) => {
+    const { adapter, attempts } = heldAdapter();
+    const base = routingConfig();
+    const { manager, request, stateDir } = await setup(t, adapter, { config: configSchema.parse({
+      ...base, policy: { ...base.policy, max_concurrent_runs: 1, ...(how === "times out" && { queue_timeout_s: 1 }) },
+    }) });
+    const ask = { ...request, route: "ask" };
+    const first = idOf(await manager.start(ask, deadline()));
+    await until(() => attempts.length, (count) => count === 1);
+    attempts[0]!.end(SUCCESS);
+    await statusIs(manager, first, "succeeded");
+    await manager.label(first, "brief-fail");
+
+    const busy = idOf(await manager.start(request, deadline()));
+    await until(() => attempts.length, (count) => count === 2);
+    const alone = idOf(await manager.start(ask, deadline()));
+    const retry = idOf(await manager.start({ ...ask, escalated_from: first }, deadline()));
+    // Still in the queue: an attempt under way, as before.
+    assert.equal((await manager.routeNext(first) as { reason?: string }).reason, "label_missing");
+    if (how === "is cancelled") for (const id of [alone, retry]) await manager.cancel(id, deadline());
+    for (const id of [alone, retry]) await statusIs(manager, id, how === "times out" ? "timed_out" : "cancelled");
+    attempts[1]!.end(SUCCESS);
+    await statusIs(manager, busy, "succeeded");
+    assert.equal(attempts.length, 2, "neither reached the backend");
+
+    assert.equal((await manager.routeNext(first) as { rung?: string }).rung, "r1", "the labelled attempt is the newest");
+    assert.equal((await dryStart(manager, { ...ask, escalated_from: first })).admitted, true);
+    for (const id of [alone, retry]) {
+      await assert.rejects(manager.routeNext(id), { reason: "run_not_started" });
+      await assert.rejects(manager.label(id, "env-fail"), { reason: "run_not_started" });
+      for (const pair of [{}, { model: "big" }]) {
+        assert.equal((await dryStart(manager, { ...ask, ...pair, escalated_from: id })).reason, "escalated_from_not_started");
+      }
+      // Without a route the link stays a plain link.
+      assert.equal((await dryStart(manager, { ...request, model: "big", escalated_from: id })).admitted, true);
+    }
+    const { groups } = await manager.routeReport({ since: Date.now() - 60_000, until: Date.now() + 60_000 });
+    assert.deepEqual(groups.map(({ tasks, unlabelled, escalations }) => [tasks, unlabelled, escalations]), [[1, 0, 0]]);
+
+    const meta = JSON.parse(await readFile(join(stateDir, "runs", retry, "meta.json"), "utf8")) as Meta;
+    // Off the ladder, so without a rung: the same answer.
+    await plantRecord(stateDir, "off-ladder", { ...meta, run_id: "off-ladder", root: "off-ladder", rung: undefined });
+    await assert.rejects(manager.label("off-ladder", "env-fail"), { reason: "run_not_started" });
+    // A damaged record without a known state does not show that the run ended.
+    await plantRecord(stateDir, "damaged", { ...meta, run_id: "damaged", created_at: meta.created_at + 1, state: undefined });
+    assert.equal((await manager.routeNext(first) as { reason?: string }).reason, "label_missing");
+
+    // Once its record is gone nothing shows that it never started: it is an unknown id.
+    await rm(join(stateDir, "runs", alone), { recursive: true });
+    assert.equal((await dryStart(manager, { ...ask, escalated_from: alone })).reason, "label_missing");
+  });
+}
+
 type Write = { meta: Meta; proceed: () => Promise<void> };
 /** Records every final write, and lets a test hold or fail the writes it picks. */
 function watchedWrites(on: (write: Write) => Promise<void> = ({ proceed }) => proceed()) {
@@ -7524,7 +7581,7 @@ test("routing: a retry is refused while an attempt may be hidden in an unreadabl
   const { manager, request, stateDir } = await routed(t);
   const attempt = {
     request: { backend: "agy", kind: "ask", cwd: request.cwd, timeout_s: 60 }, model: "cheap", state: "succeeded", created_at: 1_000,
-    owner: GONE, work_class: "ask", rung: "r0",
+    started_at: 1_000, owner: GONE, work_class: "ask", rung: "r0",
   };
   await plantRecord(stateDir, "first", attempt);
   await remember(stateDir, "first", { outcome: "brief-fail", attempt_at: new Date(1_000).toISOString() });
@@ -7817,4 +7874,63 @@ test("runs_list filters by directory, backend, kind and active before the limit"
   assert.deepEqual(await ids({ state: "active" }), ["tree", "top"]);
   assert.deepEqual(await ids({ cwd: repo, limit: 4 }), all.slice(0, 4));
   assert.deepEqual(await ids({ cwd: join(repo, "sub"), limit: 1 }), ["sub"]);
+});
+
+test("a git that hangs in admission, before a launch or after a run ends it with a reason (#245)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const { cwd, manager, request } = await setup(t, adapter);
+  await git(cwd, "init", "-b", "main");
+  await git(cwd, "commit", "--allow-empty", "-m", "initial");
+  lowLimits(t, { read: 2_000, slow: 2_000 });
+
+  let restore = fakeGit(t, "--is-inside-work-tree", HANG);
+  const refused = await manager.start(request, deadline());
+  assert.equal("reason" in refused && refused.reason, "git_timeout", JSON.stringify(refused));
+  restore();
+
+  restore = fakeGit(t, "add -A", HANG);
+  const first = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
+  assert.equal(first?.reason, "git_timeout");
+  restore();
+
+  const start = adapter.start.bind(adapter);
+  t.mock.method(adapter, "start", (...args: Parameters<typeof start>) => {
+    fakeGit(t, "add -A", LATE);
+    return start(...args);
+  });
+  const last = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
+  assert.equal(last?.reason, "modified_workspace");
+});
+
+test("a repository note with a late status is left out (#245)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const adapter = fakeAdapter({ args: ["--replay", replay] });
+  const start = t.mock.method(adapter, "start");
+  const { cwd, manager, request } = await setup(t, adapter);
+  await git(cwd, "init", "-b", "main");
+  await git(cwd, "commit", "--allow-empty", "-m", "initial");
+  fakeGit(t, "--porcelain=v1", LATE);
+  const id = idOf(await manager.start({ ...request, resume_session: "session-1" }, deadline(8_000)));
+  await statusIs(manager, id, "succeeded");
+  assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
+});
+
+test("a change list and a diff that time out are unavailable, not empty (#245)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  lowLimits(t, { read: 2_000 });
+  for (const [words, warning] of [["--name-status", "changed_files_unavailable"], ["--no-textconv", "diff_unavailable"]] as const) {
+    const { manager, input, stateDir } = await chained(t);
+    const restore = fakeGit(t, words, LATE);
+    const id = idOf(await manager.start({ ...input, review_by: undefined }, deadline()));
+    await until(async () => (await manager.get(id))!.state, (state) => FINAL_STATES.has(state));
+    restore();
+    assert.ok((await readFile(join(stateDir, "runs", id, "events.ndjson"), "utf8")).includes(`"text":"${warning}"`), warning);
+    assert.equal(existsSync(join(stateDir, "runs", id, "diff.patch")), warning !== "diff_unavailable");
+  }
+});
+
+test("a refusal that an adapter finds at its launch is the run's reason (#245)", async (t) => {
+  const adapter = fakeAdapter();
+  const { manager, request } = await setup(t, adapter);
+  t.mock.method(adapter, "start", async () => { throw new PolicyError("git_timeout", "git did not answer in time"); });
+  const status = await statusIs(manager, idOf(await manager.start(request, deadline())), "failed");
+  assert.equal(status?.reason, "git_timeout");
 });

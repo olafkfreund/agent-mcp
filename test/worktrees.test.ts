@@ -14,7 +14,8 @@ import { checkWorktreeBase, cleanConfirmed, cleanWorktrees, createWorktree, type
 import { acquireLock, snapshot } from "../src/policy.ts";
 import { processIdentity, selfOwner } from "../src/owner.ts";
 import { scanTrees } from "../src/process-scan.ts";
-import { capture, writeRestoreMd } from "../src/worktree-patches.ts";
+import { capture, compare, writeRestoreMd } from "../src/worktree-patches.ts";
+import { fakeGit, HANG, LATE, lowLimits } from "./fake-git.ts";
 
 const exec = promisify(execFile);
 const linux = process.platform === "linux";
@@ -2421,4 +2422,133 @@ test("a clean worktree that holds the state directory is kept although its patch
   const result = await cleanConfirmed({ stateDir: store, config, now, token });
   assert.equal(result.refused, "state directory inside a worktree");
   assert.ok(existsSync(path));
+});
+
+test("a creation is refused, with nothing made, when git does not answer about the base or the branch (#245)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const { source, trees, create, records } = await repo(t);
+  await git(source, "branch", "feature");
+  lowLimits(t, { read: 1_500, slow: 1_500 });
+  for (const [words, base, action, reason] of [
+    ["symbolic-ref", "HEAD", HANG, "git_timeout"],
+    ["symbolic-ref", "HEAD", "exit 128", "worktree_create_failed"],
+    ["--symbolic-full-name", "feature", LATE, "git_timeout"],
+    ["--symbolic-full-name", "feature", "exit 1", "worktree_create_failed"],
+    ["show-ref", "HEAD", HANG, "git_timeout"],
+    ["show-ref", "HEAD", "exit 128", "worktree_create_failed"],
+    ["worktree add", "HEAD", HANG, "git_timeout"],
+  ] as const) {
+    const restore = fakeGit(t, words, action);
+    await assert.rejects(create(base), refusal(reason), `${words}: ${action}`);
+    restore();
+    assert.deepEqual(await readdir(join(trees, "myrepo", "agent")).catch(() => []), [], words);
+    assert.deepEqual(await records(), [], words);
+    assert.equal(await git(source, "branch", "--list", "agent/*"), "", words);
+  }
+  // A detached HEAD and a plain commit have no name, and that is an answer.
+  await git(source, "switch", "--detach");
+  await create();
+  await create(await git(source, "rev-parse", "HEAD"));
+  assert.equal((await records()).length, 2);
+});
+
+test("a copy whose ignore check times out refuses with that reason (#245)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { source, create } = await repo(t, { copy: [".env"] });
+  await writeFile(join(source, ".env"), "SECRET=1\n");
+  lowLimits(t, { read: 1_500 });
+  fakeGit(t, "check-ignore", HANG);
+  await assert.rejects(create(), refusal("git_timeout"));
+});
+
+test("a rollback keeps the worktree when git does not answer (#245)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { create } = await repo(t);
+  const made = await create();
+  await writeFile(join(made.path, "work.txt"), "work");
+  lowLimits(t, { read: 1_500 });
+  fakeGit(t, "status", LATE);
+  await made.rollback();
+  assert.equal(await readFile(join(made.path, "work.txt"), "utf8"), "work");
+});
+
+test("clean keeps a worktree when git does not answer (#245)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const { source, stateDir, config, create, commit } = await cleaning(t);
+  const preview = async () => {
+    const { entries, items } = await cleanWorktrees({ stateDir, config, now: Date.now() + 30 * DAY });
+    return { items: items.length, entry: `${entries[0]?.outcome} (${entries[0]?.why})` };
+  };
+  const made = await create("main");
+  await mkdir(join(made.path, "build"));
+  await writeFile(join(made.path, "build", "out.bin"), "x");
+  assert.deepEqual(await preview(), { items: 1, entry: "would remove (1 ignored: build/)" });
+  lowLimits(t, { read: 1_500, slow: 1_500 });
+  for (const [words, action, entry] of [
+    ["--directory", HANG, "kept (git error)"],
+    ["--directory", LATE, "kept (git error)"],
+    ["ls-files -v", LATE, "kept (git error)"],
+  ] as const) {
+    const restore = fakeGit(t, words, action);
+    assert.deepEqual(await preview(), { items: 0, entry }, `${words}: ${action}`);
+    restore();
+  }
+  await writeFile(join(made.path, "work.txt"), "work");
+  let restore = fakeGit(t, "status", LATE);
+  assert.deepEqual(await preview(), { items: 0, entry: "kept (git error)" });
+  restore();
+  await rm(join(made.path, "work.txt"));
+  await commit(made.path);
+  for (const action of [HANG, "exit 128"]) {
+    restore = fakeGit(t, "merge-base", action);
+    assert.deepEqual(await preview(), { items: 0, entry: "kept (git error)" }, action);
+    restore();
+  }
+  assert.deepEqual(await preview(), { items: 0, entry: "kept (unmerged commits)" });
+  await git(source, "merge", "--no-ff", "-m", "merge", made.branch);
+  assert.equal((await preview()).items, 1);
+  assert.ok(existsSync(join(made.path, "build", "out.bin")));
+});
+
+test("a restore check that hangs does not vouch for the patches (#245)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { source, root, create } = await repo(t);
+  const made = await create();
+  await writeFile(join(made.path, "work.txt"), "work");
+  const [gitDir, common, out] = [await git(made.path, "rev-parse", "--path-format=absolute", "--git-dir"), join(source, ".git"), join(root, "out")];
+  await mkdir(out, { mode: 0o700 });
+  await capture(made.path, gitDir, common, out);
+  assert.deepEqual(await compare(made.path, gitDir, common, out), { ok: true });
+  lowLimits(t, { slow: 1_500 });
+  for (const action of [HANG, LATE]) {
+    const restore = fakeGit(t, "read-tree", action);
+    const began = Date.now();
+    assert.deepEqual(await compare(made.path, gitDir, common, out), { ok: false, reason: "work can't be saved exactly" });
+    assert.ok(Date.now() - began < 4_000);
+    restore();
+  }
+});
+
+test("a slow worktree add gets its time, and a removal is never cut short (#245)", { skip: !linux, timeout: 60_000 }, async (t) => {
+  const { create, outcome } = await cleaning(t);
+  lowLimits(t, { read: 1_500, slow: 20_000 });
+  let restore = fakeGit(t, "worktree add", "sleep 2");
+  const made = await create();
+  restore();
+  lowLimits(t, { slow: 1_500 });
+  restore = fakeGit(t, "worktree remove", "sleep 2");
+  assert.equal(await outcome(made.path, { days: 30 }), "removed");
+  restore();
+  assert.ok(!existsSync(made.path));
+});
+
+test("a restore check that hangs during a confirmed cleanup puts the worktree back (#245)", { skip: !linux, timeout: 30_000 }, async (t) => {
+  const { stateDir, config, create } = await cleaning(t);
+  const made = await create();
+  await writeFile(join(made.path, "work.txt"), "work");
+  const now = Date.now() + 30 * DAY;
+  const { items } = await cleanWorktrees({ stateDir, config, now, includeDirty: true });
+  assert.equal(items.length, 1);
+  lowLimits(t, { slow: 1_500 });
+  const result = await cleanConfirmed({ token: items, stateDir, config, now, hooks: {
+    afterMove: () => { fakeGit(t, "read-tree", LATE); },
+  } });
+  assert.match(result.refused ?? "", /work can't be saved exactly/);
+  assert.deepEqual(result.removed, []);
+  assert.equal(await readFile(join(made.path, "work.txt"), "utf8"), "work");
 });
