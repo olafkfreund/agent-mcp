@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NESTED_ENV } from "./backends/codex.ts";
-import { expandHome, type Config } from "./config.ts";
+import { expandHome, followed, type Config } from "./config.ts";
 import { skillDirectory } from "./config.ts";
 
 export const clients = ["claude", "codex", "agy"] as const;
@@ -217,7 +217,7 @@ export async function install(options: InstallOptions): Promise<void> {
   const changes: (Change & { shown?: string })[] = [];
 
   if (client === "codex") {
-    const path = join(env.CODEX_HOME || join(home, ".codex"), "config.toml");
+    const path = join(env.CODEX_HOME ? followed(env.CODEX_HOME) : join(home, ".codex"), "config.toml");
     const before = await readText(path);
     try {
       changes.push({ path, before, ...codexChange(before), snippet: `${codexBlock}\n` });

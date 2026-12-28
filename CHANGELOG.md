@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `agent-mcp install codex` edits the `config.toml` that Codex reads when `CODEX_HOME` has a `..` after a link. It used
+  another file before (#251).
+
 ## 0.3.2 — 2026-12-28
 
 Fixes for hanging git commands and for `worktree clean`.
