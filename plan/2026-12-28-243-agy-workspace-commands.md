@@ -132,7 +132,26 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: `node --test --test-name-pattern='#243|loosening table' test/config.test.ts test/configure.test.ts` on the old code → 2 fail, no `trusted_folders` setting
+- 1: 9fd8390
+- 1: a1297eb
+- 1: `node --test --test-name-pattern='#243' test/policy.test.ts` → 3 pass, 0 fail
+- 2 red: `node --test --test-name-pattern='#243' test/runs.test.ts` with the check present but not called → 4 fail, the runs start
+- 2: 9fd8390
+- 2: a1297eb
+- 2: `node --test test/runs.test.ts` → 393 pass, 0 fail
+- 3 red: `node --test --test-name-pattern='#243' test/agy-acp.test.ts` on the old code → 1 fail, an ambiguous tool name is allowed
+- 3: 9fd8390
+- 3: a1297eb
+- 3: `node --test --test-name-pattern='#243' test/agy-acp.test.ts` → 2 pass, 0 fail
+- 4: 9fd8390
+- O1: `agent-mcp run --backend agy --kind ask` built from a1297eb, real agy 1.6.4, on 14 checkouts with planted commands → 14 refused with `workspace_commands`, 0 markers written
+- O2: `node --test --test-name-pattern='#243' test/server.test.ts test/cli.test.ts` → 2 pass, 0 fail
+- O3: `node --test --test-name-pattern='links count' test/policy.test.ts` → 1 pass, 0 fail
+- O4: `agent-mcp run --backend agy --kind ask` in a clean checkout and in two trusted ones, real agy 1.6.4 → 3 succeeded; the trusted ones ran their commands
+- O4: `node --test` over every test file at a1297eb, in five parallel parts → 1580 pass, 0 fail, 1 skipped
+- O4: `oxlint --type-aware --deny-warnings src test scripts` and both `tsc --noEmit` checks → exit 0
+- O5: docs/security.md
 
 ## Review triage
 
@@ -142,3 +161,8 @@ None yet.
 - codex-plan r1 F3 [blocker] the ACP server lookup leaves out `read_dirs` => fixed (plan/2026-12-28-243-agy-workspace-commands.md)
 - codex-plan r1 F4 [blocker] the home exception fails when `HOME` is inside the checkout => fixed (plan/2026-12-28-243-agy-workspace-commands.md)
 - codex-plan r1 F5 the reply schema, batches and chained reviews are missing from step 2 => fixed (plan/2026-12-28-243-agy-workspace-commands.md)
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 [blocker] a trusted folder's link to a folder outside it is trusted as well => fixed (a1297eb)
+- codex-diff r1 F2 the refused chained review's event is written without masking => fixed (a1297eb)
+- codex-diff r1 F3 a FIFO or an endless `mcp_config.json` can hold up the server lookup => fixed (a1297eb)
+- codex-diff r1 F4 the CLI prints no hint for a refusal after admission => fixed (a1297eb)
