@@ -146,16 +146,17 @@ test("one recovery pass at start", { timeout: 20_000 }, async (t) => {
 });
 
 test("the prune timer reloads retain_days from disk first, without a tool call", { timeout: 20_000 }, async (t) => {
-  const server = await setup(t, { config: { policy: { retain_days: 365 } }, serve: { pruneIntervalMs: 100 } });
+  const server = await setup(t, { config: { policy: { retain_days: 365 } }, serve: { pruneIntervalMs: 100, configTtlMs: 60_000 } });
   // Under the starting policy the old run below is too young, so a prune begun before the change cannot remove it (#255).
   const runs = join(server.root, "state", "agent-mcp", "runs");
   const writePolicy = async (retain_days: number) => {
     const current = JSON.parse(await readFile(server.configPath, "utf8"));
     await writeFile(server.configPath, JSON.stringify({ ...current, policy: { retain_days } }));
   };
-  await server.call("agents_list"); // caches the config check for the default 2 s
+  await server.call("agents_list"); // caches the config check for longer than this test runs
   await writePolicy(0);
-  while (!server.stderr().includes("config reloaded")) await sleep(25);
+  for (let i = 0; i < 400 && !server.stderr().includes("config reloaded"); i++) await sleep(25);
+  assert.match(server.stderr(), /config reloaded/);
   const old = Date.now() - 60 * 86_400_000;
   await mkdir(join(runs, "old-run"), { recursive: true });
   await writeFile(join(runs, "old-run", "meta.json"),
@@ -1666,6 +1667,7 @@ test("on_finish runs once for a run the server ends on exit, and its deadline ou
   await server.exit;
   for (let i = 0; i < 200 && !written(pidFile); i++) await sleep(25);
   const pid = Number(await readFile(pidFile, "utf8"));
+  assert.ok(pid > 0);
   assert.deepEqual((await readFile(calls, "utf8")).trim().split("\n"), ["cancelled"], "once, for the cancelled run");
   const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
   for (let i = 0; i < 240 && alive(); i++) await sleep(25);
