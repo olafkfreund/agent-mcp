@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — 2026-12-28
+
+Documentation only; agent-mcp itself works as in 0.4.0.
 
 - New [AGENTS.md](AGENTS.md): point any agent at it to install, set up, upgrade or repair agent-mcp with you (#258).
 - The get-started guides follow the order that works, say what needs you, and cover `trusted_folders`. The tools reference
