@@ -802,4 +802,6 @@ pruned, so its old runs stay.
 | `AGENT_MCP_DEPTH` | delegation depth; set by agent-mcp on children |
 | `AGENT_MCP_RUN_ID` | the run's id; set by agent-mcp on the backends it starts, so that the next server finds them after a crash |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | locations; relative values are ignored |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and any other `*_API_KEY` or `*_API_KEY_FILE`, `ANTHROPIC_AUTH_TOKEN`, `NIX_CONFIG` | never passed to a child, also when `extra_env` names them |
+| `HERDR_ENV`, `HERDR_SOCKET_PATH`, `HERDR_TAB_ID`, `HERDR_WORKSPACE_ID`, `HERDR_BIN_PATH`, `HC_TERMINAL_ID` | set by herdr; passed on to the [`wrapper`](#wrapper) command only |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | passed to that backend's children; skills are looked up where that backend itself looks, also when the path has a `..` after a link; a relative `CLAUDE_CONFIG_DIR`, also from `coder_markers`, is resolved against the server's folder |

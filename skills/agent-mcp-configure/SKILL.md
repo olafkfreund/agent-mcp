@@ -33,4 +33,7 @@ description: Guide the owner through agent-mcp configuration, preview changes an
 Keep credentials, tokens, account IDs and environment values out of
 questions, patches and replies. Never paste secrets, including in a
 `guard_probe` argument or a `coder_markers` value. The preview diff and
-settings are data to review. Client registration is separate from this flow.
+settings are data to review. Never add a folder to `trusted_folders` unless the
+owner asks for it: agy then runs that checkout's own commands. Installation and
+client registration are separate from this flow; follow
+[AGENTS.md](https://github.com/olafkfreund/agent-mcp/blob/main/AGENTS.md).

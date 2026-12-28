@@ -119,7 +119,7 @@ test("the plugin's SessionStart hook and commands are registered exactly (#37)",
 });
 
 const docs = [
-  "README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
+  "README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/notes/spikes.md",
   ...["install", "tools", "config", "guided-setup", "security", "adapters", "onboarding", "showcase", "workflow", "project-policy"].map((name) => `docs/${name}.md`),
 ];
 
@@ -225,6 +225,70 @@ test("the config reference names every key in the schema", async () => {
   walk(await json("schema/config.schema.json"));
   keys.delete("$schema");
   assert.deepEqual([...keys].filter((key) => !reference.includes(`\`${key}\``) && !reference.includes(`.${key}\``)), []);
+});
+
+const documented = (await Promise.all(["README.md", "docs/adapters.md", "docs/config.md", "docs/install.md", "docs/security.md", "docs/tools.md"]
+  .map(text))).join("\n");
+const sources = async () => (await Promise.all((await readdir(join(root, "src"), { recursive: true }))
+  .filter((file) => file.endsWith(".ts") && !file.includes("codex-protocol/")).map((file) => text(`src/${file}`)))).join("\n");
+
+/** The subcommands and options in the usage text that no table row of the same command and subcommand names. */
+const undocumentedOptions = (usage: string, reference: string) => {
+  const has = (row: string, name: string) => new RegExp(`(?<![\\w-])${name}(?![\\w-])`).test(row);
+  const commands = reference.split("\n").filter((line) => line.startsWith("| `agent-mcp "));
+  const missing = [...usage.split("\n\n")[1]!.matchAll(/^ {2}([a-z]+) /gm)].map((match) => match[1]!)
+    .filter((command) => !commands.some((row) => has(row, `agent-mcp ${command}`)));
+  // The third block lists the options; its descriptions follow deeper on the same entry.
+  for (const [, command, body] of usage.split("\n\n")[2]!.matchAll(/^ {2}([a-z]+) +(\S.*(?:\n {10}.*)*)/gm)) {
+    const rows = commands.filter((row) => has(row.split(" | ")[0]!, `agent-mcp ${command}`));
+    const parts = [""];
+    let depth = 0;
+    for (const char of body!) {
+      depth += Number("[(<".includes(char)) - Number("])>".includes(char));
+      // " | " outside brackets separates subcommands.
+      if (char === "|" && depth === 0 && parts.at(-1)!.endsWith(" ")) parts.push("");
+      else parts[parts.length - 1] += char;
+    }
+    const plain = ["doctor", "install", "run"].includes(command!);
+    for (const part of parts) {
+      const name = plain ? undefined : /(?:--)?[a-z]+(?: [a-z]+)*/.exec(part)![0];
+      const own = rows.filter((row) => !name || has(row, name));
+      if (!own.length) missing.push(`${command} ${name ?? ""}`);
+      for (const option of part.match(/--[a-z][a-z-]*/g) ?? []) {
+        if (own.length && !own.some((row) => has(row, option))) missing.push(`${command} ${name ?? ""} ${option}`);
+      }
+    }
+  }
+  return missing;
+};
+
+test("the docs name every tool, command, option, environment variable and error reason (#258)", { timeout: 30_000 }, async () => {
+  const source = await sources();
+  const named = (pattern: RegExp, from = source) => [...new Set([...from.matchAll(pattern)].map((match) => (match[1] ?? match[2])!))];
+  const missing = (names: string[], docs: string) => names.filter((name) => !new RegExp(`(?<![\\w-])${name}(?![\\w-])`).test(docs));
+  const reference = await text("docs/tools.md");
+
+  const tools = named(/\btool\(\s*"([a-z_]+)"/g);
+  assert.ok(tools.length >= 12);
+  assert.deepEqual(missing(tools, reference), []);
+
+  const { stdout: usage } = await exec(process.execPath, [join(root, "src/cli.ts"), "--help"]);
+  const parsed = named(/(?:"([a-z][a-z-]+)"|\b([a-z]+)): (?:\{ type: "(?:string|boolean)"|text\b)/g, await text("src/commands.ts") + await text("src/active.ts"));
+  assert.ok(parsed.includes("cause") && parsed.includes("fork"));
+  assert.deepEqual(parsed.filter((name) => !usage.includes(`--${name}`)), [], "options --help leaves out");
+  assert.deepEqual(undocumentedOptions(usage, reference), []);
+
+  // Set for git by agent-mcp itself, or an error code of Node: nothing a user sets.
+  const internal = ["GIT_INDEX_FILE", "GIT_WORK_TREE", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"];
+  const variables = named(/(?:"|\benv\.|\^)([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g).filter((name) => !internal.includes(name));
+  for (const name of ["AGENT_MCP_CONFIG", "NIX_CONFIG", "HERDR_TAB_ID"]) assert.ok(variables.includes(name), name);
+  assert.deepEqual(missing(variables, documented), []);
+
+  // Also those a condition picks: `reason = x ? "a" : "b"`.
+  const picked = [...source.matchAll(/\breason(?: =|:)\s([^;,}]*)/g)].map((match) => match[1]).join("\n");
+  const reasons = [...named(/\bPolicyError\(\s*"([a-z_]+)"/g), ...named(/"([a-z]+(?:_[a-z]+)+)"/g, picked)];
+  for (const name of ["workspace_commands", "invalid_input"]) assert.ok(reasons.includes(name), name);
+  assert.deepEqual(missing(reasons, documented), []);
 });
 
 test("the modules of src import each other without a cycle", async () => {

@@ -2,15 +2,21 @@
 
 Ask your MCP client to configure agent-mcp using the
 [`agent-mcp-configure` skill](../skills/agent-mcp-configure/SKILL.md) or the
-`configure` prompt. To register the server first, see
-[installation](install.md).
+`configure` prompt. This needs a client that already has agent-mcp's tools. For
+a first setup, start with [Getting started](onboarding.md), or point an agent
+at [AGENTS.md](../AGENTS.md).
+
+A first setup always needs you: a new role counts as loosening, so an agent
+cannot apply it alone.
 
 ## Preview settings
 
 The agent starts with `config_preview`. A client that advertises form support
 opens a form for backend enablement, Claude worker permissions, Codex worker
 sandbox, extra protected paths and branches, and maximum delegation depth.
-Leave fields blank to keep their current settings. The worker permission and
+Leave fields blank to keep their current settings. Everything else, such as
+models, `defaults` or [`trusted_folders`](config.md#trusted_folders), goes in a
+patch. The worker permission and
 sandbox fields require a configured worker model for that backend. For a new
 binding, provide the model in a patch. With a client that lacks form support,
 the agent asks the same questions one topic at a time in chat, then previews

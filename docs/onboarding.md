@@ -4,11 +4,18 @@
 
 This guide takes you from nothing to everyday use in eleven steps. Each step
 has a goal, the command to run, the output it gave us, and what to do if it
-goes wrong. Every output here was copied from a real run on 6 December
-2026 (agent-mcp 0.1.0, commit 2946650), trimmed with `…`, with ids
-shortened and paths replaced by `~/src/app`. Step 10 was captured later, on 14
-December 2026 (commit 029226b). Model names are the ones in
-use in December 2026; yours may differ.
+goes wrong. Every output was copied from a real run, trimmed with `…`, with
+ids shortened and paths replaced by `~/src/app`: steps 1 to 3 on 28 December
+2026 (agent-mcp 0.4.0), step 10 on 14 December (commit 029226b) and the others
+on 6 December (0.1.0). Model names are the ones in use in December 2026; yours
+may differ.
+
+**Would you rather have an agent do the setup?** Give it this:
+
+```text
+Read https://github.com/olafkfreund/agent-mcp/blob/main/AGENTS.md
+and follow it to set up agent-mcp for me.
+```
 
 For a tour of what each feature does, see the [showcase](showcase.md). For
 every field and option, see the [tools](tools.md) and
@@ -36,49 +43,87 @@ def average(xs):
 **Goal:** the `agent-mcp` command is on your `PATH`, and each agent CLI
 you want to use is logged in.
 
-Install from source or with Nix, as described in
-[Installing agent-mcp](install.md#from-source). Then log in to each CLI
-with its **subscription** login: `codex login` (ChatGPT), `claude` (your
-Claude account) and agy's sign-in. Never set an API key for agent-mcp:
-it strips `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and
-their `_FILE` forms from every child it starts.
+You need Linux, Node 22 or newer, git, and at least one of the three CLIs.
+
+```bash
+git clone https://github.com/olafkfreund/agent-mcp.git ~/src/agent-mcp
+cd ~/src/agent-mcp
+git checkout "$(git tag --sort=-v:refname | head -n 1)"   # the latest release
+npm install && npm run build
+npm link
+```
+
+For Nix and Home Manager, see [Installing agent-mcp](install.md#with-nix).
 
 ```bash
 agent-mcp --version
 ```
 
 ```text
-0.1.0
+0.4.0
 ```
 
-Then write a config. There are no default models: copy
-`examples/config.example.json` to the config path, replace the placeholder
-model names for each role, and enable the backends you use (see
-[configuration](config.md)). Or let a session walk you through it with
-[guided setup](guided-setup.md).
+**Log in** to each CLI
+with its **subscription** login: `codex login` (ChatGPT), `claude` (your
+Claude account) and agy's sign-in. Never set an API key for agent-mcp:
+it strips `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and
+their `_FILE` forms from every child it starts. Before you use a backend, read
+its entry under [Vendor terms](../README.md#vendor-terms).
+
+**Write a config.** There are no default models, so name one for each role you
+use: `explorer` answers questions, `reviewer` reviews and `worker` edits code.
+See the names with `/model` in Codex and with `agy models`; for Claude Code use
+`haiku`, `sonnet` or `opus`. Save this as `patch.json`, with your own choices.
+It uses Codex and turns off the other two. `explorer` needs a model on every
+backend you use, because the version check in step 2 runs in that role:
+
+```json
+{
+  "roles": {
+    "explorer": { "codex": { "model": "gpt-6-luna", "effort": "low" } },
+    "reviewer": { "codex": { "model": "gpt-6.2-astra", "effort": "medium" } },
+    "worker": { "codex": { "model": "gpt-6.2-sol", "effort": "medium" } }
+  },
+  "backends": { "claude": { "enabled": false }, "agy": { "enabled": false } }
+}
+```
+
+```bash
+agent-mcp config preview patch.json
+agent-mcp config apply <preview_id>
+```
+
+The first command prints a `preview_id` and writes no settings. The second
+shows the change and asks you to type a short code, because a new role gives
+agents more room. Every setting is in the [configuration](config.md) reference,
+and [`examples/config.example.json`](../examples/config.example.json) shows all
+roles and backends. With Home Manager, put the settings
+[there](install.md#home-manager) instead.
 
 **If it goes wrong:** `command not found` means the install directory
-isn't on `PATH`; see [install](install.md#from-source).
+isn't on `PATH`; see [install](install.md#from-source). `confirmation requires
+a TTY` means `config apply` did not run in a real terminal.
 
 ## 2. Check
 
-**Goal:** every backend you plan to use says `ok`.
+**Goal:** no line says `fail`.
 
 ```bash
 agent-mcp doctor
 ```
 
 ```text
-ok    codex  binary  version 0.174.0
+ok    codex  binary  version 0.180.0
 …
 warn  codex  api-key  OPENAI_API_KEY_FILE set in the server environment; stripped from every child
 ok    codex  login  subscription login (ChatGPT)
 …
 ok    codex  version-gate  probe passed for this version
-ok    agy  binary  version 1.5.24
-ok    agy  version-gate  probe passed for this version
+ok    agy  binary  version 1.6.4
+ok    agy  acp-handshake  ACP handshake acp-1 as tested; CLI 1.6.4
+ok    agy  acp-probe  passed for this version
 …
-ok    claude  binary  version 2.1.337
+ok    claude  binary  version 2.1.358
 ok    claude  login  subscription login
 ok    claude  version-gate  probe passed for this version
 warn  claude  interrupt  untested on this version
@@ -86,7 +131,8 @@ ok    -  project-policy  no .agent-mcp.json
 ```
 
 A `warn` for `api-key` is fine: it says the key is in your environment and
-is stripped before any child starts.
+is stripped before any child starts. So are those for `terms`, `guards`,
+`skills` and agy's `login`. A backend you turned off shows `disabled in config`.
 
 A `fail` for `roles` means no role names a model for an enabled backend, so
 every run would be refused: start from
@@ -96,17 +142,17 @@ every run would be refused: start from
 
 **If it goes wrong:** a `version-gate` that isn't `ok` usually means the CLI
 updated itself to a version agent-mcp hasn't verified, or its last probe
-failed. Run one probe, which spends one model turn:
+failed. This runs only the probes that are missing for the installed version.
+It can spend one model turn for each backend, and spends nothing when they are
+all recorded:
 
 ```bash
-agent-mcp doctor --probe --backend agy
+agent-mcp doctor --probe-if-changed
 ```
 
-After a CLI update, `agent-mcp doctor --probe-if-changed` runs only the
-probes the new version is missing and spends nothing when they are all
-recorded. Where your system configuration installs a re-probe unit, it runs
-this by itself after each update; elsewhere, run it yourself. `agents_list`
-says when a probe is missing.
+To repeat a probe that failed, name the backend:
+`agent-mcp doctor --probe --backend codex`. Run `--probe-if-changed` again after
+each CLI update. `agents_list` says when a probe is missing.
 
 > [!WARNING]
 > **From real use: agy updated itself, and agy runs were refused.**
@@ -122,8 +168,33 @@ says when a probe is missing.
 **Goal:** your Claude Code, Codex or agy session can call agent-mcp's
 tools.
 
-Follow [Register with a client](install.md#register-with-a-client) for
-your client. Then **reconnect** the client (in Claude Code: `/mcp` →
+For Codex, look at the change first, then apply it:
+
+```bash
+agent-mcp install codex --print
+agent-mcp install codex --yes
+```
+
+For agy:
+
+```bash
+agent-mcp install agy --print
+agent-mcp install agy --yes
+```
+
+For Claude Code, the first command links the skills and the second registers
+the server:
+
+```bash
+agent-mcp install claude --yes
+claude mcp add --scope user agent-mcp -- agent-mcp serve
+```
+
+Start the client once before this, so that its settings folder exists. When
+the output says `skills skipped`, make the folder it names with `mkdir -p` and
+run the command again.
+[Register with a client](install.md#register-with-a-client) has the details.
+Then **reconnect** the client (in Claude Code: `/mcp` →
 agent-mcp → Reconnect) so it starts the server.
 
 Check from the session: ask it to call `agents_list`. Each backend shows
@@ -131,7 +202,7 @@ Check from the session: ask it to call `agents_list`. Each backend shows
 stale:
 
 ```json
-{"server":{"version":"0.1.0","stale":false,"waiting_on":{"calls":1,"held":0,"runs":0,"preparing":0}}}
+{"server":{"version":"0.4.0","stale":false,"waiting_on":{"calls":1,"held":0,"runs":0,"preparing":0}}}
 ```
 
 **If it goes wrong:** `"stale": true` means `agent-mcp` on your `PATH` now
@@ -277,7 +348,12 @@ that branch. Run `agent-mcp worktree clean` afterwards (step 11).
 
 **If it goes wrong:** a refusal names its reason. `invalid_base` means
 `worktree` isn't a commit; `linked_worktree_required` means you left out
-`worktree` on a main checkout. See [Refusals](tools.md#refusals).
+`worktree` on a main checkout. `workspace_commands` comes from agy only: the
+checkout has its own agy MCP servers, hooks or plugins, which agy would run as
+you. `workspace_file` names the file. Use another backend, or, if you trust the
+checkout, add it to [`trusted_folders`](config.md#trusted_folders). For runs
+with `worktree`, list the folder that the worktrees are made in. See
+[Refusals](tools.md#refusals).
 
 ## 7. Council review
 
@@ -530,13 +606,3 @@ runs being admitted.
 > server's tools until a reconnect, so agent-mcp no longer exits by itself.
 > ([#28](https://github.com/olafkfreund/agent-mcp/issues/28),
 > [#80](https://github.com/olafkfreund/agent-mcp/issues/80))
-
-## Offline CLI check
-
-- **What it does:** the CI jobs `offline-codex` and `offline-claude` run the pinned Codex and Claude CLIs (versions in `test/offline/pins.json`) against a fake local model provider in a Docker container with no network and no credentials, through a real `agent-mcp` `run_start`. Each checks the answer and that nothing tried to reach the network, including the binary's own `--version` run. The Codex job also checks that Codex's sandbox refused a write; the Claude job checks that Claude read `probe.txt` and was offered no write or MCP tool. Fault runs (stall, wrong port, egress) and a wrong-digest fetch must each fail as expected.
-- **Running it locally:** run `npm run offline-e2e` (needs Docker) for Codex, or `sh scripts/offline-e2e.sh --backend claude` for Claude. To run every mode, add `normal stall wrong-port egress`. The container mounts the checkout read-only, so run it only on a checkout without credentials in it.
-- **Bumping a pin:** update the tested version and `test/offline/pins.json` together: for Codex, `codexTestedVersion` and the `url` from `npm view @openai/codex@<version>-linux-x64 dist.tarball`; for Claude, `claudeTestedVersion` and the `url` from `npm view @anthropic-ai/claude-code-linux-x64@<version> dist.tarball`. Pin the sha256 of that tarball, and the image digest if it changes. `test/offline-pins.test.ts` fails if they differ.
-- **Fake config flags:** the Codex fake config sets `[features] plugins = false` and `[analytics] enabled = false`; without them Codex itself contacts `github.com` and `chatgpt.com`, which the job treats as egress. Claude gets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` for the same reason, and an empty `CLAUDE_CONFIG_DIR`.
-- **Claude's credential:** Claude refuses to start a turn without one, so the job passes a fixed fake `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_BASE_URL` pointing at the fake, both named in the test config's `backends.claude.extra_env`. `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are not used: `childEnv` strips them even when `extra_env` names them, and the job doesn't loosen that.
-- **Runner requirements:** the Codex job needs `kernel.apparmor_restrict_unprivileged_userns=0` on the runner, and the container needs `seccomp=unconfined` and `apparmor=unconfined`, so Codex's `bwrap` sandbox can start. Without them the run fails closed. The Claude job needs no sysctl.
-- **Scope:** `agy` is out of scope until it documents an offline endpoint.
