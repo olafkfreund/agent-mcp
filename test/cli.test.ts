@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1853,9 +1853,9 @@ test("runs --follow into a closed pipe exits 0 and says nothing", { timeout: 30_
   const done = exec(["-c", `{ timeout 10 ${quote(process.execPath)} ${quote(cli)} runs --follow; echo $? > ${quote(code)}; } | head -n 1`],
     env, root, undefined, "sh");
   // Only a later line meets the closed pipe.
-  const more = setInterval(() => void appendFile(join(run, "events.ndjson"), '{"t":1,"type":"tool_call"}\n'), 100);
-  t.after(() => clearInterval(more));
-  const result = await done;
+  const more = setInterval(() => appendFileSync(join(run, "events.ndjson"), '{"t":1,"type":"tool_call"}\n'), 100);
+  // Not in t.after: the folder is removed before that would run (#255).
+  const result = await done.finally(() => clearInterval(more));
   assert.equal(result.stderr, "");
   assert.equal(readFileSync(code, "utf8"), "0\n");
 });

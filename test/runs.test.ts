@@ -45,6 +45,8 @@ const config = configSchema.parse({
 const exec = promisify(execFile);
 const deadline = (ms = 4000) => ({ deadlineAt: Date.now() + ms });
 const linux = process.platform === "linux";
+/** A file can exist before its content is written; an empty PID file would read as PID 0. */
+const written = (path: string) => existsSync(path) && readFileSync(path, "utf8").trim() !== "";
 const live = (pid: number) => {
   const identity = processIdentity(pid);
   return !!identity && identity.state !== "Z";
@@ -187,7 +189,7 @@ test("timeout kills the process group even when a grandchild ignores TERM", { sk
   const grandchild = join(root, "grandchild");
   args.push("--grandchild", grandchild);
   const id = idOf(await manager.start({ ...request, timeout_s: 1 }, deadline()));
-  await until(() => existsSync(grandchild), Boolean);
+  await until(() => written(grandchild), Boolean);
   const pid = Number(await readFile(grandchild, "utf8"));
   t.after(() => { if (live(pid)) process.kill(pid, "SIGKILL"); });
   assert.ok(live(pid));
@@ -1152,7 +1154,7 @@ for (const leaderGone of [false, true]) test(`reconciliation terminates an orpha
   });
   const owner = { pid: ownerProcess.pid!, start_time: processIdentity(ownerProcess.pid!)!.start_time };
   const pgid_start_time = processIdentity(pgid)!.start_time;
-  await until(() => existsSync(grandchild), Boolean);
+  await until(() => written(grandchild), Boolean);
   const grandchildPid = Number(await readFile(grandchild, "utf8"));
   t.after(() => { if (live(grandchildPid)) process.kill(grandchildPid, "SIGKILL"); });
   const dir = join(stateDir, "runs", id);
@@ -3308,7 +3310,7 @@ test("on_finish runs the owner's command for a finished run (#40)", { skip: !lin
     { notifications: { on_finish: [command, "{backend}"] } });
   const id = idOf(await manager.start(request, deadline()));
   await statusIs(manager, id, "succeeded");
-  await until(() => existsSync(out), Boolean);
+  await until(() => written(out), Boolean);
   assert.equal((await readFile(out, "utf8")).trim(), "agy succeeded");
 });
 
