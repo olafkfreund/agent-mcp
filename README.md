@@ -168,8 +168,9 @@ The verdict detects problems after the fact; it is not a sandbox. Read
 
 Codex and Claude Code: on any other version `run_start` answers
 `backend_unverified` until a probe has passed for that exact version. agy: by
-default its protocol handshake admits other versions too; only a failed
-permission probe blocks it (`acp_probe_failed`).
+default another version is admitted when its protocol handshake is the tested one
+(otherwise `backend_unverified`) and its permission probe has not failed
+(`acp_probe_failed`).
 
 `agent-mcp doctor --probe-if-changed` runs just the probes that are missing and
 can spend a model turn for each backend. A running server picks up the result

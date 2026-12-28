@@ -551,6 +551,15 @@ would be made from, so the real run can answer differently. See
 `invalid_cwd` means that `cwd` is not an absolute path to an existing directory, or that it lies inside a bare git
 repository or a folder shaped like one (see [security](security.md#1-workspace)). Use a worktree of that repository.
 
+`invalid_input` is the command line's answer to a wrong option or value of `agent-mcp run`.
+
+`review_failed` is the `reason` of a chained review that failed without a more exact one.
+
+`binary_changed` comes from `doctor --probe`: the CLI was replaced while the probe ran. Run the probe again.
+
+`not_denied` comes from `doctor --probe` for agy: the probe saw no denied shell command, because agy ran it without asking
+or never tried it. Runs on that version are refused with `acp_probe_failed` until a probe passes.
+
 `git_timeout` means that one git command did not answer in time. The limit is 60 seconds for a read or a diff, and 10
 minutes for `git worktree add` and for each of the snapshot's `git add` and `git write-tree`. The limits are fixed. A diff that takes longer is not stored, and `worktree clean`
 keeps a worktree it could not check in time.
@@ -839,7 +848,7 @@ Every command and option. `agent-mcp --help` prints the same list, and
 | `agent-mcp config show` | none | prints the effective config, redacted |
 | `agent-mcp config preview <patch.json>` | none | shows what a patch would change |
 | `agent-mcp config apply <preview_id>` | `--yes` (safe changes only) | writes a previewed change |
-| `agent-mcp run` | `--kind`, `--prompt`, `--prompt-file`, `--backend`, `--cwd`, `--role`, `--model`, `--effort`, `--mode`, `--agent`, `--service-tier`, `--tier`, `--route`, `--escalated-from`, `--skill`, `--review-target`, `--resume-session`, `--fork`, `--output-schema`, `--timeout-s`, `--wait-s`, `--worktree`, `--review-by`, `--read-dir`, `--image`, `--compact`, `--dry-run` | starts one run; each option is the [`run_start`](#run_start) field of the same name |
+| `agent-mcp run` | `--kind`, `--prompt`, `--prompt-file`, `--backend`, `--cwd`, `--role`, `--model`, `--effort`, `--mode`, `--agent`, `--service-tier`, `--tier`, `--route`, `--escalated-from`, `--skill`, `--review-target`, `--resume-session`, `--fork`, `--output-schema`, `--timeout-s`, `--wait-s`, `--worktree`, `--review-by`, `--read-dir`, `--image`, `--compact`, `--dry-run` | starts one run; see the [`run_start`](#run_start) fields. `--prompt-file` reads the prompt and `--output-schema` the JSON schema from a file; `--skill`, `--image` and `--read-dir` can be repeated and fill `skills`, `images` and `read_dirs` |
 | `agent-mcp runs list` | `--state`, `--limit`, `--backend`, `--kind`, `--project`, `--since`, `--unlabelled` | lists runs |
 | `agent-mcp runs show <id>` | none | prints one run's record |
 | `agent-mcp runs result <id>` | `--full` | prints the answer and verdict |

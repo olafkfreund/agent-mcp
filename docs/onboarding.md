@@ -74,7 +74,8 @@ its entry under [Vendor terms](../README.md#vendor-terms).
 use: `explorer` answers questions, `reviewer` reviews and `worker` edits code.
 See the names with `/model` in Codex and with `agy models`; for Claude Code use
 `haiku`, `sonnet` or `opus`. Save this as `patch.json`, with your own choices.
-It uses Codex and turns off the other two:
+It uses Codex and turns off the other two. `explorer` needs a model on every
+backend you use, because the version check in step 2 runs in that role:
 
 ```json
 {
@@ -167,11 +168,18 @@ each CLI update. `agents_list` says when a probe is missing.
 **Goal:** your Claude Code, Codex or agy session can call agent-mcp's
 tools.
 
-For Codex or agy, look at the change first, then apply it:
+For Codex, look at the change first, then apply it:
 
 ```bash
 agent-mcp install codex --print
 agent-mcp install codex --yes
+```
+
+For agy:
+
+```bash
+agent-mcp install agy --print
+agent-mcp install agy --yes
 ```
 
 For Claude Code, the first command links the skills and the second registers

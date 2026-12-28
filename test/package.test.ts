@@ -235,11 +235,12 @@ const sources = async () => (await Promise.all((await readdir(join(root, "src"),
 /** The subcommands and options in the usage text that no table row of the same command and subcommand names. */
 const undocumentedOptions = (usage: string, reference: string) => {
   const has = (row: string, name: string) => new RegExp(`(?<![\\w-])${name}(?![\\w-])`).test(row);
-  const missing: string[] = [];
+  const commands = reference.split("\n").filter((line) => line.startsWith("| `agent-mcp "));
+  const missing = [...usage.split("\n\n")[1]!.matchAll(/^ {2}([a-z]+) /gm)].map((match) => match[1]!)
+    .filter((command) => !commands.some((row) => has(row, `agent-mcp ${command}`)));
   // The third block lists the options; its descriptions follow deeper on the same entry.
   for (const [, command, body] of usage.split("\n\n")[2]!.matchAll(/^ {2}([a-z]+) +(\S.*(?:\n {10}.*)*)/gm)) {
-    const rows = reference.split("\n")
-      .filter((line) => line.startsWith("| `agent-mcp ") && has(line.split(" | ")[0]!, `agent-mcp ${command}`));
+    const rows = commands.filter((row) => has(row.split(" | ")[0]!, `agent-mcp ${command}`));
     const parts = [""];
     let depth = 0;
     for (const char of body!) {
@@ -250,7 +251,7 @@ const undocumentedOptions = (usage: string, reference: string) => {
     }
     const plain = ["doctor", "install", "run"].includes(command!);
     for (const part of parts) {
-      const name = plain ? undefined : /(?:--)?[a-z]+/.exec(part)![0];
+      const name = plain ? undefined : /(?:--)?[a-z]+(?: [a-z]+)*/.exec(part)![0];
       const own = rows.filter((row) => !name || has(row, name));
       if (!own.length) missing.push(`${command} ${name ?? ""}`);
       for (const option of part.match(/--[a-z][a-z-]*/g) ?? []) {
@@ -277,12 +278,16 @@ test("the docs name every tool, command, option, environment variable and error 
   assert.deepEqual(parsed.filter((name) => !usage.includes(`--${name}`)), [], "options --help leaves out");
   assert.deepEqual(undocumentedOptions(usage, reference), []);
 
-  const variables = named(/\b((?:AGENT_MCP|XDG|CLAUDE_CONFIG|CODEX|HERDR|HC)_[A-Z_]+)\b/g);
-  assert.ok(variables.includes("AGENT_MCP_CONFIG"));
+  // Set for git by agent-mcp itself, or an error code of Node: nothing a user sets.
+  const internal = ["GIT_INDEX_FILE", "GIT_WORK_TREE", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"];
+  const variables = named(/(?:"|\benv\.|\^)([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g).filter((name) => !internal.includes(name));
+  for (const name of ["AGENT_MCP_CONFIG", "NIX_CONFIG", "HERDR_TAB_ID"]) assert.ok(variables.includes(name), name);
   assert.deepEqual(missing(variables, documented), []);
 
-  const reasons = named(/\bPolicyError\(\s*"([a-z_]+)"/g);
-  assert.ok(reasons.includes("workspace_commands"));
+  // Also those a condition picks: `reason = x ? "a" : "b"`.
+  const picked = [...source.matchAll(/\breason(?: =|:)\s([^;,}]*)/g)].map((match) => match[1]).join("\n");
+  const reasons = [...named(/\bPolicyError\(\s*"([a-z_]+)"/g), ...named(/"([a-z]+(?:_[a-z]+)+)"/g, picked)];
+  for (const name of ["workspace_commands", "invalid_input"]) assert.ok(reasons.includes(name), name);
   assert.deepEqual(missing(reasons, documented), []);
 });
 

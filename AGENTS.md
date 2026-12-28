@@ -139,7 +139,9 @@ fixed name in `/tmp`; it is `patch.json` below. This one uses Codex for question
 }
 ```
 
-- Give `explorer` a model on a chosen backend.
+- Give `explorer` a model on **every** chosen backend. The first question and
+  the version probe of step 6 both use that role, also for a backend that the
+  owner wants only for reviews.
 - Turn off each backend that is not installed or not chosen; `doctor` fails
   for it otherwise.
 - Every setting is in [the configuration reference](docs/config.md). Set only
@@ -212,8 +214,7 @@ agent-mcp install <claude|codex|agy> --print
 When it says `skills skipped`, ask the owner whether they want the skills. If
 so, make the folder it names with `mkdir -p` and print again.
 
-Then show the owner everything you are about to run for that client, and ask
-for one yes for it:
+Then ask the owner for a yes to this command:
 
 ```sh
 agent-mcp install <claude|codex|agy> --yes
@@ -222,8 +223,9 @@ agent-mcp install <claude|codex|agy> --yes
 - **Codex and agy:** this registers the server, after a backup of the file it
   changes, and links the skills. `install agy --allow-tools` also lets agy
   start runs without asking. Offer it, but do not choose it for the owner.
-- **Claude Code:** this only links the skills. This second command registers the
-  server for every project, in Claude Code's own user settings:
+- **Claude Code:** this only links the skills. A second command registers the
+  server for every project, in Claude Code's own user settings. Ask for a
+  separate yes:
 
   ```sh
   claude mcp add --scope user agent-mcp -- agent-mcp serve
@@ -240,8 +242,10 @@ agent-mcp install <claude|codex|agy> --yes
 - If the owner wanted the skills, the client's skills folder has
   `agent-mcp-delegate`, `agent-mcp-review` and `agent-mcp-configure`.
 
-An exit of 1 for Codex means that its config already has another `agent_mcp`
-table; show the owner the printed one.
+If the install command fails, show the owner its message. `does not exist; run
+the client once first` means step 4 is not done for that client. A message about
+an existing `agent_mcp` table in Codex's config means that the owner decides
+which one to keep.
 
 ### 8. Try it
 
@@ -271,13 +275,16 @@ stronger model for `explorer`.
 
 ### 9. Tell the owner
 
-Say what is installed and where, which backends and clients work, which
-roles have no model and so what cannot run yet, what you skipped, and every `warn` line that is left. Delete `patch.json` and `preview.json`. Then point
-them to [everyday use](docs/onboarding.md#4-your-first-ask).
+Say what is installed and where, which backends and clients work, which roles
+have no model and so what cannot run yet, what you skipped, and every `warn`
+line that is left. Delete `patch.json` and `preview.json`. Then point them to
+[everyday use](docs/onboarding.md#4-your-first-ask).
 
 ## Optional settings
 
-Offer these; do not add them unasked. Each goes through step 5 again.
+Offer these; do not add them unasked. Each goes through step 5 again, except
+`.agent-mcp.json`: that file goes in the root of the one repository it is for,
+and `agent-mcp project check` there tells whether it is valid.
 
 | The owner wants | Setting |
 | --- | --- |
@@ -298,18 +305,27 @@ agent-mcp --version
 agent-mcp doctor
 ```
 
-To upgrade a source install, in its folder:
+First read what is new, before you change anything. In the folder of a source
+install:
 
 ```sh
+git status --short
 git fetch --tags
+git show "$(git tag --sort=-v:refname | head -n 1):CHANGELOG.md" | head -n 60
+```
+
+For a Nix install, read
+[the changelog](https://github.com/olafkfreund/agent-mcp/blob/main/CHANGELOG.md).
+Tell the owner about each "Before you update" entry since their version and do
+what it asks. If `git status` shows changes, ask the owner what to do with them.
+Then upgrade:
+
+```sh
 git checkout "$(git tag --sort=-v:refname | head -n 1)"
 npm install && npm run build
 ```
 
-If `git status` shows changes in that folder, ask the owner first. For Nix, use
-`nix profile upgrade agent-mcp`, or update the flake input. Read the new part of
-[the changelog](CHANGELOG.md) and tell the owner about each "Before you update"
-and "Changed" entry.
+For Nix, use `nix profile upgrade agent-mcp`, or update the flake input.
 
 Then do steps 6 and 8. A client keeps the old server until it reconnects. To
 repair, find the message in the table below.
