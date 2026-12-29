@@ -122,6 +122,9 @@ Revert the merge.
   2.8 s (planned 4.5 s: the deadline of 2 s plus the 0.8 s that the test allowed before), and the two allowances of the full queue stay at
   2 s (planned 5 s). `statusIs` still waits only 6 s for a run that must time out.
 - D4: `cli.test.ts:822` gets 300 s, not 60 s. It needs about 60 s of CPU time, so more than three minutes at 30%.
+- D1, found by the last full run: `deadline()` in `runs.test.ts` allows 20 s, not 4 s, as in `cancel.test.ts`. A test that is not in the table
+  failed because starting a process was held up in the kernel (`kernel_clone`) while the processors were idle; with 20 copies at once about
+  half failed. The two tests that waited out the old default pass `wait_s: 0` and keep 4 s for the recovery.
 
 ## Evidence
 

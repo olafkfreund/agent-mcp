@@ -43,7 +43,7 @@ const config = configSchema.parse({
   },
 });
 const exec = promisify(execFile);
-const deadline = (ms = 4000) => ({ deadlineAt: Date.now() + ms });
+const deadline = (ms = 20_000) => ({ deadlineAt: Date.now() + ms });
 const linux = process.platform === "linux";
 /** A file can exist before its content is written; an empty PID file would read as PID 0. */
 const written = (path: string) => existsSync(path) && readFileSync(path, "utf8").trim() !== "";
@@ -7634,7 +7634,7 @@ test("an implement run whose process is not known gone keeps its worktree after 
     const { root, cwd, manager, stateDir, request, adapters } = await setup(t, adapter, { stopGroup: () => never.promise });
     const linked = await linkedWorktree(root, cwd);
     const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
-    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
+    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 0 }, deadline()));
     await launched.promise;
     await manager.shutdown(deadline(50));
     assert.ok(existsSync(lock), `${step}: the lock stays`);
@@ -7642,7 +7642,7 @@ test("an implement run whose process is not known gone keeps its worktree after 
     assert.ok(existsSync(join(stateDir, "active", id)), `${step}: the marker stays`);
 
     await orphaned(stateDir, id, lock);
-    await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline());
+    await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline(4_000));
     assert.deepEqual([(await metaOf(stateDir, id)).state, existsSync(lock)], ["failed", false], `${step}: the next server recovers it`);
   }
 });
@@ -7654,14 +7654,14 @@ test("a reviewing parent keeps its worktree while its review is still being laun
     launching.resolve();
     return never.promise;
   };
-  const parentId = idOf(await manager.start(input, deadline()));
+  const parentId = idOf(await manager.start({ ...input, wait_s: 0 }, deadline()));
   await launching.promise;
   await manager.shutdown(deadline(50));
   assert.ok(existsSync(lock), "the lock stays");
   assert.equal((await metaOf(stateDir, parentId)).state, "reviewing");
 
   await orphaned(stateDir, parentId, lock);
-  await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline());
+  await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline(4_000));
   const meta = await metaOf(stateDir, parentId) as unknown as Meta;
   assert.deepEqual([meta.state, meta.review?.state, existsSync(lock)], ["succeeded", "failed", false]);
 });
