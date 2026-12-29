@@ -67,7 +67,8 @@ async function setup(t: TestContext, adapter: Adapter, options: Pick<
   const manager = new RunManager({ config, adapters, stateDir, serverId: "first", killAfterMs: 250, ...options });
   t.after(async () => {
     for (const run of await manager.list(deadline())) {
-      await manager.cancel(run.run_id, deadline());
+      // Some tests hold a run that never ends.
+      await manager.cancel(run.run_id, deadline(4_000));
     }
     // A late write must not fail this hook: the hooks after it would be skipped, and a timer of theirs keeps the file alive.
     await rm(root, { recursive: true, force: true, maxRetries: 10 });
@@ -92,9 +93,10 @@ async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean,
   assert.fail("condition did not arrive");
 }
 
-async function statusIs(manager: RunManager, id: string, state: RunState) {
-  // A run that times out must do so on time.
-  return until(() => manager.status(id, deadline()), (status) => status?.state === state, state === "timed_out" ? 6_000 : undefined);
+/** A run that times out must do so on time; a caller that sees that through another state passes `ms`. */
+async function statusIs(manager: RunManager, id: string, state: RunState, ms = state === "timed_out" ? 6_000 : 30_000) {
+  const limit = deadline(ms);
+  return until(() => manager.status(id, limit), (status) => status?.state === state, ms);
 }
 
 function idOf(started: Awaited<ReturnType<RunManager["start"]>>): string {
@@ -217,7 +219,7 @@ test("cancel completes and a slow cancellation returns before its deadline", asy
   args.push("--capture", root);
   const id = idOf(await manager.start(request, deadline()));
   await until(() => existsSync(join(root, "spawns")), Boolean);
-  assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
+  assert.equal((await manager.cancel(id, deadline(4_000)))?.state, "cancelled");
 
   const slow = new RunManager({
     config, stateDir, adapters: new Map([["agy", fakeAdapter({ args, cancelDelayMs: 350 })]]), killAfterMs: 600,
@@ -3018,7 +3020,7 @@ test("long answers are capped separately for the implementer and its review", { 
 test("a chained reviewer that times out leaves the implement verdict alone", { skip: !linux }, async (t) => {
   const { manager, input } = await chained(t, { reviewer: ["--sleep", "60000"], policy: { default_timeout_s: 1 } });
   const id = idOf(await manager.start(input, deadline()));
-  await statusIs(manager, id, "succeeded");
+  await statusIs(manager, id, "succeeded", 6_000);
   assert.equal((await manager.result(id, deadline()))?.review?.state, "timed_out");
 });
 
@@ -7288,7 +7290,7 @@ test("a stop during the checks before a launch is honoured and reports no change
       await gate.reached();
       await writeFile(join(linked, "foreign.txt"), "foreign\n");
       if (stop === "cancelled") await manager.cancel(id, deadline(50));
-      else await statusIs(manager, id, "cancelling");
+      else await statusIs(manager, id, "cancelling", 6_000);
       await gate.release();
       await statusIs(manager, id, stop);
       assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [], `${step}, ${stop}`);
@@ -7634,7 +7636,7 @@ test("an implement run whose process is not known gone keeps its worktree after 
     const { root, cwd, manager, stateDir, request, adapters } = await setup(t, adapter, { stopGroup: () => never.promise });
     const linked = await linkedWorktree(root, cwd);
     const lock = join(await git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "agent-mcp.lock");
-    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked, wait_s: 0 }, deadline()));
+    const id = idOf(await manager.start({ ...request, kind: "implement", cwd: linked }, deadline()));
     await launched.promise;
     await manager.shutdown(deadline(50));
     assert.ok(existsSync(lock), `${step}: the lock stays`);
@@ -7642,7 +7644,7 @@ test("an implement run whose process is not known gone keeps its worktree after 
     assert.ok(existsSync(join(stateDir, "active", id)), `${step}: the marker stays`);
 
     await orphaned(stateDir, id, lock);
-    await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline(4_000));
+    await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline());
     assert.deepEqual([(await metaOf(stateDir, id)).state, existsSync(lock)], ["failed", false], `${step}: the next server recovers it`);
   }
 });
@@ -7654,14 +7656,14 @@ test("a reviewing parent keeps its worktree while its review is still being laun
     launching.resolve();
     return never.promise;
   };
-  const parentId = idOf(await manager.start({ ...input, wait_s: 0 }, deadline()));
+  const parentId = idOf(await manager.start(input, deadline()));
   await launching.promise;
   await manager.shutdown(deadline(50));
   assert.ok(existsSync(lock), "the lock stays");
   assert.equal((await metaOf(stateDir, parentId)).state, "reviewing");
 
   await orphaned(stateDir, parentId, lock);
-  await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline(4_000));
+  await new RunManager({ config, adapters, stateDir, reconcileOnStart: false }).reconcile(deadline());
   const meta = await metaOf(stateDir, parentId) as unknown as Meta;
   assert.deepEqual([meta.state, meta.review?.state, existsSync(lock)], ["succeeded", "failed", false]);
 });
@@ -7898,7 +7900,7 @@ test("a git that hangs in admission, before a launch or after a run ends it with
   lowLimits(t, { read: 2_000, slow: 2_000 });
 
   let restore = fakeGit(t, "--is-inside-work-tree", HANG);
-  const refused = await manager.start(request, deadline());
+  const refused = await manager.start(request, deadline(4_000));
   assert.equal("reason" in refused && refused.reason, "git_timeout", JSON.stringify(refused));
   restore();
 

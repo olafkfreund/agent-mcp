@@ -124,7 +124,8 @@ Revert the merge.
 - D4: `cli.test.ts:822` gets 300 s, not 60 s. It needs about 60 s of CPU time, so more than three minutes at 30%.
 - D1, found by the last full run: `deadline()` in `runs.test.ts` allows 20 s, not 4 s, as in `cancel.test.ts`. A test that is not in the table
   failed because starting a process was held up in the kernel (`kernel_clone`) while the processors were idle; with 20 copies at once about
-  half failed. The two tests that waited out the old default pass `wait_s: 0` and keep 4 s for the recovery.
+  half failed. The shared
+  cleanup, and the checks for which 4 s or 6 s is the point, keep their old limit.
 
 ## Evidence
 
@@ -143,3 +144,7 @@ None yet.
 - codex-diff r1 F2 a doubled probe budget would pass => fixed (test/runs.test.ts)
 - codex-diff r1 F3 a queued wait that returns 3 s late would pass => fixed (test/runs.test.ts)
 - codex-diff r1 F4 a server reply 2 s late would pass => fixed (test/server.test.ts)
+- codex-diff r2: 3 findings
+- codex-diff r2 F1 two timeout checks see the timeout through another state and wait 30 s; a last read can take 20 s => fixed (test/runs.test.ts)
+- codex-diff r2 F2 a late `git_timeout` in admission and a slow cancel pass with the 20 s default => fixed (test/runs.test.ts)
+- codex-diff r2 F3 a wrapper that is killed too late ends by itself after 60 s and passes => fixed (test/cli.test.ts)

@@ -864,7 +864,9 @@ setsid -w sh -c '
     assert.equal(await probeHerdr(holding, "agy", env, 500), false);
     assert.equal(await probeHerdr(join(root, "absent"), "agy", env), false);
     // Ignoring SIGTERM does not leave it behind.
+    const asked = performance.now();
     assert.equal(await probeHerdr(stubborn, "agy", env, 500), false);
+    assert.ok(performance.now() - asked < 30_000, "killed before its own end after 60 s");
     assert.throws(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0), { code: "ESRCH" });
 
     const config = configSchema.parse({ herdr: { enabled: true, wrapper: through } });
