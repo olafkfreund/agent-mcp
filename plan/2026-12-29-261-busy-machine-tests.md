@@ -118,7 +118,10 @@ Revert the merge.
 
 ## Deviations
 
-None yet.
+- D1, D2: stricter than planned, after the diff review. The hand-off after the probe must come within 3.5 s (planned 5 s), a server call within
+  2.8 s (planned 4.5 s: the deadline of 2 s plus the 0.8 s that the test allowed before), and the two allowances of the full queue stay at
+  2 s (planned 5 s). `statusIs` still waits only 6 s for a run that must time out.
+- D4: `cli.test.ts:822` gets 300 s, not 60 s. It needs about 60 s of CPU time, so more than three minutes at 30%.
 
 ## Evidence
 
@@ -126,9 +129,14 @@ None yet.
 
 ## Review triage
 
-- codex r1: 5 findings
-- codex r1 F1 [blocker] longer test limits hide a late command-update wait and a late SIGTERM => fixed (plan/2026-12-29-261-busy-machine-tests.md)
-- codex r1 F2 [blocker] the probe's 2 s budget is not measured; a cutoff of 8 s would pass => fixed (plan/2026-12-29-261-busy-machine-tests.md)
-- codex r1 F3 [blocker] an allowance of 10 s does not prove the 700 ms deadline, and admission can still fail => fixed (plan/2026-12-29-261-busy-machine-tests.md)
-- codex r1 F4 steps verify outcomes before the changes they need; O4 has no number => fixed (plan/2026-12-29-261-busy-machine-tests.md)
-- codex r1 F5 the masking tests in scope and their limits are not named => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex-plan r1: 5 findings
+- codex-plan r1 F1 [blocker] longer test limits hide a late command-update wait and a late SIGTERM => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex-plan r1 F2 [blocker] the probe's 2 s budget is not measured; a cutoff of 8 s would pass => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex-plan r1 F3 [blocker] an allowance of 10 s does not prove the 700 ms deadline, and admission can still fail => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex-plan r1 F4 steps verify outcomes before the changes they need; O4 has no number => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex-plan r1 F5 the masking tests in scope and their limits are not named => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 the longer `until` hides a late run or queue timeout => fixed (test/runs.test.ts)
+- codex-diff r1 F2 a doubled probe budget would pass => fixed (test/runs.test.ts)
+- codex-diff r1 F3 a queued wait that returns 3 s late would pass => fixed (test/runs.test.ts)
+- codex-diff r1 F4 a server reply 2 s late would pass => fixed (test/server.test.ts)

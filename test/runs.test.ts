@@ -82,8 +82,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean): Promise<T> {
-  const stop = Date.now() + 30_000;
+async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean, ms = 30_000): Promise<T> {
+  const stop = Date.now() + ms;
   do {
     const value = await read();
     if (done(value)) return value;
@@ -93,7 +93,8 @@ async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean)
 }
 
 async function statusIs(manager: RunManager, id: string, state: RunState) {
-  return until(() => manager.status(id, deadline()), (status) => status?.state === state);
+  // A run that times out must do so on time.
+  return until(() => manager.status(id, deadline()), (status) => status?.state === state, state === "timed_out" ? 6_000 : undefined);
 }
 
 function idOf(started: Awaited<ReturnType<RunManager["start"]>>): string {
@@ -188,7 +189,7 @@ test("a stalled repository probe gives way to the adapter within its budget (#17
   const started = await manager.start({ ...request, resume_session: "session-1", wait_s: 20 }, limit);
   assert.equal(started.state, "succeeded", JSON.stringify(started));
   // The probe may take 2 s; the rest is for a busy machine.
-  assert.ok(handed - asked < 5_000, `the adapter started ${Math.round(handed - asked)} ms after the probe`);
+  assert.ok(handed - asked < 3_500, `the adapter started ${Math.round(handed - asked)} ms after the probe`);
   assert.equal(Date.now() < limit.deadlineAt, true);
   assert.deepEqual(repoNote.mock.calls.map((call) => call.arguments), [[cwd]]);
   assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
@@ -891,12 +892,12 @@ test("a full queue returns promptly and drains in FIFO order", async (t) => {
   const expires = deadline(2_000);
   const fifth = await manager.start({ ...request, wait_s: 50 }, expires);
   assert.equal(fifth.state, "queued");
-  assert.ok(Date.now() < expires.deadlineAt + 5_000);
+  assert.ok(Date.now() < expires.deadlineAt + 2_000);
   const sixth = await manager.start(request, deadline());
   assert.equal(sixth.state, "queued");
   const pollDeadline = deadline(60);
   assert.equal((await manager.status(idOf(fifth), { ...pollDeadline, wait_s: 10 }))?.state, "queued");
-  assert.ok(Date.now() < pollDeadline.deadlineAt + 5_000);
+  assert.ok(Date.now() < pollDeadline.deadlineAt + 2_000);
   const poll = manager.status(idOf(fifth), { ...deadline(), wait_s: 2 });
   await sleep(50);
   await manager.cancel(running[0], deadline());

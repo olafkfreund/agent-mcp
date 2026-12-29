@@ -820,7 +820,7 @@ test("config show does not load the MCP SDK", async (t) => {
 });
 
 test("the herdr probe passes only when stdio passes through, and launch uses the recorded result",
-  { timeout: 60_000 }, async (t) => {
+  { timeout: 300_000 }, async (t) => {
     const { root, env, stateDir, script, shim } = await home(t);
     const log = join(root, "wrapped");
     const through = await script("through", `printf '%s\\n' "$1 $2" >> ${quote(log)}\nshift\nexec "$@"`);

@@ -737,12 +737,12 @@ for (const [label, withProgress] of [["with", true], ["without", false]] as cons
         const from = Date.now();
         const output = await server.call(name, input, withProgress ? notes : undefined);
         // The deadline plus the round trip on a busy machine.
-        assert.ok(Date.now() - from < 4_500, `${name} took ${Date.now() - from} ms`);
+        assert.ok(Date.now() - from < 2_800, `${name} took ${Date.now() - from} ms`);
         return output;
       };
       const from = Date.now();
       const immediate = await server.call("run_start", server.request("claude"));
-      assert.ok(Date.now() - from < 4_500);
+      assert.ok(Date.now() - from < 2_800);
       assert.ok(immediate.run_id);
 
       const slowCancel = await timed("run_start", server.request("codex", { wait_s: 20 }));
