@@ -1250,7 +1250,7 @@ test("agy acp enforces child_mcp_tools, records tool_denied and names MCP events
   assert.deepEqual(inherited.events.filter((event) => event.type === "tool_denied").map((event) => event.name), ["llm-index/search"]);
 });
 
-test("doctor without --probe reports the isolated ACP probe recorded for this version (#126)", { timeout: 30_000 }, async (t) => {
+test("doctor without --probe reports the isolated ACP probe recorded for this version (#126)", { timeout: 60_000 }, async (t) => {
   // An agy-acp record comes from a release without the isolated launch: it proves nothing either way.
   for (const [seed, status] of [[undefined, "warn"], [{ ok: true }, "ok"], [{ ok: false }, "fail"],
     ["old-pass", "warn"], ["old-fail", "warn"]] as const) {

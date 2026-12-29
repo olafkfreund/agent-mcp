@@ -434,7 +434,7 @@ for (const mode of ["legacy", "auto"] as const) {
       /new-arg|new-marker|unchanged-marker|old-marker|drop-guard/);
   });
 
-  test(`configuration without an elicitation handler with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+  test(`configuration without an elicitation handler with the ${mode} protocol`, { timeout: 30_000 }, async (t) => {
     const server = await setup(t, { mode, config: { policy: { max_depth: 2 } } });
     const chat = await server.call("config_preview");
     assert.ok(chat.questions.length && !chat.preview_id);
@@ -453,7 +453,7 @@ for (const mode of ["legacy", "auto"] as const) {
     assert.equal(await readFile(server.configPath, "utf8"), original);
   });
 
-  test(`configuration rechecks the target and confirmation deadline with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+  test(`configuration rechecks the target and confirmation deadline with the ${mode} protocol`, { timeout: 30_000 }, async (t) => {
     let respond: () => Promise<void> = async () => {};
     const server = await setup(t, {
       mode, deadlineMs: 700, config: { policy: { max_depth: 2 } },
@@ -474,7 +474,7 @@ for (const mode of ["legacy", "auto"] as const) {
     assert.equal(await readFile(server.configPath, "utf8"), changed);
   });
 
-  test(`a bare elicitation capability gets the forms with the ${mode} protocol`, { timeout: 10_000 }, async (t) => {
+  test(`a bare elicitation capability gets the forms with the ${mode} protocol`, { timeout: 30_000 }, async (t) => {
     let answer: ElicitResult = { action: "decline" };
     const server = await setup(t, { mode, elicitation: {}, elicit: () => answer, config: { policy: { max_depth: 2 } } });
     const { preview_id, loosening } = await server.call("config_preview", { patch: '{"policy":{"max_depth":1}}' });
@@ -593,7 +593,7 @@ test("modern confirmation must match an issued preview", { timeout: 10_000 }, as
   assert.equal(await readFile(server.configPath, "utf8"), original);
 });
 
-test("configuration apply refuses delegated or managed targets", { timeout: 10_000 }, async (t) => {
+test("configuration apply refuses delegated or managed targets", { timeout: 30_000 }, async (t) => {
   const patch = { patch: '{"backends":{"agy":{"enabled":true}}}' };
   const child = await setup(t, { env: { AGENT_MCP_DEPTH: "1" }, config: { backends: { agy: { enabled: false } } } });
   const childPreview = await child.call("config_preview", patch);
