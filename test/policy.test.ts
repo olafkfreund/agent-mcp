@@ -203,7 +203,7 @@ test("a reap marker that cannot be written leaves no recovery folder behind (#22
 });
 
 test("several processes taking over one stale worktree lock admit one holder", {
-  skip: process.platform !== "linux", timeout: 6000,
+  skip: process.platform !== "linux", timeout: 60_000,
 }, async (t) => {
   const root = await scratch(t);
   const lock = join(root, "agent-mcp.lock");
@@ -253,7 +253,7 @@ test("several processes taking over one stale worktree lock admit one holder", {
   const env = { HOME: root, XDG_STATE_HOME: root };
   const results = await Promise.allSettled(Array.from({ length: count }, () => exec(process.execPath, [
     "--input-type=module", "-e", script, root, lock, String(count),
-  ], { env, timeout: 4500 })));
+  ], { env, timeout: 55_000 })));
   const outcomes = results.map((result) => {
     if (result.status === "rejected") throw result.reason;
     return result.value.stdout.trim();

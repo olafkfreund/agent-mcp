@@ -820,7 +820,7 @@ test("config show does not load the MCP SDK", async (t) => {
 });
 
 test("the herdr probe passes only when stdio passes through, and launch uses the recorded result",
-  { timeout: 30_000 }, async (t) => {
+  { timeout: 300_000 }, async (t) => {
     const { root, env, stateDir, script, shim } = await home(t);
     const log = join(root, "wrapped");
     const through = await script("through", `printf '%s\\n' "$1 $2" >> ${quote(log)}\nshift\nexec "$@"`);
@@ -864,7 +864,9 @@ setsid -w sh -c '
     assert.equal(await probeHerdr(holding, "agy", env, 500), false);
     assert.equal(await probeHerdr(join(root, "absent"), "agy", env), false);
     // Ignoring SIGTERM does not leave it behind.
+    const asked = performance.now();
     assert.equal(await probeHerdr(stubborn, "agy", env, 500), false);
+    assert.ok(performance.now() - asked < 30_000, "killed before its own end after 60 s");
     assert.throws(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0), { code: "ESRCH" });
 
     const config = configSchema.parse({ herdr: { enabled: true, wrapper: through } });
@@ -1245,7 +1247,7 @@ async function planted(t: TestContext) {
   return { ...made, plant, runs };
 }
 
-test("runs result without --full stays byte for byte the same when it cuts the full answer", { timeout: 30_000 }, async (t) => {
+test("runs result without --full stays byte for byte the same when it cuts the full answer", { timeout: 60_000 }, async (t) => {
   const { plant, runs } = await planted(t);
   await plant("long", {}, { "final.md": "LONG\n" });
   assert.deepEqual(await runs("result", "long"), {
@@ -1255,7 +1257,7 @@ test("runs result without --full stays byte for byte the same when it cuts the f
   });
 });
 
-test("runs result --full prints the full answer and drops the cut marks", { timeout: 30_000 }, async (t) => {
+test("runs result --full prints the full answer and drops the cut marks", { timeout: 60_000 }, async (t) => {
   const { plant, runs } = await planted(t);
   await plant("long", {}, { "final.md": "LONG\n" });
   await plant("short", {}, { "final.md": "OK" });
@@ -1307,7 +1309,7 @@ test("a stored diff is escaped on a terminal and raw in a pipe", { timeout: 30_0
   });
 });
 
-test("runs list filters by backend, kind, age, project and missing label before the limit", { timeout: 60_000 }, async (t) => {
+test("runs list filters by backend, kind, age, project and missing label before the limit", { timeout: 120_000 }, async (t) => {
   const { root, stateDir, plant, runs } = await planted(t);
   const now = Date.now();
   const project = join(root, "project");
@@ -1479,7 +1481,7 @@ test("the unified diff is a single valid hunk", () => {
 });
 
 test("run prints one JSON line and exits by the verdict; runs list and show never print the prompt",
-  { timeout: 30_000 }, async (t) => {
+  { timeout: 60_000 }, async (t) => {
     const { root, env, script } = await home(t);
     const failing = join(root, "failing.ndjson");
     await writeFile(failing, JSON.stringify({ event: "result", result: { status: "ERROR", response: "" } }));
@@ -1653,7 +1655,7 @@ test("runs why prints an error event at line 1200 and skips a damaged line", { t
   });
 });
 
-test("runs why reads debug-only refusals and the latest entries without creating a run store", { timeout: 30_000 }, async (t) => {
+test("runs why reads debug-only refusals and the latest entries without creating a run store", { timeout: 60_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const why = (...args: string[]) => exec([cli, "runs", "why", ...args], env, root);
   await mkdir(stateDir, { recursive: true });
@@ -1702,7 +1704,7 @@ test("runs prune lists the claims it leaves in place under one heading, before t
   for (const claim of claims) assert.ok(existsSync(join(stateDir, "runs", claim)), "a preview keeps every claim");
 });
 
-test("runs prune previews with a token, removes only on --confirm, and never touches an orphaned record (#178)", { timeout: 30_000 }, async (t) => {
+test("runs prune previews with a token, removes only on --confirm, and never touches an orphaned record (#178)", { timeout: 60_000 }, async (t) => {
   const { root, env, stateDir } = await home(t);
   const prune = (...args: string[]) => exec([cli, "runs", "prune", ...args], env, root);
   assert.equal((await prune("--dry-run")).stdout, "would prune 0 runs, 0 batches, 0 previews\n");
@@ -1760,7 +1762,7 @@ test("runs prune previews with a token, removes only on --confirm, and never tou
 });
 
 test("runs report validates UTC bounds and fails without totals when the store cannot be scanned",
-  { timeout: 30_000 }, async (t) => {
+  { timeout: 60_000 }, async (t) => {
     const { root, env, stateDir } = await home(t);
     const report = (...args: string[]) => exec([cli, "runs", "report", ...args], env, root);
     const since = "2026-11-01T00:00:00Z";

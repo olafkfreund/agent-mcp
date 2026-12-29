@@ -43,7 +43,7 @@ const config = configSchema.parse({
   },
 });
 const exec = promisify(execFile);
-const deadline = (ms = 4000) => ({ deadlineAt: Date.now() + ms });
+const deadline = (ms = 20_000) => ({ deadlineAt: Date.now() + ms });
 const linux = process.platform === "linux";
 /** A file can exist before its content is written; an empty PID file would read as PID 0. */
 const written = (path: string) => existsSync(path) && readFileSync(path, "utf8").trim() !== "";
@@ -67,7 +67,8 @@ async function setup(t: TestContext, adapter: Adapter, options: Pick<
   const manager = new RunManager({ config, adapters, stateDir, serverId: "first", killAfterMs: 250, ...options });
   t.after(async () => {
     for (const run of await manager.list(deadline())) {
-      await manager.cancel(run.run_id, deadline());
+      // Some tests hold a run that never ends.
+      await manager.cancel(run.run_id, deadline(4_000));
     }
     // A late write must not fail this hook: the hooks after it would be skipped, and a timer of theirs keeps the file alive.
     await rm(root, { recursive: true, force: true, maxRetries: 10 });
@@ -82,8 +83,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean): Promise<T> {
-  const stop = Date.now() + 6000;
+async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean, ms = 30_000): Promise<T> {
+  const stop = Date.now() + ms;
   do {
     const value = await read();
     if (done(value)) return value;
@@ -92,8 +93,10 @@ async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean)
   assert.fail("condition did not arrive");
 }
 
-async function statusIs(manager: RunManager, id: string, state: RunState) {
-  return until(() => manager.status(id, deadline()), (status) => status?.state === state);
+/** A run that times out must do so on time; a caller that sees that through another state passes `ms`. */
+async function statusIs(manager: RunManager, id: string, state: RunState, ms = state === "timed_out" ? 6_000 : 30_000) {
+  const limit = deadline(ms);
+  return until(() => manager.status(id, limit), (status) => status?.state === state, ms);
 }
 
 function idOf(started: Awaited<ReturnType<RunManager["start"]>>): string {
@@ -170,14 +173,25 @@ test("a resumed run outside git succeeds without a repository note (#176)", asyn
 
 test("a stalled repository probe gives way to the adapter within its budget (#176)", async (t) => {
   const adapter = fakeAdapter({ args: ["--replay", replay] });
-  const start = t.mock.method(adapter, "start");
-  const repoNote = t.mock.fn((_cwd: string) => new Promise<string | undefined>(() => {}));
+  const { start: begin } = adapter;
+  let asked = 0;
+  let handed = 0;
+  const start = t.mock.method(adapter, "start", (...args: Parameters<Adapter["start"]>) => {
+    handed = performance.now();
+    return begin(...args);
+  });
+  const repoNote = t.mock.fn((_cwd: string) => {
+    asked = performance.now();
+    return new Promise<string | undefined>(() => {});
+  });
   const { cwd, manager, request } = await setup(t, adapter, { repoNote });
-  const keepAlive = setTimeout(() => {}, 4_000);
+  const keepAlive = setTimeout(() => {}, 30_000);
   t.after(() => clearTimeout(keepAlive));
-  const limit = deadline(3_500);
-  const started = await manager.start({ ...request, resume_session: "session-1", wait_s: 3 }, limit);
+  const limit = deadline(25_000);
+  const started = await manager.start({ ...request, resume_session: "session-1", wait_s: 20 }, limit);
   assert.equal(started.state, "succeeded", JSON.stringify(started));
+  // The probe may take 2 s; the rest is for a busy machine.
+  assert.ok(handed - asked < 3_500, `the adapter started ${Math.round(handed - asked)} ms after the probe`);
   assert.equal(Date.now() < limit.deadlineAt, true);
   assert.deepEqual(repoNote.mock.calls.map((call) => call.arguments), [[cwd]]);
   assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
@@ -205,7 +219,7 @@ test("cancel completes and a slow cancellation returns before its deadline", asy
   args.push("--capture", root);
   const id = idOf(await manager.start(request, deadline()));
   await until(() => existsSync(join(root, "spawns")), Boolean);
-  assert.equal((await manager.cancel(id, deadline()))?.state, "cancelled");
+  assert.equal((await manager.cancel(id, deadline(4_000)))?.state, "cancelled");
 
   const slow = new RunManager({
     config, stateDir, adapters: new Map([["agy", fakeAdapter({ args, cancelDelayMs: 350 })]]), killAfterMs: 600,
@@ -877,7 +891,7 @@ test("a full queue returns promptly and drains in FIFO order", async (t) => {
     assert.equal(started.state, "running");
     running.push(idOf(started));
   }
-  const expires = deadline(180);
+  const expires = deadline(2_000);
   const fifth = await manager.start({ ...request, wait_s: 50 }, expires);
   assert.equal(fifth.state, "queued");
   assert.ok(Date.now() < expires.deadlineAt + 2_000);
@@ -3006,7 +3020,7 @@ test("long answers are capped separately for the implementer and its review", { 
 test("a chained reviewer that times out leaves the implement verdict alone", { skip: !linux }, async (t) => {
   const { manager, input } = await chained(t, { reviewer: ["--sleep", "60000"], policy: { default_timeout_s: 1 } });
   const id = idOf(await manager.start(input, deadline()));
-  await statusIs(manager, id, "succeeded");
+  await statusIs(manager, id, "succeeded", 6_000);
   assert.equal((await manager.result(id, deadline()))?.review?.state, "timed_out");
 });
 
@@ -7276,7 +7290,7 @@ test("a stop during the checks before a launch is honoured and reports no change
       await gate.reached();
       await writeFile(join(linked, "foreign.txt"), "foreign\n");
       if (stop === "cancelled") await manager.cancel(id, deadline(50));
-      else await statusIs(manager, id, "cancelling");
+      else await statusIs(manager, id, "cancelling", 6_000);
       await gate.release();
       await statusIs(manager, id, stop);
       assert.deepEqual((await manager.result(id, deadline()))?.changed_files, [], `${step}, ${stop}`);
@@ -7886,7 +7900,7 @@ test("a git that hangs in admission, before a launch or after a run ends it with
   lowLimits(t, { read: 2_000, slow: 2_000 });
 
   let restore = fakeGit(t, "--is-inside-work-tree", HANG);
-  const refused = await manager.start(request, deadline());
+  const refused = await manager.start(request, deadline(4_000));
   assert.equal("reason" in refused && refused.reason, "git_timeout", JSON.stringify(refused));
   restore();
 

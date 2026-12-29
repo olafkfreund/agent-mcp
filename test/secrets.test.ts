@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { maskEvent, maskSecrets, StreamMask } from "../src/secrets.ts";
 
+/** CPU time, not real time: another program must not make a speed test fail. */
+const cpuMs = () => { const { user, system } = process.cpuUsage(); return (user + system) / 1000; };
+
 const github = "gh" + "p_" + "a".repeat(36);
 const header = "-----BEGIN " + "RSA PRIVATE KEY-----";
 const footer = "-----END " + "RSA PRIVATE KEY-----";
@@ -106,18 +109,18 @@ for (const [kind, fragment] of [
   test(`5 MiB of ${kind} hard input masks in under 2000 ms`, () => {
     const size = 5 * 1024 * 1024;
     const text = fragment.repeat(Math.ceil(size / fragment.length)).slice(0, size);
-    const start = performance.now();
+    const start = cpuMs();
     maskSecrets(text);
-    const elapsed = performance.now() - start;
+    const elapsed = cpuMs() - start;
     assert.ok(elapsed < 2000, `${elapsed} ms`);
   });
 }
 
 test("1 MiB of token starts after hyphens masks in under 500 ms", () => {
   const text = (segment + "a-").repeat(Math.ceil(1024 * 1024 / 12));
-  const start = performance.now();
+  const start = cpuMs();
   maskSecrets(text);
-  const elapsed = performance.now() - start;
+  const elapsed = cpuMs() - start;
   assert.ok(elapsed < 500, `${elapsed} ms`);
 });
 
@@ -236,9 +239,9 @@ for (const [name, fragment] of [
     const size = 1024 * 1024;
     const whole = fragment.repeat(Math.ceil(size / fragment.length)).slice(0, size);
     const expected = maskSecrets(whole).text;
-    const start = performance.now();
+    const start = cpuMs();
     const { text, held } = stream(whole.match(/[^]{1,8}/g)!);
-    const elapsed = performance.now() - start;
+    const elapsed = cpuMs() - start;
     assert.ok(text === expected);
     assert.ok(held <= 32 * 1024, `${held} characters`);
     assert.ok(elapsed < 2000, `${elapsed} ms`);
@@ -248,9 +251,9 @@ for (const [name, fragment] of [
 test("20,000 streamed lines that begin a key are masked in under 4000 ms", () => {
   const lines = Array<string>(20_000).fill("-----BEGIN " + "PRIVATE KEY-----\n");
   const expected = maskSecrets(lines.join("")).text;
-  const start = performance.now();
+  const start = cpuMs();
   const { text, held } = stream(lines);
-  const elapsed = performance.now() - start;
+  const elapsed = cpuMs() - start;
   assert.ok(text === expected);
   assert.ok(held <= 32 * 1024, `${held} characters`);
   assert.ok(elapsed < 4000, `${elapsed} ms`);

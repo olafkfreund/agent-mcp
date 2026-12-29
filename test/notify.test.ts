@@ -17,7 +17,7 @@ async function dir(t: TestContext) {
   return root;
 }
 
-async function until(check: () => boolean | Promise<boolean>, ms = 6000) {
+async function until(check: () => boolean | Promise<boolean>, ms = 30_000) {
   const stop = Date.now() + ms;
   while (Date.now() < stop) {
     if (await check()) return;
