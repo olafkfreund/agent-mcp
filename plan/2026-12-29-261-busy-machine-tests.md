@@ -3,7 +3,7 @@ status: draft
 issue: 261
 tiers:         # every implementation step
   1: "standard — changed test logic, with the failure reproduced before and after"
-  2: "light — time limits of tests only, with the whole suite as the check"
+  2: "standard — time limits in several test files, with the whole suite as the check"
 reviewers:
   - codex (plan)  # another provider than the author
   - codex (diff)  # another provider than the implementer
@@ -35,61 +35,73 @@ A CPU limit on the test process (`systemd-run --user --scope -p CPUQuota=30%`) g
 | `secrets.test.ts:235` masking 1 MiB, two of seven cases | 30% | the limit of 2 s is real time, not work |
 | `cli.test.ts:822` and `cli.test.ts:1258` | 30% | the test's own limit of 30 s |
 
-The rest of the suite passes at 30%, but 21 more tests use over half of their time limit there.
+That is ten test cases: the server test runs twice, and two masking cases fail. The rest of the suite passes at 30%.
 
 ## Proposed outcome
 
 - **O1.** Each test in the table passes at the CPU limit where it fails now.
-- **O2.** Each changed test still fails when the behaviour it checks is broken.
+- **O2.** Each check of a time that this plan changes still fails when the behaviour is broken, also when it is only late.
 - **O3.** The whole suite passes with each file held to 30% of one CPU.
-- **O4.** On a free machine the suite does not get slower by more than a few seconds.
+- **O4.** On a free machine no part of the suite gets slower by more than 15 s.
 
 ## Design
 
 - **D1.** A limit that only stops a test that hangs may be long: it costs nothing when the test passes. `until` waits 30 s in
-  `runs.test.ts`, `notify.test.ts` and `process-group.test.ts`.
-- **D2.** A limit that is the point of a test keeps its meaning. It moves away from the normal time, but stays well below the time a
-  broken version takes:
-  - *Stalled probe:* a deadline of 25 s. A version that waits for the probe reaches the deadline and fails.
-  - *Calls before the deadline:* each call may take 10 s. A version that ignores the deadline takes at least 20 s.
-  - *Full queue:* a deadline of 2 s for the fifth run and an allowance of 10 s. A version that ignores the deadline takes 50 s.
-- **D3.** The masking tests measure CPU time of the process (`process.cpuUsage()`) in place of real time. The limit of 2 s stays, so a
-  slow algorithm is still caught.
-- **D4.** Time limits of a test, or of its child processes, become 60 s where the test fails at 30% or uses over half of its limit there;
-  120 s where it is 60 s already.
+  `runs.test.ts`, `notify.test.ts` and `process-group.test.ts`. The checks after it stay.
+- **D2.** A limit that is the point of a test stays tied to the time that the code promises:
+  - *Stalled probe:* the test measures the time from the probe's start to the hand-off to the adapter and wants less than 5 s; the code
+    allows the probe 2 s. The run itself gets a deadline of 25 s, and the test's keep-alive timer 30 s.
+  - *Calls before the deadline:* the server's deadline goes from 700 ms to 2 s, so that a slow machine can admit the first run. Each call
+    must answer within 4.5 s.
+  - *Full queue:* the fifth run gets a deadline of 2 s. Both allowances go from 2 s to 5 s, still below the 10 s and 50 s that the calls
+    ask to wait.
+- **D3.** All 16 speed tests in `secrets.test.ts` (seven of 5 MiB, seven of 1 MiB in pieces, the one of 500 ms and the one of 4 s) measure CPU time
+  (`process.cpuUsage()`) in place of real time. Each keeps its own limit (500 ms, 2 s, 4 s). The guard test at `agy-acp.test.ts:61` did
+  not fail and stays as it is.
+- **D4.** Time limits of whole tests go up only where a test needs much more time on a slow machine: `cli.test.ts` and the
+  `policy.test.ts` lock test with its child limit to 60 s, `cli.test.ts:1310` to 120 s, `agy-acp.test.ts:1253` to 60 s,
+  `server.test.ts` 437, 456, 477 and 596 to 30 s.
+  Tests that mostly wait a fixed time keep their limit, because there it is the only check of that time: `agy-acp.test.ts` 762, 1103, 1794
+  and 1901, and `codex.test.ts` 878. They need at most 3 s more at 30%.
 
-Tried in a throwaway copy: the three tests of the issue pass at 25%, 15% and 10% with D1 and D2. With the probe's budget or the call
-deadline broken on purpose, they still fail.
+Tried in a throwaway copy:
+
+| Test | Passes at | Fault put in | Result |
+|---|---|---|---|
+| stalled probe | 10% | the probe may take 8 s | fails, hand-off after 8.0 s |
+| calls before the deadline | 15% | the server answers after 5 s | fails, 5.0 s |
+| full queue | 30%, not at 15% | not tried yet | step 1 does it |
+| masking, nine cases | 25% | not tried yet | at most 1.2 s of CPU time, at 25% and at full speed |
+| change list | 15% | none: only the wait of D1 changes | |
 
 Rejected: skipping these tests in the Nix build (it would hide real faults); running fewer tests at once (slower for everybody, and the load
-comes from other builds); one factor on all limits (it would also loosen the limits that are the point of a test).
+comes from other builds); one factor on all limits (it would hide late answers).
 
-Risk: a hanging test now takes up to 60 s to fail instead of 30 s.
+Risk: a hanging test takes longer to fail. A machine even slower than 30% of one CPU per test file can still fail.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 the nine tests pass where they failed | each one at its limit from the table, three times | pre-merge |
-| O2 they still catch a fault | the behaviour broken on purpose, for each test changed under D2 and D3 | pre-merge |
+| O1 the ten cases pass where they failed | each one at its limit from the table, three times | pre-merge |
+| O2 late behaviour is still caught | one fault for each check of D2, one slowed masking function for D3 | pre-merge |
 | O3 the suite passes at 30% | the scan of all files, 12 at a time | pre-merge |
 | O4 no slower | the time of the suite in five parts, before and after | pre-merge |
 
 ## Steps
 
-1. The tests of the table: D1 in the three `until` helpers, D2 in `runs.test.ts:171`, `runs.test.ts:871` and `server.test.ts:725`, D3 in
-   `secrets.test.ts:235` and its neighbours that measure real time.
-   → verify by O1 and O2.
+1. D1 in the three `until` helpers; D2 in `runs.test.ts:171`, `runs.test.ts:871` and `server.test.ts:725`; D3 in `secrets.test.ts`.
+   → verify by O2, and by the runs of these tests at their CPU limits.
    Deps: none
-   Traps: a changed limit must stay below the time of the broken version; work out both. Never run two whole copies of
-   `runs.test.ts` at once.
+   Traps: a limit must stay below the time of the late version, not only below that of a version with no limit at all. Never run two
+   whole copies of `runs.test.ts` at once.
    Skills: none
-2. D4: `policy.test.ts:205` (also its child limit of 4.5 s), `cli.test.ts` 822, 1248, 1258, 1310, 1481, 1656, 1705, 1762,
-   `agy-acp.test.ts` 762, 1103, 1253, 1794, 1901, `codex.test.ts` 878, `follow.test.ts` 232 and 431 (if they have such a limit),
-   `server.test.ts` 437, 456, 477, 596, 1453. CHANGELOG.
-   → verify by O3 and O4.
+2. D4 in `cli.test.ts` (822, 1248, 1258, 1310, 1481, 1656, 1705, 1762), `policy.test.ts:205`, `agy-acp.test.ts:1253` and
+   `server.test.ts` (437, 456, 477, 596). CHANGELOG.
+   → verify by O1, O3 and O4.
    Deps: 1
-   Traps: where the time limit itself is what the test proves, leave it and say so under Deviations.
+   Traps: before raising a limit, read what else in the test checks the time; if nothing does and the time matters, leave it and say so
+   under Deviations (`server.test.ts:456` checks a confirmation deadline).
    Skills: none
 
 ## Post-merge
@@ -114,4 +126,9 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex r1: 5 findings
+- codex r1 F1 [blocker] longer test limits hide a late command-update wait and a late SIGTERM => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex r1 F2 [blocker] the probe's 2 s budget is not measured; a cutoff of 8 s would pass => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex r1 F3 [blocker] an allowance of 10 s does not prove the 700 ms deadline, and admission can still fail => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex r1 F4 steps verify outcomes before the changes they need; O4 has no number => fixed (plan/2026-12-29-261-busy-machine-tests.md)
+- codex r1 F5 the masking tests in scope and their limits are not named => fixed (plan/2026-12-29-261-busy-machine-tests.md)
