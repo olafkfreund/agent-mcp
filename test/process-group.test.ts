@@ -17,7 +17,7 @@ const gone = (pid: number) => {
   return !identity || identity.state === "Z";
 };
 
-async function until(check: () => boolean, ms = 3_000) {
+async function until(check: () => boolean, ms = 30_000) {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error("timed out");

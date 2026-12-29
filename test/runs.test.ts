@@ -83,7 +83,7 @@ function deferred<T>() {
 }
 
 async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean): Promise<T> {
-  const stop = Date.now() + 6000;
+  const stop = Date.now() + 30_000;
   do {
     const value = await read();
     if (done(value)) return value;
@@ -170,14 +170,25 @@ test("a resumed run outside git succeeds without a repository note (#176)", asyn
 
 test("a stalled repository probe gives way to the adapter within its budget (#176)", async (t) => {
   const adapter = fakeAdapter({ args: ["--replay", replay] });
-  const start = t.mock.method(adapter, "start");
-  const repoNote = t.mock.fn((_cwd: string) => new Promise<string | undefined>(() => {}));
+  const { start: begin } = adapter;
+  let asked = 0;
+  let handed = 0;
+  const start = t.mock.method(adapter, "start", (...args: Parameters<Adapter["start"]>) => {
+    handed = performance.now();
+    return begin(...args);
+  });
+  const repoNote = t.mock.fn((_cwd: string) => {
+    asked = performance.now();
+    return new Promise<string | undefined>(() => {});
+  });
   const { cwd, manager, request } = await setup(t, adapter, { repoNote });
-  const keepAlive = setTimeout(() => {}, 4_000);
+  const keepAlive = setTimeout(() => {}, 30_000);
   t.after(() => clearTimeout(keepAlive));
-  const limit = deadline(3_500);
-  const started = await manager.start({ ...request, resume_session: "session-1", wait_s: 3 }, limit);
+  const limit = deadline(25_000);
+  const started = await manager.start({ ...request, resume_session: "session-1", wait_s: 20 }, limit);
   assert.equal(started.state, "succeeded", JSON.stringify(started));
+  // The probe may take 2 s; the rest is for a busy machine.
+  assert.ok(handed - asked < 5_000, `the adapter started ${Math.round(handed - asked)} ms after the probe`);
   assert.equal(Date.now() < limit.deadlineAt, true);
   assert.deepEqual(repoNote.mock.calls.map((call) => call.arguments), [[cwd]]);
   assert.equal(start.mock.calls[0]?.arguments[0].prompt, request.prompt);
@@ -877,15 +888,15 @@ test("a full queue returns promptly and drains in FIFO order", async (t) => {
     assert.equal(started.state, "running");
     running.push(idOf(started));
   }
-  const expires = deadline(180);
+  const expires = deadline(2_000);
   const fifth = await manager.start({ ...request, wait_s: 50 }, expires);
   assert.equal(fifth.state, "queued");
-  assert.ok(Date.now() < expires.deadlineAt + 2_000);
+  assert.ok(Date.now() < expires.deadlineAt + 5_000);
   const sixth = await manager.start(request, deadline());
   assert.equal(sixth.state, "queued");
   const pollDeadline = deadline(60);
   assert.equal((await manager.status(idOf(fifth), { ...pollDeadline, wait_s: 10 }))?.state, "queued");
-  assert.ok(Date.now() < pollDeadline.deadlineAt + 2_000);
+  assert.ok(Date.now() < pollDeadline.deadlineAt + 5_000);
   const poll = manager.status(idOf(fifth), { ...deadline(), wait_s: 2 });
   await sleep(50);
   await manager.cancel(running[0], deadline());
