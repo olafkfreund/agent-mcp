@@ -129,7 +129,23 @@ Revert the merge.
 
 ## Evidence
 
-None yet.
+- 1: 1a86065
+- 1: 776373c
+- 1: c6d4c13
+- 1: fb6852d
+- 1: `node --test --test-name-pattern=<test>` with the probe at 4 s → fails, hand-off after 4.0 s
+- 1: `node --test --test-name-pattern=<test>` with the server 1.5 s late → fails, 3.5 s
+- 1: `node --test --test-name-pattern=<test>` with a queued start or a status poll 3 s late → each fails
+- 1: `node --test test/secrets.test.ts` with the masking slowed down → the cases of 5 MiB, of 500 ms, in pieces and streamed are caught
+- 1: `node --test --test-name-pattern=<the test of the last deviation>` 20 copies at once → 20 pass, before the change 10
+- 2: ee8adce
+- 2: 776373c
+- O1: `systemd-run --user --scope -p CPUQuota=<limit> node --test --test-name-pattern=<test>` → nine of the ten cases pass 3 of 3 at the limits of
+  the table; the herdr test passes in the scan and once more alone at 30%
+- O2: fb6852d
+- O3: `node --test <file>` for each of 42 files at 30% of a CPU, 12 at a time → 42 pass, at 776373c; the tests changed after it pass alone
+- O4: `node --test` in five parts, before and after → server 132 s and 135 s, cli 140 s and 128 s, runs 215 s and 206 s, worktrees 225 s and
+  183 s, the rest 325 s and 321 s; 1581 pass, 0 fail, 1 skipped
 
 ## Review triage
 
