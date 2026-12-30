@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 264
 author: olafkfreund
 ---
@@ -42,6 +42,8 @@ Everyone who runs Claude through agent-mcp with their own Claude Code hooks. The
 - No path or input text is added to the log (#123).
 
 ## Open questions
+
+Decided by the owner on 2026-12-30: option A, including the test run of question 2.
 
 1. **Where to fix it?**
    - **A (recommended): in agent-mcp,** as described above. It helps with any hook and every user.
