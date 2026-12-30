@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A Claude `implement` run no longer fails because one of your own hooks refused a `Read`, such as one that asks for a large
+  file to be read in parts. Credential paths, and every other refused call, still fail the run (#264).
+
 ## 0.4.2 — 2026-12-30
 
 Tests only; agent-mcp itself works as in 0.4.1.

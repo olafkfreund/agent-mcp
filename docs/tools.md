@@ -411,7 +411,9 @@ of the worktree agent-mcp created), `review?` (the chained review), `prompt_igno
 review, whose target replaced the prompt), `changed_files` (`status`, `path`,
 `from?`), `skills?` (`[{ name, path, bytes, sha256 }]`, never the skill text), `tool_calls?` (how many tool calls the backend reported; `0` means
 the child used none: a run that had to read files and reports `0` didn't
-look, so rerun it or use a higher effort), `denials?` and `log` (the
+look, so rerun it or use a higher effort), `denials?` (the first 20 refused
+calls; a succeeded Claude `implement` run can have them too, see
+[the verdict](security.md#8-verdict)) and `log` (the
 events resource). `usage` includes the attempt before a transient retry; a
 run stopped without an answer from the backend keeps what it last reported. The prompt is redacted from `structured_output` when it is
 at least 32 characters; paths and `session_id` are never redacted. A run that hasn't finished gives
