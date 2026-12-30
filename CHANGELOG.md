@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.4 — 2026-12-30
 
 Documentation only; agent-mcp itself works as in 0.4.3.
 
