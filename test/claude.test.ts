@@ -1033,6 +1033,70 @@ test("Claude denials keep no input text and never copy tool_name (#123)", { time
     { name: "Read", kind: "path", where: "credential" });
 });
 
+// #264: the shape Claude Code 2.1.358 sends when a hook refuses a call, with made-up ids and paths.
+const byHook = { refused_by: "hook", permission_decision: { decision: "reject", source: "hook", reason_type: "hook" } };
+const byRule = { refused_by: "rule", permission_decision: { decision: "reject", source: "config", reason_type: "rule" } };
+type Refusal = { id?: string; name?: string; input?: object; meta?: unknown; error?: boolean; denial?: object };
+function refusedRun(...calls: Refusal[]) {
+  const all = calls.map(({ id = "t1", name = "Read", input = { file_path: "docs/big.md" }, meta = [{ id, ...byHook }], error = true, denial = {} }) =>
+    ({ id, name, input, meta, error, denial }));
+  return [
+    init(),
+    { type: "assistant", message: { content: all.map(({ id, name, input }) => ({ type: "tool_use", id, name, input })) } },
+    ...all.map(({ id, meta, error }) => ({
+      type: "user", tool_result_meta: meta,
+      message: { content: [{ type: "tool_result", tool_use_id: id, is_error: error, content: "PreToolUse:Read hook error: too large" }] },
+    })),
+    answer("done", { permission_denials: all.map(({ id, name, input, denial }) =>
+      ({ tool_name: name, tool_use_id: id, tool_input: input, ...denial })) }),
+  ];
+}
+async function judge(t: TestContext, records: object[], overrides: Partial<RunSpec> = {}) {
+  const fake = await harness(t, records);
+  const { denied_actions, status } = await (await fake.start({ kind: "implement", credential_paths: ["/c/keys"], ...overrides })).done;
+  assert.equal(status, "succeeded");
+  return { denied_actions, logged: fake.events.filter((event) => event.type === "permission_denied").length };
+}
+
+test("#264 claude: a Read that a hook refused does not fail an implement run, and is still logged", { timeout: 20_000 }, async (t) => {
+  assert.deepEqual(await judge(t, refusedRun({})), { denied_actions: [], logged: 1 });
+  assert.deepEqual(await judge(t, refusedRun({}, { id: "t2", name: "Bash", input: { command: "git stash" } })),
+    { denied_actions: ["Bash"], logged: 2 });
+});
+
+const stillFails: [string, Refusal, Partial<RunSpec>?][] = [
+  ["a deny rule", { meta: [{ id: "t1", ...byRule }] }],
+  ["only refused_by says hook", { meta: [{ id: "t1", ...byHook, permission_decision: byRule.permission_decision }] }],
+  ["only the decision says hook", { meta: [{ id: "t1", ...byHook, refused_by: "rule" }] }],
+  ["no decision", { meta: [{ id: "t1", refused_by: "hook" }] }],
+  ["no metadata", { meta: null }],
+  ["metadata that is not a list", { meta: { id: "t1", ...byHook } }],
+  ["metadata of wrong types", { meta: [null, "t1", 1, { id: 1, ...byHook }, { id: "t1", refused_by: ["hook"], permission_decision: "hook" }] }],
+  ["metadata for another call", { meta: [{ id: "t9", ...byHook }] }],
+  ["a hook and then a rule", { meta: [{ id: "t1", ...byHook }, { id: "t1", ...byRule }] }],
+  ["a rule and then a hook", { meta: [{ id: "t1", ...byRule }, { id: "t1", ...byHook }] }],
+  ["a result that is not an error", { error: false }],
+  ["a credential path", { input: { file_path: "/c/keys/id" } }],
+  ["a secret path", { input: { file_path: "/run/secrets/team" } }],
+  ["no path", { input: {} }],
+  ["a path that is not text", { input: { file_path: 1 } }],
+  ["Grep", { name: "Grep", input: { path: "docs" } }],
+  ["Edit", { name: "Edit" }],
+  ["Bash", { name: "Bash", input: { command: "cat docs/big.md" } }],
+  ["an MCP tool", { name: "mcp__srv__Read" }],
+  ["a denial that names another tool", { denial: { tool_name: "Edit" } }],
+  ["a denial for a call the run never logged", { denial: { tool_use_id: "t9" } }],
+  ["a denial without an id", { denial: { tool_use_id: undefined } }],
+  ["a review run", {}, { kind: "review" }],
+  ["an ask run", {}, { kind: "ask" }],
+];
+test("#264 claude: every other refusal still fails the run", { timeout: 60_000 }, async (t) => {
+  await Promise.all(stillFails.map(([name, call, overrides]) => t.test(name, async (t) => {
+    const { denied_actions, logged } = await judge(t, refusedRun(call), overrides);
+    assert.deepEqual([denied_actions.length, logged], [1, 1]);
+  })));
+});
+
 for (const [code, status] of [[143, "succeeded"], [1, "failed"]] as const) {
   test(`#158 claude: a finished turn whose child exits ${code} on our SIGTERM ends ${status}`, { timeout: 20_000 }, async (t) => {
     const fake = await harness(t, [init(), answer("ok")], { fakeFlags: ["--term-exit", String(code)] });

@@ -5848,7 +5848,7 @@ test("RunManager marks only the doctor's ACP probe spec (#136)", async (t) => {
 const denial = (i: number, name = `tool${i}`): RunEvent =>
   ({ t: i, type: "permission_denied", name, kind: "command", program: "git" });
 
-function denyingAdapter(attempts: { count: number; error?: string; hang?: boolean; name?: string }[]): Adapter {
+function denyingAdapter(attempts: { count: number; harmless?: boolean; error?: string; hang?: boolean; name?: string }[]): Adapter {
   const adapter = fakeAdapter();
   let call = 0;
   adapter.start = async (_spec, sink) => {
@@ -5856,13 +5856,20 @@ function denyingAdapter(attempts: { count: number; error?: string; hang?: boolea
     for (let i = 0; i < attempt.count; i++) sink(denial(i, attempt.name));
     const outcome: BackendOutcome = attempt.error
       ? { status: "failed", exit_code: 1, signal: null, final_text: "", denied_actions: [], error: attempt.error }
-      : { status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: Array(attempt.count).fill("x") };
+      : { status: "succeeded", exit_code: 0, signal: null, final_text: "done", denied_actions: attempt.harmless ? [] : Array(attempt.count).fill("x") };
     const done = deferred<BackendOutcome>();
     if (!attempt.hang) done.resolve(outcome);
     return { pid: undefined, sessionId: () => undefined, send: async () => {}, cancel: async () => {}, done: done.promise };
   };
   return adapter;
 }
+
+test("#264 a refusal the backend calls harmless is listed in a succeeded result", async (t) => {
+  const { manager, request } = await setup(t, denyingAdapter([{ count: 1, harmless: true }]));
+  const response = await manager.start({ ...request, wait_s: 3 }, deadline());
+  assert.equal(response.state, "succeeded");
+  assert.deepEqual((await manager.result(idOf(response), deadline()))?.denials, [{ name: "tool0", kind: "command", program: "git" }]);
+});
 
 test("21 denials give 21 events and the first 20 in the result, in order (#123)", async (t) => {
   const { manager, request, stateDir } = await setup(t, denyingAdapter([{ count: 21 }]));
