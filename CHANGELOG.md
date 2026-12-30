@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Documentation only; agent-mcp itself works as in 0.4.3.
+
+- [AGENTS.md](AGENTS.md) also tells an agent how to use agent-mcp: which kind of run to choose, how to wait for it and what to check.
+  When you ask for a delegation or a review, that is now its yes for that run's model turn (#267).
+- The [feature tour](docs/showcase.md) shows 0.4.3 in terminal pictures, and covers `runs wait`, `why`, `diff`, `cancel` and
+  `observe`, and how to steer, follow up, resume, fork and compact (#267).
+
 ## 0.4.3 — 2026-12-30
 
 - A Claude `implement` run no longer fails because one of your own hooks refused a `Read`, such as one that asks for a large

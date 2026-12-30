@@ -46,7 +46,11 @@ flowchart LR
   the rules, and `agent-mcp project check` explains it.
 - Finished-run notices in replies, and an optional `on_finish` command for
   desktop notifications.
-- `agent-mcp runs --follow`, a status-line command and a Claude Code plugin
+- Continue a run: steer or follow up while it works, and later resume, fork or
+  compact its session, as far as the backend can
+  ([tour](docs/showcase.md#15-continue-a-run)).
+- `agent-mcp runs --follow`, `runs wait`, `runs why` and `runs diff` in any
+  terminal, a status-line command and a Claude Code plugin
   with `/agent-mcp:` commands and a session-start notice of finished runs.
 - A server that is still the old version after an upgrade says so, and keeps
   working until you reconnect the client.
