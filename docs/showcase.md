@@ -276,7 +276,7 @@ run, and need the full run id:
 | --- | --- |
 | `agent-mcp runs wait <id>...` | waits until the runs end; exit status 0 means that all succeeded |
 | `agent-mcp runs why <id>` | says why a run ended as it did, with its errors and warnings |
-| `agent-mcp runs diff <id>` | prints the change, ready for `git apply` |
+| `agent-mcp runs diff <id>` | prints the stored change, for example for `git apply`. It is cut at 1 MiB: when `diff_size.cut` is set in the result, use the worktree |
 | `agent-mcp runs cancel <id>` | stops a run and waits for its end |
 | `agent-mcp runs observe [<id>]` | prints run metadata as JSON for a viewer of your own, without prompts, paths or answers |
 
@@ -746,15 +746,17 @@ the answer to the follow-up:
 {"run_id":"81594ee7-…","state":"succeeded","result":{"final_text":"An empty input such as `[]` fails with `ZeroDivisionError`.","session_id":"01a2c8b8-…","tool_calls":3, …}}
 ```
 
-A steer sent before the turn has started, or after it has ended, gets
-`"error":"unsupported"`. Wait for the first `tool_call` event.
+`"error":"unsupported"` can mean that the turn has not started yet: try again
+after the next event. With `"error":"run_finished"` the run is over: resume its
+session instead.
 
 **After it has ended,** start a new run with its `session_id` as
 `resume_session`. Add `fork: true` to work in a copy, so that the first session
-stays as it was, and `compact: true` to shorten a long history first:
+stays as it was, and `compact: true` to shorten a long history first. `cwd` is
+the absolute path of your checkout:
 
 ```json
-{"kind":"ask","backend":"codex","cwd":"~/src/app","resume_session":"01a2c8b7-8932-…","fork":true,"prompt":"Name one test you would add. One sentence."}
+{"kind":"ask","backend":"codex","cwd":"/path/to/app","resume_session":"01a2c8b7-8932-…","fork":true,"prompt":"Name one test you would add. One sentence."}
 ```
 
 ```json
@@ -773,7 +775,9 @@ What each backend can do:
 | `fork` | yes, not in `exec` mode | yes | yes, not in `print` mode |
 | `compact` | yes, not in `exec` mode | no | yes, not in `print` mode |
 
-`agents_list` shows the `capabilities` of the versions you have. Start a
+`agents_list` shows these `capabilities` for your configuration. For agy, `fork`
+and `compact` also need a CLI version that offers them; otherwise the run fails
+before the prompt. Start a
 reviewer fresh instead of forking the implementer's session, so that it doesn't
 share its view.
 

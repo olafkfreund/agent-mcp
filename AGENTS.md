@@ -311,10 +311,14 @@ Ask first when a run is your own idea.
 4. **Check** before you rely on it. The last `run_status` has the `result`; if
    not, call `run_result`.
    - `verdict.status` must be `succeeded`. Otherwise read `reason` and `error`.
-   - After `ask` and `review`: `tool_calls: 0` means that nothing was read.
-     Check each claim against the code.
+   - After `ask` and `review`: with `tool_calls: 0` the other agent opened no file
+     itself, so it knows only what the prompt or the diff gave it. Check each
+     claim against the code.
    - After `implement`: read the diff in the worktree that the result names,
      and run the tests there yourself.
+   - With `review_by`: `review.state` must be `succeeded` too, because a failed
+     review does not fail the run. Read the review with `run_result` and
+     `review.run_id`.
 5. **Go on:** `run_send` talks to a run that is still active. For a finished
    one, start a new run with its `session_id` as `resume_session`.
 

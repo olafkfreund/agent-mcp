@@ -138,3 +138,10 @@ Revert the merge commit. A posted discussion can be edited or deleted by the own
 - codex-plan r1 F4 step 4 does not say what changes in each file => fixed (plan/2026-12-30-267-usage-and-tour.md)
 - codex-plan r1 F5 the O4 evidence proves publication only => fixed (plan/2026-12-30-267-usage-and-tour.md)
 - codex-plan r1 F6 wrong claims: what the documentation test covers, and that each step builds on the last => fixed (plan/2026-12-30-267-usage-and-tour.md)
+- codex-diff r1: 6 findings
+- codex-diff r1 F1 the checklist does not mention a failed chained review => fixed (AGENTS.md)
+- codex-diff r1 F2 `runs diff` is cut at 1 MiB, so not always ready for git apply => fixed (docs/showcase.md)
+- codex-diff r1 F3 the fork example uses a `~` path, which fails validation => fixed (docs/showcase.md)
+- codex-diff r1 F4 a finished run answers `run_finished`, not `unsupported` => fixed (docs/showcase.md)
+- codex-diff r1 F5 `tool_calls: 0` does not always mean that nothing was read => fixed (AGENTS.md)
+- codex-diff r1 F6 agy fork and compact also depend on the CLI version => fixed (docs/showcase.md)
