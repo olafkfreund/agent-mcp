@@ -509,13 +509,22 @@ own hooks recognise a child. Public defaults configure no guards, and
 A run succeeds only if all of these hold:
 
 - the process exited 0 and the backend reported success;
-- nothing was denied, and the answer isn't empty;
+- nothing was denied, with the one exception below, and the answer isn't empty;
 - in a git repository, the branch and HEAD are unchanged;
 - `implement`: the content changed and **nothing is staged**;
 - `review` and `ask`: neither the content nor the staged state changed.
 
 Outside git the workspace checks are skipped and the verdict says
 `workspace_unverified`.
+
+The exception: in a Claude `implement` run, a `Read` that one of your own Claude
+Code hooks refused doesn't fail the run, for example a hook that asks for a large
+file to be read in parts. Claude Code itself has to report that a hook refused
+it, and the path must not be a credential path or in a known folder for runtime
+secrets, such as `/run/secrets`. The refusal is still logged and listed in `denials`. If a hook of
+yours protects a file and such a run should fail, add the path to
+`extra_credential_paths`. The path is compared as Claude wrote it, so also add any
+symlink that leads to the file.
 
 ### 9. Retry and limits
 
