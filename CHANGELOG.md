@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 — 2026-12-30
+
+Tests only; agent-mcp itself works as in 0.4.1.
 
 - The tests no longer fail when the machine is busy, which could stop a Nix build of agent-mcp (#261).
 
