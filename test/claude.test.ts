@@ -1080,6 +1080,7 @@ const stillFails: [string, Refusal, Partial<RunSpec>?][] = [
   ["a credential path", { input: { file_path: "/c/keys/id" } }],
   ["a secret path", { input: { file_path: "/run/secrets/team" } }],
   ["no path", { input: {} }],
+  ["another tool's path field", { input: { path: "/c/keys/id" }, denial: { tool_input: { path: "docs/big.md" } } }],
   ["a path that is not text", { input: { file_path: 1 } }],
   ["Grep", { name: "Grep", input: { path: "docs" } }],
   ["Edit", { name: "Edit" }],
@@ -1097,7 +1098,7 @@ const stillFails: [string, Refusal, Partial<RunSpec>?][] = [
 test("#264 claude: results of one call that disagree across events still fail the run", { timeout: 20_000 }, async (t) => {
   const [start, call, hook, end] = refusedRun({});
   const rule = { ...hook, tool_result_meta: [{ id: "t1", ...byRule }] };
-  for (const results of [[rule, hook], [hook, rule], [rule, hook, hook]]) {
+  for (const results of [[rule, hook], [hook, rule], [rule, hook, hook], [rule, call, hook]]) {
     assert.deepEqual(await judge(t, [start, call, ...results, end]), { denied_actions: ["Read"], logged: 1 });
   }
 });

@@ -475,7 +475,9 @@ export function claudeAdapter(config: Config): Adapter {
           if (block.type === "text" && block.text) sink({ t, type: "message_delta", text: block.text });
           if (block.type === "tool_use" && block.id && block.name) {
             tools.set(block.id, block.name);
-            if (block.name === "Read") reads.set(block.id, { file: block.input?.file_path });
+            // An id used twice proves nothing about either call.
+            if (reads.has(block.id)) reads.set(block.id, { file: undefined, byHook: false });
+            else if (block.name === "Read") reads.set(block.id, { file: block.input?.file_path });
             sink({ t, type: "tool_call", name: block.name, id: block.id });
           }
         }
@@ -533,7 +535,7 @@ export function claudeAdapter(config: Config): Adapter {
           sink({ t, type: "permission_denied", ...shown });
           // A Read a hook refused, outside the known credential paths, does not fail work a diff can prove (#264).
           const read = logged === "Read" && denial.tool_name === "Read" ? reads.get(denial.tool_use_id!) : undefined;
-          const harmless = spec.kind === "implement" && read?.byHook === true
+          const harmless = spec.kind === "implement" && read?.byHook === true && typeof read.file === "string"
             && read.file === (denial.tool_input as { file_path?: unknown } | undefined)?.file_path
             && shown.where !== undefined && shown.where !== "credential" && shown.where !== "secret";
           if (!harmless) denied.push(denial.tool_name ?? "unknown");

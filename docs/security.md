@@ -523,7 +523,8 @@ file to be read in parts. Claude Code itself has to report that a hook refused
 it, and the path must not be a credential path or in a known folder for runtime
 secrets, such as `/run/secrets`. The refusal is still logged and listed in `denials`. If a hook of
 yours protects a file and such a run should fail, add the path to
-`extra_credential_paths`.
+`extra_credential_paths`. The path is compared as Claude wrote it, so also add any
+symlink that leads to the file.
 
 ### 9. Retry and limits
 
