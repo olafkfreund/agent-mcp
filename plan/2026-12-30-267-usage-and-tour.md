@@ -1,0 +1,107 @@
+---
+status: draft
+issue: 267
+tiers:         # every implementation step
+  1: "light — one short documentation section with an existing link check"
+  2: "standard — captured output and pictures, larger than a light step"
+  3: "standard — new tour sections, larger than a light step, with every command run"
+  4: "light — corrections in two guides with an existing link check"
+reviewers:
+  - codex (plan)  # another provider than the author
+  - codex (diff)  # another provider than the implementer
+files:
+  - plan/2026-12-30-267-usage-and-tour.md
+  - AGENTS.md
+  - README.md
+  - CHANGELOG.md
+  - docs/showcase.md
+  - docs/onboarding.md
+  - docs/images/*
+dependencies: []
+---
+
+# Plan: how to use agent-mcp in AGENTS.md, and a feature tour for 0.4.3
+
+All steps stay with the manager: each builds on the one before.
+
+## Why
+
+- `AGENTS.md` ends when setup works. An agent without the skills has to follow links to learn when to use `ask`, `review` or
+  `implement`, how to wait for a run and how to check it.
+- `docs/showcase.md` says its output comes from 0.1.0. It has nothing on `runs observe`, `runs why`, `runs cancel`, `runs wait`,
+  `runs diff`, or on steering, forking and compacting a session.
+- There is no picture of agent-mcp at work, only drawn illustrations, so there is nothing to show in an announcement.
+
+## Proposed outcome
+
+- **O1.** An agent that reads only `AGENTS.md` can choose a run kind, start a run, wait for it, and check its result.
+- **O2.** The feature tour covers the features above, with output from 0.4.3 in the new and refreshed blocks.
+- **O3.** The tour has three terminal pictures of real output, with no private data in them.
+- **O4.** An announcement is posted in the nixarchy discussions, after the owner has approved its exact text.
+
+## Design
+
+- **AGENTS.md:** a section "Use it" of about 25 lines between "Setup" and "Optional settings": a table of the three kinds, the
+  MCP flow (`agents_list`, `run_start`, `run_status` with `until: "terminal"`), the same on the command line, and what to
+  check before relying on a result. The list at the top gets a line for agents that were asked to use it. Rule 3 (ask before
+  spending a model turn) is about setup; the new section says that a request to delegate is itself the yes.
+- **Tour:** extend section 6 (watching runs) with `why`, `cancel`, `wait`, `diff` and `observe`, and add one section on
+  continuing a run: steer, follow-up, resume, fork, compact. Section numbers that others link to stay the same, so the new
+  section goes last. Old output that is still right stays, and the note about its version says which blocks are new.
+- **Pictures:** real output from a scratch repository, rendered as a terminal window with headless Chromium and saved as WebP
+  in `docs/images/`. The owner's desktop is not captured. The pictures: `agents_list` or `doctor`, `runs --follow` with a
+  chained review, and `runs why` on a refused or failed run.
+- **Model turns:** about four small runs on the owner's subscriptions. Approval of this plan is the yes for them.
+- **Announcement:** category "Announcements" in `olafkfreund/nixarchy`. It covers 0.3.0 to 0.4.3, the "After updating" notes that
+  matter most, how to install it on nixarchy with the Home Manager module, and says that agent-mcp is a separate project, not
+  part of nixarchy. Pictures are linked from this repository at the merge commit.
+- **Rejected:** repeating the skills in `AGENTS.md` (two copies drift apart); a new release (nothing but docs changes); a real
+  screenshot of the desktop (it can show private windows).
+- **Risks:** private data in captured output (paths, account names, quota). Each picture and block is checked by eye, and the
+  store and state folder used for them are temporary.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 the usage section is enough | a fresh read-only agent, given only AGENTS.md, writes the right calls for an ask and an implement | pre-merge |
+| O2 the tour covers the features | each new command run on 0.4.3, and `npm run check` | pre-merge |
+| O3 three pictures without private data | each picture opened and read, and a text search of the captured output | pre-merge |
+| O4 the announcement is posted | the link to the discussion | post-merge |
+
+## Steps
+
+1. `AGENTS.md`: add "Use it" and the line at the top → verify by `npm run check` and the O1 trial
+   Deps: none
+   Traps: the documentation test compares commands and options with the code
+2. `docs/images/`: capture output in a scratch repository with a temporary state folder, render three WebP pictures → verify by
+   opening each one and searching the captured text for the user name, host name, email and home path
+   Deps: none
+   Traps: CONTRIBUTING forbids account data, emails, host names and real prompts
+3. `docs/showcase.md`: extend section 6, add the section on continuing a run, place the pictures, correct the version note →
+   verify by running each command shown, and `npm run check`
+   Deps: 2
+   Traps: keep existing headings, because other pages link to them
+4. `docs/onboarding.md` step 11, the "What you get" list in `README.md`, and an entry in `CHANGELOG.md` → verify by `npm run check`
+   Deps: 3
+   Traps: none
+
+## Post-merge
+
+1. Show the owner the exact announcement text with its pictures. Post it only after a yes, then put the link on the issue.
+
+## Tests
+
+`npm run check` passes. No code changes, so no new test.
+
+## Rollback
+
+Revert the merge commit. A posted discussion can be edited or deleted by the owner.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
