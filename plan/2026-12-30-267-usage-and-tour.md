@@ -109,9 +109,25 @@ Revert the merge commit. A posted discussion can be edited or deleted by the own
 
 ## Deviations
 
-None yet.
+- Step 2: the third picture shows `runs wait`, `runs why` and `runs diff` together, because `runs why` alone prints one line for
+  these runs. The first picture is a filtered `doctor`, so that quota figures stay out.
+- Model turns: 9 runs of the 12 approved. Two were spent on steers that my capture script sent before the turn had started.
 
 ## Evidence
+
+- 1: `node --test test/package.test.ts` → 11 pass, 0 fail
+- 1: AGENTS.md
+- 2: `agent-mcp --version` → 0.4.3
+- 2: `grep -ciE '<user, host, home path>' <captures>` → 0 in each
+- 2: docs/images/terminal-doctor.webp
+- 2: docs/images/terminal-follow.webp
+- 2: docs/images/terminal-inspect.webp
+- 3: docs/showcase.md
+- 3: `run_send` steer and follow_up in an active turn, `run_start` with fork, and with fork and compact → all succeeded, new session ids
+- 4: `lint, both type checks and node --test "test/**/*.test.ts"` → 1614 pass, 0 fail
+- O1: a fresh Codex explorer with only AGENTS.md → right kind, call, wait, check and consent in all four scenarios
+- O2: docs/showcase.md
+- O3: all three pictures opened and read → no private data
 
 ## Review triage
 

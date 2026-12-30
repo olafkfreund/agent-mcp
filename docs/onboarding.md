@@ -564,6 +564,11 @@ agent-mcp runs --follow
 **Stop a run** from any terminal: `agent-mcp runs cancel <run-id>`, whichever
 session started it.
 
+**A run failed?** `agent-mcp runs why <run-id>` gives the reason and the errors.
+In a script, `agent-mcp runs wait <run-id>` waits for the end and exits 0 only
+when the run succeeded. The [feature tour](showcase.md#6-watching-runs) shows
+both.
+
 **Usage:** `agent-mcp runs report --since 2026-12-06T00:00:00Z` groups
 runs by backend and model, with pass rates and token sums. See
 [usage reports](tools.md#usage-reports).

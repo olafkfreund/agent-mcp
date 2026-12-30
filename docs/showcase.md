@@ -26,8 +26,9 @@ flowchart LR
   U -->|agent-mcp runs| R
 ```
 
-Output below comes from agent-mcp 0.1.0 (commit 2946650, 6 December 2026), run in a
-small scratch repository at `~/src/app` that holds one file, `calc.py`. Long
+The pictures, "After the run" in section 6 and section 15 come from agent-mcp 0.4.3
+(30 December 2026). The other output comes from 0.1.0 (commit 2946650, 6 December
+2026). Both were run in a small scratch repository at `~/src/app` that holds one file, `calc.py`. Long
 output is trimmed with `…`. Run ids are shortened to 8 characters. The models
 are the ones configured in December 2026: Codex `gpt-6-luna` for explorers and
 `gpt-6.2-astra` for reviewers.
@@ -263,7 +264,25 @@ or tool inputs. This is the chained run from section 4:
 ```
 
 The `reviewing` line is the point where the implement run waits for its
-review. The review has its own run id.
+review. The review has its own run id. The same kind of run on 0.4.3, with Claude
+as the worker and Codex as the reviewer:
+
+![Terminal: agent-mcp runs --follow shows a Claude run reading and editing a file, then a Codex review of it, and both succeed](images/terminal-follow.webp)
+
+**After the run.** These work from any terminal, whichever session started the
+run, and need the full run id:
+
+| Command | What it does |
+| --- | --- |
+| `agent-mcp runs wait <id>...` | waits until the runs end; exit status 0 means that all succeeded |
+| `agent-mcp runs why <id>` | says why a run ended as it did, with its errors and warnings |
+| `agent-mcp runs diff <id>` | prints the change, ready for `git apply` |
+| `agent-mcp runs cancel <id>` | stops a run and waits for its end |
+| `agent-mcp runs observe [<id>]` | prints run metadata as JSON for a viewer of your own, without prompts, paths or answers |
+
+Here one run had succeeded and one was given only three seconds:
+
+![Terminal: runs wait lists one succeeded and one timed out run, runs why gives the reason timed_out, and runs diff shows the added check for an empty list](images/terminal-inspect.webp)
 
 **Status line.** Plugins can't set Claude Code's status line. Add this to your
 status line script to show active runs:
@@ -698,6 +717,65 @@ so the session would lose agent-mcp instead
 To reconnect in Claude Code, use `/mcp` → agent-mcp → Reconnect. Finished
 runs are kept on disk, so the new server still reads them.
 
+`agent-mcp doctor` shows whether each installed CLI version has passed its
+checks. This is a part of its output:
+
+![Terminal: agent-mcp doctor lists the versions, logins and passed probes of codex, agy and claude, with one warning that agy's login cannot be checked](images/terminal-doctor.webp)
+
 Reference: [`agents_list`](tools.md#agents_list),
 [reloads and upgrades](security.md#reloads-and-upgrades),
 [version gate](security.md#version-gate), [install](install.md).
+
+## 15. Continue a run
+
+**Use it when** the other agent already knows the code and you want more from
+it, or it is going the wrong way.
+
+**While it runs,** `run_send` takes a message from the session that started the
+run. `steer` changes the turn in progress; `follow_up` waits for the next turn:
+
+```json
+{"run_id":"81594ee7-…","how":"steer","message":"Answer in one short sentence instead."}
+{"run_id":"81594ee7-…","how":"follow_up","message":"Which input makes it fail? One sentence."}
+```
+
+Both came back with `"state":"running"` and no `error`. The run then ended with
+the answer to the follow-up:
+
+```json
+{"run_id":"81594ee7-…","state":"succeeded","result":{"final_text":"An empty input such as `[]` fails with `ZeroDivisionError`.","session_id":"01a2c8b8-…","tool_calls":3, …}}
+```
+
+A steer sent before the turn has started, or after it has ended, gets
+`"error":"unsupported"`. Wait for the first `tool_call` event.
+
+**After it has ended,** start a new run with its `session_id` as
+`resume_session`. Add `fork: true` to work in a copy, so that the first session
+stays as it was, and `compact: true` to shorten a long history first:
+
+```json
+{"kind":"ask","backend":"codex","cwd":"~/src/app","resume_session":"01a2c8b7-8932-…","fork":true,"prompt":"Name one test you would add. One sentence."}
+```
+
+```json
+{"run_id":"6ac25a73-…","state":"succeeded","result":{"final_text":"Add a test asserting that `average([])` raises `ZeroDivisionError`.","session_id":"01a2c8b7-c2cd-…", …}}
+```
+
+The answer uses what the first session had read, and the copy has its own
+`session_id`.
+
+What each backend can do:
+
+| | Codex | Claude | agy |
+| --- | --- | --- | --- |
+| `steer` | yes, not in `exec` mode or a native review | yes, at the next tool result | no |
+| `follow_up` | yes, not in `exec` mode | yes | yes |
+| `fork` | yes, not in `exec` mode | yes | yes, not in `print` mode |
+| `compact` | yes, not in `exec` mode | no | yes, not in `print` mode |
+
+`agents_list` shows the `capabilities` of the versions you have. Start a
+reviewer fresh instead of forking the implementer's session, so that it doesn't
+share its view.
+
+Reference: [`run_send`](tools.md#run_send) and
+[`run_start`](tools.md#run_start).

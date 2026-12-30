@@ -5,6 +5,8 @@ Antigravity CLI) start and review runs on each other.
 
 - **You were asked to install, set up, configure, upgrade or repair
   agent-mcp:** follow this file from top to bottom.
+- **You were asked to use agent-mcp,** and it works already: read the
+  [rules](#rules), then go to [Use it](#use-it).
 - **You are changing this repository's code or docs:** stop here and read
   [CONTRIBUTING.md](CONTRIBUTING.md). Do not start a setup.
 
@@ -22,7 +24,8 @@ older one, or none.
    script it, or edit `config.json` by hand to avoid it.
 3. **Get a separate yes** before each of these: a command that spends a model
    turn, and a command that changes a client's settings. Say what it does
-   first.
+   first. In [daily use](#use-it), the owner's request to delegate or review is
+   the yes for that run.
 4. **Do not loosen anything to get past a refusal.** A refusal names its
    reason. Look it up [below](#when-something-goes-wrong) and fix the cause.
 5. **Add a folder to `trusted_folders` only when the owner asks for it.**
@@ -279,6 +282,54 @@ Say what is installed and where, which backends and clients work, which roles
 have no model and so what cannot run yet, what you skipped, and every `warn`
 line that is left. Delete `patch.json` and `preview.json`. Then point them to
 [everyday use](docs/onboarding.md#4-your-first-ask).
+
+## Use it
+
+A run is another agent working for you. Its answer and its changes are advice:
+you check them, and you stage and commit. Do small tasks yourself.
+
+When the owner asks for a delegation or a review, that is the yes for that run.
+Ask first when a run is your own idea.
+
+| Kind | Use it for | The other agent may |
+| --- | --- | --- |
+| `ask` | a question about the code | only read |
+| `review` | a second opinion on a change, best from another backend than the author's | only read |
+| `implement` | a change that you can describe completely | edit files in a separate git worktree |
+
+1. **Look:** `agents_list` shows which backends are ready. When the owner names
+   none, use the config's default or a ready one, and say which.
+2. **Start:** `run_start` with `kind`, `cwd` (the repository's absolute path),
+   `prompt`, and `backend` unless the config has a default. The other agent sees
+   nothing of your conversation: put the goal, the files, the limits and the
+   check to run in the prompt. For `implement` add `worktree: "HEAD"`. It starts
+   from the last commit, so changes that are not committed are not in it.
+   `review_by` with a second backend adds a review of the result.
+3. **Wait:** `run_status` with the `run_id`, `until: "terminal"` and
+   `wait_s: 50`. When the state is still `queued`, `running`, `reviewing` or
+   `cancelling`, call it again. Do not start the run a second time.
+4. **Check** before you rely on it. The last `run_status` has the `result`; if
+   not, call `run_result`.
+   - `verdict.status` must be `succeeded`. Otherwise read `reason` and `error`.
+   - After `ask` and `review`: `tool_calls: 0` means that nothing was read.
+     Check each claim against the code.
+   - After `implement`: read the diff in the worktree that the result names,
+     and run the tests there yourself.
+5. **Go on:** `run_send` talks to a run that is still active. For a finished
+   one, start a new run with its `session_id` as `resume_session`.
+
+Without the tools, the same works from a shell:
+
+```sh
+agent-mcp run --backend <backend> --kind review --prompt "Review the last commit for bugs."
+agent-mcp run --backend <backend> --kind implement --worktree HEAD --prompt "<the task>"
+agent-mcp runs wait <run_id>
+agent-mcp runs result <run_id>
+agent-mcp runs diff <run_id>
+```
+
+The skills `agent-mcp-delegate` and `agent-mcp-review` say more, and
+[the tools reference](docs/tools.md) has every option.
 
 ## Optional settings
 
