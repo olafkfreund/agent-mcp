@@ -22,7 +22,7 @@
           version = (pkgs.lib.importJSON ./package.json).version;
           src = self;
           nodejs = pkgs.nodejs_24;
-          npmDepsHash = "sha256-RUigcBYWhB6z7LIwvU+VSN5fQ/fad8Qfn618Alq5Dmg=";
+          npmDepsHash = "sha256-XfQx0E8AqP7zhhFaMSTE8kBi8DqD8HBCKJmxbjiEkVY=";
           meta = {
             license = pkgs.lib.licenses.mit;
             mainProgram = "agent-mcp";
