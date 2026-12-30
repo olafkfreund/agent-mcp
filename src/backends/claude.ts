@@ -64,7 +64,8 @@ export function leanParts(kind: RunKind, lean: ClaudeLean = {}, allowDelegate = 
 const exec = promisify(execFile);
 const ownerAction = "owner_action: accept bypassPermissions once in your own Claude Code session";
 
-type Block = { type: string; text?: string; content?: unknown; id?: string; name?: string; tool_use_id?: string; is_error?: boolean };
+type Block = { type: string; text?: string; content?: unknown; id?: string; name?: string; tool_use_id?: string; is_error?: boolean;
+  input?: { file_path?: unknown } };
 type Result = {
   subtype: string;
   is_error: boolean;
@@ -129,7 +130,8 @@ type ClaudeEvent = Partial<Result> & {
 function refusedByHook(meta: unknown, id: string): boolean {
   const entries = Array.isArray(meta) ? meta.filter((entry) => entry?.id === id) : [];
   return entries.length > 0
-    && entries.every((entry) => entry.refused_by === "hook" && entry.permission_decision?.source === "hook");
+    && entries.every((entry) => entry.refused_by === "hook" && entry.permission_decision?.source === "hook"
+      && entry.permission_decision.decision === "reject");
 }
 
 /** Sign-in and quota failures, from the assistant message's structured `error` only (#89). */
@@ -363,7 +365,8 @@ export function claudeAdapter(config: Config): Adapter {
     const denied: string[] = [];
     const queued: string[] = [];
     const tools = new Map<string, string>();
-    const hookRefused = new Set<string>();
+    /** The file each Read asked for, and whether every result of the call says a hook refused it (#264). */
+    const reads = new Map<string, { file: unknown; byHook?: boolean }>();
 
     function onStderr(text: string) {
       // Only fixed or configured text is kept: stderr may name accounts or paths.
@@ -472,6 +475,7 @@ export function claudeAdapter(config: Config): Adapter {
           if (block.type === "text" && block.text) sink({ t, type: "message_delta", text: block.text });
           if (block.type === "tool_use" && block.id && block.name) {
             tools.set(block.id, block.name);
+            if (block.name === "Read") reads.set(block.id, { file: block.input?.file_path });
             sink({ t, type: "tool_call", name: block.name, id: block.id });
           }
         }
@@ -491,8 +495,8 @@ export function claudeAdapter(config: Config): Adapter {
           const id = block.tool_use_id;
           const flat = tools.get(id);
           sink({ t, type: "tool_result", name: flat ?? "tool", id, ok: !block.is_error });
-          if (block.is_error === true && refusedByHook(event.tool_result_meta, id)) hookRefused.add(id);
-          else hookRefused.delete(id);
+          const read = reads.get(id);
+          if (read) read.byHook = read.byHook !== false && block.is_error === true && refusedByHook(event.tool_result_meta, id);
           if (!flat || !nonce || !rules || block.is_error !== true) continue;
           const first = Array.isArray(block.content) ? block.content[0] : undefined;
           const text = first?.type === "text" ? first.text : block.content;
@@ -528,8 +532,9 @@ export function claudeAdapter(config: Config): Adapter {
           const shown = claudeDenial(logged, denial.tool_input, ctx);
           sink({ t, type: "permission_denied", ...shown });
           // A Read a hook refused, outside the known credential paths, does not fail work a diff can prove (#264).
-          const harmless = spec.kind === "implement" && hookRefused.has(denial.tool_use_id ?? "")
-            && logged === "Read" && denial.tool_name === "Read"
+          const read = logged === "Read" && denial.tool_name === "Read" ? reads.get(denial.tool_use_id!) : undefined;
+          const harmless = spec.kind === "implement" && read?.byHook === true
+            && read.file === (denial.tool_input as { file_path?: unknown } | undefined)?.file_path
             && shown.where !== undefined && shown.where !== "credential" && shown.where !== "secret";
           if (!harmless) denied.push(denial.tool_name ?? "unknown");
         }

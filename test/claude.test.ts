@@ -1068,6 +1068,7 @@ const stillFails: [string, Refusal, Partial<RunSpec>?][] = [
   ["a deny rule", { meta: [{ id: "t1", ...byRule }] }],
   ["only refused_by says hook", { meta: [{ id: "t1", ...byHook, permission_decision: byRule.permission_decision }] }],
   ["only the decision says hook", { meta: [{ id: "t1", ...byHook, refused_by: "rule" }] }],
+  ["a decision that allows", { meta: [{ id: "t1", ...byHook, permission_decision: { ...byHook.permission_decision, decision: "allow" } }] }],
   ["no decision", { meta: [{ id: "t1", refused_by: "hook" }] }],
   ["no metadata", { meta: null }],
   ["metadata that is not a list", { meta: { id: "t1", ...byHook } }],
@@ -1085,11 +1086,22 @@ const stillFails: [string, Refusal, Partial<RunSpec>?][] = [
   ["Bash", { name: "Bash", input: { command: "cat docs/big.md" } }],
   ["an MCP tool", { name: "mcp__srv__Read" }],
   ["a denial that names another tool", { denial: { tool_name: "Edit" } }],
+  ["a denial that names another file", { denial: { tool_input: { file_path: "docs/other.md" } } }],
+  ["a credential path the denial leaves out", { input: { file_path: "/c/keys/id" }, denial: { tool_input: { file_path: "docs/big.md" } } }],
+  ["a denial without input", { denial: { tool_input: null } }],
   ["a denial for a call the run never logged", { denial: { tool_use_id: "t9" } }],
   ["a denial without an id", { denial: { tool_use_id: undefined } }],
   ["a review run", {}, { kind: "review" }],
   ["an ask run", {}, { kind: "ask" }],
 ];
+test("#264 claude: results of one call that disagree across events still fail the run", { timeout: 20_000 }, async (t) => {
+  const [start, call, hook, end] = refusedRun({});
+  const rule = { ...hook, tool_result_meta: [{ id: "t1", ...byRule }] };
+  for (const results of [[rule, hook], [hook, rule], [rule, hook, hook]]) {
+    assert.deepEqual(await judge(t, [start, call, ...results, end]), { denied_actions: ["Read"], logged: 1 });
+  }
+});
+
 test("#264 claude: every other refusal still fails the run", { timeout: 60_000 }, async (t) => {
   await Promise.all(stillFails.map(([name, call, overrides]) => t.test(name, async (t) => {
     const { denied_actions, logged } = await judge(t, refusedRun(call), overrides);
