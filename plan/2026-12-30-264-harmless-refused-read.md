@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 264
 spec: spec/2026-12-30-264-harmless-refused-read.md
 # coders: none. One small change with its tests; the manager has the code at hand.
