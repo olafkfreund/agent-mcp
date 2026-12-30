@@ -106,6 +106,14 @@ None yet.
 
 ## Evidence
 
+- 1 red: `node --test --test-name-pattern '#264' test/claude.test.ts` → 1 failed before the change: `denied_actions` held `Read`
+- 1: 769191a
+- 1: 88fc8f7
+- 1: f8fd2b4
+- 2: a6959c2
+- O2: `node --test --test-name-pattern '#264' test/claude.test.ts test/runs.test.ts` → 33 passed, 0 failed
+- O3: `node --test --test-name-pattern '#264' test/claude.test.ts test/runs.test.ts` → 33 passed, 0 failed
+
 ## Review triage
 
 - codex-plan r1: 4 findings
@@ -113,3 +121,13 @@ None yet.
 - codex-plan r1 F2 [blocker] contradictory evidence can qualify as a harmless Read => fixed (plan/2026-12-30-264-harmless-refused-read.md)
 - codex-plan r1 F3 O3 promises more than #123's limit of 20 => fixed (plan/2026-12-30-264-harmless-refused-read.md)
 - codex-plan r1 F4 the check after the merge can close O1 without proof => fixed (plan/2026-12-30-264-harmless-refused-read.md)
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 [blocker] the path of the original Read is not compared with the final denial => fixed (88fc8f7)
+- codex-diff r1 F2 results of one call that conflict across events can end as harmless => fixed (88fc8f7)
+- codex-diff r1 F3 a decision that is not reject is accepted => fixed (88fc8f7)
+- codex-diff r1 F4 host names in the artifacts => rejected: 170 intent, spec and plan files on main name them already; cleaning that up is a task of its own
+- codex-diff r2: 4 findings
+- codex-diff r2 F1 a Read without file_path can be harmless => fixed (f8fd2b4)
+- codex-diff r2 F2 a reused call id clears the conflict => fixed (f8fd2b4)
+- codex-diff r2 F3 the docs do not say that a symlink is judged by its own name => fixed (f8fd2b4)
+- codex-diff r2 F4 host names in the artifacts => rejected: as r1 F4
