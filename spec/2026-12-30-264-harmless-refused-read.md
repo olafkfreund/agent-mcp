@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 264
 intent: intent/2026-12-30-264-harmless-refused-read.md
 ---
