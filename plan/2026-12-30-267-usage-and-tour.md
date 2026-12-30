@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 267
 tiers:         # every implementation step
   1: "light — one short documentation section with an existing link check"
