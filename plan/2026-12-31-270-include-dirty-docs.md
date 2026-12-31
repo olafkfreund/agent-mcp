@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 270
 tiers:
   1: "light — a few sentences in two documents, with existing checks"
