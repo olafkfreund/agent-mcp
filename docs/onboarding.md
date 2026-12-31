@@ -569,6 +569,10 @@ In a script, `agent-mcp runs wait <run-id>` waits for the end and exits 0 only
 when the run succeeded. The [feature tour](showcase.md#6-watching-runs) shows
 both.
 
+**Continue a run.** Ask your client to steer a run that is still active, or to
+resume a finished one, so the other agent keeps what it already knows. The
+[feature tour](showcase.md#15-continue-a-run) shows how, per backend.
+
 **Usage:** `agent-mcp runs report --since 2026-12-06T00:00:00Z` groups
 runs by backend and model, with pass rates and token sums. See
 [usage reports](tools.md#usage-reports).
@@ -589,8 +593,10 @@ would remove 0 worktrees
 
 Both commands only preview. When they list something, they print a token.
 Run the printed `--confirm <token>` command within 10 minutes to remove
-exactly what was listed. `worktree clean` never removes a worktree with
-uncommitted changes. Git-ignored files (build output, a local `.env`) go with
+exactly what was listed. `worktree clean` keeps a worktree with uncommitted
+changes. If you no longer need them, preview with `--include-dirty`: the
+confirm then saves the changes as patches, removes the worktree and prints
+where the patches are ([details](tools.md#command-line)). Git-ignored files (build output, a local `.env`) go with
 the tree: the preview line names them, as in
 `would remove <path> (2 ignored: dist/, notes.db)`, without the files that
 `worktrees.copy` and `worktrees.symlink` put there. A copy that the run
