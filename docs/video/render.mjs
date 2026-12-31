@@ -5,21 +5,30 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const FPS = 30, TABS = 8;
+const FPS = 30, TABS = 8, DEADLINE_MIN = 15;
 const args = process.argv.slice(2);
-const stills = args[0] === "--stills";
 const profile = mkdtempSync(join(tmpdir(), "showcase-"));
-const chrome = spawn("chromium", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
-  "--hide-scrollbars", "--force-color-profile=srgb", "--no-first-run", "--disable-extensions"], { stdio: ["ignore", "ignore", "pipe"] });
-const port = await new Promise((ok, no) => {
-  let log = "";
-  chrome.stderr.on("data", (d) => { const m = /127\.0\.0\.1:(\d+)/.exec((log += d)); if (m) ok(m[1]); });
-  chrome.on("exit", () => no(new Error(`chromium stopped: ${log}`)));
-});
+const children = [];
+let fail;
+// Everything that can go wrong outside an awaited call ends up here, and the race below ends the render.
+const failed = new Promise((_, no) => (fail = (message) => no(new Error(message))));
+const deadline = setTimeout(() => fail(`not finished after ${DEADLINE_MIN} minutes`), DEADLINE_MIN * 60_000);
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => fail(`stopped by ${signal}`));
 
-async function openTab() {
+function start(command, argv, stdio) {
+  const child = spawn(command, argv, { stdio });
+  child.gone = new Promise((ok) => {
+    child.on("exit", (code) => ok(code));
+    child.on("error", (e) => { fail(`${command}: ${e.message}`); ok(-1); });
+  });
+  children.push(child);
+  return child;
+}
+
+async function openTab(port) {
   const info = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
   const ws = new WebSocket(info.webSocketDebuggerUrl);
+  ws.onclose = ws.onerror = () => fail("a browser tab closed");
   await new Promise((ok) => (ws.onopen = ok));
   let id = 0;
   const waiting = new Map();
@@ -41,7 +50,10 @@ async function openTab() {
   };
   await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url: new URL("showcase.html#film", import.meta.url).href });
-  while (!(await run("typeof seek === 'function' && document.readyState === 'complete'").catch(() => false))) await new Promise((r) => setTimeout(r, 50));
+  for (let tries = 0; !(await run("typeof seek === 'function' && document.readyState === 'complete'").catch(() => false)); tries++) {
+    if (tries > 600) throw new Error("showcase.html did not load");
+    await new Promise((r) => setTimeout(r, 50));
+  }
   await run("document.fonts.ready.then(() => 1)");
   return {
     run,
@@ -55,28 +67,44 @@ async function openTab() {
   };
 }
 
-try {
-  if (stills) {
-    const tab = await openTab();
+async function film() {
+  const chrome = start("chromium", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
+    "--hide-scrollbars", "--force-color-profile=srgb", "--no-first-run", "--disable-extensions"], ["ignore", "ignore", "pipe"]);
+  chrome.gone.then((code) => fail(`chromium stopped with status ${code}`));
+  const port = await new Promise((ok) => {
+    let log = "";
+    chrome.stderr.on("data", (d) => { const m = /127\.0\.0\.1:(\d+)/.exec((log += d)); if (m) ok(m[1]); });
+  });
+  if (args[0] === "--stills") {
+    const tab = await openTab(port);
     for (const t of args.slice(2)) writeFileSync(join(args[1], `${t.padStart(5, "0")}.png`), await tab.shot(Number(t)));
-  } else {
-    const tabs = await Promise.all(Array.from({ length: TABS }, openTab));
-    const total = (await tabs[0].run("DURATION")) * FPS;
-    const ffmpeg = spawn("ffmpeg", ["-y", "-loglevel", "error", "-f", "image2pipe", "-c:v", "png", "-framerate", String(FPS), "-i", "-",
-      "-c:v", "libx264", "-preset", "slow", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-      args[0] ?? new URL("showcase.mp4", import.meta.url).pathname], { stdio: ["pipe", "inherit", "inherit"] });
-    const done = new Promise((ok, no) => ffmpeg.on("exit", (code) => (code === 0 ? ok() : no(new Error(`ffmpeg: ${code}`)))));
-    for (let i = 0; i < total; i += TABS) {
-      const frames = await Promise.all(tabs.slice(0, total - i).map((tab, n) => tab.shot((i + n) / FPS)));
-      for (const f of frames) if (!ffmpeg.stdin.write(f)) await new Promise((ok) => ffmpeg.stdin.once("drain", ok));
-    }
-    ffmpeg.stdin.end();
-    await done;
+    return;
   }
-} finally {
-  const gone = new Promise((ok) => chrome.on("exit", ok));
-  chrome.removeAllListeners("exit").on("exit", () => {});
-  chrome.kill();
-  await Promise.race([gone, new Promise((r) => setTimeout(r, 2000))]);
-  rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  const tabs = await Promise.all(Array.from({ length: TABS }, () => openTab(port)));
+  const total = (await tabs[0].run("DURATION")) * FPS;
+  const ffmpeg = start("ffmpeg", ["-y", "-loglevel", "error", "-f", "image2pipe", "-c:v", "png", "-framerate", String(FPS), "-i", "-",
+    "-c:v", "libx264", "-preset", "slow", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    args[0] ?? new URL("showcase.mp4", import.meta.url).pathname], ["pipe", "inherit", "inherit"]);
+  ffmpeg.gone.then((code) => code !== 0 && fail(`ffmpeg ended with status ${code}`));
+  ffmpeg.stdin.on("error", (e) => fail(`ffmpeg: ${e.message}`));
+  for (let i = 0; i < total; i += TABS) {
+    const frames = await Promise.all(tabs.slice(0, total - i).map((tab, n) => tab.shot((i + n) / FPS)));
+    for (const f of frames) if (!ffmpeg.stdin.write(f)) await new Promise((ok) => ffmpeg.stdin.once("drain", ok));
+  }
+  ffmpeg.stdin.end();
+  if ((await ffmpeg.gone) !== 0) await failed;
 }
+
+let status = 0;
+try {
+  await Promise.race([film(), failed]);
+} catch (e) {
+  console.error(`render: ${e.message}`);
+  status = 1;
+}
+failed.catch(() => {}); // closing the browser below also reports here
+clearTimeout(deadline);
+for (const child of children) child.kill("SIGKILL");
+await Promise.all(children.map((child) => child.gone));
+rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+process.exit(status);

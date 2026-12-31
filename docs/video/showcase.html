@@ -51,7 +51,7 @@ h1 em{font-style:normal;color:var(--teal)}
   <div class="agent panel" style="top:330px" data-in="1.5"><b>Claude Code</b><span>Anthropic</span></div>
   <div class="agent panel" style="top:510px" data-in="1.7"><b>Codex</b><span>OpenAI</span></div>
   <div class="agent panel" style="top:690px" data-in="1.9"><b>agy</b><span>Google Antigravity</span></div>
-  <p class="sub abs" style="left:110px;top:912px" data-in="3.2">Ask a question. Get a review. Hand over a change.<br><span style="color:var(--text)">Each one runs on the login you already have, never on an API key.</span></p>
+  <p class="sub abs" style="left:110px;top:912px" data-in="3.2">Ask a question. Get a review. Hand over a change.<br><span style="color:var(--text)">Each one uses the login you already have. API keys are stripped.</span></p>
 </section>
 
 <section data-from="15" data-to="31">
@@ -61,15 +61,15 @@ h1 em{font-style:normal;color:var(--teal)}
   <div class="step" style="top:372px" data-on="3.6">Works in its own git worktree, not in your checkout</div>
   <div class="step" style="top:532px" data-on="5">Claude reads and edits the code</div>
   <div class="step" style="top:652px" data-on="8.6">Codex gets the diff, not Claude’s opinion of it</div>
-  <div class="step" style="top:812px" data-on="12.4">Both results come back to your session</div>
-  <p class="note" style="bottom:36px" data-in="1">Real run of 49 seconds, sped up. Some lines left out.</p>
+  <div class="step" style="top:812px" data-on="12.4">You read both answers, and you decide</div>
+  <p class="note" style="bottom:36px" data-in="1">Real run of 49 seconds, sped up, some lines left out. Claude is the default worker in this setup.</p>
 </section>
 
 <section data-from="31" data-to="44">
-  <h1 data-in="0">The reviewer ran the code<br>and found <em>what the author missed.</em></h1>
+  <h1 data-in="0">The reviewer ran the code:<br><em>the requested fix doesn’t work.</em></h1>
   <div class="term panel code" style="top:330px;width:850px;height:624px;font-size:31px;line-height:58px" data-in=".4"><div class="dim">calc.py</div><div class="teal">+from statistics import fmean</div><div> </div><div> def average(xs):</div><div class="coral">-    return sum(xs) / len(xs)</div><div class="teal" data-hl="6">+    if not xs:</div><div class="teal">+        raise ValueError(</div><div class="teal">+            "average of an empty list")</div><div class="teal" data-hl="2.2">+    return fmean(xs)</div></div>
-  <div class="finding panel" style="top:330px" data-in="2.2"><b>Large floats still overflow</b><p class="mono">average([1e308, 1e308])<br>→ OverflowError</p><span class="tag g">The task’s own fix was wrong. Claude warned too.</span></div>
-  <div class="finding panel" style="top:640px;border-color:var(--coral)" data-in="6"><b>Wrong error for an empty iterator</b><p class="mono">average(iter([]))<br>→ StatisticsError, not the ValueError asked for</p><span class="tag c">Only the reviewer found this</span></div>
+  <div class="finding panel" style="top:330px;border-color:var(--coral)" data-in="2.2"><b>Large floats still overflow</b><p class="mono">average([1e308, 1e308])<br>→ OverflowError</p><span class="tag c">The task was wrong. Both agents say so.</span></div>
+  <div class="finding panel" style="top:640px" data-in="6"><b>An empty iterator differs</b><p class="mono">average(iter([]))<br>→ fmean’s own message, not the new one</p><span class="tag g">Small, and only the reviewer saw it</span></div>
   <p class="note" style="bottom:36px" data-in="7.5">Findings shortened, one line of code wrapped. The change stays uncommitted: you decide what to keep.</p>
 </section>
 
@@ -89,13 +89,13 @@ h1 em{font-style:normal;color:var(--teal)}
 </section>
 
 <section data-from="54" data-to="63">
-  <h1 data-in="0">Easy work starts on a cheap model.<br><em>Risky work can’t.</em></h1>
+  <h1 data-in="0">Start easy work on a cheap model.<br><em>Keep risky work off it.</em></h1>
   <div id="rungs"></div>
   <div class="abs" style="left:1160px;top:0;width:650px">
     <div class="abs" style="top:782px" data-in="1.8"><b style="font-size:40px">A light docs task</b><p class="mono teal" style="font-size:30px;margin-top:8px;white-space:nowrap">cold start at r0</p></div>
     <div class="abs" style="top:486px" data-in="4"><b style="font-size:40px">The same, marked security</b><p class="mono coral" style="font-size:30px;margin-top:8px;white-space:nowrap">raised to floor r2</p></div>
   </div>
-  <p class="note" style="bottom:52px" data-in="5.6">You set the ladder and the floors. It learns from the results you label.</p>
+  <p class="note" style="bottom:52px" data-in="5.6">Optional, and this is an example: you set the steps and the floors, and label the results.</p>
 </section>
 
 <section data-from="63" data-to="72">
@@ -118,11 +118,11 @@ const DURATION=80, $=(s,r=document)=>[...r.querySelectorAll(s)];
 const ease=x=>{x=Math.min(1,Math.max(0,x));return 1-(1-x)**3};
 // Events of runs 75c12a82 (claude) and b55f69bc (codex) on agent-mcp 0.4.4: [seconds into the scene, text, colour]
 const cmd=["$ agent-mcp run --kind implement --worktree HEAD \\","    --review-by codex --prompt-file task.txt"].join("\n");
-const events=[[3.6,"11:58:44 75c12a82 running","teal"],[4.4,"11:58:48 75c12a82 tool_call Bash","dim"],[5.1,"11:58:51 75c12a82 tool_call Bash","dim"],[5.8,"11:58:57 75c12a82 tool_call Bash","dim"],[7,"11:59:05 75c12a82 usage","dim"],[8.2,"11:59:09 75c12a82 reviewing","violet"],[8.6,"11:59:10 b55f69bc running","violet"],[9.8,"11:59:18 b55f69bc tool_call commandExecution","dim"],[11.2,"11:59:29 b55f69bc message","dim"],[12,"11:59:33 75c12a82 succeeded in 49s, review codex succeeded","teal"]];
+const events=[[3.1,"$ agent-mcp runs --follow","text"],[3.6,"11:58:44 75c12a82 running","teal"],[4.4,"11:58:48 75c12a82 tool_call Bash","dim"],[5.1,"11:58:51 75c12a82 tool_call Bash","dim"],[5.8,"11:58:57 75c12a82 tool_call Bash","dim"],[8.2,"11:59:09 75c12a82 reviewing","violet"],[8.6,"11:59:10 b55f69bc running","violet"],[9.8,"11:59:18 b55f69bc tool_call commandExecution","dim"],[11.2,"11:59:29 b55f69bc message","dim"],[12,"11:59:33 75c12a82 succeeded in 49s, review codex succeeded","teal"]];
 const follow=document.getElementById("follow");
 follow.innerHTML='<div id="cmd" style="height:94px"></div>'+events.map(([t,s,c])=>`<div class="${c}" data-in="${t}">${s}</div>`).join("");
 document.getElementById("rungs").innerHTML=[["r3","gpt-6.2-astra","high effort"],["r2","gpt-6.2-astra","medium effort"],["r1","gpt-6.2-sol","medium effort"],["r0","gpt-6-luna","low effort"]].map(([id,m,e],i)=>`<div class="rung panel" style="top:${330+i*148}px;width:940px" data-in="${.9-i*.12}" data-rung="${id}"><b class="mono">${id}&nbsp; ${m}</b><span>${e}</span></div>`).join("");
-document.getElementById("rules").innerHTML=[["A review that edits a file fails","Read-only is checked, not promised."],["A worker that commits fails","It may not commit, stage or switch branch."],["API keys never reach an agent","They are stripped from its environment."],["Hand-offs can’t go on forever","A depth limit stops agents that keep delegating."]].map(([b,s],i)=>`<div class="rule" style="top:${340+i*150}px" data-in="${.8+i*1.1}"><svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5.2 5.2L20 7"/></svg><b>${b}</b><span>${s}</span></div>`).join("");
+document.getElementById("rules").innerHTML=[["A review that leaves changes fails","The repository is compared before and after."],["A worker that leaves a commit fails","So does one that stages files or switches branch."],["No API keys in the environment","They are stripped before an agent starts."],["No endless nesting","A depth limit on agents that start agents through it."]].map(([b,s],i)=>`<div class="rule" style="top:${340+i*150}px" data-in="${.8+i*1.1}"><svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5.2 5.2L20 7"/></svg><b>${b}</b><span>${s}</span></div>`).join("");
 const wires=[[580,585,730,585],[1160,585,1340,405],[1160,585,1340,585],[1160,585,1340,765]];
 document.getElementById("wires").innerHTML=wires.map(([a,b,c,d])=>`<path stroke="#334a6e" d="M${a} ${b}C${(a+c)/2} ${b} ${(a+c)/2} ${d} ${c} ${d}"/><circle r="10" fill="#2dd4bf"/>`).join("");
 const paths=$("#wires path"),dots=$("#wires circle");
