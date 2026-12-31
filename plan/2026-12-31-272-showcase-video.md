@@ -73,9 +73,24 @@ None yet.
 
 - 1: `node docs/video/render.mjs` → showcase.mp4 written, with the page colour checked on every frame
 - 1: `ffprobe docs/video/showcase.mp4` → h264, 1920×1080, 30 fps, 2400 frames, 80 s
+- 1: `render.mjs` with a bad output path, without a browser, and interrupted → each ends with an error at once and leaves no process or folder
 - 2: `git diff README.md docs/showcase.md` → poster and links to existing files
 - O1: `ffmpeg` frames of all eight scenes, also during changes → looked at, text readable and inside its panels
 - O2: `agent-mcp runs result` of the runs of 31 December (75c12a82, b55f69bc and a two-provider batch) → same findings and times; the video says what is sped up, shortened or wrapped
 - O3: docs/video/showcase.mp4
 
 ## Review triage
+
+- codex-diff r1: 12 findings
+- codex-diff r1 F1 [blocker] the empty-iterator finding was called a wrong error, but StatisticsError is a ValueError => fixed (b2175c4)
+- codex-diff r1 F2 [blocker] a review that edits a file fails: only a changed end state is detected => fixed (b2175c4)
+- codex-diff r1 F3 [blocker] API keys never reach an agent: only the environment is filtered => fixed (b2175c4)
+- codex-diff r1 F4 the event lines come from runs --follow, not from run => fixed (b2175c4)
+- codex-diff r1 F5 run returns the review's state, not its text => fixed (b2175c4)
+- codex-diff r1 F6 routing and floors are optional and an example => fixed (b2175c4)
+- codex-diff r1 F7 the depth limit covers only nested agent-mcp runs => fixed (b2175c4)
+- codex-diff r1 F8 render: browser start is outside the clean-up => fixed (b2175c4)
+- codex-diff r1 F9 render: requests wait forever when a tab closes => fixed (b2175c4)
+- codex-diff r1 F10 render: no limit on loading the page => fixed (b2175c4)
+- codex-diff r1 F11 render: a failing encoder is not noticed => fixed (b2175c4)
+- codex-diff r1 F12 render: the profile is deleted before Chromium has ended => fixed (b2175c4)
