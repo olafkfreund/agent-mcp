@@ -59,4 +59,15 @@ None yet.
 
 ## Evidence
 
+- 1: 05069d1
+- 1: cf3dd26
+- 1: `npm run check` (its four parts, run in parallel, before the review fixes) → lint and both type checks exit 0; 1615 tests, 1614 pass, 0 fail, 1 skipped
+- O1: `src/worktrees.ts` compared with both pages → they agree
+- O2: docs/showcase.md
+
 ## Review triage
+
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 An interrupted dirty cleanup is offered again without the flag => fixed (cf3dd26)
+- codex-diff r1 F2 Not every dirty worktree is removed with the flag => fixed (cf3dd26)
+- codex-diff r1 F3 Not every backend can steer => fixed (cf3dd26)
