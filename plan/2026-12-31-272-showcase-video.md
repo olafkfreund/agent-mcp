@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 272
 tiers:
   1: "light — a self-contained page and render script outside the product, checked by eye and by ffprobe"
