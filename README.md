@@ -9,6 +9,10 @@ the [changelog](https://github.com/olafkfreund/agent-mcp/blob/main/CHANGELOG.md)
 says what to do. Not published to npm or the MCP registry; install it from
 source or with Nix.
 
+**See it in 80 seconds** (silent, with captions):
+
+[![Video: your coding agent just reviewed its own code. Same model, same blind spots](docs/images/showcase-poster.webp)](docs/video/showcase.mp4)
+
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#1e293b', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#14b8a6', 'lineColor': '#64748b', 'secondaryColor': '#334155', 'tertiaryColor': '#0f172a', 'textColor': '#64748b', 'edgeLabelBackground': '#334155', 'noteBkgColor': '#334155', 'noteTextColor': '#f8fafc', 'noteBorderColor': '#14b8a6', 'fontFamily': 'ui-sans-serif, system-ui, sans-serif'}}}%%
 flowchart LR

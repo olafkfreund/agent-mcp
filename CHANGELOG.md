@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An [80-second video](docs/video/showcase.mp4) shows what agent-mcp solves and its main features, with output from real
+  runs. `docs/video/render.mjs` films it again from `docs/video/showcase.html` (#272).
 - Docs: [getting started](docs/onboarding.md) and the [security page](docs/security.md) say what `worktree clean --include-dirty` does
   with uncommitted changes, and getting started says how to continue a run (#270).
 
