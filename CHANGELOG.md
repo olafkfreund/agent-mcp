@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- An [80-second video](docs/video/showcase.mp4) shows what agent-mcp solves and its main features, with output from real
+  runs. `docs/video/render.mjs` films it again from `docs/video/showcase.html` (#272).
+
 ## 0.4.4 — 2026-12-30
 
 Documentation only; agent-mcp itself works as in 0.4.3.

@@ -71,4 +71,11 @@ None yet.
 
 ## Evidence
 
+- 1: `node docs/video/render.mjs` → showcase.mp4 written, with the page colour checked on every frame
+- 1: `ffprobe docs/video/showcase.mp4` → h264, 1920×1080, 30 fps, 2400 frames, 80 s
+- 2: `git diff README.md docs/showcase.md` → poster and links to existing files
+- O1: `ffmpeg` frames of all eight scenes, also during changes → looked at, text readable and inside its panels
+- O2: `agent-mcp runs result` of the runs of 31 December (75c12a82, b55f69bc and a two-provider batch) → same findings and times; the video says what is sped up, shortened or wrapped
+- O3: docs/video/showcase.mp4
+
 ## Review triage

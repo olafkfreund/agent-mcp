@@ -8,6 +8,8 @@ a question, get a read-only review from a different provider, or give it a
 change to implement in its own git worktree. API keys are stripped, so each
 CLI runs on its own subscription login, and every run that starts ends with a
 verdict that checks what really changed.
+
+[Watch the 80-second video](video/showcase.mp4) (silent, with captions), or read on.
 Each section below says when to use a feature, shows one example and its real
 output, and links to the reference.
 

@@ -1,0 +1,144 @@
+<!doctype html>
+<!-- The showcase video as a page: open it to play, or let render.mjs film it. seek(t) draws second t. -->
+<html lang="en"><head><meta charset="utf-8"><title>agent-mcp showcase</title>
+<style>
+:root{--bg:#0b1220;--panel:#111c31;--line:#24344f;--text:#f1f5f9;--dim:#94a3b8;--teal:#2dd4bf;--coral:#fb923c;--violet:#a5b4fc;--mono:"JetBrainsMono NF","JetBrains Mono",monospace}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:#000;overflow:hidden}
+#stage{position:relative;width:1920px;height:1080px;background:var(--bg);color:var(--text);font-family:"Adwaita Sans",Inter,"Noto Sans",sans-serif;overflow:hidden}
+section{position:absolute;inset:0;padding:88px 110px;visibility:hidden}
+h1{font-size:76px;line-height:1.12;letter-spacing:-.025em;font-weight:750;max-width:1700px}
+h1 em{font-style:normal;color:var(--teal)}
+.sub{font-size:38px;color:var(--dim);line-height:1.4}
+.mono{font-family:var(--mono)}
+.panel{background:var(--panel);border:2px solid var(--line);border-radius:22px}
+.abs{position:absolute}
+.teal{color:var(--teal)}.coral{color:var(--coral)}.violet{color:var(--violet)}.dim{color:var(--dim)}
+.note{position:absolute;left:110px;bottom:62px;font-size:28px;color:var(--dim)}
+.bubble{border-radius:30px;padding:30px 40px;font-size:42px;line-height:1.35;position:absolute}
+.agent{position:absolute;width:470px;height:150px;left:1340px;display:flex;flex-direction:column;justify-content:center;padding:0 40px}
+.agent b{font-size:42px}.agent span{font-size:28px;color:var(--dim);margin-top:6px}
+.term{position:absolute;left:110px;font-family:var(--mono);font-size:31px;line-height:47px;padding:32px 40px;white-space:pre}
+.step{position:absolute;left:1390px;width:420px;padding-left:44px;font-size:36px;line-height:1.3;color:var(--dim)}
+.step:before{content:"";position:absolute;left:0;top:14px;width:20px;height:20px;border-radius:50%;background:var(--line)}
+.step.on{color:var(--text)}.step.on:before{background:var(--teal)}
+.code div{padding:0 40px;margin:0 -40px}
+.finding{position:absolute;left:1010px;width:800px;padding:34px 40px}
+.finding b{display:block;font-size:40px;line-height:1.25}
+.finding p{font-size:30px;line-height:1.45;color:var(--dim);margin-top:14px}
+.tag{display:inline-block;font-size:27px;font-weight:650;padding:7px 20px;border-radius:99px;margin-top:20px}
+.tag.c{background:#fb923c26;color:var(--coral)}.tag.t{background:#2dd4bf22;color:var(--teal)}.tag.g{background:#94a3b822;color:#cbd5e1}
+.cell{position:absolute;display:flex;align-items:center;font-size:36px}
+.rung{position:absolute;left:110px;display:flex;align-items:center;justify-content:space-between;padding:0 38px;height:128px}
+.rung b{font-size:36px}.rung span{font-size:29px;color:var(--dim)}
+.rule{position:absolute;left:110px;right:110px;height:148px;display:flex;align-items:center;gap:38px;border-top:2px solid var(--line)}
+.rule svg{flex:none}.rule b{font-size:42px;width:760px}.rule span{font-size:32px;color:var(--dim);flex:1;line-height:1.35}
+#bar{position:absolute;left:0;bottom:0;height:6px;background:var(--teal)}
+</style></head><body><div id="stage">
+
+<section data-from="0" data-to="7">
+  <h1 style="font-size:104px" data-in="-1">Your coding agent<br>just reviewed <em style="color:var(--coral)">its own code.</em></h1>
+  <div class="bubble" style="right:110px;top:440px;font-size:54px;background:#1d3357" data-in="1">Fix this bug, then review your change.</div>
+  <div class="bubble panel" style="left:110px;top:620px;font-size:54px" data-in="2.1">Fixed. I reviewed my change and it looks good.</div>
+  <p class="sub abs" style="left:110px;top:850px;font-size:72px;font-weight:700;color:var(--text)" data-in="3.7">Same model. Same blind spots.</p>
+</section>
+
+<section data-from="7" data-to="15">
+  <h1 data-in="0"><em>agent-mcp</em> lets your coding agents<br>work for each other.</h1>
+  <svg class="abs" style="left:0;top:0" width="1920" height="1080" fill="none" stroke-width="4" id="wires"></svg>
+  <div class="agent panel" style="left:110px;top:510px" data-in=".6"><b>Your session</b><span>in any of the three</span></div>
+  <div class="agent" style="left:730px;top:485px;height:200px;width:430px;border-radius:30px;background:var(--teal);color:#06231f;align-items:center" data-in="1"><b class="mono">agent-mcp</b><span style="color:#0b4b43">one MCP server</span></div>
+  <div class="agent panel" style="top:330px" data-in="1.5"><b>Claude Code</b><span>Anthropic</span></div>
+  <div class="agent panel" style="top:510px" data-in="1.7"><b>Codex</b><span>OpenAI</span></div>
+  <div class="agent panel" style="top:690px" data-in="1.9"><b>agy</b><span>Google Antigravity</span></div>
+  <p class="sub abs" style="left:110px;top:912px" data-in="3.2">Ask a question. Get a review. Hand over a change.<br><span style="color:var(--text)">Each one runs on the login you already have, never on an API key.</span></p>
+</section>
+
+<section data-from="15" data-to="31">
+  <h1 data-in="0">Claude writes the change. <em>Codex reviews it.</em></h1>
+  <p class="sub abs" style="left:110px;top:206px;width:1720px;font-size:35px;white-space:nowrap" data-in=".5"><span style="color:var(--text)">Task:</span> make average() raise a ValueError on an empty list, and use fmean so large floats don’t overflow.</p>
+  <div class="term panel" style="top:340px;width:1210px;height:640px" data-in=".8" id="follow"></div>
+  <div class="step" style="top:372px" data-on="3.6">Works in its own git worktree, not in your checkout</div>
+  <div class="step" style="top:532px" data-on="5">Claude reads and edits the code</div>
+  <div class="step" style="top:652px" data-on="8.6">Codex gets the diff, not Claude’s opinion of it</div>
+  <div class="step" style="top:812px" data-on="12.4">Both results come back to your session</div>
+  <p class="note" style="bottom:36px" data-in="1">Real run of 49 seconds, sped up. Some lines left out.</p>
+</section>
+
+<section data-from="31" data-to="44">
+  <h1 data-in="0">The reviewer ran the code<br>and found <em>what the author missed.</em></h1>
+  <div class="term panel code" style="top:330px;width:850px;height:624px;font-size:31px;line-height:58px" data-in=".4"><div class="dim">calc.py</div><div class="teal">+from statistics import fmean</div><div> </div><div> def average(xs):</div><div class="coral">-    return sum(xs) / len(xs)</div><div class="teal" data-hl="6">+    if not xs:</div><div class="teal">+        raise ValueError(</div><div class="teal">+            "average of an empty list")</div><div class="teal" data-hl="2.2">+    return fmean(xs)</div></div>
+  <div class="finding panel" style="top:330px" data-in="2.2"><b>Large floats still overflow</b><p class="mono">average([1e308, 1e308])<br>→ OverflowError</p><span class="tag g">The task’s own fix was wrong. Claude warned too.</span></div>
+  <div class="finding panel" style="top:640px;border-color:var(--coral)" data-in="6"><b>Wrong error for an empty iterator</b><p class="mono">average(iter([]))<br>→ StatisticsError, not the ValueError asked for</p><span class="tag c">Only the reviewer found this</span></div>
+  <p class="note" style="bottom:36px" data-in="7.5">Findings shortened, one line of code wrapped. The change stays uncommitted: you decide what to keep.</p>
+</section>
+
+<section data-from="44" data-to="54">
+  <h1 data-in="0">One opinion not enough?<br><em>Ask several at once.</em></h1>
+  <div class="cell dim" style="left:1000px;top:340px" data-in=".6">Claude says</div><div class="cell dim" style="left:1420px;top:340px" data-in=".6">Codex says</div>
+  <div class="panel abs" style="left:110px;top:410px;width:1700px;height:360px" data-in=".6"></div>
+  <div class="abs" style="left:110px;top:589px;width:1700px;height:2px;background:var(--line)" data-in=".6"></div>
+  <div class="cell" style="left:150px;top:410px;height:180px;line-height:1.4" data-in="1.1"><div><b>Empty list</b><br><span class="mono dim" style="font-size:29px">average([]) → ZeroDivisionError</span></div></div>
+  <div class="cell" style="left:1000px;top:410px;height:180px" data-in="2"><span class="tag c" style="margin:0;font-size:33px">important</span></div>
+  <div class="cell" style="left:1420px;top:410px;height:180px" data-in="2.4"><span class="tag g" style="margin:0;font-size:33px">nit</span></div>
+  <div class="cell" style="left:150px;top:590px;height:180px;line-height:1.4" data-in="1.3"><div><b>Iterators</b><br><span class="mono dim" style="font-size:29px">average(iter([2, 4])) → TypeError</span></div></div>
+  <div class="cell" style="left:1000px;top:590px;height:180px" data-in="2.8"><span class="tag g" style="margin:0;font-size:33px">nit</span></div>
+  <div class="cell" style="left:1420px;top:590px;height:180px" data-in="3.2"><span class="tag g" style="margin:0;font-size:33px">nit</span></div>
+  <p class="sub abs" style="left:110px;top:826px;color:var(--text)" data-in="4.6">Both found both. They disagree on how much the first one matters.<br><span class="teal">You see that side by side, and you decide.</span></p>
+  <p class="note" style="bottom:36px" data-in="1">Real findings on the code before the change, shortened.</p>
+</section>
+
+<section data-from="54" data-to="63">
+  <h1 data-in="0">Easy work starts on a cheap model.<br><em>Risky work can’t.</em></h1>
+  <div id="rungs"></div>
+  <div class="abs" style="left:1160px;top:0;width:650px">
+    <div class="abs" style="top:782px" data-in="1.8"><b style="font-size:40px">A light docs task</b><p class="mono teal" style="font-size:30px;margin-top:8px;white-space:nowrap">cold start at r0</p></div>
+    <div class="abs" style="top:486px" data-in="4"><b style="font-size:40px">The same, marked security</b><p class="mono coral" style="font-size:30px;margin-top:8px;white-space:nowrap">raised to floor r2</p></div>
+  </div>
+  <p class="note" style="bottom:52px" data-in="5.6">You set the ladder and the floors. It learns from the results you label.</p>
+</section>
+
+<section data-from="63" data-to="72">
+  <h1 data-in="0">It checks <em>what really changed,</em><br>not what the agent says.</h1>
+  <div id="rules"></div>
+</section>
+
+<section data-from="72" data-to="80">
+  <h1 class="mono" style="font-size:112px;letter-spacing:-.04em" data-in="0"><em>agent-mcp</em></h1>
+  <p class="sub abs" style="left:110px;top:240px;font-size:48px;color:var(--text)" data-in=".3">A second opinion for every coding agent.</p>
+  <p class="sub abs" style="left:110px;top:400px" data-in=".9">Let your agent set it up. Paste this:</p>
+  <div class="term panel" style="top:475px;width:1700px;font-size:38px;line-height:64px;padding:38px 48px;border-color:var(--teal)" data-in="1.1">Read https://github.com/olafkfreund/agent-mcp/blob/main/AGENTS.md
+and follow it to set up agent-mcp for me.</div>
+  <p class="abs" style="left:110px;top:760px;font-size:54px;font-weight:700" data-in="2">github.com/olafkfreund/agent-mcp</p>
+  <p class="sub abs" style="left:110px;top:850px;font-size:34px" data-in="2.3">MIT licence. Linux, Node 22 or newer. Before 1.0.</p>
+</section>
+<div id="bar"></div></div>
+<script>
+const DURATION=80, $=(s,r=document)=>[...r.querySelectorAll(s)];
+const ease=x=>{x=Math.min(1,Math.max(0,x));return 1-(1-x)**3};
+// Events of runs 75c12a82 (claude) and b55f69bc (codex) on agent-mcp 0.4.4: [seconds into the scene, text, colour]
+const cmd=["$ agent-mcp run --kind implement --worktree HEAD \\","    --review-by codex --prompt-file task.txt"].join("\n");
+const events=[[3.6,"11:58:44 75c12a82 running","teal"],[4.4,"11:58:48 75c12a82 tool_call Bash","dim"],[5.1,"11:58:51 75c12a82 tool_call Bash","dim"],[5.8,"11:58:57 75c12a82 tool_call Bash","dim"],[7,"11:59:05 75c12a82 usage","dim"],[8.2,"11:59:09 75c12a82 reviewing","violet"],[8.6,"11:59:10 b55f69bc running","violet"],[9.8,"11:59:18 b55f69bc tool_call commandExecution","dim"],[11.2,"11:59:29 b55f69bc message","dim"],[12,"11:59:33 75c12a82 succeeded in 49s, review codex succeeded","teal"]];
+const follow=document.getElementById("follow");
+follow.innerHTML='<div id="cmd" style="height:94px"></div>'+events.map(([t,s,c])=>`<div class="${c}" data-in="${t}">${s}</div>`).join("");
+document.getElementById("rungs").innerHTML=[["r3","gpt-6.2-astra","high effort"],["r2","gpt-6.2-astra","medium effort"],["r1","gpt-6.2-sol","medium effort"],["r0","gpt-6-luna","low effort"]].map(([id,m,e],i)=>`<div class="rung panel" style="top:${330+i*148}px;width:940px" data-in="${.9-i*.12}" data-rung="${id}"><b class="mono">${id}&nbsp; ${m}</b><span>${e}</span></div>`).join("");
+document.getElementById("rules").innerHTML=[["A review that edits a file fails","Read-only is checked, not promised."],["A worker that commits fails","It may not commit, stage or switch branch."],["API keys never reach an agent","They are stripped from its environment."],["Hand-offs can’t go on forever","A depth limit stops agents that keep delegating."]].map(([b,s],i)=>`<div class="rule" style="top:${340+i*150}px" data-in="${.8+i*1.1}"><svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5.2 5.2L20 7"/></svg><b>${b}</b><span>${s}</span></div>`).join("");
+const wires=[[580,585,730,585],[1160,585,1340,405],[1160,585,1340,585],[1160,585,1340,765]];
+document.getElementById("wires").innerHTML=wires.map(([a,b,c,d])=>`<path stroke="#334a6e" d="M${a} ${b}C${(a+c)/2} ${b} ${(a+c)/2} ${d} ${c} ${d}"/><circle r="10" fill="#2dd4bf"/>`).join("");
+const paths=$("#wires path"),dots=$("#wires circle");
+function seek(t){
+  for(const s of $("section")){
+    const a=+s.dataset.from,b=+s.dataset.to,l=t-a,last=b===DURATION;
+    const on=t>=a&&t<b; s.style.visibility=on?"visible":"hidden"; if(!on)continue;
+    s.style.opacity=last?1:ease((b-t)/.3);
+    for(const e of $("[data-in]",s)){const k=ease((l-e.dataset.in)/.55);e.style.opacity=k;e.style.transform=`translateY(${(1-k)*26}px)`}
+    for(const e of $("[data-on]",s))e.classList.toggle("on",l>=+e.dataset.on);
+    for(const e of $("[data-hl]",s))e.style.background=`rgba(251,146,60,${.24*ease((l-e.dataset.hl)/.5)})`;
+  }
+  const c=t-15;document.getElementById("cmd").textContent=cmd.slice(0,Math.max(0,Math.floor((c-1.2)*46)))+(c<3.5&&c%1<.5?"▏":"");
+  const r=t-54;for(const e of $("[data-rung]")){const hit=e.dataset.rung==="r0"&&r>1.8?"var(--teal)":e.dataset.rung==="r2"&&r>4?"var(--coral)":"";e.style.borderColor=hit;e.style.boxShadow=hit?`0 0 0 2px ${hit}`:""}
+  const w=t-7;paths.forEach((p,i)=>{p.style.opacity=ease((w-1.2-i*.15)/.5);const out=i===0?w-2.2:w-2.9-(i-1)*.35,k=((out%2.6)+2.6)%2.6/1.3;const n=p.getTotalLength(),q=p.getPointAtLength(n*(k<1?k:2-k));dots[i].setAttribute("cx",q.x);dots[i].setAttribute("cy",q.y);dots[i].style.opacity=out>0?1:0});
+  document.getElementById("bar").style.width=t/DURATION*100+"%";
+}
+if(!location.hash){const s=performance.now();(function f(){seek((performance.now()-s)/1e3%DURATION);requestAnimationFrame(f)})()}
+</script></body></html>
