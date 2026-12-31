@@ -216,11 +216,13 @@ owner-only directory. Treat each answer as advice that needs verification.
 - `worktree clean --confirm` holds the worktree's implement lock while it
   checks and removes. Before it moves any record aside it writes a journal
   (0600, in a 0700 folder under the state directory), so the next
-  `worktree clean` can put the records of an interrupted cleanup back. It never removes a worktree with a live lock, unmerged commits, or a branch, `HEAD` or repository that
+  `worktree clean` can put the records of an interrupted cleanup back. It never removes a worktree
+  with a live lock, unmerged commits, or a branch, `HEAD` or repository that
   no longer matches the record. It keeps a worktree with uncommitted or untracked work, and uses
-  `git worktree remove` without force, so git refuses anything dirty too. Only when the preview had
-  `--include-dirty` does it remove such a worktree: it saves the work as patches first, then uses
-  `--force` ([details](tools.md#command-line)). It deletes the branch with `git branch -d`, never by force.
+  `git worktree remove` without force, so git refuses anything dirty too. Only a preview with
+  `--include-dirty` offers to remove such a worktree: the confirm saves the work as patches first, then
+  uses `--force`. If that is interrupted, the next preview, with or without the flag, offers to finish or
+  undo it ([details](tools.md#command-line)). It deletes the branch with `git branch -d`, never by force.
   Ignored files are deleted with the tree; the preview names them (#190), but
   leaves out the copies and links that agent-mcp placed there, which come from
   the source checkout, while they are unchanged. A copy the child edited, or a
